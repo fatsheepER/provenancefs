@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -33,7 +34,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,8 @@ RUN_CONFIG_FILENAME = "run_config.json"
 RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS_ROOT = Path.home() / "codes" / "terminal-bench" / "tasks"
+DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC = 90.0
+DEFAULT_SHUTDOWN_GRACE_SEC = 20.0
 
 
 class _WorkerContainerDeadError(RuntimeError):
@@ -220,7 +223,57 @@ def _emit_warnings(warnings: list[IntegrityWarning]) -> None:
         )
 
 
-def _build_peer_kickoff_prompt(*, worker_index: int, workers_count: int) -> str:
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _bind_cancellable_transport(
+    base_transport: Callable[..., dict[str, Any]],
+    cancel_pred: Callable[[], bool],
+) -> Callable[..., dict[str, Any]]:
+    """Wrap `base_transport` to inject `should_cancel` when supported."""
+    if not _callable_accepts_kwarg(base_transport, "should_cancel"):
+        return base_transport
+
+    def _wrapped(
+        provider: Provider,
+        session_id: str,
+        body: str,
+        observed: dict[str, Any],
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        if should_cancel is None:
+            effective = cancel_pred
+        else:
+            def _combined() -> bool:
+                return bool(should_cancel() or cancel_pred())
+
+            effective = _combined
+        return base_transport(provider, session_id, body, observed, should_cancel=effective)
+
+    return _wrapped
+
+
+def _build_peer_kickoff_prompt(
+    *,
+    worker_index: int,
+    workers_count: int,
+    barrier_timed_out: bool = False,
+) -> str:
+    if barrier_timed_out:
+        return (
+            f"You are Worker {worker_index} of {workers_count} peer workers sharing a decentralized task board. "
+            "No open tasks were posted before the cold-start wait elapsed; inspect `board list` and the workspace "
+            "now, then either claim an open task or post and claim an independent non-overlapping subtask with "
+            '`board post "<title>" --desc "<scope & acceptance>"` without duplicating Worker 1\'s work. '
+            'Complete each claimed task with `board done <id> -m "<summary>"` and converge through the automatic '
+            "`[INTEGRATION]` task and `board finalize`."
+        )
     return (
         f"You are Worker {worker_index} of {workers_count} peer workers sharing a decentralized task board; "
         "inspect `board list --status open`, claim an open task with `board claim <id>`, and coordinate cleanly "
@@ -236,11 +289,20 @@ def _build_worker_initial_prompt(
     worker_index: int,
     workers_count: int,
     workspace_prompt: str,
+    barrier_timed_out: bool = False,
 ) -> str:
     if worker_index == 1:
-        role_prompt = build_worker1_kickoff_prompt(workers_count=workers_count)
+        role_prompt = (
+            build_worker1_kickoff_prompt(workers_count=workers_count)
+            + " Post initial subtasks promptly within your first 1-2 quick exploration turns (before doing deep "
+            "implementation) so waiting peer workers can start in parallel right away."
+        )
     else:
-        role_prompt = _build_peer_kickoff_prompt(worker_index=worker_index, workers_count=workers_count)
+        role_prompt = _build_peer_kickoff_prompt(
+            worker_index=worker_index,
+            workers_count=workers_count,
+            barrier_timed_out=barrier_timed_out,
+        )
 
     artifacts_block = ", ".join(a.source for a in spec.artifacts) if spec.artifacts else spec.workdir
     return (
@@ -303,10 +365,12 @@ class RunConfig:
     skip_verifier: bool = False
     max_idle_completions: int = 4
     watchdog_interval_sec: float = 0.25
+    cold_start_barrier_timeout_sec: float = DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC
+    shutdown_grace_sec: float = DEFAULT_SHUTDOWN_GRACE_SEC
     git_commit_short: str | None = None
     # Injectable hooks for deterministic unit & Mock Provider E2E testing.
-    transport: Callable[[Provider, str, str, dict[str, Any]], dict[str, Any]] = send
-    transport_factory: Callable[[str], Callable[[Provider, str, str, dict[str, Any]], dict[str, Any]]] | None = None
+    transport: Callable[..., dict[str, Any]] = send
+    transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
     wait: Callable[[float], None] = time.sleep
     on_workers_ready: Callable[[dict[str, Any]], None] | None = None
 
@@ -336,6 +400,7 @@ class MultiWorkerOrchestrator:
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        self._signal_stop_requested = False
         self._stop_reason: PauseReason | None = None
         self._warnings: list[IntegrityWarning] = []
         self._worker_snapshots: dict[str, WorkerStateSnapshot] = {}
@@ -347,6 +412,26 @@ class MultiWorkerOrchestrator:
         self._started_at: str = utc_now_iso()
         self._accumulated_wall_ms: int = 0
         self._segment_start_mono: float = time.monotonic()
+        self._original_wall_timeout_sec: int | None = None
+        self._last_resume_wall_timeout_sec: int | None = None
+
+    def _merge_warnings(self, raw_warnings: Iterable[IntegrityWarning | dict[str, Any]]) -> None:
+        parsed: list[IntegrityWarning] = []
+        for item in raw_warnings:
+            if isinstance(item, IntegrityWarning):
+                parsed.append(item)
+            elif isinstance(item, dict) and "code" in item and "message" in item:
+                with contextlib.suppress(Exception):
+                    parsed.append(IntegrityWarning.from_dict(item))
+        if not parsed:
+            return
+        with self._lock:
+            seen = {(w.code, w.message, w.expected, w.actual) for w in self._warnings}
+            for w in parsed:
+                key = (w.code, w.message, w.expected, w.actual)
+                if key not in seen:
+                    self._warnings.append(w)
+                    seen.add(key)
 
     # ------------------------------------------------------------------
     # Operator Sovereignty audit on launch / `--resume` (NEVER blocks!)
@@ -410,6 +495,15 @@ class MultiWorkerOrchestrator:
                         )
                     )
 
+            # Preserve original wall_timeout_sec across `--resume` runs (do not clobber with short smoke timeout).
+            self._last_resume_wall_timeout_sec = int(self.config.wall_timeout_sec)
+            if saved_cfg is not None:
+                raw_orig_wall = saved_cfg.get("wall_timeout_sec")
+                if isinstance(raw_orig_wall, int) and not isinstance(raw_orig_wall, bool) and raw_orig_wall > 0:
+                    self._original_wall_timeout_sec = raw_orig_wall
+                if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
+                    self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
+
             # Checksum verification on run_state.json (warn-only!).
             if saved_cfg is not None and saved_state_raw is not None:
                 expected_cs = saved_cfg.get("state_checksum")
@@ -423,13 +517,13 @@ class MultiWorkerOrchestrator:
                             actual=actual_cs[:12],
                         )
                     )
-                if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
-                    self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
 
             if saved_state is not None:
                 self._started_at = saved_state.started_at
+                if self._original_wall_timeout_sec is None and saved_state.wall_timeout_sec > 0:
+                    self._original_wall_timeout_sec = int(saved_state.wall_timeout_sec)
                 # Preserve prior integrity warnings too.
-                self._warnings.extend(saved_state.warnings)
+                self._merge_warnings(saved_state.warnings)
                 if saved_state.git_commit_short and saved_state.git_commit_short != self.git_commit_short:
                     warnings.append(
                         IntegrityWarning(
@@ -503,8 +597,7 @@ class MultiWorkerOrchestrator:
 
         if warnings:
             _emit_warnings(warnings)
-            with self._lock:
-                self._warnings.extend(warnings)
+            self._merge_warnings(warnings)
 
     # ------------------------------------------------------------------
     # State persistence (`run_state.json` & `run_config.json`)
@@ -543,17 +636,15 @@ class MultiWorkerOrchestrator:
             warnings=warnings,
         )
 
-    def _persist_state(
-        self,
-        *,
-        status: RunStatus,
-        pause_reason: PauseReason | None = None,
-        ended_at: str | None = None,
-    ) -> RunState:
-        state = self._snapshot_run_state(status=status, pause_reason=pause_reason, ended_at=ended_at)
+    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
         raw_state = state.to_json()
         _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
-        cfg_payload = {
+        persisted_wall_timeout = (
+            self._original_wall_timeout_sec
+            if (self.config.resume and self._original_wall_timeout_sec is not None)
+            else self.config.wall_timeout_sec
+        )
+        cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
             "run_id": self.config.run_id,
             "task_dir": str(self.config.task_dir.resolve()),
@@ -572,7 +663,7 @@ class MultiWorkerOrchestrator:
             "reasoning_effort": self.config.provider.reasoning_effort,
             "api_key_env": self.config.provider.api_key_env,
             "git_commit_short": self.git_commit_short,
-            "wall_timeout_sec": self.config.wall_timeout_sec,
+            "wall_timeout_sec": persisted_wall_timeout,
             "max_total_tokens": self.config.max_total_tokens,
             "compact_threshold_tokens": self.config.compact_threshold_tokens,
             "compact_tail_tokens": self.config.compact_tail_tokens,
@@ -580,11 +671,54 @@ class MultiWorkerOrchestrator:
             "state_checksum": _sha256_bytes(raw_state.encode("utf-8")),
             "updated_at": utc_now_iso(),
         }
+        if self.config.resume:
+            cfg_payload["last_resume_wall_timeout_sec"] = (
+                self._last_resume_wall_timeout_sec
+                if self._last_resume_wall_timeout_sec is not None
+                else self.config.wall_timeout_sec
+            )
         _atomic_write_text(
             self.run_dir / RUN_CONFIG_FILENAME,
             json.dumps(cfg_payload, indent=2, ensure_ascii=False) + "\n",
         )
         return state
+
+    def _persist_state(
+        self,
+        *,
+        status: RunStatus,
+        pause_reason: PauseReason | None = None,
+        ended_at: str | None = None,
+    ) -> RunState:
+        state = self._snapshot_run_state(status=status, pause_reason=pause_reason, ended_at=ended_at)
+        return self._persist_run_state_snapshot(state)
+
+    def _refresh_worker_snapshots_from_db(self) -> None:
+        """Best-effort read-only refresh of worker turns/tokens from session.sqlite3."""
+        for wid in self.worker_ids:
+            sdb = self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME
+            if not sdb.is_file():
+                continue
+            with contextlib.suppress(Exception):
+                conn = sqlite3.connect(f"file:{sdb.resolve()}?mode=ro", uri=True, timeout=2.0)
+                conn.row_factory = sqlite3.Row
+                try:
+                    usage = summarize_session_usage(conn)
+                    turns = 0
+                    row = conn.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
+                    if row and row[0]:
+                        st = json.loads(str(row[0]))
+                        turns = int(st.get("turns") or 0)
+                finally:
+                    conn.close()
+                with self._lock:
+                    prev = self._worker_snapshots.get(wid)
+                    if prev is None:
+                        continue
+                    next_turns = max(prev.turns, turns)
+                    next_tokens = max(prev.total_tokens, usage.total_tokens)
+                if next_turns != prev.turns or next_tokens != prev.total_tokens:
+                    self._update_worker_snapshot(wid, turns=next_turns, total_tokens=next_tokens)
 
     def _update_worker_snapshot(
         self,
@@ -708,7 +842,7 @@ class MultiWorkerOrchestrator:
             self._isolate_worker(worker_id, reason_detail="startup_missing_handle")
             return
 
-        worker_transport = (
+        raw_transport = (
             self.config.transport_factory(worker_id)
             if self.config.transport_factory is not None
             else self.config.transport
@@ -718,15 +852,34 @@ class MultiWorkerOrchestrator:
         has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
         prompt_sent = has_saved_session
         idle_completions = 0
+        barrier_deadline = time.monotonic() + max(0.0, float(self.config.cold_start_barrier_timeout_sec))
 
         def _should_pause() -> bool:
-            return self._stop_event.is_set() or self._board.is_finalized() or iso_event.is_set()
+            return (
+                self._signal_stop_requested
+                or self._stop_event.is_set()
+                or self._board.is_finalized()
+                or iso_event.is_set()
+                or time.monotonic() >= wall_deadline
+            )
+
+        worker_transport = _bind_cancellable_transport(raw_transport, _should_pause)
 
         def _finish_after_tool(_result: dict[str, Any]) -> bool:
             return self._board is not None and self._board.is_finalized()
 
+        def _on_progress(turns_now: int, tokens_now: int) -> None:
+            self._update_worker_snapshot(worker_id, turns=int(turns_now), total_tokens=int(tokens_now))
+            if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+                self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
+
         try:
-            while not self._stop_event.is_set() and not self._board.is_finalized() and not iso_event.is_set():
+            while (
+                not self._signal_stop_requested
+                and not self._stop_event.is_set()
+                and not self._board.is_finalized()
+                and not iso_event.is_set()
+            ):
                 if time.monotonic() >= wall_deadline:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
@@ -749,11 +902,14 @@ class MultiWorkerOrchestrator:
                         "w1",
                     )
                 is_kickoff_leader = worker_id == first_healthy
+                now_mono = time.monotonic()
+                cold_start_expired = now_mono >= barrier_deadline
                 must_wait_cold_start = (
                     (not prompt_sent)
                     and (not is_kickoff_leader)
                     and active_task is None
                     and len(open_tasks) == 0
+                    and (not cold_start_expired)
                 )
                 must_wait_idle = (
                     prompt_sent
@@ -764,8 +920,10 @@ class MultiWorkerOrchestrator:
 
                 if must_wait_cold_start or must_wait_idle:
                     self._update_worker_snapshot(worker_id, status=WorkerStatus.WAITING, clear_pause=True)
-                    rem = max(0.05, min(0.25, wall_deadline - time.monotonic()))
-                    wake = self._board.wait_for_open_task(timeout=rem, poll_fallback_sec=0.05)
+                    rem = max(0.01, min(0.25, wall_deadline - now_mono))
+                    if must_wait_cold_start:
+                        rem = max(0.01, min(rem, barrier_deadline - now_mono))
+                    wake = self._board.wait_for_open_task(timeout=rem, poll_fallback_sec=min(0.05, rem))
                     if wake.reason in ("finalized", "shutdown"):
                         break
                     continue
@@ -773,11 +931,13 @@ class MultiWorkerOrchestrator:
                 # Determine the prompt to send (initial task, resume, or continuation).
                 task_prompt: str | None
                 if not prompt_sent:
+                    barrier_timed_out = (not is_kickoff_leader) and len(open_tasks) == 0 and cold_start_expired
                     task_prompt = _build_worker_initial_prompt(
                         self.spec,
                         worker_index=worker_index,
                         workers_count=self.config.workers_count,
                         workspace_prompt=self._runtime.workspace_prompt(),
+                        barrier_timed_out=barrier_timed_out,
                     )
                     prompt_sent = True
                 elif has_saved_session:
@@ -811,24 +971,31 @@ class MultiWorkerOrchestrator:
                 self._update_worker_snapshot(worker_id, status=WorkerStatus.RUNNING, clear_pause=True)
                 remaining_wall = max(0.1, wall_deadline - time.monotonic())
 
+                session_kwargs: dict[str, Any] = {
+                    "task": task_prompt,
+                    "transport": worker_transport,
+                    "wait": self.config.wait,
+                    "finish_after_tool": _finish_after_tool,
+                    "system": SYSTEM,
+                    "snapshot_callback": handle.compaction_snapshot,
+                    "compact_threshold_tokens": self.config.compact_threshold_tokens,
+                    "compact_tail_tokens": self.config.compact_tail_tokens,
+                    "wall_timeout_sec": remaining_wall,
+                    "acknowledge_uncertain": self.config.resume,
+                    "pause_requested": _should_pause,
+                    "git_commit_short": self.git_commit_short,
+                }
+                if _callable_accepts_kwarg(run_session, "on_progress"):
+                    session_kwargs["on_progress"] = _on_progress
+
                 state = run_session(
                     session_dir,
                     self.config.provider,
                     guarded_ws,
-                    task=task_prompt,
-                    transport=worker_transport,
-                    wait=self.config.wait,
-                    finish_after_tool=_finish_after_tool,
-                    system=SYSTEM,
-                    snapshot_callback=handle.compaction_snapshot,
-                    compact_threshold_tokens=self.config.compact_threshold_tokens,
-                    compact_tail_tokens=self.config.compact_tail_tokens,
-                    wall_timeout_sec=remaining_wall,
-                    acknowledge_uncertain=self.config.resume,
-                    pause_requested=_should_pause,
-                    git_commit_short=self.git_commit_short,
+                    **session_kwargs,
                 )
 
+                self._merge_warnings(state.get("warnings") or ())
                 turns = int(state.get("turns") or 0)
                 tokens = int(state.get("total_tokens") or 0)
                 pause = state.get("pause")
@@ -939,14 +1106,15 @@ class MultiWorkerOrchestrator:
         prev_term = signal.getsignal(signal.SIGTERM) if in_main else None
 
         def _on_signal(_signum: int, _frame: Any) -> None:
-            self._trigger_team_stop(PauseReason.OPERATOR_STOP, summary="Received termination signal")
+            self._signal_stop_requested = True
 
         if in_main:
             signal.signal(signal.SIGINT, _on_signal)
             signal.signal(signal.SIGTERM, _on_signal)
 
         verification: VerificationResult | None = None
-        final_state: RunState | None = None
+        pending_final_state: RunState | None = None
+        fatal_error = False
 
         try:
             # 2. Start shared BoardService + BoardRpcServer.
@@ -1014,9 +1182,15 @@ class MultiWorkerOrchestrator:
                 threads.append(t)
                 t.start()
 
+            supports_on_progress = _callable_accepts_kwarg(run_session, "on_progress")
+            shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
+            stop_triggered_at: float | None = None
             last_state_flush = time.monotonic()
+
             while any(t.is_alive() for t in threads):
                 now = time.monotonic()
+                if self._signal_stop_requested and not self._stop_event.is_set():
+                    self._trigger_team_stop(PauseReason.OPERATOR_STOP, summary="Received termination signal")
                 if now >= wall_deadline and not self._stop_event.is_set():
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                 if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
@@ -1030,15 +1204,37 @@ class MultiWorkerOrchestrator:
                         self._isolate_worker(wid, reason_detail="container_killed_detected_by_watchdog")
 
                 if now - last_state_flush >= 1.0:
+                    if not supports_on_progress:
+                        self._refresh_worker_snapshots_from_db()
+                        if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+                            self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
                     self._persist_state(status=RunStatus.RUNNING)
                     last_state_flush = now
 
+                if self._stop_event.is_set():
+                    if stop_triggered_at is None:
+                        stop_triggered_at = now
+                    elif now - stop_triggered_at >= shutdown_grace_sec:
+                        alive_names = [t.name for t in threads if t.is_alive()]
+                        logger.warning(
+                            "Graceful shutdown budget (%.1fs) elapsed with worker thread(s) still active: %s; proceeding to checkpoint & teardown.",
+                            shutdown_grace_sec,
+                            alive_names,
+                        )
+                        break
+
                 time.sleep(self.config.watchdog_interval_sec)
 
+            join_deadline = (
+                (stop_triggered_at + shutdown_grace_sec + 1.0)
+                if stop_triggered_at is not None
+                else (time.monotonic() + min(30.0, shutdown_grace_sec))
+            )
             for t in threads:
-                t.join(timeout=30.0)
+                rem_join = max(0.1, join_deadline - time.monotonic())
+                t.join(timeout=rem_join)
 
-            # 5. Determine terminal/paused RunStatus cleanly.
+            # 5. Determine terminal/paused RunStatus cleanly (in memory first!).
             ended_at = utc_now_iso()
             if self._board.is_finalized():
                 run_status = RunStatus.COMPLETED
@@ -1068,7 +1264,13 @@ class MultiWorkerOrchestrator:
             for wid in self.worker_ids:
                 _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
 
-            final_state = self._persist_state(status=run_status, pause_reason=pause_reason, ended_at=ended_at)
+            # Build terminal RunState in memory; persist to run_state.json ONLY AFTER
+            # verification.json and summary.json have been atomically written!
+            pending_final_state = self._snapshot_run_state(
+                status=run_status,
+                pause_reason=pause_reason,
+                ended_at=ended_at,
+            )
 
             # 7. Separate clean-container verification on COMPLETED and CAP_REACHED.
             if (not self.config.skip_verifier) and run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED):
@@ -1094,6 +1296,9 @@ class MultiWorkerOrchestrator:
                     verifier_root / "verification.json",
                     json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
                 )
+        except BaseException:
+            fatal_error = True
+            raise
         finally:
             if in_main:
                 if prev_int is not None:
@@ -1114,20 +1319,38 @@ class MultiWorkerOrchestrator:
                 _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
             for wid in self.worker_ids:
                 _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
+            if fatal_error:
+                with contextlib.suppress(Exception):
+                    self._persist_state(
+                        status=RunStatus.FAILED,
+                        pause_reason=self._stop_reason or PauseReason.WORKSPACE_ERROR,
+                        ended_at=utc_now_iso(),
+                    )
 
-        if final_state is None:
-            final_state = self._persist_state(
+        if pending_final_state is None:
+            pending_final_state = self._snapshot_run_state(
                 status=RunStatus.FAILED,
                 pause_reason=self._stop_reason or PauseReason.WORKSPACE_ERROR,
                 ended_at=utc_now_iso(),
             )
 
-        summary, summary_path = write_summary_metrics(
-            self.run_dir,
-            run_state=final_state,
-            verification=verification,
-            wall_clock_ms=self._current_wall_ms(),
-        )
+        try:
+            summary, summary_path = write_summary_metrics(
+                self.run_dir,
+                run_state=pending_final_state,
+                verification=verification,
+                wall_clock_ms=self._current_wall_ms(),
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self._persist_state(
+                    status=RunStatus.FAILED,
+                    pause_reason=self._stop_reason or PauseReason.WORKSPACE_ERROR,
+                    ended_at=utc_now_iso(),
+                )
+            raise
+
+        final_state = self._persist_run_state_snapshot(pending_final_state)
         return RunResult(
             run_dir=self.run_dir,
             run_state=final_state,
@@ -1168,6 +1391,8 @@ def run_multi_worker(config: RunConfig, *, adapter: HarborAdapter | None = None)
 
 
 __all__ = [
+    "DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC",
+    "DEFAULT_SHUTDOWN_GRACE_SEC",
     "DEFAULT_TASKS_ROOT",
     "RUN_CONFIG_FILENAME",
     "MultiWorkerOrchestrator",

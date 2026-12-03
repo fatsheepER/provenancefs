@@ -32,6 +32,7 @@ from pf_runner.fork_protocol import resume_fork, run_silent_prefix
 from pf_runner.host_loop import DEFAULT_HOST_NATIVE_BIN_DIR
 from pf_runner.host_provider import VALID_REASONING_EFFORTS, Provider
 from pf_runner.orchestrator import (
+    DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC,
     DEFAULT_TASKS_ROOT,
     RunConfig,
     default_run_id,
@@ -152,6 +153,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_HOST_NATIVE_BIN_DIR),
         help="Directory containing compiled C11 static binaries (pf, board, pf-fsop, pf-trace)",
     )
+    parser.add_argument(
+        "--cold-start-barrier-timeout-sec",
+        type=float,
+        default=DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC,
+        help=(
+            "Maximum seconds peer workers 2..N wait for Worker 1 to post initial tasks before "
+            f"starting with fallback guidance (default: {DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC:g})"
+        ),
+    )
     parser.add_argument("--skip-verifier", action="store_true", help="Skip separate Harbor verifier container")
 
     # Track B fork protocol flags
@@ -260,7 +270,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         wall_timeout_sec = (
             args.wall_timeout_sec
             if args.wall_timeout_sec is not None
-            else int(saved_cfg.get("wall_timeout_sec") or DEFAULT_WALL_TIMEOUT_SEC)
+            else int(
+                saved_cfg.get("wall_timeout_sec")
+                or saved_state.get("wall_timeout_sec")
+                or DEFAULT_WALL_TIMEOUT_SEC
+            )
         )
         max_total_tokens = (
             args.max_total_tokens
@@ -313,6 +327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         compact_threshold_tokens=compact_threshold,
         compact_tail_tokens=args.compact_tail_tokens,
         native_bin_dir=Path(args.native_bin_dir).resolve(),
+        cold_start_barrier_timeout_sec=args.cold_start_barrier_timeout_sec,
         resume=is_resume,
         skip_verifier=args.skip_verifier,
     )
@@ -335,7 +350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(json.dumps(out_payload, indent=2, ensure_ascii=False))
 
-    return 0 if result.run_state.status == RunStatus.COMPLETED else 2
+    return 0 if result.run_state.status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) else 2
 
 
 if __name__ == "__main__":
