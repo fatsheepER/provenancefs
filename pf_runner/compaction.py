@@ -1,0 +1,747 @@
+"""Symmetric Codex CLI-style two-tier context compaction for `pf_runner`.
+
+Tier 1 (zero-LLM, deterministic):
+- Bounded head/tail truncation of oversized tool outputs.
+- Collapsing older bulky raw tool outputs into short structured summaries that retain
+  tool name, command/path, exit code/counts, original size, and key head/tail excerpts.
+
+Tier 2 (provider-driven structured handoff):
+- Triggered when input tokens reach configurable `--compact-threshold-tokens`
+  (default 70% of model context window, lowerable e.g. to 64,000).
+- Calls the SAME `Provider` (fully accounted in `session.sqlite3` `attempts` with
+  `purpose='compaction'`) to produce a fixed 5-section structured handoff summary:
+    1. 当前目标与子单
+    2. 已完成改动与产物
+    3. 已验证通过与失败项
+    4. 已排除的死胡同与约束
+    5. 未决问题与下一步
+- Rebuilds messages strictly per template:
+    [System Prompt]
+    + [5-section structured summary]
+    + [Host objective workspace snapshot callback (Git: git status -s + board list; PF: pf status + board list)]
+    + [Recent ~16K tokens raw tail] (`DEFAULT_COMPACT_TAIL_TOKENS`)
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import sqlite3
+import time
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pf_runner.contracts import DEFAULT_COMPACT_TAIL_TOKENS
+from pf_runner.host_archive import encode, event, finish_attempt, start_attempt
+from pf_runner.host_provider import (
+    ModelUsage,
+    Provider,
+    send,
+    send_with_retry,
+)
+
+COMPACTION_SECTION_TITLES: tuple[str, ...] = (
+    "当前目标与子单",
+    "已完成改动与产物",
+    "已验证通过与失败项",
+    "已排除的死胡同与约束",
+    "未决问题与下一步",
+)
+
+DEFAULT_TIER1_MAX_TOOL_CHARS = 12_000
+DEFAULT_TIER1_FOLD_MIN_CHARS = 800
+DEFAULT_TIER1_KEEP_RECENT_TOOLS = 4
+DEFAULT_TIER1_SNIPPET_CHARS = 240
+DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS = 4_096
+
+_COMPACTION_SUMMARY_HEADER = "[Compacted Session Handoff Summary]"
+_WORKSPACE_SNAPSHOT_HEADER = "[Host Objective Workspace Snapshot]"
+
+_COMPACTION_SYSTEM_PROMPT = (
+    "You are performing a lossless session context compaction handoff for an autonomous coding agent. "
+    "Summarize the conversation transcript objectively and concisely using EXACTLY the following 5 Markdown "
+    "level-2 section headings in order (do not add, rename, or omit any section):\n"
+    "## 当前目标与子单\n"
+    "## 已完成改动与产物\n"
+    "## 已验证通过与失败项\n"
+    "## 已排除的死胡同与约束\n"
+    "## 未决问题与下一步\n\n"
+    "Rules:\n"
+    "- Preserve concrete file paths, line ranges, symbol names, command invocations, exit codes, and error messages.\n"
+    "- Explicitly list approaches that were tried and failed so they are not repeated.\n"
+    "- Be concise and factual; never invent unverified results."
+)
+
+
+# ---------------------------------------------------------------------------
+# Token estimation helpers
+# ---------------------------------------------------------------------------
+
+
+def _strip_encrypted_for_estimate(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for msg in messages:
+        if isinstance(msg, dict) and isinstance(msg.get("responses_output"), list):
+            cp = dict(msg)
+            cp["responses_output"] = [
+                {k: v for k, v in item.items() if k != "encrypted_content"} if isinstance(item, dict) else item
+                for item in msg["responses_output"]
+            ]
+            cleaned.append(cp)
+        else:
+            cleaned.append(msg)
+    return cleaned
+
+
+def estimate_text_tokens(text: str) -> int:
+    """Estimate token count for UTF-8 text (~4 UTF-8 bytes per token)."""
+    if not text:
+        return 0
+    return (len(text.encode("utf-8")) + 3) // 4
+
+
+def estimate_messages_tokens(messages: Sequence[dict[str, Any]]) -> int:
+    """Estimate total input tokens across a list of canonical messages."""
+    if not messages:
+        return 0
+    cleaned = _strip_encrypted_for_estimate(messages)
+    return (len(encode(cleaned).encode("utf-8")) + 3) // 4
+
+
+# ---------------------------------------------------------------------------
+# Tier 1: Bounded head/tail truncation & older bulky tool output folding
+# ---------------------------------------------------------------------------
+
+
+def truncate_head_tail(
+    text: str,
+    max_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
+    *,
+    head_ratio: float = 0.55,
+) -> tuple[str, bool]:
+    """Deterministically truncate `text` keeping bounded head and tail slices."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+    marker_budget = 64
+    if max_chars <= marker_budget:
+        return text[:max_chars], True
+    avail = max_chars - marker_budget
+    head_len = max(1, int(avail * head_ratio))
+    tail_len = max(1, avail - head_len)
+    omitted = len(text) - head_len - tail_len
+    marker = f"\n... [truncated {omitted} chars; total {len(text)} chars] ...\n"
+    return f"{text[:head_len]}{marker}{text[-tail_len:]}", True
+
+
+def _extract_head_tail_snippet(text: str, snippet_chars: int = DEFAULT_TIER1_SNIPPET_CHARS) -> tuple[str, str]:
+    clean = text.strip()
+    if len(clean) <= snippet_chars * 2:
+        return clean, ""
+    return clean[:snippet_chars], clean[-snippet_chars:]
+
+
+def _build_tool_call_index(messages: Sequence[dict[str, Any]]) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Map `tool_call_id` -> `(tool_name, parsed_args)` from assistant messages."""
+    index: dict[str, tuple[str, dict[str, Any]]] = {}
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or ():
+            if not isinstance(tc, dict):
+                continue
+            cid = tc.get("id")
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or "")
+            raw_args = fn.get("arguments")
+            parsed_args: dict[str, Any] = {}
+            if isinstance(raw_args, str) and raw_args:
+                try:
+                    loaded = json.loads(raw_args)
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                except ValueError:
+                    parsed_args = {}
+            elif isinstance(raw_args, dict):
+                parsed_args = raw_args
+            if isinstance(cid, str) and cid:
+                index[cid] = (name, parsed_args)
+    return index
+
+
+def _fold_tool_payload(
+    raw_content: str,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    *,
+    snippet_chars: int = DEFAULT_TIER1_SNIPPET_CHARS,
+) -> str | None:
+    """Collapse a bulky raw tool message payload into a compact summary JSON string.
+
+    Returns `None` if the payload is already folded.
+    """
+    parsed: Any = None
+    try:
+        parsed = json.loads(raw_content)
+    except ValueError:
+        parsed = None
+
+    if isinstance(parsed, dict) and parsed.get("folded_tier1") is True:
+        return None
+
+    summary: dict[str, Any] = {
+        "folded_tier1": True,
+        "tool": tool_name or "tool",
+        "original_chars": len(raw_content),
+    }
+
+    if tool_name == "bash":
+        cmd = tool_args.get("command")
+        if isinstance(cmd, str) and cmd:
+            summary["command"] = cmd[:240]
+        if isinstance(parsed, dict):
+            if "exit_code" in parsed:
+                summary["exit_code"] = parsed["exit_code"]
+            if parsed.get("timeout"):
+                summary["timeout"] = True
+            if "error" in parsed:
+                summary["error"] = str(parsed["error"])[:300]
+            body_text = str(parsed.get("output") or "")
+            if parsed.get("stderr"):
+                body_text = (body_text + "\n[stderr]\n" + str(parsed["stderr"])).strip()
+        else:
+            body_text = raw_content
+    else:
+        path = (parsed.get("path") if isinstance(parsed, dict) else None) or tool_args.get("path")
+        if isinstance(path, str) and path:
+            summary["path"] = path
+        if tool_name in ("search_files", "glob_files") and isinstance(tool_args.get("pattern"), str):
+            summary["pattern"] = tool_args["pattern"][:120]
+        if isinstance(parsed, dict):
+            for key in ("start_line", "end_line", "total_lines", "count", "total_matches", "bytes", "bytes_written", "replacements", "truncated"):
+                if key in parsed and parsed[key] is not None:
+                    summary[key] = parsed[key]
+            if "error" in parsed:
+                summary["error"] = str(parsed["error"])[:300]
+            body_text = str(parsed.get("output") or "")
+        else:
+            body_text = raw_content
+
+    if body_text:
+        head, tail = _extract_head_tail_snippet(body_text, snippet_chars=snippet_chars)
+        summary["head"] = head
+        if tail:
+            summary["tail"] = tail
+    return encode(summary)
+
+
+def truncate_tool_result(
+    result: dict[str, Any],
+    *,
+    max_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
+) -> tuple[dict[str, Any], bool]:
+    """Apply bounded head/tail truncation to bulky text fields in a tool result dict."""
+    if not isinstance(result, dict):
+        return result, False
+    out = dict(result)
+    changed = False
+    for key in ("output", "stdout", "stderr"):
+        val = out.get(key)
+        if isinstance(val, str) and len(val) > max_chars:
+            truncated_val, did_trunc = truncate_head_tail(val, max_chars=max_chars)
+            if did_trunc:
+                out[key] = truncated_val
+                out["tier1_truncated"] = True
+                changed = True
+    return out, changed
+
+
+@dataclass(frozen=True, slots=True)
+class Tier1CompactionResult:
+    """Outcome of Tier 1 deterministic tool-output truncation and folding."""
+
+    messages: list[dict[str, Any]]
+    folded_count: int
+    truncated_count: int
+    chars_saved: int
+    tokens_saved_est: int
+
+
+def compact_tier1(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_tool_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
+    fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
+    keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
+    snippet_chars: int = DEFAULT_TIER1_SNIPPET_CHARS,
+) -> Tier1CompactionResult:
+    """Apply Tier 1 compaction in-memory without invoking any LLM.
+
+    1. Truncates oversized text fields in any tool message exceeding `max_tool_chars`
+       using bounded head/tail preservation.
+    2. Folds older bulky tool messages (outside the newest `keep_recent_tools` tool
+       messages and longer than `fold_min_chars`) into concise structured summaries
+       retaining command/path, exit code, and head/tail snippets.
+    """
+    copied = [copy.deepcopy(m) for m in messages]
+    call_index = _build_tool_call_index(copied)
+
+    tool_indices = [i for i, m in enumerate(copied) if m.get("role") == "tool"]
+    protected_start = max(0, len(tool_indices) - max(0, int(keep_recent_tools)))
+    foldable_indices = set(tool_indices[:protected_start])
+
+    folded_count = 0
+    truncated_count = 0
+    chars_saved = 0
+
+    for idx in tool_indices:
+        msg = copied[idx]
+        raw_content = msg.get("content")
+        if not isinstance(raw_content, str):
+            continue
+        orig_len = len(raw_content)
+
+        if idx in foldable_indices and orig_len >= fold_min_chars:
+            cid = str(msg.get("tool_call_id") or "")
+            tool_name, tool_args = call_index.get(cid, ("", {}))
+            folded = _fold_tool_payload(raw_content, tool_name, tool_args, snippet_chars=snippet_chars)
+            if folded is not None and len(folded) < orig_len:
+                msg["content"] = folded
+                folded_count += 1
+                chars_saved += orig_len - len(folded)
+                continue
+
+        # Bounded head/tail truncation for oversized recent or non-folded tool outputs.
+        if orig_len > max_tool_chars:
+            try:
+                parsed = json.loads(raw_content)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                new_dict, did_trunc = truncate_tool_result(parsed, max_chars=max_tool_chars)
+                if did_trunc:
+                    new_content = encode(new_dict)
+                    if len(new_content) < orig_len:
+                        msg["content"] = new_content
+                        truncated_count += 1
+                        chars_saved += orig_len - len(new_content)
+                        continue
+            # Fallback for raw string or non-standard oversized JSON
+            new_text, did_trunc = truncate_head_tail(raw_content, max_chars=max_tool_chars)
+            if did_trunc and len(new_text) < orig_len:
+                msg["content"] = new_text
+                truncated_count += 1
+                chars_saved += orig_len - len(new_text)
+
+    return Tier1CompactionResult(
+        messages=copied,
+        folded_count=folded_count,
+        truncated_count=truncated_count,
+        chars_saved=chars_saved,
+        tokens_saved_est=(chars_saved + 3) // 4,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Objective workspace snapshot builders (Git arm vs PF arm)
+# ---------------------------------------------------------------------------
+
+
+def build_git_workspace_snapshot(
+    git_status_fn: Callable[[], str],
+    *,
+    board_list_fn: Callable[[], str] | None = None,
+) -> str:
+    """Build host-side objective workspace snapshot for the Git arm (`git status -s` + `board list`)."""
+    sections: list[str] = ["[Arm: git]"]
+    try:
+        git_out = (git_status_fn() or "").strip()
+    except Exception as exc:
+        git_out = f"(error collecting git status: {exc})"
+    sections.append("### git status -s\n" + (git_out if git_out else "(clean working tree)"))
+    if board_list_fn is not None:
+        try:
+            board_out = (board_list_fn() or "").strip()
+        except Exception as exc:
+            board_out = f"(error collecting board list: {exc})"
+        sections.append("### board list\n" + (board_out if board_out else "(no board tasks)"))
+    return "\n\n".join(sections)
+
+
+def build_pf_workspace_snapshot(
+    pf_status_fn: Callable[[], str],
+    *,
+    board_list_fn: Callable[[], str] | None = None,
+) -> str:
+    """Build host-side objective workspace snapshot for the PF arm (`pf status` panel + `board list`)."""
+    sections: list[str] = ["[Arm: pf]"]
+    try:
+        pf_out = (pf_status_fn() or "").strip()
+    except Exception as exc:
+        pf_out = f"(error collecting pf status: {exc})"
+    sections.append("### pf status\n" + (pf_out if pf_out else "(empty pf status)"))
+    if board_list_fn is not None:
+        try:
+            board_out = (board_list_fn() or "").strip()
+        except Exception as exc:
+            board_out = f"(error collecting board list: {exc})"
+        sections.append("### board list\n" + (board_out if board_out else "(no board tasks)"))
+    return "\n\n".join(sections)
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: 5-section structured handoff summary & message rebuild
+# ---------------------------------------------------------------------------
+
+
+def parse_five_section_summary(raw_text: str) -> dict[str, str]:
+    """Parse LLM output into the 5 canonical handoff sections (preserving all content)."""
+    sections: dict[str, list[str]] = {title: [] for title in COMPACTION_SECTION_TITLES}
+    current: str | None = None
+    preamble: list[str] = []
+
+    heading_patterns = [
+        (title, re.compile(rf"^\s*#{{1,4}}\s*(?:\d+[\.\)]\s*)?{re.escape(title)}\s*[:：]?\s*$"))
+        for title in COMPACTION_SECTION_TITLES
+    ]
+    inline_patterns = [
+        (title, re.compile(rf"^\s*(?:#{{1,4}}\s*)?(?:\*\*)?(?:\d+[\.\)]\s*)?{re.escape(title)}(?:\*\*)?\s*[:：]\s*(.+)$"))
+        for title in COMPACTION_SECTION_TITLES
+    ]
+
+    for line in (raw_text or "").splitlines():
+        matched = False
+        for title, pat in heading_patterns:
+            if pat.match(line):
+                current = title
+                matched = True
+                break
+        if matched:
+            continue
+        for title, pat in inline_patterns:
+            m = pat.match(line)
+            if m:
+                current = title
+                sections[title].append(m.group(1).strip())
+                matched = True
+                break
+        if matched:
+            continue
+        if current is not None:
+            sections[current].append(line)
+        elif line.strip():
+            preamble.append(line)
+
+    result: dict[str, str] = {}
+    for title in COMPACTION_SECTION_TITLES:
+        body = "\n".join(sections[title]).strip()
+        result[title] = body
+    if preamble and not any(result.values()):
+        result[COMPACTION_SECTION_TITLES[0]] = "\n".join(preamble).strip()
+    elif preamble:
+        existing = result[COMPACTION_SECTION_TITLES[0]]
+        result[COMPACTION_SECTION_TITLES[0]] = ("\n".join(preamble).strip() + ("\n" + existing if existing else "")).strip()
+
+    for title in COMPACTION_SECTION_TITLES:
+        if not result[title]:
+            result[title] = "- (无)"
+    return result
+
+
+def format_five_section_summary(sections: dict[str, str]) -> str:
+    """Format the 5 canonical sections in deterministic order."""
+    blocks = [_COMPACTION_SUMMARY_HEADER]
+    for title in COMPACTION_SECTION_TITLES:
+        body = (sections.get(title) or "- (无)").strip()
+        blocks.append(f"## {title}\n{body}")
+    return "\n\n".join(blocks)
+
+
+def _group_atomic_messages(messages: Sequence[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group non-system messages into atomic turns so assistant(tool_calls) and tool replies never split."""
+    groups: list[list[dict[str, Any]]] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        if msg.get("role") == "system":
+            i += 1
+            continue
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            group = [msg]
+            j = i + 1
+            while j < n and messages[j].get("role") == "tool":
+                group.append(messages[j])
+                j += 1
+            groups.append(group)
+            i = j
+        else:
+            groups.append([msg])
+            i += 1
+    return groups
+
+
+def _sanitize_tail_group(group: list[dict[str, Any]], *, portable: bool) -> list[dict[str, Any]]:
+    """Copy a tail group; strip opaque provider reasoning blobs if portable handoff is needed."""
+    cleaned: list[dict[str, Any]] = []
+    for msg in group:
+        cp = copy.deepcopy(msg)
+        if portable and cp.get("role") == "assistant":
+            cp.pop("reasoning_content", None)
+            cp.pop("reasoning", None)
+            cp.pop("responses_output", None)
+        elif cp.get("role") == "assistant" and isinstance(cp.get("responses_output"), list):
+            cp["responses_output"] = [
+                item
+                for item in cp["responses_output"]
+                if not (isinstance(item, dict) and item.get("type") == "reasoning")
+            ]
+        cleaned.append(cp)
+    return cleaned
+
+
+def select_raw_tail(
+    messages: Sequence[dict[str, Any]],
+    *,
+    tail_tokens: int = DEFAULT_COMPACT_TAIL_TOKENS,
+    portable: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Select the newest raw message tail bounded by `tail_tokens` without splitting tool groups."""
+    if tail_tokens <= 0:
+        return [], 0
+
+    groups = _group_atomic_messages(messages)
+    # Skip prior synthetic compaction headers if they sit at the very front, while keeping actual conversation turns.
+    selected_reversed: list[list[dict[str, Any]]] = []
+    used_tokens = 0
+
+    for group in reversed(groups):
+        sanitized = _sanitize_tail_group(group, portable=portable)
+        # Do not carry forward old synthetic compaction summary/snapshot blocks into the new raw tail.
+        if len(sanitized) == 1 and sanitized[0].get("role") == "user":
+            content = str(sanitized[0].get("content") or "")
+            if content.startswith((_COMPACTION_SUMMARY_HEADER, _WORKSPACE_SNAPSHOT_HEADER)):
+                continue
+        group_tokens = estimate_messages_tokens(sanitized)
+        if used_tokens + group_tokens <= tail_tokens:
+            selected_reversed.append(sanitized)
+            used_tokens += group_tokens
+        else:
+            if not selected_reversed:
+                # Try shrinking oversized tool outputs inside the single newest group to fit tail_tokens.
+                budget_chars = max(256, tail_tokens * 3)
+                shrunk: list[dict[str, Any]] = []
+                for m in sanitized:
+                    m2 = copy.deepcopy(m)
+                    if m2.get("role") == "tool" and isinstance(m2.get("content"), str) and len(m2["content"]) > budget_chars:
+                        m2["content"], _ = truncate_head_tail(m2["content"], max_chars=budget_chars)
+                    shrunk.append(m2)
+                shrunk_tokens = estimate_messages_tokens(shrunk)
+                if shrunk_tokens <= tail_tokens:
+                    selected_reversed.append(shrunk)
+                    used_tokens = shrunk_tokens
+            break
+
+    selected_reversed.reverse()
+    flat = [m for grp in selected_reversed for m in grp]
+    return flat, estimate_messages_tokens(flat)
+
+
+def _render_transcript_for_compaction(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_chars: int = 120_000,
+) -> str:
+    """Render conversation history into a compact plain-text transcript for the summarizer LLM."""
+    # Pre-fold bulky raw tool outputs with Tier 1 so the summarizer prompt itself stays bounded.
+    t1 = compact_tier1(messages, keep_recent_tools=2, fold_min_chars=400, max_tool_chars=4_000)
+    lines: list[str] = []
+    for idx, msg in enumerate(t1.messages):
+        role = str(msg.get("role") or "unknown")
+        if role == "system":
+            continue
+        content = msg.get("content") or ""
+        if role == "assistant":
+            parts: list[str] = []
+            if content:
+                parts.append(str(content))
+            for tc in msg.get("tool_calls") or ():
+                fn = tc.get("function") if isinstance(tc, dict) else {}
+                if isinstance(fn, dict):
+                    parts.append(f"[tool_call {fn.get('name')}({str(fn.get('arguments') or '')[:300]})]")
+            body = "\n".join(parts)
+        elif role == "tool":
+            body = f"[tool_result {msg.get('tool_call_id', '')}] {content}"
+        else:
+            body = str(content)
+        lines.append(f"#{idx} [{role}]: {body}")
+    transcript = "\n".join(lines)
+    if len(transcript) > max_chars:
+        transcript, _ = truncate_head_tail(transcript, max_chars=max_chars)
+    return transcript
+
+
+@dataclass(frozen=True, slots=True)
+class Tier2CompactionResult:
+    """Outcome of a provider-driven Tier 2 structured compaction."""
+
+    messages: list[dict[str, Any]]
+    summary_text: str
+    sections: dict[str, str]
+    workspace_snapshot: str
+    replaced_messages: int
+    kept_tail_messages: int
+    tail_tokens_est: int
+    compaction_usage: ModelUsage
+    attempt_id: int | None = None
+
+
+def compact_tier2(
+    messages: Sequence[dict[str, Any]],
+    provider: Provider,
+    *,
+    session_id: str,
+    db: sqlite3.Connection | None = None,
+    snapshot_callback: Callable[[], str] | None = None,
+    tail_tokens: int = DEFAULT_COMPACT_TAIL_TOKENS,
+    transport: Callable[[Provider, str, str, dict[str, Any]], dict[str, Any]] = send,
+    wait: Callable[[float], None] = time.sleep,
+    clean: Callable[[Any], Any] = lambda x: x,
+    portable: bool = False,
+    reason: str = "tier2_threshold",
+    should_stop: Callable[[], bool] | None = None,
+) -> Tier2CompactionResult:
+    """Run Tier 2 compaction using `provider`, accounting tokens in `attempts`, and rebuild messages.
+
+    Rebuilt message layout:
+        [System Prompt]
+        + [5-section structured summary]
+        + [Host objective workspace snapshot]
+        + [Recent ~16K tokens raw tail]
+    """
+    if not messages:
+        raise ValueError("Cannot compact an empty message list")
+
+    system_msg = copy.deepcopy(messages[0])
+    transcript = _render_transcript_for_compaction(messages)
+    compaction_prompt_messages = [
+        {"role": "system", "content": _COMPACTION_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "Compact the following agent session history into the required 5-section handoff summary:\n\n"
+                + transcript
+            ),
+        },
+    ]
+
+    max_out = min(provider.max_output_tokens, DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS)
+    req_body = encode(provider.body(compaction_prompt_messages, tools=None, max_output_tokens=max_out))
+    logical_id = f"compact-{uuid.uuid4().hex[:12]}"
+    observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
+
+    attempt_id: int | None = None
+    start_ts = time.monotonic()
+    if db is not None:
+        with db:
+            attempt_id, _ = start_attempt(
+                db,
+                logical_id,
+                req_body,
+                provider.identity,
+                time.time(),
+                purpose="compaction",
+            )
+
+    try:
+        response_msg = clean(
+            send_with_retry(
+                provider,
+                session_id,
+                req_body,
+                observed,
+                transport=transport,
+                wait=wait,
+                should_stop=should_stop,
+            )
+        )
+    except BaseException as exc:
+        if db is not None and attempt_id is not None:
+            status = getattr(exc, "kind", "interrupted") if not isinstance(exc, KeyboardInterrupt) else "interrupted"
+            with db:
+                finish_attempt(
+                    db,
+                    attempt_id,
+                    time.monotonic() - start_ts,
+                    status,
+                    clean(observed),
+                    response=None,
+                    error=clean(str(exc)),
+                )
+        raise
+
+    raw_summary = str(response_msg.get("content") or "")
+    sections = parse_five_section_summary(raw_summary)
+    summary_text = format_five_section_summary(sections)
+
+    if db is not None and attempt_id is not None:
+        with db:
+            compaction_usage = finish_attempt(
+                db,
+                attempt_id,
+                time.monotonic() - start_ts,
+                "ok",
+                clean(observed),
+                response=response_msg,
+            )
+    else:
+        compaction_usage = ModelUsage.from_usage_dict(observed.get("usage"))
+
+    # Collect host-side objective workspace snapshot via callback.
+    if snapshot_callback is not None:
+        try:
+            snapshot_body = str(clean(snapshot_callback()) or "").strip()
+        except Exception as exc:
+            snapshot_body = f"(workspace snapshot callback failed: {exc})"
+    else:
+        snapshot_body = "(no workspace snapshot callback configured)"
+    snapshot_text = f"{_WORKSPACE_SNAPSHOT_HEADER}\n{snapshot_body}"
+
+    raw_tail, tail_tokens_est = select_raw_tail(messages, tail_tokens=tail_tokens, portable=portable)
+
+    rebuilt: list[dict[str, Any]] = [
+        system_msg,
+        {"role": "user", "content": summary_text},
+        {"role": "user", "content": snapshot_text},
+        *raw_tail,
+    ]
+
+    if db is not None:
+        with db:
+            event(
+                db,
+                "compaction_tier2",
+                {
+                    "reason": reason,
+                    "attempt_id": attempt_id,
+                    "replaced_messages": len(messages),
+                    "kept_tail_messages": len(raw_tail),
+                    "tail_tokens_est": tail_tokens_est,
+                    "compaction_usage": compaction_usage.to_dict(),
+                    "sections": list(COMPACTION_SECTION_TITLES),
+                },
+            )
+
+    return Tier2CompactionResult(
+        messages=rebuilt,
+        summary_text=summary_text,
+        sections=sections,
+        workspace_snapshot=snapshot_text,
+        replaced_messages=len(messages),
+        kept_tail_messages=len(raw_tail),
+        tail_tokens_est=tail_tokens_est,
+        compaction_usage=compaction_usage,
+        attempt_id=attempt_id,
+    )
