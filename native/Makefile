@@ -29,11 +29,21 @@ FSOP_SRCS := \
 FSOP_HDRS := pf-fsop/fsop.h
 FSOP_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(FSOP_SRCS))
 
+PF_TRACE_SRCS := \
+	pf-trace/main.c \
+	pf-trace/json_out.c \
+	pf-trace/path_resolve.c \
+	pf-trace/syscall_decode.c
+
+PF_TRACE_HDRS := pf-trace/pf_trace.h
+PF_TRACE_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(PF_TRACE_SRCS))
+
 # Populated by TB4-R1-1.2 (pf, board, pf-fsop) and TB4-R1-1.3 (pf-trace).
 TARGETS := \
 	$(BUILD_DIR)/pf \
 	$(BUILD_DIR)/board \
-	$(BUILD_DIR)/pf-fsop
+	$(BUILD_DIR)/pf-fsop \
+	$(BUILD_DIR)/pf-trace
 
 .PHONY: all clean check-compiler verify-static
 
@@ -58,6 +68,10 @@ $(OBJ_DIR)/pf-fsop/%.o: pf-fsop/%.c $(COMMON_HDRS) $(FSOP_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+$(OBJ_DIR)/pf-trace/%.o: pf-trace/%.c $(PF_TRACE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 $(BUILD_DIR)/pf: $(OBJ_DIR)/pf/main.o $(COMMON_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^
 
@@ -65,6 +79,9 @@ $(BUILD_DIR)/board: $(OBJ_DIR)/board/main.o $(COMMON_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^
 
 $(BUILD_DIR)/pf-fsop: $(FSOP_OBJS) $(COMMON_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^
+
+$(BUILD_DIR)/pf-trace: $(PF_TRACE_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^
 
 check-compiler:

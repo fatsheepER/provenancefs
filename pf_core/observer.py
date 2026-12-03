@@ -1,0 +1,589 @@
+"""Host-side Python adapter for C11 `pf-trace` JSONL syscall observations.
+
+Responsibilities:
+- Parse `pf-trace` JSONL streams/files into typed `TraceEventFrame` objects with
+  resilience to malformed or partially-flushed lines on crash/truncation.
+- Aggregate raw syscall event streams into `CommandObservation` summaries
+  (`read_paths`, `write_paths`, `renamed_paths`, `unlinked_paths`, `exec_paths`,
+  `exit_code`, `signal`, `duration_ms`, `truncated`).
+- Build canonical `pf-trace` argv invocations and enforce layered inner/outer
+  timeout and graceful cancellation budgets (host hard timeout > inner `pf-trace`
+  timeout + `SIGTERM`->`SIGKILL` grace window).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import posixpath
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from pf_core.contracts import (
+    CONTAINER_TRACE_BIN,
+    PF_TRACE_SCHEMA_VERSION,
+    AccessMode,
+    TraceEventFrame,
+    TraceEventKind,
+    normalize_relpath,
+    validate_identifier,
+)
+
+PF_TRACE_OUT_ENV = "PF_TRACE_OUT"
+PF_TRACE_DIR_ENV = "PF_TRACE_DIR"
+
+DEFAULT_COMMAND_TIMEOUT_SEC = 540.0
+DEFAULT_KILL_GRACE_MS = 1000
+DEFAULT_HOST_TIMEOUT_BUFFER_SEC = 15.0
+DEFAULT_MAX_WARNINGS = 64
+
+
+@dataclass(frozen=True, slots=True)
+class TimeoutBudget:
+    """Two-layer timeout budget ensuring inner `pf-trace` tears down before host kill.
+
+    Invariant when `command_timeout_sec` is set:
+        command_timeout_sec < command_timeout_sec + kill_grace_s < host_hard_timeout_sec
+    """
+
+    command_timeout_sec: float | None = DEFAULT_COMMAND_TIMEOUT_SEC
+    kill_grace_ms: int = DEFAULT_KILL_GRACE_MS
+    host_buffer_sec: float = DEFAULT_HOST_TIMEOUT_BUFFER_SEC
+
+    def __post_init__(self) -> None:
+        if self.command_timeout_sec is not None and self.command_timeout_sec <= 0:
+            raise ValueError(f"command_timeout_sec must be > 0 or None: {self.command_timeout_sec!r}")
+        if self.kill_grace_ms < 0 or self.kill_grace_ms > 60_000:
+            raise ValueError(f"kill_grace_ms must be in [0, 60000]: {self.kill_grace_ms!r}")
+        if self.host_buffer_sec <= 0:
+            raise ValueError(f"host_buffer_sec must be > 0: {self.host_buffer_sec!r}")
+
+    @property
+    def command_timeout_ms(self) -> int | None:
+        if self.command_timeout_sec is None:
+            return None
+        return max(1, round(self.command_timeout_sec * 1000.0))
+
+    @property
+    def host_hard_timeout_sec(self) -> float | None:
+        if self.command_timeout_sec is None:
+            return None
+        return self.command_timeout_sec + (self.kill_grace_ms / 1000.0) + self.host_buffer_sec
+
+
+@dataclass(frozen=True, slots=True)
+class RenameRecord:
+    """Observed atomic rename (`src` -> `dst`)."""
+
+    src: str
+    dst: str
+
+
+@dataclass(frozen=True, slots=True)
+class TraceParseResult:
+    """Result of parsing a `pf-trace` JSONL stream with malformed-line tracking."""
+
+    events: tuple[TraceEventFrame, ...]
+    malformed_lines: int = 0
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CommandObservation:
+    """Aggregated command execution and filesystem lineage summary from `pf-trace`."""
+
+    attempt_id: str | None = None
+    cmd: str | None = None
+    cwd: str | None = None
+    root_pid: int | None = None
+    read_paths: tuple[str, ...] = ()
+    write_paths: tuple[str, ...] = ()
+    renamed_paths: tuple[RenameRecord, ...] = ()
+    unlinked_paths: tuple[str, ...] = ()
+    exec_paths: tuple[str, ...] = ()
+    exit_code: int | None = None
+    signal: int | None = None
+    duration_ms: int | None = None
+    truncated: bool = False
+    truncation_reason: str | None = None
+    malformed_lines: int = 0
+    event_count: int = 0
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def effective_exit_code(self) -> int | None:
+        """Return POSIX exit code (`exit_code` or `128 + signal` when killed by signal)."""
+        if self.exit_code is not None:
+            return self.exit_code
+        if self.signal is not None:
+            return 128 + self.signal
+        return None
+
+    @property
+    def all_mutated_paths(self) -> tuple[str, ...]:
+        """Return deduplicated ordered paths modified, renamed, or unlinked."""
+        seen: dict[str, None] = {}
+        for path in self.write_paths:
+            seen.setdefault(path, None)
+        for rec in self.renamed_paths:
+            seen.setdefault(rec.src, None)
+            seen.setdefault(rec.dst, None)
+        for path in self.unlinked_paths:
+            seen.setdefault(path, None)
+        return tuple(seen)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt_id": self.attempt_id,
+            "cmd": self.cmd,
+            "cwd": self.cwd,
+            "root_pid": self.root_pid,
+            "read_paths": list(self.read_paths),
+            "write_paths": list(self.write_paths),
+            "renamed_paths": [{"src": r.src, "dst": r.dst} for r in self.renamed_paths],
+            "unlinked_paths": list(self.unlinked_paths),
+            "exec_paths": list(self.exec_paths),
+            "exit_code": self.exit_code,
+            "signal": self.signal,
+            "effective_exit_code": self.effective_exit_code,
+            "duration_ms": self.duration_ms,
+            "truncated": self.truncated,
+            "truncation_reason": self.truncation_reason,
+            "malformed_lines": self.malformed_lines,
+            "event_count": self.event_count,
+            "warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedCommandResult:
+    """Combined stdout/stderr/exit status and structured `pf-trace` observation."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    observation: CommandObservation
+    events: tuple[TraceEventFrame, ...]
+    host_timed_out: bool = False
+
+
+def build_pf_trace_argv(
+    cmd: Sequence[str],
+    *,
+    trace_bin: str | Path = CONTAINER_TRACE_BIN,
+    out_path: str | Path | None = None,
+    trace_dir: str | Path | None = None,
+    attempt_id: str | None = None,
+    timeout_sec: float | None = None,
+    timeout_ms: int | None = None,
+    kill_grace_ms: int | None = None,
+    cmd_label: str | None = None,
+) -> list[str]:
+    """Construct a safe `pf-trace` argv vector for host or container execution."""
+    if not cmd:
+        raise ValueError("cmd must be a non-empty argument sequence")
+    if timeout_sec is not None and timeout_ms is not None:
+        raise ValueError("specify at most one of timeout_sec and timeout_ms")
+
+    argv: list[str] = [os.fspath(trace_bin)]
+    if out_path is not None:
+        argv.extend(["--out", os.fspath(out_path)])
+    if trace_dir is not None:
+        argv.extend(["--trace-dir", os.fspath(trace_dir)])
+    if attempt_id is not None:
+        validate_identifier(attempt_id, field_name="attempt_id")
+        argv.extend(["--attempt-id", attempt_id])
+    if timeout_ms is not None:
+        if timeout_ms < 0:
+            raise ValueError(f"timeout_ms must be >= 0: {timeout_ms!r}")
+        if timeout_ms > 0:
+            argv.extend(["--timeout-ms", str(int(timeout_ms))])
+    elif timeout_sec is not None:
+        if timeout_sec < 0:
+            raise ValueError(f"timeout_sec must be >= 0: {timeout_sec!r}")
+        if timeout_sec > 0:
+            argv.extend(["--timeout-ms", str(max(1, round(timeout_sec * 1000.0)))])
+    if kill_grace_ms is not None:
+        if kill_grace_ms < 0 or kill_grace_ms > 60_000:
+            raise ValueError(f"kill_grace_ms must be in [0, 60000]: {kill_grace_ms!r}")
+        argv.extend(["--kill-grace-ms", str(int(kill_grace_ms))])
+    if cmd_label is not None and cmd_label != "":
+        argv.extend(["--cmd-label", cmd_label])
+
+    argv.append("--")
+    argv.extend(str(part) for part in cmd)
+    return argv
+
+
+def parse_trace_lines(
+    lines: Iterable[str | bytes],
+    *,
+    max_warnings: int = DEFAULT_MAX_WARNINGS,
+) -> TraceParseResult:
+    """Parse JSONL lines emitted by `pf-trace`, tolerating partial or malformed lines."""
+    events: list[TraceEventFrame] = []
+    warnings: list[str] = []
+    malformed = 0
+
+    def _warn(msg: str) -> None:
+        if len(warnings) < max_warnings:
+            warnings.append(msg)
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        if isinstance(raw_line, bytes):
+            try:
+                text = raw_line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                malformed += 1
+                _warn(f"line {line_no}: invalid utf-8 ({exc})")
+                continue
+        else:
+            text = raw_line
+
+        stripped = text.strip()
+        if not stripped:
+            continue
+
+        try:
+            frame = TraceEventFrame.from_jsonl(stripped)
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            malformed += 1
+            _warn(f"line {line_no}: malformed trace frame ({exc})")
+            continue
+
+        if frame.schema_version != PF_TRACE_SCHEMA_VERSION:
+            _warn(
+                f"line {line_no}: unexpected schema_version {frame.schema_version!r} "
+                f"(expected {PF_TRACE_SCHEMA_VERSION!r})"
+            )
+        events.append(frame)
+
+    return TraceParseResult(
+        events=tuple(events),
+        malformed_lines=malformed,
+        warnings=tuple(warnings),
+    )
+
+
+def parse_trace_file(
+    path: str | Path,
+    *,
+    max_warnings: int = DEFAULT_MAX_WARNINGS,
+) -> TraceParseResult:
+    """Read and parse a `pf-trace` JSONL file from disk."""
+    with Path(path).open("rb") as fh:
+        return parse_trace_lines(fh, max_warnings=max_warnings)
+
+
+def _normalize_workspace_root(workspace_root: str | Path | None) -> PurePosixPath | None:
+    if workspace_root is None:
+        return None
+    raw = os.fspath(workspace_root)
+    if not raw:
+        raise ValueError("workspace_root must be non-empty when provided")
+    norm = posixpath.normpath(raw)
+    if not norm.startswith("/"):
+        raise ValueError(f"workspace_root must be an absolute POSIX path: {raw!r}")
+    return PurePosixPath(norm)
+
+
+def _scope_path(path: str, root: PurePosixPath | None) -> str | None:
+    norm = posixpath.normpath(path)
+    if root is None:
+        return norm
+    if not norm.startswith("/"):
+        return None
+    candidate = PurePosixPath(norm)
+    if candidate == root or not candidate.is_relative_to(root):
+        return None
+    rel = candidate.relative_to(root).as_posix()
+    return normalize_relpath(rel)
+
+
+def summarize_trace(
+    source: TraceParseResult | Iterable[TraceEventFrame],
+    *,
+    workspace_root: str | Path | None = None,
+) -> CommandObservation:
+    """Aggregate parsed `pf-trace` events into a `CommandObservation` summary.
+
+    When `workspace_root` is provided, observed file paths are filtered to that
+    directory and normalized to workspace-relative POSIX paths.
+    """
+    if isinstance(source, TraceParseResult):
+        events = source.events
+        malformed_lines = source.malformed_lines
+        warnings = source.warnings
+    else:
+        events = tuple(source)
+        malformed_lines = 0
+        warnings = ()
+
+    root = _normalize_workspace_root(workspace_root)
+
+    attempt_id: str | None = None
+    cmd: str | None = None
+    cwd: str | None = None
+    root_pid: int | None = None
+    exit_code: int | None = None
+    sig: int | None = None
+    duration_ms: int | None = None
+    truncated = False
+    truncation_reason: str | None = None
+
+    read_seen: dict[str, None] = {}
+    write_seen: dict[str, None] = {}
+    unlink_seen: dict[str, None] = {}
+    exec_seen: dict[str, None] = {}
+    renames: list[RenameRecord] = []
+
+    for ev in events:
+        if attempt_id is None and ev.attempt_id is not None:
+            attempt_id = ev.attempt_id
+
+        if ev.kind == TraceEventKind.CMD_START:
+            if cmd is None:
+                cmd = ev.cmd
+            if cwd is None:
+                cwd = ev.cwd
+            if root_pid is None:
+                root_pid = ev.pid
+        elif ev.kind == TraceEventKind.OPEN:
+            assert ev.path is not None
+            scoped = _scope_path(ev.path, root)
+            if scoped is None:
+                continue
+            if ev.mode == AccessMode.READ:
+                read_seen.setdefault(scoped, None)
+            elif ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+                write_seen.setdefault(scoped, None)
+            elif ev.mode == AccessMode.READ_WRITE:
+                read_seen.setdefault(scoped, None)
+                write_seen.setdefault(scoped, None)
+            elif ev.mode == AccessMode.EXEC:
+                exec_seen.setdefault(scoped, None)
+        elif ev.kind == TraceEventKind.RENAME:
+            assert ev.path is not None and ev.dst_path is not None
+            src_scoped = _scope_path(ev.path, root)
+            dst_scoped = _scope_path(ev.dst_path, root)
+            if root is not None:
+                if src_scoped is None and dst_scoped is None:
+                    continue
+                rec = RenameRecord(
+                    src=src_scoped if src_scoped is not None else posixpath.normpath(ev.path),
+                    dst=dst_scoped if dst_scoped is not None else posixpath.normpath(ev.dst_path),
+                )
+            else:
+                assert src_scoped is not None and dst_scoped is not None
+                rec = RenameRecord(src=src_scoped, dst=dst_scoped)
+            renames.append(rec)
+        elif ev.kind == TraceEventKind.UNLINK:
+            assert ev.path is not None
+            scoped = _scope_path(ev.path, root)
+            if scoped is not None:
+                unlink_seen.setdefault(scoped, None)
+        elif ev.kind == TraceEventKind.EXEC:
+            assert ev.path is not None
+            scoped = _scope_path(ev.path, root)
+            if scoped is not None:
+                exec_seen.setdefault(scoped, None)
+        elif ev.kind == TraceEventKind.TRUNCATED:
+            truncated = True
+            raw_reason = ev.extra.get("reason")
+            if isinstance(raw_reason, str) and raw_reason:
+                truncation_reason = raw_reason
+            if root_pid is None:
+                root_pid = ev.pid
+            if ev.signal is not None and sig is None:
+                sig = ev.signal
+            if ev.duration_ms is not None and duration_ms is None:
+                duration_ms = ev.duration_ms
+        elif ev.kind == TraceEventKind.CMD_END:
+            if root_pid is None:
+                root_pid = ev.pid
+            exit_code = ev.exit_code
+            if ev.signal is not None:
+                sig = ev.signal
+            if ev.duration_ms is not None:
+                duration_ms = ev.duration_ms
+
+    return CommandObservation(
+        attempt_id=attempt_id,
+        cmd=cmd,
+        cwd=cwd,
+        root_pid=root_pid,
+        read_paths=tuple(read_seen),
+        write_paths=tuple(write_seen),
+        renamed_paths=tuple(renames),
+        unlinked_paths=tuple(unlink_seen),
+        exec_paths=tuple(exec_seen),
+        exit_code=exit_code,
+        signal=sig,
+        duration_ms=duration_ms,
+        truncated=truncated,
+        truncation_reason=truncation_reason,
+        malformed_lines=malformed_lines,
+        event_count=len(events),
+        warnings=warnings,
+    )
+
+
+def load_command_observation(
+    path: str | Path,
+    *,
+    workspace_root: str | Path | None = None,
+    max_warnings: int = DEFAULT_MAX_WARNINGS,
+) -> CommandObservation:
+    """Parse a `pf-trace` JSONL file and return its aggregated `CommandObservation`."""
+    parsed = parse_trace_file(path, max_warnings=max_warnings)
+    return summarize_trace(parsed, workspace_root=workspace_root)
+
+
+def _drain_stream(stream: Any, chunks: list[bytes]) -> None:
+    try:
+        while True:
+            data = stream.read(65536)
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def run_observed_command(
+    cmd: Sequence[str],
+    *,
+    host_trace_path: str | Path,
+    container_trace_path: str | Path | None = None,
+    trace_bin: str | Path = CONTAINER_TRACE_BIN,
+    exec_prefix: Sequence[str] = (),
+    attempt_id: str | None = None,
+    budget: TimeoutBudget | None = None,
+    cmd_label: str | None = None,
+    cwd: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stdin_bytes: bytes | None = None,
+    workspace_root: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> ObservedCommandResult:
+    """Execute a command under `pf-trace` with unified two-layer timeout & cancellation.
+
+    Works identically for local host execution (`exec_prefix=()`) and container
+    execution (`exec_prefix=["docker", "exec", ...]` with `container_trace_path`
+    mapped to `host_trace_path`).
+    """
+    effective_budget = budget if budget is not None else TimeoutBudget(command_timeout_sec=None)
+    host_path = Path(host_trace_path)
+    host_path.parent.mkdir(parents=True, exist_ok=True)
+    inner_out = container_trace_path if container_trace_path is not None else host_path
+
+    trace_argv = build_pf_trace_argv(
+        cmd,
+        trace_bin=trace_bin,
+        out_path=inner_out,
+        attempt_id=attempt_id,
+        timeout_ms=effective_budget.command_timeout_ms,
+        kill_grace_ms=effective_budget.kill_grace_ms,
+        cmd_label=cmd_label,
+    )
+    full_argv = [*exec_prefix, *trace_argv]
+
+    proc_env = dict(env) if env is not None else None
+    proc = subprocess.Popen(
+        full_argv,
+        cwd=os.fspath(cwd) if cwd is not None else None,
+        env=proc_env,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    out_thread = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True)
+    err_thread = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True)
+    out_thread.start()
+    err_thread.start()
+
+    if stdin_bytes is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_bytes)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    hard_timeout = effective_budget.host_hard_timeout_sec
+    deadline = (time.monotonic() + hard_timeout) if hard_timeout is not None else None
+    host_timed_out = False
+    cancel_sent = False
+    term_grace_s = (effective_budget.kill_grace_ms / 1000.0) + 3.0
+
+    try:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if not cancel_sent and cancel_event is not None and cancel_event.is_set():
+                cancel_sent = True
+                try:
+                    proc.send_signal(signal.SIGTERM)
+                except ProcessLookupError:
+                    break
+                try:
+                    proc.wait(timeout=term_grace_s)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                break
+            if deadline is not None and now >= deadline:
+                host_timed_out = True
+                try:
+                    proc.send_signal(signal.SIGTERM)
+                except ProcessLookupError:
+                    break
+                try:
+                    proc.wait(timeout=term_grace_s)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                break
+            wait_step = 0.05
+            if deadline is not None:
+                wait_step = min(wait_step, max(0.005, deadline - now))
+            try:
+                proc.wait(timeout=wait_step)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        out_thread.join(timeout=2.0)
+        err_thread.join(timeout=2.0)
+
+    returncode = proc.returncode if proc.returncode is not None else -1
+    if host_path.exists():
+        parsed = parse_trace_file(host_path)
+    else:
+        parsed = TraceParseResult(events=(), malformed_lines=0, warnings=("trace file missing",))
+    obs = summarize_trace(parsed, workspace_root=workspace_root)
+
+    return ObservedCommandResult(
+        returncode=returncode,
+        stdout=b"".join(stdout_chunks),
+        stderr=b"".join(stderr_chunks),
+        observation=obs,
+        events=parsed.events,
+        host_timed_out=host_timed_out,
+    )
