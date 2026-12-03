@@ -221,6 +221,73 @@ def test_cli_axi_validation_attachment_bans_and_note_cap(tmp_path: Path) -> None
         assert json.loads(task_note.stdout)["note"]["task_id"] == "t1"
 
 
+def test_board_show_and_list_status_all_python_and_c11_uds(tmp_path: Path) -> None:
+    db_path = tmp_path / BOARD_DB_FILENAME
+    sock_path = tmp_path / "board-show.sock"
+    long_desc = "Line 1: full specification\n" + ("Detail " * 100)
+    assert len(long_desc) > 500
+
+    with BoardService(db_path) as board, BoardRpcServer(board, sock_path):
+        t1, _ = board.post_task("Implement solver", desc=long_desc, worker_id="w1")
+        t2, _ = board.post_task("Add tests", desc="Unit coverage", worker_id="w1")
+        board.claim_task(t1.id, worker_id="w2")
+        board.post_note("Started matrix assembly", worker_id="w2", task_id=t1.id)
+        board.post_note("Verified convergence", worker_id="w3", task_id=t1.id)
+        board.post_note("Broadcast unrelated to t1", worker_id="w1")
+
+        # 1. `board list --status all` matches unfiltered `board list` (both text and JSON).
+        all_list = dispatch_board_cli(board, ["list", "--status", "all", "--json"])
+        plain_list = dispatch_board_cli(board, ["list", "--json"])
+        assert all_list.exit_code == 0
+        assert json.loads(all_list.stdout) == json.loads(plain_list.stdout)
+        assert len(json.loads(all_list.stdout)["tasks"]) == 2
+
+        all_text = dispatch_board_cli(board, ["list", "--status", "ALL"])
+        assert all_text.exit_code == 0
+        assert t1.id in all_text.stdout and t2.id in all_text.stdout
+
+        # 2. `board show <id>` shows full title, status, claimer, untruncated description, and task notes.
+        show_text = dispatch_board_cli(board, ["show", t1.id])
+        assert show_text.exit_code == 0
+        assert f"id: {t1.id}" in show_text.stdout
+        assert "title: Implement solver" in show_text.stdout
+        assert "status: in_progress" in show_text.stdout
+        assert "claimed_by: w2" in show_text.stdout
+        assert "Line 1: full specification" in show_text.stdout
+        assert ("Detail " * 100).strip() in show_text.stdout
+        assert "Started matrix assembly" in show_text.stdout
+        assert "Verified convergence" in show_text.stdout
+        assert "Broadcast unrelated to t1" not in show_text.stdout
+
+        # Task with 0 notes renders explicit empty state.
+        show_t2 = dispatch_board_cli(board, ["show", t2.id])
+        assert show_t2.exit_code == 0
+        assert f"notes: 0 notes for task {t2.id}" in show_t2.stdout
+
+        # Missing task and missing arg errors.
+        missing = dispatch_board_cli(board, ["show", "t999", "--json"])
+        assert missing.exit_code == 1
+        assert json.loads(missing.stdout)["error_code"] == "task_not_found"
+
+        no_arg = dispatch_board_cli(board, ["show"])
+        assert no_arg.exit_code == 2
+        assert "exactly one <task_id> is required" in no_arg.stdout
+
+        # 3. Real C11 `native/build/board` binary forwards `show` and `list --status all` over UDS.
+        c11_show_json = _run_c11_board(sock_path, ["show", t1.id, "--notes", "1", "--json"], worker_id="w1")
+        assert c11_show_json.returncode == 0, c11_show_json.stdout + c11_show_json.stderr
+        payload = json.loads(c11_show_json.stdout)
+        assert payload["task"]["id"] == t1.id
+        assert payload["task"]["description"] == long_desc.strip()
+        assert payload["notes_total"] == 2
+        assert len(payload["notes"]) == 1
+        assert payload["notes"][0]["body"] == "Verified convergence"
+
+        c11_all = _run_c11_board(sock_path, ["list", "--status", "all", "--json"], worker_id="w1")
+        assert c11_all.returncode == 0, c11_all.stdout + c11_all.stderr
+        assert {t["id"] for t in json.loads(c11_all.stdout)["tasks"]} == {t1.id, t2.id}
+
+
 def test_release_and_host_isolation_recovery(tmp_path: Path) -> None:
     with BoardService(tmp_path / BOARD_DB_FILENAME) as board:
         board.post_task("Task 1", worker_id="w1")

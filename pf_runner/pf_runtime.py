@@ -66,6 +66,7 @@ from pf_runner.compaction import build_pf_workspace_snapshot
 from pf_runner.contracts import PF_STATE_DIRNAME, WORKERS_DIRNAME, Arm
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
+    _chown_container_paths_best_effort,
     inspect_image_default_path,
     is_container_running,
 )
@@ -86,7 +87,7 @@ def build_pf_workspace_prompt() -> str:
         "- Share all source edits and generated artifacts through `pf` on trunk; "
         "never paste file contents into `board note`.\n"
         "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
-        "`pf discard [paths...] -m \"<lesson>\"` (and `pf log` / `pf show` / `pf diff` / `pf impact` / `pf check` / `pf run`).\n"
+        "`pf discard [paths...] -m \"<lesson>\"` (and `pf log <path>[@vN]` / `pf show <path@vN|dN|aN>` / `pf diff` / `pf impact` / `pf check` / `pf run`).\n"
         "- Sync before resolving conflicts or running `[INTEGRATION]` checks, and publish "
         "verified work so peers and final verification see it on trunk."
     )
@@ -179,6 +180,7 @@ class PFWorkerHandle:
     rpc_runner: ValidationRunner
     ctl_sock_tmp_dir: Path | None = None
     docker_bin: str = "docker"
+    runs_as_root: bool = False
 
     def is_container_alive(self) -> bool:
         return is_container_running(self.container.container_id or self.container_name, docker_bin=self.docker_bin)
@@ -403,6 +405,7 @@ class PFRuntime:
                 fuse_gid = os.getgid()
                 effective_user = f"{fuse_uid}:{fuse_gid}"
                 effective_home = "/tmp"
+            runs_as_root = effective_user is None and fuse_uid == 0
 
             mounted = MountedSession(
                 self.store_db_path,
@@ -565,6 +568,7 @@ class PFRuntime:
                     rpc_runner=rpc_runner,
                     ctl_sock_tmp_dir=ctl_tmp_dir,
                     docker_bin=self.adapter.docker_bin,
+                    runs_as_root=runs_as_root,
                 )
                 self._workers[worker_id] = handle
                 return handle
@@ -572,6 +576,11 @@ class PFRuntime:
                 if self._rpc_server is not None:
                     self._rpc_server.unregister_session(session_id)
                 if ctr is not None:
+                    _chown_container_paths_best_effort(
+                        ctr,
+                        (PF_TRACE_DIR,),
+                        runs_as_root=runs_as_root,
+                    )
                     with contextlib.suppress(Exception):
                         ctr.remove(force=True)
                 with contextlib.suppress(Exception):
@@ -597,6 +606,13 @@ class PFRuntime:
 
         if rpc_srv is not None:
             rpc_srv.unregister_session(handle.session_id)
+
+        # Best-effort reclaim ownership of root-created trace files before removing container.
+        _chown_container_paths_best_effort(
+            handle.container,
+            (PF_TRACE_DIR,),
+            runs_as_root=handle.runs_as_root,
+        )
 
         # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
         with contextlib.suppress(Exception):

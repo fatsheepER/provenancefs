@@ -56,7 +56,13 @@ _PF_PUBLISH_RE = re.compile(r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+publish\b")
 _PF_REACTIVE_CMD_RE = re.compile(
     r"\bpf\s+(?:sync|show|log|diff|status|impact|check|discard|note)\b|\bboard\s+note\b"
 )
-_GIT_RESOLVE_CMD_RE = re.compile(r"\bgit\s+(?:commit|push|merge\s+--continue|rebase\s+--continue)\b")
+_GIT_CMD_RE = re.compile(r"(?:^|[;&|]\s*)(?:env\s+\S+=\S+\s+)*(?:/\S*/)?git\b")
+_GIT_CONFLICT_SUBCMD_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:env\s+\S+=\S+\s+)*(?:/\S*/)?git\b[^;&|]*\b(pull|merge|rebase|cherry-pick)\b"
+)
+_GIT_RESOLVE_CMD_RE = re.compile(
+    r"\bgit\s+(?:commit|push|merge\s+--(?:continue|abort)|rebase\s+--(?:continue|abort)|cherry-pick\s+--(?:continue|abort))\b"
+)
 _BUILD_SIM_CMD_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:env\s+\S+=\S+\s+)*(?:(?:/\S*/)?(?:python3?|pytest|py\.test|make|cmake|ninja|cargo|rustc|gcc|g\+\+|clang\+?\.?|go\s+(?:build|test)|npm\s+(?:run\s+build|test)|mvn|gradle|pf\s+run)\b)"
 )
@@ -103,6 +109,48 @@ def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
 
 def _normalize_cmd(cmd: str) -> str:
     return " ".join(cmd.strip().split())
+
+
+def _is_git_conflict_output(text: str) -> bool:
+    """Detect Git conflict indicators across canonical English and localized outputs."""
+    if not text:
+        return False
+    if "CONFLICT" in text or "冲突" in text or "自动合并失败" in text or "未合并的路径" in text:
+        return True
+    lower = text.lower()
+    return "automatic merge failed" in lower or "unmerged paths" in lower or "merge conflict" in lower
+
+
+def _load_git_events(run_dir: Path) -> tuple[int, int, int, dict[str, list[dict[str, Any]]]]:
+    """Parse `git-state/events.jsonl` for trunk syncs/publishes and per-worker conflict events."""
+    trunk_syncs = 0
+    trunk_publishes = 0
+    merge_conflicts = 0
+    conflict_events_by_worker: dict[str, list[dict[str, Any]]] = {}
+    events_path = run_dir / GIT_STATE_DIRNAME / GIT_EVENTS_FILENAME
+    if not events_path.is_file():
+        return trunk_syncs, trunk_publishes, merge_conflicts, conflict_events_by_worker
+    for raw_line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            ev = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        subcmd = str(ev.get("subcommand") or "")
+        rc = int(ev.get("exit_code", 1))
+        if subcmd in ("pull", "fetch", "merge"):
+            trunk_syncs += 1
+        elif subcmd == "push" and rc == 0:
+            trunk_publishes += 1
+        if ev.get("conflict_detected"):
+            merge_conflicts += 1
+            wid = str(ev.get("worker_id") or "")
+            if wid:
+                conflict_events_by_worker.setdefault(wid, []).append({"subcommand": subcmd, "exit_code": rc})
+    return trunk_syncs, trunk_publishes, merge_conflicts, conflict_events_by_worker
 
 
 def _is_build_or_sim_cmd(cmd: str) -> bool:
@@ -254,6 +302,7 @@ def _analyze_worker_session(
     *,
     arm: Arm,
     integration_task_ids: set[str],
+    git_conflict_events: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {
         "retained_input_tokens": 0,
@@ -265,6 +314,7 @@ def _analyze_worker_session(
         "logical_llm_ms": 0,
         "pf_syncs": 0,
         "pf_conflicts": 0,
+        "git_conflicts": 0,
         "conflict_resolution_turns": 0,
         "build_sim_cmds": [],
         "stale_artifacts_notices": 0,
@@ -335,6 +385,16 @@ def _analyze_worker_session(
         holding_integration = False
         pre_compaction_reads: set[str] = set()
         pre_compaction_cmds: set[str] = set()
+        remaining_git_conflicts = [dict(ev) for ev in git_conflict_events]
+
+        def _consume_git_conflict_event(subcmd_name: str, rc: int) -> bool:
+            for ev_idx, ev in enumerate(remaining_git_conflicts):
+                ev_sub = str(ev.get("subcommand") or "")
+                ev_rc = int(ev.get("exit_code", rc))
+                if ev_sub == subcmd_name and (ev_rc == rc or rc != 0):
+                    remaining_git_conflicts.pop(ev_idx)
+                    return True
+            return False
 
         for idx, rec in enumerate(receipts):
             name = rec["name"]
@@ -391,9 +451,23 @@ def _analyze_worker_session(
                                 in_conflict = False
                                 conflict_turns = 0
                     else:
-                        if "CONFLICT" in out_txt or "Automatic merge failed" in out_txt:
-                            in_conflict = True
-                            conflict_turns = 0
+                        is_git_cmd = bool(_GIT_CMD_RE.search(cmd))
+                        m_conflict_sub = _GIT_CONFLICT_SUBCMD_RE.search(cmd)
+                        output_conflict = is_git_cmd and _is_git_conflict_output(out_txt)
+                        event_conflict = False
+                        if m_conflict_sub is not None and exit_code != 0:
+                            if output_conflict:
+                                _consume_git_conflict_event(m_conflict_sub.group(1), exit_code)
+                            else:
+                                event_conflict = _consume_git_conflict_event(m_conflict_sub.group(1), exit_code)
+
+                        if output_conflict or event_conflict:
+                            if not in_conflict:
+                                in_conflict = True
+                                conflict_turns = 0
+                                stats["git_conflicts"] += 1
+                            else:
+                                conflict_turns += 1
                         elif in_conflict:
                             conflict_turns += 1
                             if exit_code == 0 and _GIT_RESOLVE_CMD_RE.search(cmd):
@@ -490,6 +564,19 @@ def collect_summary_metrics(
         finally:
             board_conn.close()
 
+    # Preload Git events (when Git arm) so worker conflict turns can cross-check events.jsonl.
+    git_events_syncs = 0
+    git_events_publishes = 0
+    git_events_conflicts = 0
+    git_conflict_events_by_worker: dict[str, list[dict[str, Any]]] = {}
+    if state.arm == Arm.GIT:
+        (
+            git_events_syncs,
+            git_events_publishes,
+            git_events_conflicts,
+            git_conflict_events_by_worker,
+        ) = _load_git_events(root)
+
     # Aggregate across all worker session archives.
     retained_in = 0
     retained_out = 0
@@ -500,6 +587,7 @@ def collect_summary_metrics(
     logical_llm_ms = 0
     pf_syncs = 0
     pf_conflicts_from_receipts = 0
+    git_conflicts_from_receipts = 0
     conflict_resolution_turns = 0
     all_build_sim_cmds: list[str] = []
     stale_artifacts_notices = 0
@@ -513,8 +601,13 @@ def collect_summary_metrics(
     post_rereads = 0
     post_repeats = 0
 
-    for _wid, db_path in _collect_worker_session_dirs(root):
-        ws = _analyze_worker_session(db_path, arm=state.arm, integration_task_ids=integration_task_ids)
+    for wid, db_path in _collect_worker_session_dirs(root):
+        ws = _analyze_worker_session(
+            db_path,
+            arm=state.arm,
+            integration_task_ids=integration_task_ids,
+            git_conflict_events=git_conflict_events_by_worker.get(wid, ()),
+        )
         retained_in += ws["retained_input_tokens"]
         retained_out += ws["retained_output_tokens"]
         retained_cached += ws["retained_cached_tokens"]
@@ -524,6 +617,7 @@ def collect_summary_metrics(
         logical_llm_ms += ws["logical_llm_ms"]
         pf_syncs += ws["pf_syncs"]
         pf_conflicts_from_receipts += ws["pf_conflicts"]
+        git_conflicts_from_receipts += ws["git_conflicts"]
         conflict_resolution_turns += ws["conflict_resolution_turns"]
         all_build_sim_cmds.extend(ws["build_sim_cmds"])
         stale_artifacts_notices += ws["stale_artifacts_notices"]
@@ -565,23 +659,9 @@ def collect_summary_metrics(
     passive_notices_by_kind: dict[str, int] = {str(k): 0 for k in PassiveNoticeKind}
 
     if state.arm == Arm.GIT:
-        events_path = root / GIT_STATE_DIRNAME / GIT_EVENTS_FILENAME
-        if events_path.is_file():
-            for raw_line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not raw_line.strip():
-                    continue
-                try:
-                    ev = json.loads(raw_line)
-                except ValueError:
-                    continue
-                subcmd = str(ev.get("subcommand") or "")
-                rc = int(ev.get("exit_code", 1))
-                if subcmd in ("pull", "fetch", "merge"):
-                    trunk_syncs += 1
-                elif subcmd == "push" and rc == 0:
-                    trunk_publishes += 1
-                if ev.get("conflict_detected"):
-                    merge_conflicts += 1
+        trunk_syncs = git_events_syncs
+        trunk_publishes = git_events_publishes
+        merge_conflicts = max(git_events_conflicts, git_conflicts_from_receipts)
     else:
         store_conn = _open_ro_sqlite(root / PF_STATE_DIRNAME / STORE_DB_FILENAME)
         if store_conn is not None:

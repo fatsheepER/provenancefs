@@ -11,6 +11,7 @@
 
 static const char *const BOARD_ACTIONS[] = {
     "list",
+    "show",
     "post",
     "claim",
     "done",
@@ -35,6 +36,7 @@ static void print_top_help(void) {
         "description: Decentralized attachment-free task board RPC client\n"
         "subcommands:\n"
         "  list      List tasks on the board (default when run with no args)\n"
+        "  show      Show full details and notes for a task\n"
         "  post      Post a new task to the board\n"
         "  claim     Claim an open task\n"
         "  done      Mark a claimed task as done\n"
@@ -56,10 +58,17 @@ static void print_subcommand_help(const char *cmd) {
     const char *text = NULL;
     if (strcmp(cmd, "list") == 0) {
         text =
-            "usage: board list [--status <open|in_progress|done>] [--json]\n"
+            "usage: board list [--status <all|open|in_progress|done>] [--json]\n"
             "examples:\n"
             "  board list\n"
+            "  board list --status all\n"
             "  board list --status open --json\n";
+    } else if (strcmp(cmd, "show") == 0) {
+        text =
+            "usage: board show <task_id> [--notes <N>] [--json]\n"
+            "examples:\n"
+            "  board show t1\n"
+            "  board show t1 --json\n";
     } else if (strcmp(cmd, "post") == 0) {
         text =
             "usage: board post <title> [--json]\n"
@@ -154,7 +163,7 @@ int main(int argc, char **argv) {
             char errmsg[256];
             snprintf(errmsg, sizeof(errmsg), "unknown flag %s", tok);
             emit_usage_error(json_mode, errmsg,
-                             "valid global flags: --json, --help, --version; subcommands: list, post, claim, done, note, release, finalize");
+                             "valid global flags: --json, --help, --version; subcommands: list, show, post, claim, done, note, release, finalize");
             return 2;
         }
         subcmd_idx = i;
@@ -174,7 +183,7 @@ int main(int argc, char **argv) {
         char errmsg[256];
         snprintf(errmsg, sizeof(errmsg), "unknown subcommand '%s'", argv[subcmd_idx]);
         emit_usage_error(json_mode, errmsg,
-                         "valid subcommands: list, post, claim, done, note, release, finalize (run `board --help` for usage)");
+                         "valid subcommands: list, show, post, claim, done, note, release, finalize (run `board --help` for usage)");
         return 2;
     }
 
