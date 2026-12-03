@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -25,7 +26,7 @@ import stat
 import tempfile
 import zlib
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +42,14 @@ from .contracts import (
     normalize_relpath,
     validate_identifier,
     validate_sha256,
+)
+from .plugin_api import (
+    PluginRegistry,
+    SymbolDelta,
+    TestCaseOutcome,
+    TestCaseStatus,
+    TestParseResult,
+    get_default_registry,
 )
 from .policy import REPO_POLICY_RELPATH, PolicyEngine, PolicyLayer, load_pf_toml_file
 
@@ -192,7 +201,53 @@ CREATE TABLE pf_dead_ends(
 );
 CREATE INDEX pf_dead_ends_session ON pf_dead_ends(session_id, created_at);
 
+CREATE TABLE IF NOT EXISTS version_semantics(
+    version INTEGER PRIMARY KEY REFERENCES versions(id),
+    language TEXT,
+    added_symbols TEXT NOT NULL DEFAULT '[]',
+    modified_symbols TEXT NOT NULL DEFAULT '[]',
+    removed_symbols TEXT NOT NULL DEFAULT '[]',
+    symbol_ranges TEXT NOT NULL DEFAULT '{}',
+    changed_lines TEXT NOT NULL DEFAULT '+0/-0'
+);
+
+CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    framework TEXT NOT NULL,
+    nodeid TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pass', 'fail', 'skip', 'error', 'xfail', 'xpass')),
+    duration_ms INTEGER,
+    message_head TEXT,
+    file_path TEXT,
+    PRIMARY KEY(act_id, nodeid)
+);
+CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
+
 PRAGMA user_version = 2;
+"""
+
+PLUGIN_SATELLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS version_semantics(
+    version INTEGER PRIMARY KEY REFERENCES versions(id),
+    language TEXT,
+    added_symbols TEXT NOT NULL DEFAULT '[]',
+    modified_symbols TEXT NOT NULL DEFAULT '[]',
+    removed_symbols TEXT NOT NULL DEFAULT '[]',
+    symbol_ranges TEXT NOT NULL DEFAULT '{}',
+    changed_lines TEXT NOT NULL DEFAULT '+0/-0'
+);
+
+CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    framework TEXT NOT NULL,
+    nodeid TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pass', 'fail', 'skip', 'error', 'xfail', 'xpass')),
+    duration_ms INTEGER,
+    message_head TEXT,
+    file_path TEXT,
+    PRIMARY KEY(act_id, nodeid)
+);
+CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
 """
 
 
@@ -344,6 +399,7 @@ class Store:
         max_cache_bytes: int = 64 * 1024 * 1024,
         sessions_root: str | Path | None = None,
         host_task_policy: PolicyLayer | str | Path | None = None,
+        plugins: PluginRegistry | None = None,
     ) -> None:
         self.path = Path(database).resolve()
         self.state_dir = self.path.parent
@@ -354,6 +410,7 @@ class Store:
         self._write_epoch = 0
         self._closed = False
         self._host_task_layer = _resolve_host_task_layer(host_task_policy)
+        self._plugins = plugins
         self._sessions_root = (
             Path(sessions_root).resolve() if sessions_root is not None else (self.state_dir / "sessions")
         )
@@ -385,6 +442,17 @@ class Store:
                     self.db.execute("PRAGMA synchronous=NORMAL")
                 else:
                     self.db.execute("PRAGMA synchronous=FULL")
+                self.ensure_plugin_tables()
+
+    @property
+    def plugins(self) -> PluginRegistry:
+        return self._plugins if self._plugins is not None else get_default_registry()
+
+    def ensure_plugin_tables(self) -> None:
+        """Idempotently ensure optional plugin satellite tables exist on writable v2 stores."""
+        if self._read_only:
+            return
+        self.db.executescript(PLUGIN_SATELLITE_SCHEMA)
 
     def close(self) -> None:
         if not self._closed:
@@ -490,6 +558,7 @@ class Store:
         sessions_root: str | Path | None = None,
         strict_symlinks: bool = False,
         prefer_reflink: bool = True,
+        plugins: PluginRegistry | None = None,
     ) -> Store:
         """Create and seed a new ProvenanceFS v2 store from `source` directory."""
         src_root = Path(source).resolve(strict=True)
@@ -640,7 +709,7 @@ class Store:
             for suffix in ("", "-wal", "-shm"):
                 Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
 
-        return cls(db_path, sessions_root=sessions_root, host_task_policy=host_layer)
+        return cls(db_path, sessions_root=sessions_root, host_task_policy=host_layer, plugins=plugins)
 
     # ------------------------------------------------------------------
     # Tier 1 chunked blob storage + LRU cache
@@ -816,7 +885,209 @@ class Store:
             (key, int(tier_enum), int(mode), sha256, int(size), int(mtime_ns), previous, author, key),
         )
         assert cur.lastrowid is not None
-        return int(cur.lastrowid)
+        vid = int(cur.lastrowid)
+        if (
+            author is not None
+            and tier_enum == Tier.SOURCE
+            and key != "/"
+            and (stat.S_ISREG(int(mode)) or (int(mode) == 0 and previous is not None))
+        ):
+            self.refresh_version_semantics(vid)
+        return vid
+
+    # ------------------------------------------------------------------
+    # Optional plugin satellite persistence (`version_semantics`, `pf_activity_test_cases`)
+    # ------------------------------------------------------------------
+
+    def record_version_semantics(
+        self,
+        version_id: int,
+        path: str,
+        old_bytes: bytes | None,
+        new_bytes: bytes | None,
+        *,
+        plugins: PluginRegistry | None = None,
+    ) -> SymbolDelta:
+        """Extract and upsert semantic symbol delta for `version_id` into `version_semantics`."""
+        reg = plugins if plugins is not None else self.plugins
+        delta = reg.extract_semantics_bytes(path, old_bytes, new_bytes)
+        ranges_json = json.dumps(
+            {name: [list(span) for span in spans] for name, spans in delta.symbol_ranges.items()},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        params = (
+            int(version_id),
+            delta.language,
+            json.dumps(list(delta.added), separators=(",", ":"), ensure_ascii=False),
+            json.dumps(list(delta.modified), separators=(",", ":"), ensure_ascii=False),
+            json.dumps(list(delta.removed), separators=(",", ":"), ensure_ascii=False),
+            ranges_json,
+            delta.changed_lines,
+        )
+        sql = """
+            INSERT INTO version_semantics(
+                version, language, added_symbols, modified_symbols, removed_symbols, symbol_ranges, changed_lines
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(version) DO UPDATE SET
+                language=excluded.language,
+                added_symbols=excluded.added_symbols,
+                modified_symbols=excluded.modified_symbols,
+                removed_symbols=excluded.removed_symbols,
+                symbol_ranges=excluded.symbol_ranges,
+                changed_lines=excluded.changed_lines
+        """
+        if self.db.in_transaction:
+            self.db.execute(sql, params)
+        else:
+            with self.transaction(invalidate_meta=False):
+                self.db.execute(sql, params)
+        return delta
+
+    def refresh_version_semantics(
+        self,
+        version_id: int,
+        *,
+        plugins: PluginRegistry | None = None,
+    ) -> SymbolDelta | None:
+        """Compute and upsert `version_semantics` by diffing `version_id` against its `previous`."""
+        row = self.db.execute(
+            "SELECT id, path, tier, mode, sha256, size, previous FROM versions WHERE id=?",
+            (int(version_id),),
+        ).fetchone()
+        if row is None or int(row["tier"]) != int(Tier.SOURCE):
+            return None
+        mode = int(row["mode"])
+        if mode != 0 and not stat.S_ISREG(mode):
+            return None
+
+        new_bytes: bytes | None = None
+        if mode != 0:
+            new_bytes = self.read_version_range(row, 0, int(row["size"]))
+
+        old_bytes: bytes | None = None
+        prev_id = row["previous"]
+        if prev_id is not None:
+            prev_row = self.db.execute(
+                "SELECT id, path, tier, mode, sha256, size FROM versions WHERE id=?",
+                (int(prev_id),),
+            ).fetchone()
+            if (
+                prev_row is not None
+                and int(prev_row["tier"]) == int(Tier.SOURCE)
+                and stat.S_ISREG(int(prev_row["mode"]))
+            ):
+                old_bytes = self.read_version_range(prev_row, 0, int(prev_row["size"]))
+
+        return self.record_version_semantics(
+            int(version_id),
+            str(row["path"]),
+            old_bytes,
+            new_bytes,
+            plugins=plugins,
+        )
+
+    def get_version_semantics(self, version_ids: Iterable[int]) -> dict[int, SymbolDelta]:
+        """Fetch persisted `version_semantics` rows keyed by integer `version_id`."""
+        ids = sorted({int(v) for v in version_ids if v is not None})
+        if not ids:
+            return {}
+        result: dict[int, SymbolDelta] = {}
+        try:
+            for i in range(0, len(ids), 400):
+                chunk = ids[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.db.execute(
+                    f"""
+                    SELECT version, language, added_symbols, modified_symbols, removed_symbols,
+                           symbol_ranges, changed_lines
+                    FROM version_semantics
+                    WHERE version IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    raw_ranges = json.loads(r["symbol_ranges"]) if r["symbol_ranges"] else {}
+                    parsed_ranges: dict[str, tuple[tuple[int, int], ...]] = {
+                        str(k): tuple((int(sp[0]), int(sp[1])) for sp in v)
+                        for k, v in raw_ranges.items()
+                        if isinstance(v, list)
+                    }
+                    result[int(r["version"])] = SymbolDelta(
+                        language=r["language"],
+                        added=tuple(json.loads(r["added_symbols"]) if r["added_symbols"] else ()),
+                        modified=tuple(json.loads(r["modified_symbols"]) if r["modified_symbols"] else ()),
+                        removed=tuple(json.loads(r["removed_symbols"]) if r["removed_symbols"] else ()),
+                        changed_lines=str(r["changed_lines"] or "+0/-0"),
+                        symbol_ranges=parsed_ranges,
+                    )
+        except sqlite3.OperationalError:
+            return {}
+        return result
+
+    def record_activity_test_cases(self, act_id: str, result: TestParseResult) -> None:
+        """Persist parsed test-case outcomes bound to `act_id`."""
+        if not result.cases:
+            return
+        rows = [
+            (
+                act_id,
+                result.framework,
+                case.nodeid,
+                str(case.status),
+                case.duration_ms,
+                case.message_head,
+                case.file_path,
+            )
+            for case in result.cases
+        ]
+        sql = """
+            INSERT INTO pf_activity_test_cases(
+                act_id, framework, nodeid, status, duration_ms, message_head, file_path
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(act_id, nodeid) DO UPDATE SET
+                framework=excluded.framework,
+                status=excluded.status,
+                duration_ms=excluded.duration_ms,
+                message_head=excluded.message_head,
+                file_path=excluded.file_path
+        """
+        if self.db.in_transaction:
+            self.db.executemany(sql, rows)
+        else:
+            with self.transaction(invalidate_meta=False):
+                self.db.executemany(sql, rows)
+
+    def get_activity_test_cases(self, act_id: str) -> TestParseResult | None:
+        """Load persisted test-case outcomes bound to `act_id`, or `None` if absent."""
+        try:
+            rows = self.db.execute(
+                """
+                SELECT framework, nodeid, status, duration_ms, message_head, file_path
+                FROM pf_activity_test_cases
+                WHERE act_id = ?
+                ORDER BY rowid ASC
+                """,
+                (act_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return None
+        if not rows:
+            return None
+        framework = str(rows[0]["framework"])
+        cases = tuple(
+            TestCaseOutcome(
+                nodeid=str(r["nodeid"]),
+                status=TestCaseStatus(str(r["status"])),
+                duration_ms=int(r["duration_ms"]) if r["duration_ms"] is not None else None,
+                message_head=r["message_head"],
+                file_path=r["file_path"],
+            )
+            for r in rows
+        )
+        return TestParseResult(framework=framework, act_id=act_id, cases=cases)
 
     def read_version_range(self, version_row: dict[str, Any] | sqlite3.Row, offset: int, size: int) -> bytes:
         """Read a byte range from either Tier 1 SQLite chunks or Tier 2 host CAS."""

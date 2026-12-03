@@ -1,0 +1,720 @@
+"""Minimal plugin interfaces and fault-isolated registry for ProvenanceFS v2.
+
+Defines two orthogonal, optional extension points consumed by `pf_core`:
+1. `TestParserPlugin`: optionally parses observed test-runner commands and output into
+   case-level `pass/fail/skip/error/xfail/xpass` outcomes bound to parent `act_id`, and
+   optionally resolves indirect runtime artifact reads (e.g. `.pyc -> .py`, Cython
+   `.so -> .pyx`) back to managed source paths.
+2. `SemanticsPlugin`: optionally extracts language-specific symbol spans and
+   added/modified/removed symbol deltas with 1-based line ranges for Tier 1 text versions.
+
+Strict layering guarantee:
+- `pf_core` has zero hard dependency on `pf_plugins`.
+- When no plugin matches (or when an empty `PluginRegistry()` is supplied), `pf_core`
+  falls back silently and cleanly to universal command-level lineage and line-count deltas.
+- Exceptions raised by third-party or ecosystem plugins are isolated so core FUSE,
+  storage, and activity lineage never fail.
+"""
+
+from __future__ import annotations
+
+import difflib
+import importlib
+import logging
+import threading
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
+
+MAX_MESSAGE_HEAD_CHARS = 240
+
+
+# ---------------------------------------------------------------------------
+# TestParserPlugin data contracts & protocol
+# ---------------------------------------------------------------------------
+
+
+class TestCaseStatus(StrEnum):
+    """Normalized per-test-case outcome attached to a parent command activity."""
+
+    __test__ = False
+
+    PASS = "pass"
+    FAIL = "fail"
+    SKIP = "skip"
+    ERROR = "error"
+    XFAIL = "xfail"
+    XPASS = "xpass"
+
+
+_STATUS_ALIASES: dict[str, TestCaseStatus] = {
+    "pass": TestCaseStatus.PASS,
+    "passed": TestCaseStatus.PASS,
+    "ok": TestCaseStatus.PASS,
+    "success": TestCaseStatus.PASS,
+    "fail": TestCaseStatus.FAIL,
+    "failed": TestCaseStatus.FAIL,
+    "failure": TestCaseStatus.FAIL,
+    "skip": TestCaseStatus.SKIP,
+    "skipped": TestCaseStatus.SKIP,
+    "ignored": TestCaseStatus.SKIP,
+    "pending": TestCaseStatus.SKIP,
+    "todo": TestCaseStatus.SKIP,
+    "disabled": TestCaseStatus.SKIP,
+    "error": TestCaseStatus.ERROR,
+    "errored": TestCaseStatus.ERROR,
+    "xfail": TestCaseStatus.XFAIL,
+    "xfailed": TestCaseStatus.XFAIL,
+    "expected failure": TestCaseStatus.XFAIL,
+    "xpass": TestCaseStatus.XPASS,
+    "xpassed": TestCaseStatus.XPASS,
+    "unexpected success": TestCaseStatus.XPASS,
+}
+
+
+def normalize_test_status(raw: str) -> TestCaseStatus:
+    """Normalize framework-specific outcome strings to `TestCaseStatus`."""
+    key = " ".join(str(raw).strip().lower().split())
+    if key in _STATUS_ALIASES:
+        return _STATUS_ALIASES[key]
+    raise ValueError(f"unsupported test case status: {raw!r}")
+
+
+def clean_message_head(text: str | None, *, max_chars: int = MAX_MESSAGE_HEAD_CHARS) -> str | None:
+    """Collapse whitespace and bound a single-line failure diagnostic summary."""
+    if text is None:
+        return None
+    cleaned = " ".join(str(text).split())
+    if not cleaned:
+        return None
+    if len(cleaned) > max_chars:
+        return cleaned[: max(0, max_chars - 3)] + "..."
+    return cleaned
+
+
+@dataclass(frozen=True, slots=True)
+class TestCaseOutcome:
+    """Single parsed test case bound to an observed parent `act_id`."""
+
+    __test__ = False
+
+    nodeid: str
+    status: TestCaseStatus
+    duration_ms: int | None = None
+    message_head: str | None = None
+    file_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.nodeid, str) or not self.nodeid.strip():
+            raise ValueError(f"test case nodeid must be a non-empty string: {self.nodeid!r}")
+        if not isinstance(self.status, TestCaseStatus):
+            object.__setattr__(self, "status", normalize_test_status(str(self.status)))
+        if self.duration_ms is not None and self.duration_ms < 0:
+            raise ValueError(f"duration_ms must be >= 0: {self.duration_ms}")
+        if self.message_head is not None:
+            object.__setattr__(self, "message_head", clean_message_head(self.message_head))
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "nodeid": self.nodeid,
+            "status": str(self.status),
+        }
+        if self.duration_ms is not None:
+            payload["duration_ms"] = self.duration_ms
+        if self.message_head is not None:
+            payload["message_head"] = self.message_head
+        if self.file_path is not None:
+            payload["file_path"] = self.file_path
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class TestParseContext:
+    """Read-only observation bundle passed to `TestParserPlugin`."""
+
+    __test__ = False
+
+    act_id: str
+    cmd: str
+    cwd: str = "."
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    read_paths: tuple[str, ...] = ()
+    write_paths: tuple[str, ...] = ()
+    exec_paths: tuple[str, ...] = ()
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def combined_output(self) -> str:
+        if self.stdout and self.stderr:
+            return f"{self.stdout}\n{self.stderr}"
+        return self.stdout or self.stderr
+
+
+@dataclass(frozen=True, slots=True)
+class TestParseResult:
+    """Structured case-level outcomes returned by a matched `TestParserPlugin`."""
+
+    __test__ = False
+
+    framework: str
+    act_id: str
+    cases: tuple[TestCaseOutcome, ...]
+    resolved_reads: tuple[str, ...] = ()
+
+    @property
+    def total_count(self) -> int:
+        return len(self.cases)
+
+    @property
+    def passed_count(self) -> int:
+        return sum(1 for c in self.cases if c.status == TestCaseStatus.PASS)
+
+    @property
+    def failed_count(self) -> int:
+        return sum(1 for c in self.cases if c.status == TestCaseStatus.FAIL)
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for c in self.cases if c.status == TestCaseStatus.ERROR)
+
+    @property
+    def skipped_count(self) -> int:
+        return sum(1 for c in self.cases if c.status in (TestCaseStatus.SKIP, TestCaseStatus.XFAIL))
+
+    @property
+    def xpassed_count(self) -> int:
+        return sum(1 for c in self.cases if c.status == TestCaseStatus.XPASS)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "framework": self.framework,
+            "act_id": self.act_id,
+            "total": self.total_count,
+            "passed": self.passed_count,
+            "failed": self.failed_count,
+            "errors": self.error_count,
+            "skipped": self.skipped_count,
+            "xpassed": self.xpassed_count,
+            "cases": [c.to_dict() for c in self.cases],
+            "resolved_reads": list(self.resolved_reads),
+        }
+
+
+@runtime_checkable
+class TestParserPlugin(Protocol):
+    """Pluggable test-framework parser refining a command activity into case nodes."""
+
+    __test__ = False
+
+    name: str
+
+    def matches(self, ctx: TestParseContext) -> bool:
+        """Return True if this plugin recognizes the executed test command/output."""
+        ...
+
+    def parse(self, ctx: TestParseContext) -> TestParseResult | None:
+        """Extract case-level outcomes bound to `ctx.act_id`, or `None` to fall back."""
+        ...
+
+    def resolve_read_paths(
+        self,
+        observed_paths: Iterable[str],
+        known_paths: AbstractSet[str],
+    ) -> dict[str, tuple[str, ...]]:
+        """Optionally map observed runtime artifact reads (e.g. `.pyc`, `.so`) to managed sources."""
+        ...
+
+
+class BaseTestParserPlugin:
+    """Convenience base class with default no-op read-path resolution."""
+
+    name: str = "base"
+
+    def matches(self, ctx: TestParseContext) -> bool:  # pragma: no cover - abstract hook
+        return False
+
+    def parse(self, ctx: TestParseContext) -> TestParseResult | None:  # pragma: no cover - abstract hook
+        return None
+
+    def resolve_read_paths(
+        self,
+        observed_paths: Iterable[str],
+        known_paths: AbstractSet[str],
+    ) -> dict[str, tuple[str, ...]]:
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# SemanticsPlugin data contracts, delta computation & protocol
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolSpan:
+    """A single named language symbol and its 1-based inclusive source line range."""
+
+    name: str
+    kind: str
+    start_line: int
+    end_line: int
+    parent: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError(f"symbol name must be non-empty: {self.name!r}")
+        if self.start_line < 1:
+            raise ValueError(f"start_line must be >= 1: {self.start_line}")
+        if self.end_line < self.start_line:
+            object.__setattr__(self, "end_line", self.start_line)
+
+    @property
+    def line_range(self) -> tuple[int, int]:
+        return (self.start_line, self.end_line)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": self.name,
+            "kind": self.kind,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+        }
+        if self.parent is not None:
+            payload["parent"] = self.parent
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolChange:
+    """Detailed symbol-level change with old/new 1-based line ranges."""
+
+    name: str
+    kind: str
+    change: str  # "added" | "modified" | "removed"
+    old_range: tuple[int, int] | None = None
+    new_range: tuple[int, int] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "change": self.change,
+            "old_range": list(self.old_range) if self.old_range is not None else None,
+            "new_range": list(self.new_range) if self.new_range is not None else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolDelta:
+    """Semantic symbol delta between two snapshots of a Tier 1 text file."""
+
+    language: str | None = None
+    added: tuple[str, ...] = ()
+    modified: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    changed_lines: str = "+0/-0"
+    symbol_ranges: dict[str, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    changes: tuple[SymbolChange, ...] = ()
+
+    @property
+    def touched_symbols(self) -> tuple[str, ...]:
+        """Ordered deduplicated tuple of all added, modified, and removed symbols."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for name in (*self.added, *self.modified, *self.removed):
+            if name not in seen:
+                seen.add(name)
+                out.append(name)
+        return tuple(out)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "language": self.language,
+            "added": list(self.added),
+            "modified": list(self.modified),
+            "removed": list(self.removed),
+            "changed_lines": self.changed_lines,
+            "symbol_ranges": {
+                name: [list(span) for span in spans] for name, spans in self.symbol_ranges.items()
+            },
+            "changes": [c.to_dict() for c in self.changes],
+        }
+
+
+@runtime_checkable
+class SemanticsPlugin(Protocol):
+    """Pluggable language-specific AST/symbol extractor for Tier 1 versions."""
+
+    name: str
+    extensions: tuple[str, ...]
+
+    def supports(self, path: str) -> bool:
+        """Return True if this plugin handles the given workspace-relative path."""
+        ...
+
+    def extract_symbols(self, path: str, text: str) -> tuple[SymbolSpan, ...]:
+        """Extract all named symbols with 1-based inclusive line ranges from `text`."""
+        ...
+
+    def extract_delta(
+        self,
+        path: str,
+        old_text: str | None,
+        new_text: str | None,
+    ) -> SymbolDelta:
+        """Compute added/modified/removed symbol names and line ranges between snapshots."""
+        ...
+
+
+def decode_utf8_text(data: bytes | None) -> str | None:
+    """Decode Tier 1 bytes to UTF-8 text, returning `None` for binary/non-UTF-8 payloads."""
+    if data is None:
+        return None
+    if b"\x00" in data[:8192] or b"\x00" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _line_diff_info(old_text: str | None, new_text: str | None) -> tuple[str, set[int], set[int]]:
+    """Return `(changed_lines_str, old_changed_lines_1based, new_changed_lines_1based)`."""
+    old_lines = old_text.splitlines() if old_text else []
+    new_lines = new_text.splitlines() if new_text else []
+    if old_lines == new_lines:
+        return "+0/-0", set(), set()
+
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+    added_count = 0
+    removed_count = 0
+    old_changed: set[int] = set()
+    new_changed: set[int] = set()
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag in ("insert", "replace"):
+            added_count += j2 - j1
+            new_changed.update(range(j1 + 1, j2 + 1))
+        if tag in ("delete", "replace"):
+            removed_count += i2 - i1
+            old_changed.update(range(i1 + 1, i2 + 1))
+    return f"+{added_count}/-{removed_count}", old_changed, new_changed
+
+
+def _group_spans(
+    spans: Sequence[SymbolSpan],
+) -> tuple[dict[str, list[SymbolSpan]], dict[str, list[tuple[int, int]]]]:
+    by_name: dict[str, list[SymbolSpan]] = defaultdict(list)
+    children_by_parent: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for sp in spans:
+        by_name[sp.name].append(sp)
+        if sp.parent:
+            children_by_parent[sp.parent].append(sp.line_range)
+    return by_name, children_by_parent
+
+
+def _own_lines_signature(
+    lines: Sequence[str],
+    spans: Sequence[SymbolSpan],
+    child_ranges: Sequence[tuple[int, int]],
+) -> tuple[str, ...]:
+    """Extract normalized own source lines for a symbol (excluding nested child spans and blank separator lines)."""
+    sig: list[str] = []
+    n = len(lines)
+    for sp in spans:
+        s = max(1, sp.start_line)
+        e = min(n, sp.end_line)
+        for lineno in range(s, e + 1):
+            if any(cs <= lineno <= ce for cs, ce in child_ranges):
+                continue
+            line = lines[lineno - 1]
+            if not line.strip():
+                continue
+            sig.append(line)
+    return tuple(sig)
+
+
+def compute_symbol_delta(
+    language: str | None,
+    old_text: str | None,
+    new_text: str | None,
+    old_spans: Sequence[SymbolSpan],
+    new_spans: Sequence[SymbolSpan],
+) -> SymbolDelta:
+    """Compute a `SymbolDelta` from line diffs and old/new `SymbolSpan` sequences."""
+    changed_lines, old_changed, new_changed = _line_diff_info(old_text, new_text)
+    old_lines = old_text.splitlines() if old_text else []
+    new_lines = new_text.splitlines() if new_text else []
+    old_by_name, old_children = _group_spans(old_spans)
+    new_by_name, new_children = _group_spans(new_spans)
+
+    symbol_ranges: dict[str, tuple[tuple[int, int], ...]] = {
+        name: tuple(sp.line_range for sp in items) for name, items in new_by_name.items()
+    }
+
+    if not old_changed and not new_changed:
+        return SymbolDelta(
+            language=language,
+            added=(),
+            modified=(),
+            removed=(),
+            changed_lines=changed_lines,
+            symbol_ranges=symbol_ranges,
+            changes=(),
+        )
+
+    added: list[str] = []
+    modified: list[str] = []
+    removed: list[str] = []
+    changes: list[SymbolChange] = []
+
+    for name, items in new_by_name.items():
+        if name not in old_by_name:
+            added.append(name)
+            changes.append(
+                SymbolChange(
+                    name=name,
+                    kind=items[0].kind,
+                    change="added",
+                    old_range=None,
+                    new_range=items[0].line_range,
+                )
+            )
+
+    for name, items in old_by_name.items():
+        if name not in new_by_name:
+            removed.append(name)
+            changes.append(
+                SymbolChange(
+                    name=name,
+                    kind=items[0].kind,
+                    change="removed",
+                    old_range=items[0].line_range,
+                    new_range=None,
+                )
+            )
+
+    for name, new_items in new_by_name.items():
+        old_items = old_by_name.get(name)
+        if old_items is None:
+            continue
+        old_sig = _own_lines_signature(old_lines, old_items, old_children.get(name, ()))
+        new_sig = _own_lines_signature(new_lines, new_items, new_children.get(name, ()))
+        if old_sig != new_sig:
+            modified.append(name)
+            changes.append(
+                SymbolChange(
+                    name=name,
+                    kind=new_items[0].kind,
+                    change="modified",
+                    old_range=old_items[0].line_range,
+                    new_range=new_items[0].line_range,
+                )
+            )
+
+    return SymbolDelta(
+        language=language,
+        added=tuple(added),
+        modified=tuple(modified),
+        removed=tuple(removed),
+        changed_lines=changed_lines,
+        symbol_ranges=symbol_ranges,
+        changes=tuple(changes),
+    )
+
+
+class BaseSemanticsPlugin:
+    """Convenience base class implementing suffix matching and `extract_delta`."""
+
+    name: str = "base"
+    extensions: tuple[str, ...] = ()
+
+    def supports(self, path: str) -> bool:
+        lower = path.lower()
+        return any(lower.endswith(ext) for ext in self.extensions)
+
+    def extract_symbols(self, path: str, text: str) -> tuple[SymbolSpan, ...]:  # pragma: no cover - abstract
+        return ()
+
+    def extract_delta(
+        self,
+        path: str,
+        old_text: str | None,
+        new_text: str | None,
+    ) -> SymbolDelta:
+        old_spans = self.extract_symbols(path, old_text) if old_text else ()
+        new_spans = self.extract_symbols(path, new_text) if new_text else ()
+        return compute_symbol_delta(self.name, old_text, new_text, old_spans, new_spans)
+
+
+# ---------------------------------------------------------------------------
+# Fault-isolated PluginRegistry & optional default discovery
+# ---------------------------------------------------------------------------
+
+
+class PluginRegistry:
+    """Ordered, fault-isolated registry for optional test-parser and semantics plugins."""
+
+    def __init__(
+        self,
+        *,
+        test_parsers: Sequence[TestParserPlugin] = (),
+        semantics_plugins: Sequence[SemanticsPlugin] = (),
+    ) -> None:
+        self._lock = threading.RLock()
+        self._test_parsers: list[TestParserPlugin] = []
+        self._semantics_plugins: list[SemanticsPlugin] = []
+        for tp in test_parsers:
+            self.register_test_parser(tp)
+        for sp in semantics_plugins:
+            self.register_semantics_plugin(sp)
+
+    def register_test_parser(self, plugin: TestParserPlugin) -> None:
+        """Register (or replace by `plugin.name`) a `TestParserPlugin`."""
+        with self._lock:
+            self._test_parsers = [p for p in self._test_parsers if p.name != plugin.name]
+            self._test_parsers.append(plugin)
+
+    def register_semantics_plugin(self, plugin: SemanticsPlugin) -> None:
+        """Register (or replace by `plugin.name`) a `SemanticsPlugin`."""
+        with self._lock:
+            self._semantics_plugins = [p for p in self._semantics_plugins if p.name != plugin.name]
+            self._semantics_plugins.append(plugin)
+
+    @property
+    def test_parsers(self) -> tuple[TestParserPlugin, ...]:
+        with self._lock:
+            return tuple(self._test_parsers)
+
+    @property
+    def semantics_plugins(self) -> tuple[SemanticsPlugin, ...]:
+        with self._lock:
+            return tuple(self._semantics_plugins)
+
+    def resolve_read_paths(
+        self,
+        observed_paths: Iterable[str],
+        known_paths: AbstractSet[str],
+    ) -> dict[str, tuple[str, ...]]:
+        """Map observed runtime artifact paths to managed workspace sources across all test plugins."""
+        obs_list = list(observed_paths)
+        if not obs_list or not known_paths:
+            return {}
+        merged: dict[str, list[str]] = {}
+        for plugin in self.test_parsers:
+            resolver = getattr(plugin, "resolve_read_paths", None)
+            if resolver is None:
+                continue
+            try:
+                mapping = resolver(obs_list, known_paths)
+            except Exception:
+                logger.debug("test parser plugin %s.resolve_read_paths failed", plugin.name, exc_info=True)
+                continue
+            if not mapping:
+                continue
+            for src_obs, targets in mapping.items():
+                bucket = merged.setdefault(src_obs, [])
+                for t in targets:
+                    if t in known_paths and t not in bucket:
+                        bucket.append(t)
+        return {k: tuple(v) for k, v in merged.items() if v}
+
+    def parse_test_activity(self, ctx: TestParseContext) -> TestParseResult | None:
+        """Invoke the first matching `TestParserPlugin`; return `None` cleanly on miss or error."""
+        for plugin in self.test_parsers:
+            try:
+                if not plugin.matches(ctx):
+                    continue
+                result = plugin.parse(ctx)
+                if result is not None and result.cases:
+                    return result
+            except Exception:
+                logger.debug("test parser plugin %s failed on act %s", plugin.name, ctx.act_id, exc_info=True)
+                continue
+        return None
+
+    def find_semantics_plugin(self, path: str) -> SemanticsPlugin | None:
+        """Return the first registered `SemanticsPlugin` supporting `path`, or `None`."""
+        for plugin in self.semantics_plugins:
+            try:
+                if plugin.supports(path):
+                    return plugin
+            except Exception:
+                logger.debug("semantics plugin %s.supports failed for %s", plugin.name, path, exc_info=True)
+                continue
+        return None
+
+    def extract_semantics_text(
+        self,
+        path: str,
+        old_text: str | None,
+        new_text: str | None,
+    ) -> SymbolDelta:
+        """Compute `SymbolDelta` for UTF-8 text using a matching plugin or line-only fallback."""
+        plugin = self.find_semantics_plugin(path)
+        if plugin is not None:
+            try:
+                return plugin.extract_delta(path, old_text, new_text)
+            except Exception:
+                logger.debug("semantics plugin %s failed on %s", plugin.name, path, exc_info=True)
+        changed_lines, _, _ = _line_diff_info(old_text, new_text)
+        return SymbolDelta(language=None, changed_lines=changed_lines)
+
+    def extract_semantics_bytes(
+        self,
+        path: str,
+        old_bytes: bytes | None,
+        new_bytes: bytes | None,
+    ) -> SymbolDelta:
+        """Compute `SymbolDelta` for raw file snapshots, handling binary files safely."""
+        if old_bytes is None and new_bytes is None:
+            return SymbolDelta(language=None, changed_lines="+0/-0")
+        old_text = decode_utf8_text(old_bytes) if old_bytes is not None else None
+        new_text = decode_utf8_text(new_bytes) if new_bytes is not None else None
+        if (old_bytes is not None and old_text is None) or (new_bytes is not None and new_text is None):
+            return SymbolDelta(language=None, changed_lines="binary")
+        return self.extract_semantics_text(path, old_text, new_text)
+
+
+_DEFAULT_REGISTRY_LOCK = threading.RLock()
+_DEFAULT_REGISTRY: PluginRegistry | None = None
+
+
+def get_default_registry(*, auto_discover: bool = True) -> PluginRegistry:
+    """Return the process-wide default `PluginRegistry`.
+
+    When `auto_discover=True` and the optional `pf_plugins` package is importable,
+    its built-in ecosystem plugins are registered lazily without introducing a hard
+    dependency from `pf_core` to `pf_plugins`.
+    """
+    global _DEFAULT_REGISTRY
+    with _DEFAULT_REGISTRY_LOCK:
+        if _DEFAULT_REGISTRY is not None:
+            return _DEFAULT_REGISTRY
+        reg = PluginRegistry()
+        if auto_discover:
+            try:
+                mod = importlib.import_module("pf_plugins")
+                register_fn = getattr(mod, "register_default_plugins", None)
+                if callable(register_fn):
+                    register_fn(reg)
+            except ImportError:
+                pass
+            except Exception:
+                logger.debug("optional pf_plugins auto-discovery failed", exc_info=True)
+        _DEFAULT_REGISTRY = reg
+        return _DEFAULT_REGISTRY
+
+
+def set_default_registry(registry: PluginRegistry | None) -> None:
+    """Override or reset (`None`) the process-wide default `PluginRegistry`."""
+    global _DEFAULT_REGISTRY
+    with _DEFAULT_REGISTRY_LOCK:
+        _DEFAULT_REGISTRY = registry

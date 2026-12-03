@@ -13,12 +13,14 @@ Completely language- and test-framework-agnostic:
 from __future__ import annotations
 
 import posixpath
+import sqlite3
 import stat
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .contracts import StaleArtifactRecord, Tier, normalize_relpath, validate_identifier
+from .plugin_api import TestCaseOutcome, TestCaseStatus
 from .store import Store
 
 
@@ -239,16 +241,91 @@ class DependentCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class StaleTestRecord:
+    """Non-blocking case-level staleness record derived when a TestParserPlugin matched."""
+
+    act_id: str
+    framework: str
+    nodeid: str
+    last_status: TestCaseStatus
+    message_head: str | None = None
+    file_path: str | None = None
+    direct_drifts: tuple[InputDrift, ...] = ()
+    transitive_via: tuple[str, ...] = ()
+    root_drifts: tuple[InputDrift, ...] = ()
+
+    @property
+    def is_transitive(self) -> bool:
+        return not self.direct_drifts and bool(self.transitive_via)
+
+    def format_compact(self) -> str:
+        badge = f"[{self.last_status}, {self.act_id}]"
+        if self.direct_drifts:
+            reasons = "; ".join(d.format_short() for d in self.direct_drifts)
+            return f"{self.nodeid} {badge} ({reasons})"
+        via_str = ", ".join(self.transitive_via)
+        if self.root_drifts:
+            root_str = "; ".join(d.format_short() for d in self.root_drifts)
+            return f"{self.nodeid} {badge} (via {via_str}; {root_str})"
+        return f"{self.nodeid} {badge} (via {via_str})"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "act_id": self.act_id,
+            "framework": self.framework,
+            "nodeid": self.nodeid,
+            "last_status": str(self.last_status),
+            "message_head": self.message_head,
+            "file_path": self.file_path,
+            "is_transitive": self.is_transitive,
+            "direct_drifts": [d.to_dict() for d in self.direct_drifts],
+            "transitive_via": list(self.transitive_via),
+            "root_drifts": [d.to_dict() for d in self.root_drifts],
+            "compact": self.format_compact(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DependentTest:
+    """A currently fresh test case whose latest run depended on a queried target path."""
+
+    act_id: str
+    framework: str
+    nodeid: str
+    status: TestCaseStatus
+    message_head: str | None = None
+    file_path: str | None = None
+    via_paths: tuple[str, ...] = ()
+
+    def format_compact(self) -> str:
+        tail = f" - {self.message_head}" if self.message_head and self.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR) else ""
+        return f"{self.nodeid} [{self.status}, {self.act_id}]{tail}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "act_id": self.act_id,
+            "framework": self.framework,
+            "nodeid": self.nodeid,
+            "status": str(self.status),
+            "message_head": self.message_head,
+            "file_path": self.file_path,
+            "via_paths": list(self.via_paths),
+            "compact": self.format_compact(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StalenessReport:
     """Complete non-blocking staleness snapshot for a session."""
 
     session_id: str
     stale_artifacts: tuple[StaleArtifactDetail, ...]
     stale_commands: tuple[StaleCommandRecord, ...]
+    stale_tests: tuple[StaleTestRecord, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
-        return not self.stale_artifacts and not self.stale_commands
+        return not self.stale_artifacts and not self.stale_commands and not self.stale_tests
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -256,8 +333,10 @@ class StalenessReport:
             "fresh": self.is_fresh,
             "stale_artifact_count": len(self.stale_artifacts),
             "stale_command_count": len(self.stale_commands),
+            "stale_test_count": len(self.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
             "stale_commands": [c.to_dict() for c in self.stale_commands],
+            "stale_tests": [t.to_dict() for t in self.stale_tests],
         }
 
 
@@ -271,10 +350,12 @@ class ImpactReport:
     stale_commands: tuple[StaleCommandRecord, ...]
     fresh_artifacts: tuple[DependentArtifact, ...] = ()
     fresh_commands: tuple[DependentCommand, ...] = ()
+    stale_tests: tuple[StaleTestRecord, ...] = ()
+    fresh_tests: tuple[DependentTest, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
-        return not self.stale_artifacts and not self.stale_commands
+        return not self.stale_artifacts and not self.stale_commands and not self.stale_tests
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -283,10 +364,13 @@ class ImpactReport:
             "fresh": self.is_fresh,
             "stale_artifact_count": len(self.stale_artifacts),
             "stale_command_count": len(self.stale_commands),
+            "stale_test_count": len(self.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
             "stale_commands": [c.to_dict() for c in self.stale_commands],
+            "stale_tests": [t.to_dict() for t in self.stale_tests],
             "fresh_artifacts": [a.to_dict() for a in self.fresh_artifacts],
             "fresh_commands": [c.to_dict() for c in self.fresh_commands],
+            "fresh_tests": [t.to_dict() for t in self.fresh_tests],
         }
 
 
@@ -303,6 +387,8 @@ class _ActivityInfo:
     rowid: int
     reads: dict[str, tuple[int, int, Tier]]  # path -> (version_id, version_num, tier)
     writes: dict[str, tuple[int, int, Tier]]  # path -> (version_id, version_num, tier)
+    test_framework: str | None = None
+    test_cases: list[TestCaseOutcome] = field(default_factory=list)
 
 
 def _dedupe_drifts(drifts: Sequence[InputDrift]) -> tuple[InputDrift, ...]:
@@ -406,6 +492,31 @@ class StalenessEngine:
                             int(wr["version"]),
                             Tier(int(wr["tier"])),
                         )
+
+                try:
+                    case_rows = self.store.db.execute(
+                        """
+                        SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path
+                        FROM pf_activity_test_cases
+                        ORDER BY rowid ASC
+                        """
+                    ).fetchall()
+                    for cr in case_rows:
+                        info = activities.get(str(cr["act_id"]))
+                        if info is not None:
+                            if info.test_framework is None:
+                                info.test_framework = str(cr["framework"])
+                            info.test_cases.append(
+                                TestCaseOutcome(
+                                    nodeid=str(cr["nodeid"]),
+                                    status=TestCaseStatus(str(cr["status"])),
+                                    duration_ms=int(cr["duration_ms"]) if cr["duration_ms"] is not None else None,
+                                    message_head=cr["message_head"],
+                                    file_path=cr["file_path"],
+                                )
+                            )
+                except sqlite3.OperationalError:
+                    pass
 
         # 3. For each live file, identify the latest producer activity that wrote its current version_id.
         #    Prefer activities from this session when tied, otherwise latest ended_ns / rowid.
@@ -576,10 +687,102 @@ class StalenessEngine:
 
         return stale_artifacts, stale_commands
 
+    def _latest_test_cases(
+        self,
+        activities: dict[str, _ActivityInfo],
+        producers: dict[str, _ActivityInfo],
+    ) -> dict[str, tuple[_ActivityInfo, TestCaseOutcome]]:
+        """Map each observed `nodeid` to its latest relevant `(activity, case)` execution."""
+        relevant_act_ids: set[str] = {a.act_id for a in activities.values() if a.session_id == self.session}
+        relevant_act_ids.update(p.act_id for p in producers.values())
+        latest: dict[str, tuple[_ActivityInfo, TestCaseOutcome]] = {}
+        ordered = sorted(
+            (activities[aid] for aid in relevant_act_ids if activities[aid].test_cases),
+            key=lambda a: (
+                a.ended_ns or a.started_ns,
+                1 if a.session_id == self.session else 0,
+                a.rowid,
+            ),
+        )
+        for act in ordered:
+            for case in act.test_cases:
+                latest[case.nodeid] = (act, case)
+        return latest
+
+    def _activity_staleness_detail(
+        self,
+        act: _ActivityInfo,
+        live: dict[str, LiveFileNode],
+        stale_artifacts: dict[str, StaleArtifactDetail],
+    ) -> tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]:
+        if not act.reads:
+            return (), (), ()
+        direct = self._direct_drifts_for_activity(act, live)
+        via: list[str] = []
+        roots: list[InputDrift] = list(direct)
+        for in_path in sorted(act.reads):
+            if in_path in act.writes and live.get(in_path) is not None and live[in_path].version_id == act.writes[in_path][0]:
+                continue
+            upstream = stale_artifacts.get(in_path)
+            if upstream is not None:
+                via.append(in_path)
+                roots.extend(upstream.root_drifts)
+        return _dedupe_drifts(direct), tuple(sorted(set(via))), _dedupe_drifts(roots)
+
+    @staticmethod
+    def _case_matches_paths(
+        act: _ActivityInfo,
+        case: TestCaseOutcome,
+        paths: set[str],
+    ) -> bool:
+        """Precision filter: if ONLY specific test file(s) changed, pinpoint only their cases."""
+        if not paths:
+            return False
+        known_case_files = {c.file_path for c in act.test_cases if c.file_path}
+        if known_case_files and paths.issubset(known_case_files):
+            return case.file_path in paths
+        return True
+
+    def _compute_stale_tests(
+        self,
+        live: dict[str, LiveFileNode],
+        activities: dict[str, _ActivityInfo],
+        producers: dict[str, _ActivityInfo],
+        stale_artifacts: dict[str, StaleArtifactDetail],
+    ) -> list[StaleTestRecord]:
+        latest_cases = self._latest_test_cases(activities, producers)
+        stale_tests: list[StaleTestRecord] = []
+        act_cache: dict[str, tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]] = {}
+        for nodeid in sorted(latest_cases):
+            act, case = latest_cases[nodeid]
+            if act.act_id not in act_cache:
+                act_cache[act.act_id] = self._activity_staleness_detail(act, live, stale_artifacts)
+            direct, via, roots = act_cache[act.act_id]
+            if not direct and not via:
+                continue
+            drift_paths = {d.input_path for d in (direct if direct else roots)}
+            if not self._case_matches_paths(act, case, drift_paths):
+                continue
+            stale_tests.append(
+                StaleTestRecord(
+                    act_id=act.act_id,
+                    framework=act.test_framework or "unknown",
+                    nodeid=case.nodeid,
+                    last_status=case.status,
+                    message_head=case.message_head,
+                    file_path=case.file_path,
+                    direct_drifts=direct,
+                    transitive_via=via,
+                    root_drifts=roots,
+                )
+            )
+        return stale_tests
+
     def analyze(self) -> StalenessReport:
-        """Return full non-blocking `STALE ARTIFACTS` and `STALE COMMANDS` for the session."""
-        live, _, producers, latest_by_cmd = self._load_graph_state()
+        """Return full non-blocking `STALE ARTIFACTS`, `STALE COMMANDS`, and `STALE TESTS` for the session."""
+        live, activities, producers, latest_by_cmd = self._load_graph_state()
         stale_artifacts_map, stale_commands = self._compute_staleness(live, producers, latest_by_cmd)
+        stale_tests = self._compute_stale_tests(live, activities, producers, stale_artifacts_map)
         ordered_artifacts = tuple(
             stale_artifacts_map[p] for p in sorted(stale_artifacts_map)
         )
@@ -587,6 +790,7 @@ class StalenessEngine:
             session_id=self.session,
             stale_artifacts=ordered_artifacts,
             stale_commands=tuple(stale_commands),
+            stale_tests=tuple(stale_tests),
         )
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
@@ -612,9 +816,10 @@ class StalenessEngine:
         return tuple(resolved)
 
     def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
-        """Compute impacted stale & fresh artifacts and commands for `paths` (or current drafts)."""
-        live, _, producers, latest_by_cmd = self._load_graph_state()
+        """Compute impacted stale & fresh artifacts, commands, and test cases for `paths` (or current drafts)."""
+        live, activities, producers, latest_by_cmd = self._load_graph_state()
         stale_artifacts_map, stale_commands = self._compute_staleness(live, producers, latest_by_cmd)
+        all_stale_tests = self._compute_stale_tests(live, activities, producers, stale_artifacts_map)
         targets = self._resolve_target_paths(paths, cwd=cwd)
 
         if not paths and not targets:
@@ -626,6 +831,8 @@ class StalenessEngine:
                 stale_commands=tuple(stale_commands),
                 fresh_artifacts=(),
                 fresh_commands=(),
+                stale_tests=tuple(all_stale_tests),
+                fresh_tests=(),
             )
 
         target_set = set(targets)
@@ -695,6 +902,35 @@ class StalenessEngine:
                     )
                 )
 
+        # Select impacted stale vs fresh latest test cases (per nodeid).
+        stale_test_by_nodeid = {st.nodeid: st for st in all_stale_tests}
+        latest_cases = self._latest_test_cases(activities, producers)
+        impacted_stale_tests: list[StaleTestRecord] = []
+        impacted_fresh_tests: list[DependentTest] = []
+
+        for nodeid in sorted(latest_cases):
+            act, case = latest_cases[nodeid]
+            matched_reads = sorted(p for p in act.reads if p in closure_paths)
+            if not matched_reads:
+                continue
+            if not self._case_matches_paths(act, case, set(matched_reads)):
+                continue
+            st = stale_test_by_nodeid.get(nodeid)
+            if st is not None:
+                impacted_stale_tests.append(st)
+            else:
+                impacted_fresh_tests.append(
+                    DependentTest(
+                        act_id=act.act_id,
+                        framework=act.test_framework or "unknown",
+                        nodeid=case.nodeid,
+                        status=case.status,
+                        message_head=case.message_head,
+                        file_path=case.file_path,
+                        via_paths=tuple(matched_reads),
+                    )
+                )
+
         return ImpactReport(
             session_id=self.session,
             target_paths=targets,
@@ -702,4 +938,6 @@ class StalenessEngine:
             stale_commands=tuple(impacted_stale_commands),
             fresh_artifacts=tuple(impacted_fresh_artifacts),
             fresh_commands=tuple(impacted_fresh_commands),
+            stale_tests=tuple(impacted_stale_tests),
+            fresh_tests=tuple(impacted_fresh_tests),
         )

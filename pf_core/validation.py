@@ -49,6 +49,7 @@ from .contracts import (
 )
 from .mount import MountedSession
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC, TimeoutBudget, run_observed_command
+from .plugin_api import PluginRegistry
 from .snapshot_view import MountedSnapshot
 from .staleness import ImpactReport, StalenessEngine, StalenessReport
 from .store import Store
@@ -161,8 +162,10 @@ class StatusReport:
             "fresh": self.is_fresh,
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_command_count": len(self.staleness.stale_commands),
+            "stale_test_count": len(self.staleness.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.staleness.stale_artifacts],
             "stale_commands": [c.to_dict() for c in self.staleness.stale_commands],
+            "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [
                 {
                     "act_id": a.act_id,
@@ -202,8 +205,10 @@ class CheckReport:
             "draft_count": len(self.drafts),
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_command_count": len(self.staleness.stale_commands),
+            "stale_test_count": len(self.staleness.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.staleness.stale_artifacts],
             "stale_commands": [c.to_dict() for c in self.staleness.stale_commands],
+            "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [a.to_dict() for a in self.recent_activities],
         }
 
@@ -240,6 +245,8 @@ class RunCommandResult:
             "pruned_ephemeral_paths": list(self.activity.pruned_ephemeral_paths),
             "promoted_to_tier2": list(self.activity.promoted_to_tier2),
             "linked_cross_command_artifacts": list(self.activity.linked_cross_command_artifacts),
+            "resolved_read_paths": list(self.activity.resolved_read_paths),
+            "test_result": self.activity.test_result.to_dict() if self.activity.test_result is not None else None,
             "staleness": self.staleness.to_dict(),
         }
 
@@ -397,6 +404,7 @@ class ValidationRunner:
         exec_prefix: Sequence[str] = (),
         at_base_runner: Callable[..., Any] | None = None,
         allow_other_snapshots: bool | None = False,
+        plugins: PluginRegistry | None = None,
     ) -> None:
         self.store = store
         self.session = validate_identifier(session, field_name="session")
@@ -407,7 +415,8 @@ class ValidationRunner:
         else:
             self.workspace_root = str(Path(workspace_root).resolve())
         self.boundary = coerce_boundary(boundary)
-        self.recorder = ActivityRecorder(store, self.session, boundary=self.boundary)
+        self.plugins = plugins if plugins is not None else store.plugins
+        self.recorder = ActivityRecorder(store, self.session, boundary=self.boundary, plugins=self.plugins)
         self.staleness = StalenessEngine(store, self.session)
 
         if trace_bin is not None:
@@ -469,6 +478,8 @@ class ValidationRunner:
 
         t0 = time.monotonic()
         observed = None
+        stdout_text = ""
+        stderr_text = ""
         try:
             observed = run_observed_command(
                 run_argv,
@@ -485,6 +496,8 @@ class ValidationRunner:
                 workspace_root=self.workspace_root,
                 cancel_event=cancel_event,
             )
+            stdout_text = observed.stdout.decode("utf-8", errors="replace")
+            stderr_text = observed.stderr.decode("utf-8", errors="replace")
         finally:
             wall_ms = max(0, round((time.monotonic() - t0) * 1000.0))
             if not scope.finished:
@@ -498,6 +511,8 @@ class ValidationRunner:
                         if observed.observation.duration_ms is not None
                         else wall_ms,
                         workspace_root=self.workspace_root,
+                        stdout=stdout_text,
+                        stderr=stderr_text,
                     )
                 else:
                     self.recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
@@ -519,8 +534,8 @@ class ValidationRunner:
             cmd=effective_label,
             cwd=rel_cwd,
             returncode=int(observed.returncode),
-            stdout=observed.stdout.decode("utf-8", errors="replace"),
-            stderr=observed.stderr.decode("utf-8", errors="replace"),
+            stdout=stdout_text,
+            stderr=stderr_text,
             duration_ms=int(duration_ms),
             timed_out=timed_out,
             cancelled=cancelled,
@@ -698,6 +713,7 @@ class ValidationRunner:
                 session_id=self.session,
                 stale_artifacts=imp.stale_artifacts,
                 stale_commands=imp.stale_commands,
+                stale_tests=imp.stale_tests,
             )
             target_paths = imp.target_paths
         else:
@@ -759,6 +775,12 @@ def format_status_text(report: StatusReport) -> str:
         "STALE COMMANDS",
         [c.format_compact() for c in report.staleness.stale_commands],
     )
+    if report.staleness.stale_tests:
+        _append_section_lines(
+            lines,
+            "STALE TESTS",
+            [t.format_compact() for t in report.staleness.stale_tests],
+        )
 
     if not report.is_fresh:
         lines.append("help:")
@@ -783,6 +805,12 @@ def format_impact_text(report: ImpactReport) -> str:
         "STALE COMMANDS",
         [c.format_compact() for c in report.stale_commands],
     )
+    if report.stale_tests:
+        _append_section_lines(
+            lines,
+            "STALE TESTS",
+            [t.format_compact() for t in report.stale_tests],
+        )
     if report.fresh_artifacts:
         _append_section_lines(
             lines,
@@ -797,6 +825,12 @@ def format_impact_text(report: ImpactReport) -> str:
                 f"{c.act_id}: {c.cmd} (exit={c.exit_code if c.exit_code is not None else 'running'})"
                 for c in report.fresh_commands
             ],
+        )
+    if report.fresh_tests:
+        _append_section_lines(
+            lines,
+            "FRESH TESTS",
+            [t.format_compact() for t in report.fresh_tests],
         )
     return "\n".join(lines) + "\n"
 
@@ -817,6 +851,12 @@ def format_check_text(report: CheckReport) -> str:
         "STALE COMMANDS",
         [c.format_compact() for c in report.staleness.stale_commands],
     )
+    if report.staleness.stale_tests:
+        _append_section_lines(
+            lines,
+            "STALE TESTS",
+            [t.format_compact() for t in report.staleness.stale_tests],
+        )
     if report.recent_activities:
         act_items = [
             f"{a.act_id}: {a.cmd} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"

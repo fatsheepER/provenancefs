@@ -900,6 +900,8 @@ class View:
                         "UPDATE versions SET tier=?, sha256=?, size=?, mtime_ns=? WHERE id=?",
                         (int(final_tier), sha, final_size, dirty.mtime_ns, vid),
                     )
+                    if final_tier == Tier.SOURCE:
+                        self.store.refresh_version_semantics(vid)
                 elif (
                     trunc_entry is not None
                     and trunc_entry[0] == int(row["id"])
@@ -913,6 +915,8 @@ class View:
                         (int(final_tier), sha, final_size, dirty.mtime_ns, vid),
                     )
                     self.db.execute("DELETE FROM events WHERE version=? AND op='truncate'", (vid,))
+                    if final_tier == Tier.SOURCE:
+                        self.store.refresh_version_semantics(vid)
                 else:
                     if int(row["tier"]) == int(Tier.ARTIFACT):
                         superseded_tier2 = True

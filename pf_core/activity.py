@@ -24,7 +24,7 @@ import posixpath
 import re
 import stat
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -41,6 +41,7 @@ from .contracts import (
 )
 from .mount import MountedSession, send_control_request
 from .observer import CommandObservation, summarize_trace
+from .plugin_api import PluginRegistry, TestParseContext, TestParseResult
 from .policy import PolicyEngine
 from .store import Store
 from .view import CommandFreezeResult, View
@@ -300,6 +301,8 @@ class ActivityRecord:
     freeze_result: dict[str, Any] | None = None
     truncated: bool = False
     warnings: tuple[str, ...] = ()
+    test_result: TestParseResult | None = None
+    resolved_read_paths: tuple[str, ...] = ()
 
     @property
     def read_handles(self) -> tuple[str, ...]:
@@ -310,7 +313,7 @@ class ActivityRecord:
         return tuple(ref.handle for ref in self.writes)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "act_id": self.act_id,
             "session_id": self.session_id,
             "cmd": self.cmd,
@@ -325,10 +328,13 @@ class ActivityRecord:
             "promoted_to_tier2": list(self.promoted_to_tier2),
             "linked_cross_command_artifacts": list(self.linked_cross_command_artifacts),
             "excluded_scratch_paths": list(self.excluded_scratch_paths),
+            "resolved_read_paths": list(self.resolved_read_paths),
             "freeze_result": self.freeze_result,
             "truncated": self.truncated,
             "warnings": list(self.warnings),
+            "test_result": self.test_result.to_dict() if self.test_result is not None else None,
         }
+        return payload
 
 
 def _normalize_cwd(cwd: str | Path | None) -> str:
@@ -454,12 +460,18 @@ class ActivityRecorder:
         *,
         boundary: CommandBoundary | View | MountedSession | str | Path | None = None,
         prefer_reflink: bool = True,
+        plugins: PluginRegistry | None = None,
     ) -> None:
         self.store = store
         self.session = validate_identifier(session, field_name="session")
         self.store.session(self.session)
         self.boundary = coerce_boundary(boundary)
         self.prefer_reflink = prefer_reflink
+        self._plugins = plugins
+
+    @property
+    def plugins(self) -> PluginRegistry:
+        return self._plugins if self._plugins is not None else self.store.plugins
 
     def _snapshot_map(self) -> dict[str, dict[str, Any]]:
         rows = self.store.snapshot(self.session)
@@ -618,6 +630,9 @@ class ActivityRecorder:
         exit_code: int | None = None,
         duration_ms: int | None = None,
         workspace_root: str | Path | None = None,
+        stdout: str = "",
+        stderr: str = "",
+        extra: Mapping[str, Any] | None = None,
     ) -> ActivityRecord:
         """Freeze CPR view, consume `pf-trace` events, apply LogGC, and persist lineage edges."""
         if scope.finished:
@@ -743,8 +758,15 @@ class ActivityRecorder:
                 write_candidates.add(rel)
 
         # Resolve read set (inputs that existed BEFORE the command started, non-dir, non-Tier-3, non-ephemeral).
+        # Before discarding Tier 3 / compiled artifact reads (e.g. `.pyc`, Cython `.so`), give optional
+        # TestParserPlugin read-path resolvers a chance to map them back to managed workspace sources.
+        resolved_read_map = self.plugins.resolve_read_paths(obs_reads | obs_execs, set(scope.pre_snapshot))
+        resolved_read_targets: set[str] = set()
+        for targets in resolved_read_map.values():
+            resolved_read_targets.update(targets)
+
         read_candidates: set[str] = set()
-        for rel in obs_reads | obs_execs:
+        for rel in obs_reads | obs_execs | resolved_read_targets:
             if rel in excluded_scratch or rel in pruned_ephemeral:
                 continue
             pre_node = scope.pre_snapshot.get(rel)
@@ -851,6 +873,30 @@ class ActivityRecorder:
             for rel, vid, vnum, tier, sha in write_rows:
                 write_refs.append(ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha))
 
+            # 4. Optional TestParserPlugin refinement (never fails or blocks base activity recording).
+            parse_ctx = TestParseContext(
+                act_id=scope.act_id,
+                cmd=scope.cmd,
+                cwd=scope.cwd,
+                exit_code=eff_exit_code,
+                stdout=stdout,
+                stderr=stderr,
+                read_paths=tuple(r.path for r in read_refs),
+                write_paths=tuple(w.path for w in write_refs),
+                exec_paths=tuple(sorted(obs_execs)),
+                extra=extra or {},
+            )
+            parsed_test = self.plugins.parse_test_activity(parse_ctx)
+            if parsed_test is not None and parsed_test.cases:
+                if resolved_read_targets and not parsed_test.resolved_reads:
+                    parsed_test = TestParseResult(
+                        framework=parsed_test.framework,
+                        act_id=parsed_test.act_id,
+                        cases=parsed_test.cases,
+                        resolved_reads=tuple(sorted(resolved_read_targets)),
+                    )
+                self.store.record_activity_test_cases(scope.act_id, parsed_test)
+
         return ActivityRecord(
             act_id=scope.act_id,
             session_id=self.session,
@@ -869,6 +915,8 @@ class ActivityRecorder:
             freeze_result=freeze_result,
             truncated=bool(observation.truncated) if observation is not None else False,
             warnings=observation.warnings if observation is not None else (),
+            test_result=parsed_test,
+            resolved_read_paths=tuple(sorted(resolved_read_targets)),
         )
 
     @contextmanager
@@ -926,6 +974,7 @@ def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
             return None
         reads = _load_activity_edges(store, "pf_activity_reads", act_id)
         writes = _load_activity_edges(store, "pf_activity_writes", act_id)
+        test_res = store.get_activity_test_cases(act_id)
     return ActivityRecord(
         act_id=str(row["act_id"]),
         session_id=str(row["session_id"]),
@@ -937,6 +986,7 @@ def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
         ended_ns=int(row["ended_ns"]) if row["ended_ns"] is not None else None,
         reads=reads,
         writes=writes,
+        test_result=test_res,
     )
 
 
@@ -972,6 +1022,7 @@ def list_activities(
             aid = str(row["act_id"])
             reads = _load_activity_edges(store, "pf_activity_reads", aid)
             writes = _load_activity_edges(store, "pf_activity_writes", aid)
+            test_res = store.get_activity_test_cases(aid)
             result.append(
                 ActivityRecord(
                     act_id=aid,
@@ -984,6 +1035,7 @@ def list_activities(
                     ended_ns=int(row["ended_ns"]) if row["ended_ns"] is not None else None,
                     reads=reads,
                     writes=writes,
+                    test_result=test_res,
                 )
             )
     return result
