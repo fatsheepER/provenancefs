@@ -17,39 +17,36 @@ Provides:
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import posixpath
-import select
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .activity import ActivityRecord, ActivityRecorder, CommandBoundary, coerce_boundary, list_activities
+from .cli import PFCliDispatcher
+from .cli_format import format_check_text, format_impact_text, format_status_text
 from .contracts import (
     CONTAINER_TRACE_BIN,
     MAX_AT_BASE_STDIN_BYTES,
-    MAX_RPC_REQUEST_BYTES,
-    RpcCancelFrame,
-    RpcRequestFrame,
-    RpcResponseFrame,
     Tier,
-    parse_rpc_client_frame,
     validate_identifier,
 )
+from .dead_ends import list_dead_ends
 from .mount import MountedSession
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC, TimeoutBudget, run_observed_command
 from .plugin_api import PluginRegistry
+from .queries import FileQueries
+from .rpc import PFRpcServer, PfRpcServer
 from .snapshot_view import MountedSnapshot
 from .staleness import ImpactReport, StalenessEngine, StalenessReport
 from .store import Store
@@ -134,7 +131,7 @@ class DraftEntry:
 
 @dataclass(frozen=True, slots=True)
 class StatusReport:
-    """Objective session status combining drafts, staleness, and trunk alignment."""
+    """Compact objective recovery panel combining drafts, peer updates, staleness, and dead-ends."""
 
     session_id: str
     basis: int
@@ -142,6 +139,12 @@ class StatusReport:
     drafts: tuple[DraftEntry, ...]
     staleness: StalenessReport
     recent_activities: tuple[ActivityRecord, ...] = ()
+    conflicts: tuple[dict[str, Any], ...] = ()
+    peer_updates: tuple[dict[str, Any], ...] = ()
+    other_peer_updates_count: int = 0
+    in_flight_peers: tuple[dict[str, Any], ...] = ()
+    recent_dead_ends: tuple[dict[str, Any], ...] = ()
+    draft_evolution: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def behind_trunk(self) -> bool:
@@ -158,7 +161,18 @@ class StatusReport:
             "trunk_head": self.trunk_head,
             "behind_trunk": self.behind_trunk,
             "draft_count": len(self.drafts),
-            "drafts": [d.to_dict() for d in self.drafts],
+            "drafts": [
+                {
+                    **d.to_dict(),
+                    **(self.draft_evolution.get(d.path) or {}),
+                }
+                for d in self.drafts
+            ],
+            "conflicts": list(self.conflicts),
+            "peer_updates": list(self.peer_updates),
+            "other_peer_updates_count": self.other_peer_updates_count,
+            "in_flight_peers": list(self.in_flight_peers),
+            "recent_dead_ends": list(self.recent_dead_ends),
             "fresh": self.is_fresh,
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_command_count": len(self.staleness.stale_commands),
@@ -514,6 +528,7 @@ class ValidationRunner:
                         stdout=stdout_text,
                         stderr=stderr_text,
                     )
+                    self.store.record_activity_output(activity.act_id, stdout_text, stderr_text)
                 else:
                     self.recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
 
@@ -684,14 +699,25 @@ class ValidationRunner:
             )
         return tuple(entries)
 
-    def status(self, *, recent_limit: int = 5) -> StatusReport:
-        """Compute compact session status including drafts and `STALE ARTIFACTS` / `STALE COMMANDS`."""
+    def status(self, *, recent_limit: int = 5, dead_ends_limit: int = 5) -> StatusReport:
+        """Compute compact recovery panel: drafts + symbols, peer updates, in-flight peers, staleness, dead-ends."""
         info = self.store.session(self.session)
         basis = int(info["basis"])
         head = int(self.store.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
         drafts = self._draft_entries()
         staleness = self.staleness.analyze()
         recent = tuple(list_activities(self.store, self.session, limit=recent_limit))
+
+        queries = FileQueries(self.store, self.session)
+        draft_evo = queries.draft_symbol_evolution()
+        conflicts = tuple(queries.pending_conflicts())
+        peer_updates_objs, other_peer_count = queries.peer_overlapping_updates()
+        peer_updates = tuple(p.to_dict() for p in peer_updates_objs)
+        in_flight_objs = queries.in_flight_peers()
+        in_flight_peers = tuple(p.to_dict() for p in in_flight_objs)
+        recent_de_objs = list_dead_ends(self.store, include_silent=True, limit=dead_ends_limit)
+        recent_dead_ends = tuple(d.to_dict() for d in recent_de_objs)
+
         return StatusReport(
             session_id=self.session,
             basis=basis,
@@ -699,6 +725,12 @@ class ValidationRunner:
             drafts=drafts,
             staleness=staleness,
             recent_activities=recent,
+            conflicts=conflicts,
+            peer_updates=peer_updates,
+            other_peer_updates_count=other_peer_count,
+            in_flight_peers=in_flight_peers,
+            recent_dead_ends=recent_dead_ends,
+            draft_evolution=draft_evo,
         )
 
     def check(self, paths: Sequence[str] = (), *, cwd: str = ".", recent_limit: int = 10) -> CheckReport:
@@ -736,593 +768,24 @@ class ValidationRunner:
 
 
 # ---------------------------------------------------------------------------
-# AXI compact text formatters
+# Re-exports: full AXI CLI dispatcher, formatters, and AF_UNIX RPC server
 # ---------------------------------------------------------------------------
 
+PfCommandDispatcher = PFCliDispatcher
 
-def _append_section_lines(lines: list[str], header: str, items: Sequence[str]) -> None:
-    if not items:
-        lines.append(f"{header}: none")
-    elif len(items) == 1:
-        lines.append(f"{header}: {items[0]}")
-    else:
-        lines.append(f"{header} ({len(items)}):")
-        for item in items:
-            lines.append(f"  {item}")
-
-
-def format_status_text(report: StatusReport) -> str:
-    lines: list[str] = [
-        f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}"
-        + (f" (behind by {report.trunk_head - report.basis})" if report.behind_trunk else ""),
-        f"drafts: {len(report.drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_commands: {len(report.staleness.stale_commands)}",
-    ]
-    if report.drafts:
-        draft_items = [
-            f"{d.handle} [{d.tier.label}{', deleted' if d.deleted else ''}]" for d in report.drafts
-        ]
-        _append_section_lines(lines, "DRAFTS", draft_items)
-    else:
-        lines.append("DRAFTS: none")
-
-    _append_section_lines(
-        lines,
-        "STALE ARTIFACTS",
-        [a.format_compact() for a in report.staleness.stale_artifacts],
-    )
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in report.staleness.stale_commands],
-    )
-    if report.staleness.stale_tests:
-        _append_section_lines(
-            lines,
-            "STALE TESTS",
-            [t.format_compact() for t in report.staleness.stale_tests],
-        )
-
-    if not report.is_fresh:
-        lines.append("help:")
-        lines.append("  Run `pf impact <path>` to inspect downstream dependencies")
-        lines.append("  Run `pf run -- <cmd>` to re-execute and refresh lineage")
-    return "\n".join(lines) + "\n"
-
-
-def format_impact_text(report: ImpactReport) -> str:
-    lines: list[str] = []
-    targets_label = ", ".join(report.target_paths) if report.target_paths else "(workspace)"
-    lines.append(
-        f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_commands: {len(report.stale_commands)}"
-    )
-    _append_section_lines(
-        lines,
-        "STALE ARTIFACTS",
-        [a.format_compact() for a in report.stale_artifacts],
-    )
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in report.stale_commands],
-    )
-    if report.stale_tests:
-        _append_section_lines(
-            lines,
-            "STALE TESTS",
-            [t.format_compact() for t in report.stale_tests],
-        )
-    if report.fresh_artifacts:
-        _append_section_lines(
-            lines,
-            "FRESH ARTIFACTS",
-            [f"{a.handle} (by {a.producer_act_id}: {a.producer_cmd})" for a in report.fresh_artifacts],
-        )
-    if report.fresh_commands:
-        _append_section_lines(
-            lines,
-            "FRESH COMMANDS",
-            [
-                f"{c.act_id}: {c.cmd} (exit={c.exit_code if c.exit_code is not None else 'running'})"
-                for c in report.fresh_commands
-            ],
-        )
-    if report.fresh_tests:
-        _append_section_lines(
-            lines,
-            "FRESH TESTS",
-            [t.format_compact() for t in report.fresh_tests],
-        )
-    return "\n".join(lines) + "\n"
-
-
-def format_check_text(report: CheckReport) -> str:
-    state = "fresh" if report.is_fresh else "stale"
-    scope = ", ".join(report.target_paths) if report.target_paths else "all"
-    lines: list[str] = [
-        f"check: {state} (scope={scope}) | drafts: {len(report.drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_commands: {len(report.staleness.stale_commands)}",
-    ]
-    _append_section_lines(
-        lines,
-        "STALE ARTIFACTS",
-        [a.format_compact() for a in report.staleness.stale_artifacts],
-    )
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in report.staleness.stale_commands],
-    )
-    if report.staleness.stale_tests:
-        _append_section_lines(
-            lines,
-            "STALE TESTS",
-            [t.format_compact() for t in report.staleness.stale_tests],
-        )
-    if report.recent_activities:
-        act_items = [
-            f"{a.act_id}: {a.cmd} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
-            for a in report.recent_activities[:5]
-        ]
-        _append_section_lines(lines, "RECENT ACTIVITIES", act_items)
-    return "\n".join(lines) + "\n"
-
-
-# ---------------------------------------------------------------------------
-# AXI CLI dispatcher (`pf status`, `pf impact`, `pf check`, `pf run`)
-# ---------------------------------------------------------------------------
-
-_TOP_HELP = """\
-usage: pf [--json] <command> [args...]
-
-commands:
-  status                  Show drafts, STALE ARTIFACTS, and STALE COMMANDS (default)
-  impact [paths...]       Show artifacts and commands affected by paths (or current drafts)
-  check [paths...]        Non-blocking workspace freshness & activity summary
-  run [opts] [--] <cmd>   Run command under pf-trace (or --at-base / --at PUB snapshot)
-
-examples:
-  pf status
-  pf impact submission/solve.py
-  pf run -- python3 submission/solve.py
-  pf run --at-base -- python3 submission/solve.py
-"""
-
-_SUB_HELP: dict[str, str] = {
-    "status": (
-        "usage: pf status [--json]\n"
-        "Show current session drafts, STALE ARTIFACTS, and STALE COMMANDS.\n"
-        "flags: --json, --help\n"
-    ),
-    "impact": (
-        "usage: pf impact [--json] [paths...]\n"
-        "Show stale and fresh artifacts/commands impacted by paths (defaults to session drafts).\n"
-        "flags: --json, --help\n"
-    ),
-    "check": (
-        "usage: pf check [--json] [paths...]\n"
-        "Non-blocking freshness and recent command activity check (always exits 0).\n"
-        "flags: --json, --help\n"
-    ),
-    "run": (
-        "usage: pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
-        "Run a command under pf-trace (recording lineage) or replay non-destructively at baseline.\n"
-        "flags: --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
-        "examples:\n"
-        "  pf run -- python3 solve.py\n"
-        "  pf run --at-base -- python3 solve.py\n"
-    ),
-}
-
-
-def _usage_error(msg: str, help_text: str, *, json_mode: bool) -> RpcResponseFrame:
-    if json_mode:
-        payload = {"error": msg, "help": help_text.strip()}
-        return RpcResponseFrame(exit_code=2, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
-    return RpcResponseFrame(exit_code=2, stdout=f"error: {msg}\n{help_text}")
-
-
-class PfCommandDispatcher:
-    """Dispatches `pf` CLI argv frames to `ValidationRunner` with strict AXI validation."""
-
-    def __init__(self, runner: ValidationRunner) -> None:
-        self.runner = runner
-
-    def dispatch(
-        self,
-        argv: Sequence[str],
-        *,
-        cwd: str = ".",
-        stdin_bytes: bytes | None = None,
-        cancel_event: threading.Event | None = None,
-    ) -> RpcResponseFrame:
-        tokens = list(argv)
-        json_mode = False
-        cwd_override: str | None = None
-
-        i = 0
-        while i < len(tokens) and tokens[i].startswith("-"):
-            tok = tokens[i]
-            if tok == "--":
-                i += 1
-                break
-            if tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
-            if tok == "--json":
-                json_mode = True
-                i += 1
-            elif tok == "--cwd" and i + 1 < len(tokens):
-                cwd_override = tokens[i + 1]
-                i += 2
-            elif tok.startswith("--cwd="):
-                cwd_override = tok.split("=", 1)[1]
-                i += 1
-            else:
-                return _usage_error(
-                    f"unknown flag {tok!r}",
-                    "valid global flags: --json, --cwd, --help\n" + _TOP_HELP,
-                    json_mode=json_mode,
-                )
-
-        # AXI §8 Content-first: bare `pf` runs live `status`.
-        if i >= len(tokens):
-            subcmd = "status"
-            rest: list[str] = []
-        else:
-            subcmd = tokens[i]
-            rest = tokens[i + 1 :]
-
-        rel_cwd = relative_cwd(cwd_override) if cwd_override is not None else _cwd_relative_to_root(cwd, self.runner.workspace_root)
-
-        try:
-            if subcmd == "status":
-                return self._handle_status(rest, json_mode=json_mode)
-            if subcmd == "impact":
-                return self._handle_impact(rest, rel_cwd=rel_cwd, json_mode=json_mode)
-            if subcmd == "check":
-                return self._handle_check(rest, rel_cwd=rel_cwd, json_mode=json_mode)
-            if subcmd == "run":
-                return self._handle_run(
-                    rest,
-                    rel_cwd=rel_cwd,
-                    json_mode=json_mode,
-                    stdin_bytes=stdin_bytes,
-                    cancel_event=cancel_event,
-                )
-            return _usage_error(f"unknown command {subcmd!r}", _TOP_HELP, json_mode=json_mode)
-        except (ValueError, FileNotFoundError) as exc:
-            if json_mode:
-                return RpcResponseFrame(exit_code=1, stdout=json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n")
-            return RpcResponseFrame(exit_code=1, stdout=f"error: {exc}\n")
-
-    def dispatch_request(
-        self,
-        req: RpcRequestFrame,
-        *,
-        cancel_event: threading.Event | None = None,
-    ) -> RpcResponseFrame:
-        return self.dispatch(
-            req.argv,
-            cwd=req.cwd,
-            stdin_bytes=req.decode_stdin(),
-            cancel_event=cancel_event,
-        )
-
-    def _handle_status(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
-        for tok in rest:
-            if tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["status"])
-            if tok == "--json":
-                json_mode = True
-            else:
-                return _usage_error(f"unknown argument {tok!r} for `status`", _SUB_HELP["status"], json_mode=json_mode)
-
-        report = self.runner.status()
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_status_text(report))
-
-    def _handle_impact(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
-        paths: list[str] = []
-        end_opts = False
-        for tok in rest:
-            if not end_opts and tok == "--":
-                end_opts = True
-                continue
-            if not end_opts and tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["impact"])
-            if not end_opts and tok == "--json":
-                json_mode = True
-                continue
-            if not end_opts and tok.startswith("-"):
-                return _usage_error(f"unknown flag {tok!r} for `impact`", _SUB_HELP["impact"], json_mode=json_mode)
-            paths.append(tok)
-
-        report = self.runner.impact(paths, cwd=rel_cwd)
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_impact_text(report))
-
-    def _handle_check(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
-        paths: list[str] = []
-        end_opts = False
-        for tok in rest:
-            if not end_opts and tok == "--":
-                end_opts = True
-                continue
-            if not end_opts and tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["check"])
-            if not end_opts and tok == "--json":
-                json_mode = True
-                continue
-            if not end_opts and tok.startswith("-"):
-                return _usage_error(f"unknown flag {tok!r} for `check`", _SUB_HELP["check"], json_mode=json_mode)
-            paths.append(tok)
-
-        report = self.runner.check(paths, cwd=rel_cwd)
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_check_text(report))
-
-    def _handle_run(
-        self,
-        rest: list[str],
-        *,
-        rel_cwd: str,
-        json_mode: bool,
-        stdin_bytes: bytes | None,
-        cancel_event: threading.Event | None,
-    ) -> RpcResponseFrame:
-        at_base = False
-        publication: int | None = None
-        timeout: float | None = DEFAULT_COMMAND_TIMEOUT_SEC
-        run_cwd = rel_cwd
-
-        i = 0
-        while i < len(rest):
-            tok = rest[i]
-            if tok == "--":
-                i += 1
-                break
-            if not tok.startswith("-"):
-                break
-            if tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["run"])
-            if tok == "--json":
-                json_mode = True
-                i += 1
-            elif tok == "--at-base":
-                at_base = True
-                i += 1
-            elif tok == "--at" and i + 1 < len(rest):
-                at_base = True
-                try:
-                    publication = int(rest[i + 1])
-                except ValueError:
-                    return _usage_error(f"invalid --at publication: {rest[i + 1]!r}", _SUB_HELP["run"], json_mode=json_mode)
-                i += 2
-            elif tok.startswith("--at="):
-                at_base = True
-                raw_pub = tok.split("=", 1)[1]
-                try:
-                    publication = int(raw_pub)
-                except ValueError:
-                    return _usage_error(f"invalid --at publication: {raw_pub!r}", _SUB_HELP["run"], json_mode=json_mode)
-                i += 1
-            elif tok == "--cwd" and i + 1 < len(rest):
-                run_cwd = relative_cwd(rest[i + 1])
-                i += 2
-            elif tok.startswith("--cwd="):
-                run_cwd = relative_cwd(tok.split("=", 1)[1])
-                i += 1
-            elif tok == "--timeout" and i + 1 < len(rest):
-                try:
-                    timeout = float(rest[i + 1])
-                except ValueError:
-                    return _usage_error(f"invalid --timeout value: {rest[i + 1]!r}", _SUB_HELP["run"], json_mode=json_mode)
-                i += 2
-            elif tok.startswith("--timeout="):
-                raw_t = tok.split("=", 1)[1]
-                try:
-                    timeout = float(raw_t)
-                except ValueError:
-                    return _usage_error(f"invalid --timeout value: {raw_t!r}", _SUB_HELP["run"], json_mode=json_mode)
-                i += 1
-            else:
-                return _usage_error(f"unknown flag {tok!r} for `run`", _SUB_HELP["run"], json_mode=json_mode)
-
-        cmd_argv = rest[i:]
-        if not cmd_argv:
-            return _usage_error("missing command to execute", _SUB_HELP["run"], json_mode=json_mode)
-
-        if at_base:
-            res = self.runner.run_at_base(
-                cmd_argv,
-                cwd=run_cwd,
-                publication=publication,
-                timeout=timeout,
-                stdin_bytes=stdin_bytes,
-                cancel_event=cancel_event,
-            )
-            if json_mode:
-                return RpcResponseFrame(
-                    exit_code=res.returncode,
-                    stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
-                    cancelled=res.cancelled,
-                )
-            return RpcResponseFrame(
-                exit_code=res.returncode,
-                stdout=res.stdout,
-                stderr=res.stderr,
-                cancelled=res.cancelled,
-            )
-
-        res = self.runner.run(
-            cmd_argv,
-            cwd=run_cwd,
-            timeout=timeout,
-            stdin_bytes=stdin_bytes,
-            cancel_event=cancel_event,
-        )
-        if json_mode:
-            return RpcResponseFrame(
-                exit_code=res.returncode,
-                stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
-                cancelled=res.cancelled,
-            )
-        return RpcResponseFrame(
-            exit_code=res.returncode,
-            stdout=res.stdout,
-            stderr=res.stderr,
-            cancelled=res.cancelled,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Host AF_UNIX RPC server speaking `pf.rpc.v2` for C11 static `pf` CLI
-# ---------------------------------------------------------------------------
-
-
-class PfRpcServer:
-    """Line-delimited JSON AF_UNIX RPC server compatible with C11 `native/build/pf`."""
-
-    def __init__(self, sock_path: str | Path, dispatcher: PfCommandDispatcher) -> None:
-        self.sock_path = Path(sock_path)
-        self.dispatcher = dispatcher
-        self._stop = threading.Event()
-        self._sock: socket.socket | None = None
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> PfRpcServer:
-        self.sock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.sock_path.unlink(missing_ok=True)
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.sock_path))
-        os.chmod(self.sock_path, 0o600)
-        srv.listen(16)
-        srv.settimeout(0.2)
-        self._sock = srv
-        self._thread = threading.Thread(target=self._serve_loop, name="pf-rpc-server", daemon=True)
-        self._thread.start()
-        return self
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
-        if self._sock is not None:
-            with contextlib.suppress(OSError):
-                self._sock.close()
-            self._sock = None
-        self.sock_path.unlink(missing_ok=True)
-
-    def __enter__(self) -> PfRpcServer:
-        return self.start()
-
-    def __exit__(self, *exc: object) -> bool:
-        self.stop()
-        return False
-
-    def _serve_loop(self) -> None:
-        assert self._sock is not None
-        while not self._stop.is_set():
-            try:
-                conn, _ = self._sock.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            worker = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
-            worker.start()
-
-    @staticmethod
-    def _read_line(conn: socket.socket, limit: int = MAX_RPC_REQUEST_BYTES) -> tuple[bytes, bytes] | None:
-        buf = bytearray()
-        conn.settimeout(10.0)
-        while len(buf) <= limit:
-            chunk = conn.recv(4096)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            nl = buf.find(b"\n")
-            if nl >= 0:
-                return bytes(buf[: nl + 1]), bytes(buf[nl + 1 :])
-        if not buf:
-            return None
-        return bytes(buf), b""
-
-    def _handle_conn(self, conn: socket.socket) -> None:
-        with conn:
-            try:
-                read_res = self._read_line(conn)
-                if read_res is None:
-                    return
-                first_line, trailing = read_res
-                if not first_line.strip():
-                    return
-                frame = parse_rpc_client_frame(first_line)
-                if not isinstance(frame, RpcRequestFrame):
-                    resp = RpcResponseFrame(exit_code=2, stderr="pf: unexpected initial cancel frame\n")
-                    conn.sendall(resp.to_jsonl())
-                    return
-            except Exception as exc:
-                resp = RpcResponseFrame(exit_code=2, stderr=f"pf: invalid RPC request: {exc}\n")
-                with contextlib.suppress(OSError):
-                    conn.sendall(resp.to_jsonl())
-                return
-
-            cancel_event = threading.Event()
-            done_event = threading.Event()
-
-            def _watch_cancel() -> None:
-                buf = bytearray(trailing)
-                while b"\n" in buf:
-                    nl = buf.index(b"\n")
-                    line = bytes(buf[: nl + 1])
-                    del buf[: nl + 1]
-                    with contextlib.suppress(Exception):
-                        parsed = parse_rpc_client_frame(line)
-                        if isinstance(parsed, RpcCancelFrame):
-                            cancel_event.set()
-                            return
-                while not done_event.is_set() and not self._stop.is_set():
-                    try:
-                        readable, _, errored = select.select([conn], [], [conn], 0.05)
-                    except (OSError, ValueError):
-                        break
-                    if errored:
-                        cancel_event.set()
-                        break
-                    if not readable:
-                        continue
-                    try:
-                        chunk = conn.recv(4096)
-                    except OSError:
-                        cancel_event.set()
-                        break
-                    if not chunk:
-                        # Client closed connection / POLLHUP.
-                        cancel_event.set()
-                        break
-                    buf.extend(chunk)
-                    while b"\n" in buf:
-                        nl = buf.index(b"\n")
-                        line = bytes(buf[: nl + 1])
-                        del buf[: nl + 1]
-                        with contextlib.suppress(Exception):
-                            parsed = parse_rpc_client_frame(line)
-                            if isinstance(parsed, RpcCancelFrame):
-                                cancel_event.set()
-                                return
-
-            watcher = threading.Thread(target=_watch_cancel, daemon=True)
-            watcher.start()
-            try:
-                resp = self.dispatcher.dispatch_request(frame, cancel_event=cancel_event)
-            except Exception as exc:
-                resp = RpcResponseFrame(exit_code=1, stderr=f"pf: internal error: {exc}\n")
-            finally:
-                done_event.set()
-                watcher.join(timeout=1.0)
-
-            with contextlib.suppress(OSError):
-                conn.sendall(resp.to_jsonl())
+__all__ = [
+    "AtBaseResult",
+    "CheckReport",
+    "DraftEntry",
+    "PFCliDispatcher",
+    "PFRpcServer",
+    "PfCommandDispatcher",
+    "PfRpcServer",
+    "RunCommandResult",
+    "StatusReport",
+    "ValidationRunner",
+    "format_check_text",
+    "format_impact_text",
+    "format_status_text",
+    "relative_cwd",
+]
