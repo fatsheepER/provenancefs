@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from pf_runner.compaction import (
     COMPACTION_SECTION_TITLES,
     build_git_workspace_snapshot,
@@ -13,11 +15,18 @@ from pf_runner.compaction import (
     compact_tier1,
     compact_tier2,
     estimate_messages_tokens,
+    estimate_tier1_foldable_chars,
     select_raw_tail,
+    should_run_tier1_fold,
 )
 from pf_runner.contracts import DEFAULT_COMPACT_TAIL_TOKENS, PauseReason
 from pf_runner.host_archive import archive, encode, summarize_session_usage
-from pf_runner.host_loop import LocalToolWorkspace, run_session
+from pf_runner.host_loop import (
+    ContainerToolWorkspace,
+    LocalToolWorkspace,
+    _validate_workspace_relpath,
+    run_session,
+)
 from pf_runner.host_provider import GoUsageLimitError, Provider, ProviderError
 
 
@@ -399,3 +408,550 @@ def test_run_session_go_usage_limit_backoff_and_operator_sovereignty_resume(tmp_
     warning_codes = {w["code"] for w in st2["warnings"]}
     assert "workspace_identity_drift" in warning_codes
     assert "git_commit_drift" in warning_codes
+
+
+# ---------------------------------------------------------------------------
+# P1-1: Workspace-absolute path normalization & escape rejection
+# ---------------------------------------------------------------------------
+
+
+def test_validate_workspace_relpath_accepts_workdir_abs_and_rejects_escapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Direct helper checks for container workdir `/app`
+    assert _validate_workspace_relpath("src/main.py", workdir="/app") == "src/main.py"
+    assert _validate_workspace_relpath("./src/main.py", workdir="/app") == "src/main.py"
+    assert _validate_workspace_relpath(".", workdir="/app") == "."
+    assert _validate_workspace_relpath("/app/src/main.py", workdir="/app") == "src/main.py"
+    assert _validate_workspace_relpath("/app//src//main.py", workdir="/app") == "src/main.py"
+    assert _validate_workspace_relpath("/app/sub/../main.py", workdir="/app") == "main.py"
+    assert _validate_workspace_relpath("/app", workdir="/app") == "."
+    assert _validate_workspace_relpath("/app/", workdir="/app") == "."
+
+    for bad in (
+        "",
+        "/app/a\x00b",
+        "/etc/passwd",
+        "/tmp/foo",
+        "/app2/main.py",
+        "/app/../etc/passwd",
+        "/app/../app/main.py",
+        "/app/a/../../etc/passwd",
+        "//app/main.py",
+        "../etc/passwd",
+        "a/../../etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            _validate_workspace_relpath(bad, workdir="/app")
+
+    # Without workdir, absolute paths remain rejected.
+    with pytest.raises(ValueError):
+        _validate_workspace_relpath("/app/src/main.py")
+
+    # LocalToolWorkspace end-to-end with real C11 pf-fsop using absolute paths inside workdir
+    ws_dir = tmp_path / "app"
+    ws_dir.mkdir()
+    local_ws = LocalToolWorkspace(ws_dir, trace_enabled=False)
+
+    abs_file = f"{ws_dir}/nested/demo.txt"
+    w_res = local_ws.call("write_file", {"path": abs_file, "content": "one\ntwo\nthree\n"})
+    assert "error" not in w_res
+    assert w_res.get("path") == "nested/demo.txt"
+
+    r_res = local_ws.call("read_file", {"path": abs_file, "start_line": 1, "end_line": 10})
+    assert "error" not in r_res
+    assert "two" in str(r_res.get("output", ""))
+
+    e_res = local_ws.call("edit_file", {"path": abs_file, "old": "two", "new": "TWO"})
+    assert "error" not in e_res
+
+    s_res = local_ws.call("search_files", {"pattern": "TWO", "path": str(ws_dir)})
+    assert "error" not in s_res
+    assert "nested/demo.txt" in str(s_res.get("output", ""))
+
+    g_res = local_ws.call("glob_files", {"pattern": "**/*.txt", "path": f"{ws_dir}/"})
+    assert "error" not in g_res
+    assert "nested/demo.txt" in str(g_res.get("output", ""))
+
+    for bad_path in ("/etc/passwd", "/tmp/outside.txt", f"{ws_dir}/../outside.txt", "../outside.txt"):
+        err_res = local_ws.call("read_file", {"path": bad_path})
+        assert "error" in err_res
+
+    # ContainerToolWorkspace path normalization symmetry (mocking _run_fsop_json)
+    captured_fsop_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_fsop(
+        _exec_prefix: Any,
+        _fsop_bin: str,
+        tool_name: str,
+        args: dict[str, Any],
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        captured_fsop_calls.append((tool_name, dict(args)))
+        return {"ok": True, "path": args.get("path", ".")}
+
+    monkeypatch.setattr("pf_runner.host_loop._run_fsop_json", fake_fsop)
+    cws = object.__new__(ContainerToolWorkspace)
+    cws._workdir = "/app"
+    cws._fsop_bin = "/e2e_workspace/bin/pf-fsop"
+    cws._fsop_timeout_sec = 30.0
+    cws._boundary = None
+    cws.exec_prefix = ["docker", "exec", "-i", "-w", "/app", "cid-test"]
+
+    assert cws.call("read_file", {"path": "/app/src/app.py"})["path"] == "src/app.py"
+    assert cws.call("search_files", {"pattern": "foo", "path": "/app"})["path"] == "."
+    assert captured_fsop_calls == [
+        ("read_file", {"path": "src/app.py"}),
+        ("search_files", {"pattern": "foo", "path": "."}),
+    ]
+    assert "error" in cws.call("read_file", {"path": "/etc/passwd"})
+    assert "error" in cws.call("read_file", {"path": "/app/../etc/passwd"})
+    assert "error" in cws.call("read_file", {"path": "/tmp/scratch.txt"})
+    assert len(captured_fsop_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# P1-2: Cache-friendly Tier 1 batch/threshold gating
+# ---------------------------------------------------------------------------
+
+
+def test_tier1_batch_gating_preserves_prefix_on_small_prompts_and_batches_large(tmp_path: Path) -> None:
+    class _BulkyToolWorkspace:
+        identity = {"kind": "mock_bulky", "workdir": "/app"}
+
+        def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            tag = str(arguments.get("command") or arguments.get("path") or name)
+            if tag == "huge":
+                return {"exit_code": 0, "output": "HUGE_START\n" + ("H" * 20_000) + "\nHUGE_END"}
+            return {"exit_code": 0, "output": f"{tag}_HEAD\n" + ("x" * 1_600) + f"\n{tag}_TAIL"}
+
+    ws = _BulkyToolWorkspace()
+    provider = Provider.opencode_deepseek_v41_flash(compact_threshold_tokens=128_000)
+
+    # Part 1: Small prompt (< 40K tokens) over 8 tool turns -> ZERO historical prefix mutations!
+    seen_messages_small: list[list[dict[str, Any]]] = []
+    turn = 0
+
+    def small_prompt_transport(_prov: Provider, _sid: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        nonlocal turn
+        parsed = json.loads(body)
+        msgs = parsed["messages"]
+        if seen_messages_small:
+            prev = seen_messages_small[-1]
+            # Exact prefix invariance: no earlier message was rewritten!
+            assert msgs[: len(prev)] == prev
+        seen_messages_small.append(msgs)
+        turn += 1
+        observed["http_status"] = 200
+        observed["done"] = True
+        if turn <= 7:
+            observed["finish"] = "tool_calls"
+            observed["usage"] = {"prompt_tokens": 3_000 + turn * 600, "completion_tokens": 30}
+            return {
+                "role": "assistant",
+                "content": f"step {turn}",
+                "tool_calls": [_make_tool_call(f"c{turn}", "bash", {"command": f"cmd_{turn}"})],
+            }
+        observed["finish"] = "stop"
+        observed["usage"] = {"prompt_tokens": 9_000, "completion_tokens": 30}
+        return {"role": "assistant", "content": "SMALL_PROMPT_CACHE_PRESERVED"}
+
+    st_small = run_session(
+        tmp_path / "sess_small",
+        provider,
+        ws,
+        task="Run 7 tool turns under 40K prompt tokens.",
+        transport=small_prompt_transport,
+        wait=lambda _s: None,
+        compact_threshold_tokens=128_000,
+    )
+    assert st_small["phase"] == "complete"
+    assert st_small["compaction_tier1_count"] == 0
+    assert len(seen_messages_small) == 8
+
+    # Part 2: Direct helper & min_batch_chars gating + coarse batch folding when prompt >= trigger_tokens
+    turn2 = 0
+    tier1_fold_turns: list[int] = []
+
+    def large_prompt_transport(_prov: Provider, _sid: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        nonlocal turn2
+        parsed = json.loads(body)
+        msgs = parsed["messages"]
+        folded_now = sum(
+            1 for m in msgs if m.get("role") == "tool" and '"folded_tier1":true' in str(m.get("content", ""))
+        )
+        turn2 += 1
+        if folded_now > 0:
+            tier1_fold_turns.append(turn2)
+        observed["http_status"] = 200
+        observed["done"] = True
+        if turn2 == 1:
+            # Verify append-only single-output head/tail truncation still happens on huge tool result!
+            observed["finish"] = "tool_calls"
+            observed["usage"] = {"prompt_tokens": 42_000, "completion_tokens": 30}
+            return {
+                "role": "assistant",
+                "content": "huge output",
+                "tool_calls": [_make_tool_call("h1", "bash", {"command": "huge"})],
+            }
+        if turn2 <= 8:
+            observed["finish"] = "tool_calls"
+            observed["usage"] = {"prompt_tokens": 45_000, "completion_tokens": 30}
+            return {
+                "role": "assistant",
+                "content": f"batch step {turn2}",
+                "tool_calls": [_make_tool_call(f"b{turn2}", "bash", {"command": f"batch_{turn2}"})],
+            }
+        observed["finish"] = "stop"
+        observed["usage"] = {"prompt_tokens": 46_000, "completion_tokens": 30}
+        return {"role": "assistant", "content": "BATCH_FOLD_DONE"}
+
+    st_large = run_session(
+        tmp_path / "sess_large",
+        provider,
+        ws,
+        task="Test coarse Tier 1 batching on large prompt.",
+        transport=large_prompt_transport,
+        wait=lambda _s: None,
+        compact_threshold_tokens=200_000,
+        tier1_max_tool_chars=6_000,
+        tier1_fold_min_chars=800,
+        tier1_keep_recent_tools=2,
+        tier1_fold_trigger_tokens=40_000,
+        tier1_fold_min_batch_chars=8_000,
+    )
+    assert st_large["phase"] == "complete"
+    with archive(tmp_path / "sess_large") as db:
+        t1_events = db.execute("SELECT detail FROM events WHERE kind='compaction_tier1'").fetchall()
+    # Batch fold should have fired ONCE (folding a multi-message batch >= 8000 chars), NOT every turn!
+    assert len(t1_events) == 1
+    ev_detail = json.loads(t1_events[0]["detail"])
+    assert ev_detail["folded_count"] >= 2
+    assert ev_detail["chars_saved"] > 6_000
+
+    # Verify estimate_tier1_foldable_chars + should_run_tier1_fold + compact_tier1(min_batch_chars=...)
+    sample_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": "", "tool_calls": [_make_tool_call("x1", "bash", {"command": "echo 1"})]},
+        {"role": "tool", "tool_call_id": "x1", "content": encode({"exit_code": 0, "output": "A" * 1_500})},
+        {"role": "assistant", "content": "", "tool_calls": [_make_tool_call("x2", "bash", {"command": "echo 2"})]},
+        {"role": "tool", "tool_call_id": "x2", "content": encode({"exit_code": 0, "output": "B" * 1_500})},
+    ]
+    cnt, chars = estimate_tier1_foldable_chars(sample_msgs, fold_min_chars=800, keep_recent_tools=1)
+    assert cnt == 1 and chars > 1_500
+    assert not should_run_tier1_fold(sample_msgs, estimated_prompt_tokens=10_000, trigger_tokens=40_000, min_batch_chars=1_000, keep_recent_tools=1)
+    assert not should_run_tier1_fold(sample_msgs, estimated_prompt_tokens=50_000, trigger_tokens=40_000, min_batch_chars=16_000, keep_recent_tools=1)
+    assert should_run_tier1_fold(sample_msgs, estimated_prompt_tokens=50_000, trigger_tokens=40_000, min_batch_chars=1_000, keep_recent_tools=1)
+    gated = compact_tier1(sample_msgs, keep_recent_tools=1, fold_min_chars=800, min_batch_chars=16_000)
+    assert gated.folded_count == 0
+
+
+# ---------------------------------------------------------------------------
+# P0-2: Live `on_progress` callback per turn and after Tier 2 compaction
+# ---------------------------------------------------------------------------
+
+
+def test_run_session_on_progress_fires_per_turn_and_enforces_live_stop(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws = LocalToolWorkspace(ws_dir, trace_enabled=False)
+    provider = Provider.opencode_deepseek_v41_flash(compact_threshold_tokens=1_000, compact_tail_tokens=300)
+
+    progress_log: list[tuple[int, int]] = []
+    stop_flag = False
+    turn = 0
+
+    def mock_transport(_prov: Provider, _sid: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        nonlocal turn
+        parsed = json.loads(body)
+        observed["http_status"] = 200
+        observed["done"] = True
+        if "当前目标与子单" in parsed["messages"][0]["content"]:
+            observed["finish"] = "stop"
+            observed["usage"] = {"prompt_tokens": 500, "completion_tokens": 100}
+            return {"role": "assistant", "content": _five_section_mock_summary("progress")}
+        turn += 1
+        if turn == 1:
+            observed["finish"] = "tool_calls"
+            observed["usage"] = {"prompt_tokens": 400, "completion_tokens": 50}
+            return {
+                "role": "assistant",
+                "content": "step 1",
+                "tool_calls": [_make_tool_call("p1", "write_file", {"path": "a.txt", "content": "A" * 200})],
+            }
+        if turn == 2:
+            observed["finish"] = "tool_calls"
+            observed["usage"] = {"prompt_tokens": 1_200, "completion_tokens": 50}
+            return {
+                "role": "assistant",
+                "content": "step 2",
+                "tool_calls": [_make_tool_call("p2", "read_file", {"path": "a.txt"})],
+            }
+        observed["finish"] = "stop"
+        observed["usage"] = {"prompt_tokens": 600, "completion_tokens": 40}
+        return {"role": "assistant", "content": "SHOULD_NOT_REACH_TURN_3_IF_STOPPED"}
+
+    def on_progress(turns_val: int, tokens_val: int) -> None:
+        nonlocal stop_flag
+        progress_log.append((turns_val, tokens_val))
+        # Trip live token fuse right after Tier 2 compaction completes!
+        if tokens_val >= 2_200:
+            stop_flag = True
+
+    state = run_session(
+        tmp_path / "sess",
+        provider,
+        ws,
+        task="Track live progress across turns and compaction.",
+        transport=mock_transport,
+        wait=lambda _s: None,
+        compact_threshold_tokens=1_000,
+        compact_tail_tokens=300,
+        pause_requested=lambda: stop_flag,
+        on_progress=on_progress,
+    )
+
+    # Fired after turn 1 (450), turn 2 (450+1250=1700), and Tier 2 compaction (1700+600=2300)!
+    assert progress_log == [(1, 450), (2, 1_700), (2, 2_300)]
+    assert state["pause"] == str(PauseReason.OPERATOR_STOP)
+    assert turn == 2  # Turn 3 was prevented live mid-session!
+
+
+# ---------------------------------------------------------------------------
+# P0-1: `should_cancel` forwarding & clean `interrupted` attempt cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_run_session_should_cancel_forwarding_and_clean_interrupted_cleanup(tmp_path: Path) -> None:
+    class RequestCancelled(ProviderError):
+        def __init__(self, message: str = "request cancelled") -> None:
+            super().__init__("interrupted", message, retryable=False)
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws = LocalToolWorkspace(ws_dir, trace_enabled=False)
+    provider = Provider.opencode_deepseek_v41_flash()
+
+    cancel_flag = False
+    received_cancel_cb: list[Any] = []
+
+    def cancellable_transport(
+        _prov: Provider,
+        _sid: str,
+        _body: str,
+        observed: dict[str, Any],
+        *,
+        should_cancel: Any = None,
+    ) -> dict[str, Any]:
+        nonlocal cancel_flag
+        received_cancel_cb.append(should_cancel)
+        assert callable(should_cancel)
+        assert should_cancel() is False
+        observed["http_status"] = 200  # Even after HTTP 200 SSE open, charge_for_fuse must be 0!
+        cancel_flag = True
+        assert should_cancel() is True
+        raise RequestCancelled("operator stop during SSE stream")
+
+    sess_dir = tmp_path / "sess_cancel"
+    st_paused = run_session(
+        sess_dir,
+        provider,
+        ws,
+        task="Run request that gets cancelled mid-stream.",
+        transport=cancellable_transport,
+        wait=lambda _s: None,
+        pause_requested=lambda: cancel_flag,
+    )
+
+    assert len(received_cancel_cb) == 1
+    assert st_paused["phase"] == "paused"
+    assert st_paused["pause"] == str(PauseReason.OPERATOR_STOP)
+
+    with archive(sess_dir) as db:
+        rows = db.execute("SELECT status, charge_for_fuse FROM attempts ORDER BY id").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["status"] == "interrupted"
+        assert rows[0]["charge_for_fuse"] == 0
+        ev_rows = db.execute("SELECT kind, detail FROM events WHERE kind='request_cancelled'").fetchall()
+        assert len(ev_rows) == 1
+
+    # Resume the paused session -> cleanly restores phase and finishes!
+    def resume_ok(_prov: Provider, _sid: str, _body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        observed["http_status"] = 200
+        observed["done"] = True
+        observed["finish"] = "stop"
+        observed["usage"] = {"prompt_tokens": 200, "completion_tokens": 25}
+        return {"role": "assistant", "content": "RESUMED_AFTER_CANCEL"}
+
+    st_resumed = run_session(
+        sess_dir,
+        provider,
+        ws,
+        task=None,
+        transport=resume_ok,
+        wait=lambda _s: None,
+    )
+    assert st_resumed["phase"] == "complete"
+    assert st_resumed["answer"] == "RESUMED_AFTER_CANCEL"
+
+    # Also test wall_timeout cancellation via ProviderError when wall_deadline expires
+    # using a 4-arg transport (no should_cancel parameter)
+    import time as _time
+
+    def slow_wall_transport(_prov: Provider, _sid: str, _body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        observed["http_status"] = 200
+        _time.sleep(0.06)
+        raise ProviderError("transient", "closed at wall deadline", retryable=True)
+
+    sess_wall = tmp_path / "sess_wall"
+    st_wall = run_session(
+        sess_wall,
+        provider,
+        ws,
+        task="Wall deadline expiry during in-flight request",
+        transport=slow_wall_transport,
+        wait=lambda _s: None,
+        wall_timeout_sec=0.03,
+    )
+    assert st_wall["phase"] == "paused"
+    assert st_wall["pause"] == str(PauseReason.WALL_TIMEOUT)
+    with archive(sess_wall) as db:
+        rows = db.execute("SELECT status, charge_for_fuse FROM attempts ORDER BY id").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["status"] == "interrupted"
+        assert rows[0]["charge_for_fuse"] == 0
+
+
+# ---------------------------------------------------------------------------
+# P2-2: Container recreation on resume -> /tmp notice without false drift warning
+# ---------------------------------------------------------------------------
+
+
+def test_resume_container_recreated_emits_tmp_notice_without_false_drift_warning(tmp_path: Path) -> None:
+    class _DockerMockWorkspace:
+        def __init__(self, *, container_id: str, workdir: str = "/app", arm: str = "pf") -> None:
+            self.identity = {
+                "kind": "docker_native",
+                "container_id": container_id,
+                "workdir": workdir,
+                "user": "root",
+                "trace_enabled": True,
+                "arm": arm,
+                "pf_session_id": "w1_s1",
+            }
+
+        def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            return {"exit_code": 0, "output": f"{name}:{arguments}"}
+
+    provider = Provider.opencode_deepseek_v41_flash()
+    sess_dir = tmp_path / "sess_resume"
+
+    # Initial run pauses after Turn 1 (operator_stop before Turn 2)
+    ws1 = _DockerMockWorkspace(container_id="cid-aaaa1111")
+    stop_after_t1 = False
+
+    def turn1_transport(_prov: Provider, _sid: str, _body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        nonlocal stop_after_t1
+        observed["http_status"] = 200
+        observed["done"] = True
+        observed["finish"] = "tool_calls"
+        observed["usage"] = {"prompt_tokens": 200, "completion_tokens": 20}
+        return {
+            "role": "assistant",
+            "content": "run tool",
+            "tool_calls": [_make_tool_call("r1", "bash", {"command": "echo hi"})],
+        }
+
+    def stop_on_progress(turns: int, _tokens: int) -> None:
+        nonlocal stop_after_t1
+        if turns >= 1:
+            stop_after_t1 = True
+
+    st1 = run_session(
+        sess_dir,
+        provider,
+        ws1,
+        task="Initial work",
+        transport=turn1_transport,
+        wait=lambda _s: None,
+        pause_requested=lambda: stop_after_t1,
+        on_progress=stop_on_progress,
+    )
+    # Note: st1 paused right after Turn 1 while tool `r1` is still in `queue` (phase="tools")!
+    assert st1["phase"] == "tools"
+    assert st1["pause"] == str(PauseReason.OPERATOR_STOP)
+
+    # Resume with a NEW container_id (normal container recreation on resume) while tool queue is pending!
+    ws2 = _DockerMockWorkspace(container_id="cid-bbbb2222")
+    resumed_payloads: list[list[dict[str, Any]]] = []
+
+    def turn2_transport(_prov: Provider, _sid: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        parsed = json.loads(body)
+        resumed_payloads.append(parsed["messages"])
+        observed["http_status"] = 200
+        observed["done"] = True
+        observed["finish"] = "stop"
+        observed["usage"] = {"prompt_tokens": 300, "completion_tokens": 20}
+        return {"role": "assistant", "content": "RESUMED_CLEAN"}
+
+    st2 = run_session(
+        sess_dir,
+        provider,
+        ws2,
+        task=None,
+        transport=turn2_transport,
+        wait=lambda _s: None,
+    )
+    assert st2["phase"] == "complete"
+    assert st2["answer"] == "RESUMED_CLEAN"
+
+    # 1. No false `workspace_identity_drift` warning!
+    warning_codes = {w["code"] for w in st2["warnings"]}
+    assert "workspace_identity_drift" not in warning_codes
+    with archive(sess_dir) as db:
+        drift_events = db.execute(
+            "SELECT detail FROM events WHERE kind='integrity_warning' AND detail LIKE '%workspace_identity_drift%'"
+        ).fetchall()
+        assert drift_events == []
+        recreated_events = db.execute("SELECT detail FROM events WHERE kind='container_recreated'").fetchall()
+        assert len(recreated_events) == 1
+        rec = json.loads(recreated_events[0]["detail"])
+        assert rec["previous_container_id"] == "cid-aaaa1111"
+        assert rec["new_container_id"] == "cid-bbbb2222"
+
+    # 2. Resume notice was deferred until after tool reply (preserving valid assistant->tool->user order)
+    #    and mentions both `/tmp` and `/app` exactly ONCE!
+    assert len(resumed_payloads) == 1
+    msgs_sent = resumed_payloads[0]
+    roles = [m["role"] for m in msgs_sent]
+    assert roles == ["system", "user", "assistant", "tool", "user"]
+    notices = [m["content"] for m in msgs_sent if "[Resume Notice]" in str(m.get("content", ""))]
+    assert len(notices) == 1
+    assert "/tmp" in notices[0]
+    assert "/app" in notices[0]
+
+    # 3. Subsequent resume on the SAME container_id does NOT duplicate the notice!
+    st3 = run_session(
+        sess_dir,
+        provider,
+        ws2,
+        task="Follow-up on same container",
+        transport=turn2_transport,
+        wait=lambda _s: None,
+    )
+    assert st3["phase"] == "complete"
+    notices_after_same = [m["content"] for m in st3["messages"] if "[Resume Notice]" in str(m.get("content", ""))]
+    assert len(notices_after_same) == 1
+
+    # 4. Real drift (changing `arm` or `workdir`) STILL emits `workspace_identity_drift`!
+    ws_drifted = _DockerMockWorkspace(container_id="cid-cccc3333", workdir="/workspace", arm="git")
+    st4 = run_session(
+        sess_dir,
+        provider,
+        ws_drifted,
+        task="Resume on drifted workspace",
+        transport=turn2_transport,
+        wait=lambda _s: None,
+    )
+    assert st4["phase"] == "complete"
+    assert "workspace_identity_drift" in {w["code"] for w in st4["warnings"]}

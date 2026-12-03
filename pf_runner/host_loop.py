@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import pf_runner.host_provider as host_provider
 from pf_core.activity import ActivityRecorder, CommandBoundary, coerce_boundary
 from pf_core.contracts import (
     CONTAINER_FSOP_BIN,
@@ -40,12 +42,16 @@ from pf_core.contracts import (
 )
 from pf_core.observer import TimeoutBudget, run_observed_command
 from pf_runner.compaction import (
+    DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
     DEFAULT_TIER1_FOLD_MIN_CHARS,
+    DEFAULT_TIER1_FOLD_TRIGGER_FRACTION,
+    DEFAULT_TIER1_FOLD_TRIGGER_TOKENS,
     DEFAULT_TIER1_KEEP_RECENT_TOOLS,
     DEFAULT_TIER1_MAX_TOOL_CHARS,
     compact_tier1,
     compact_tier2,
     estimate_messages_tokens,
+    should_run_tier1_fold,
     truncate_head_tail,
     truncate_tool_result,
 )
@@ -225,14 +231,55 @@ def validate_tool_args(name: str, args: Any) -> dict[str, Any]:
     return cleaned
 
 
-def _validate_workspace_relpath(raw_path: str) -> str:
-    """Validate that a file tool path stays within the workspace root."""
+def _check_no_parent_escape(rel_path: str) -> str:
+    """Normalize a relative POSIX path, rejecting any `..` traversal above root."""
+    depth = 0
+    for part in rel_path.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"Path must be workspace-relative without '..' escape: {rel_path!r}")
+        else:
+            depth += 1
+    norm = posixpath.normpath(rel_path)
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        raise ValueError(f"Path must be workspace-relative without '..' escape: {rel_path!r}")
+    return norm
+
+
+def _validate_workspace_relpath(raw_path: str, *, workdir: str | None = None) -> str:
+    """Validate that a file tool path stays within the workspace root.
+
+    Accepts workspace-relative POSIX paths and absolute POSIX paths residing
+    cleanly inside `workdir` (stripping the `workdir` prefix to a canonical
+    workspace-relative path such as `'.'` or `'src/main.py'`). Strictly rejects
+    `..` escapes above the workspace root and absolute paths outside `workdir`.
+    """
     if not raw_path or "\x00" in raw_path:
         raise ValueError("Path must be non-empty")
-    norm = posixpath.normpath(raw_path)
-    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+    if raw_path.startswith("/"):
+        if workdir and not raw_path.startswith("//"):
+            norm_workdir = posixpath.normpath(workdir)
+            if norm_workdir.startswith("/") and not norm_workdir.startswith("//"):
+                collapsed = re.sub(r"/+", "/", raw_path)
+                if collapsed == norm_workdir or collapsed.rstrip("/") == norm_workdir:
+                    return "."
+                prefix = "/" if norm_workdir == "/" else norm_workdir.rstrip("/") + "/"
+                if collapsed.startswith(prefix):
+                    rel = collapsed[len(prefix) :]
+                    try:
+                        return _check_no_parent_escape(rel) if rel else "."
+                    except ValueError:
+                        raise ValueError(
+                            f"Path must be workspace-relative without '..' escape: {raw_path!r}"
+                        ) from None
         raise ValueError(f"Path must be workspace-relative without '..' escape: {raw_path!r}")
-    return norm
+    try:
+        return _check_no_parent_escape(raw_path)
+    except ValueError:
+        raise ValueError(f"Path must be workspace-relative without '..' escape: {raw_path!r}") from None
 
 
 # ---------------------------------------------------------------------------
@@ -568,7 +615,7 @@ class ContainerToolWorkspace:
 
         if "path" in clean_args and clean_args["path"]:
             try:
-                clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]))
+                clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]), workdir=self._workdir)
             except ValueError as exc:
                 return {"error": str(exc)}
 
@@ -676,7 +723,7 @@ class LocalToolWorkspace:
 
         if "path" in clean_args and clean_args["path"]:
             try:
-                clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]))
+                clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]), workdir=str(self.workdir))
             except ValueError as exc:
                 return {"error": str(exc)}
 
@@ -808,6 +855,55 @@ def _record_tool(
         save(db, state)
 
 
+def _transport_accepts_should_cancel(transport: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(transport)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == "should_cancel" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _call_transport(
+    transport: Callable[..., dict[str, Any]],
+    provider: Provider,
+    session_id: str,
+    body: str,
+    observed: dict[str, Any],
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    if should_cancel is not None and _transport_accepts_should_cancel(transport):
+        return transport(provider, session_id, body, observed, should_cancel=should_cancel)
+    return transport(provider, session_id, body, observed)
+
+
+def _is_request_cancelled(
+    exc: BaseException,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> bool:
+    req_cancelled_cls = getattr(host_provider, "RequestCancelled", None)
+    if isinstance(req_cancelled_cls, type) and isinstance(exc, req_cancelled_cls):
+        return True
+    if type(exc).__name__ == "RequestCancelled":
+        return True
+    return isinstance(exc, ProviderError) and should_stop is not None and should_stop()
+
+
+def _workspace_identity_without_container(ws: Any) -> Any:
+    if not isinstance(ws, dict):
+        return ws
+    return {k: v for k, v in ws.items() if k != "container_id"}
+
+
 def _apply_tier2_compaction(
     db: Any,
     state: dict[str, Any],
@@ -816,12 +912,13 @@ def _apply_tier2_compaction(
     *,
     snapshot_callback: Callable[[], str] | None,
     tail_tokens: int,
-    transport: Callable[[Provider, str, str, dict[str, Any]], dict[str, Any]],
+    transport: Callable[..., dict[str, Any]],
     wait: Callable[[float], None],
     clean: Callable[[Any], Any],
     portable: bool,
     reason: str,
     should_stop: Callable[[], bool] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     effective_snap_cb = snapshot_callback
     if effective_snap_cb is None and callable(getattr(workspace, "compaction_status", None)):
@@ -852,8 +949,12 @@ def _apply_tier2_compaction(
     )
     state["last_compaction_summary"] = res.summary_text
     state["last_compaction_sections"] = dict(res.sections)
+    usage_summary = summarize_session_usage(db)
+    state["total_tokens"] = usage_summary.total_tokens
     with db:
         save(db, state)
+    if on_progress is not None:
+        on_progress(int(state.get("turns", 0)), int(state["total_tokens"]))
 
 
 def _sleep_interruptible(
@@ -895,7 +996,7 @@ def run_session(
     workspace: Any,
     task: str | None = None,
     *,
-    transport: Callable[[Provider, str, str, dict[str, Any]], dict[str, Any]] = send,
+    transport: Callable[..., dict[str, Any]] = send,
     wait: Callable[[float], None] = time.sleep,
     finish_after_tool: Callable[[dict[str, Any]], bool] | None = None,
     retry_tool: Callable[[dict[str, Any]], bool] | None = None,
@@ -907,12 +1008,15 @@ def run_session(
     tier1_max_tool_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
     tier1_fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
     tier1_keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
+    tier1_fold_trigger_tokens: int | None = None,
+    tier1_fold_min_batch_chars: int | None = None,
     stop_after_turns: int | None = None,
     stop_at_tokens: int | None = None,
     wall_timeout_sec: float | None = None,
     acknowledge_uncertain: bool = False,
     renew_paused_fuse: bool = False,
     pause_requested: Callable[[], bool] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
     git_commit_short: str | None = None,
     tools: list[dict[str, Any]] = TOOLS,
 ) -> dict[str, Any]:
@@ -934,6 +1038,27 @@ def run_session(
     effective_tail_tokens = (
         provider.compact_tail_tokens if compact_tail_tokens is None else int(compact_tail_tokens)
     )
+    effective_tier2_threshold = (
+        int(compact_threshold_tokens)
+        if compact_threshold_tokens is not None
+        else provider.effective_compact_threshold_tokens
+    )
+    effective_tier1_trigger_tokens = (
+        int(tier1_fold_trigger_tokens)
+        if tier1_fold_trigger_tokens is not None
+        else min(
+            DEFAULT_TIER1_FOLD_TRIGGER_TOKENS,
+            max(1, int(effective_tier2_threshold * DEFAULT_TIER1_FOLD_TRIGGER_FRACTION)),
+        )
+    )
+    effective_tier1_min_batch_chars = (
+        int(tier1_fold_min_batch_chars)
+        if tier1_fold_min_batch_chars is not None
+        else min(
+            DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
+            max(int(tier1_fold_min_chars), effective_tier1_trigger_tokens),
+        )
+    )
     wall_deadline = (time.monotonic() + float(wall_timeout_sec)) if wall_timeout_sec is not None else None
 
     def _should_stop() -> bool:
@@ -941,16 +1066,35 @@ def run_session(
             return True
         return wall_deadline is not None and time.monotonic() >= wall_deadline
 
+    def _cancellation_pause_reason() -> str:
+        if wall_deadline is not None and time.monotonic() >= wall_deadline:
+            return str(PauseReason.WALL_TIMEOUT)
+        return str(PauseReason.OPERATOR_STOP)
+
     with archive(directory) as db:
         row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
         ws_identity = getattr(workspace, "identity", {"kind": type(workspace).__name__})
 
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            saved_ws = state.get("workspace")
+            old_cid = saved_ws.get("container_id") if isinstance(saved_ws, dict) else None
+            new_cid = ws_identity.get("container_id") if isinstance(ws_identity, dict) else None
+            container_recreated = (
+                isinstance(old_cid, str)
+                and isinstance(new_cid, str)
+                and bool(old_cid)
+                and bool(new_cid)
+                and old_cid != new_cid
+            )
+            only_container_id_changed = container_recreated and (
+                _workspace_identity_without_container(saved_ws)
+                == _workspace_identity_without_container(ws_identity)
+            )
             integrity_warnings = check_session_integrity(
                 db,
                 saved_state=state,
-                expected_workspace=ws_identity,
+                expected_workspace=saved_ws if only_container_id_changed else ws_identity,
                 expected_provider=provider.identity,
                 expected_git_commit=git_commit_short,
             )
@@ -962,6 +1106,33 @@ def run_session(
             state["workspace"] = ws_identity
             if git_commit_short:
                 state["git_commit_short"] = git_commit_short
+            if container_recreated:
+                workdir_label = str(ws_identity.get("workdir") or "/app")
+                resume_notice = (
+                    f"[Resume Notice] The execution container was recreated when resuming this session. "
+                    f"Workspace files inside {workdir_label} are preserved, but ephemeral paths outside "
+                    f"{workdir_label} (such as /tmp and background processes) were wiped. "
+                    f"Recreate any needed temporary files or background services before relying on them."
+                )
+                has_pending_tools = bool(
+                    state.get("active_tool") or state.get("queue") or state.get("phase") == "tools"
+                )
+                if has_pending_tools:
+                    state["pending_resume_notice"] = resume_notice
+                else:
+                    state["messages"].append({"role": "user", "content": resume_notice})
+                    state.pop("pending_resume_notice", None)
+                checkpoint(
+                    db,
+                    state,
+                    "container_recreated",
+                    {
+                        "previous_container_id": old_cid,
+                        "new_container_id": new_cid,
+                        "workdir": workdir_label,
+                        "deferred_notice": has_pending_tools,
+                    },
+                )
         else:
             if not task:
                 raise ValueError("A new session requires a task")
@@ -1043,6 +1214,49 @@ def run_session(
             str(PauseReason.USAGE_LIMIT),
         ):
             state["pause"] = None
+        if state.get("phase") == "paused":
+            state["phase"] = "tools" if state.get("queue") else "model"
+
+        def _notify_progress() -> None:
+            if on_progress is not None:
+                on_progress(int(state.get("turns", 0)), int(state.get("total_tokens", 0)))
+
+        def _run_tier2(reason: str, *, portable: bool) -> bool:
+            try:
+                _apply_tier2_compaction(
+                    db,
+                    state,
+                    provider,
+                    workspace,
+                    snapshot_callback=snapshot_callback,
+                    tail_tokens=effective_tail_tokens,
+                    transport=transport,
+                    wait=wait,
+                    clean=clean,
+                    portable=portable,
+                    reason=reason,
+                    should_stop=_should_stop,
+                    on_progress=on_progress,
+                )
+            except GoUsageLimitError as err:
+                state["pause"] = str(PauseReason.USAGE_LIMIT)
+                checkpoint(db, state, "usage_limit", {"during": "compaction", "reason": reason, "message": clean(str(err))})
+                return False
+            except BaseException as err:
+                if _is_request_cancelled(err, should_stop=_should_stop):
+                    stop_reason = _cancellation_pause_reason()
+                    state["phase"] = "paused"
+                    state["pause"] = stop_reason
+                    state["pending_hash"] = None
+                    checkpoint(
+                        db,
+                        state,
+                        "request_cancelled",
+                        {"during": "compaction", "reason": reason, "pause": stop_reason, "message": clean(str(err))},
+                    )
+                    return False
+                raise
+            return True
 
         replayable = state.get("active_tool") and retry_tool and retry_tool(state["active_tool"])
         if replayable:
@@ -1111,24 +1325,19 @@ def run_session(
                         return state
                 continue
 
+            # Flush any deferred container-recreation resume notice now that tool calls are drained.
+            pending_notice = state.pop("pending_resume_notice", None)
+            if isinstance(pending_notice, str) and pending_notice:
+                state["messages"].append({"role": "user", "content": pending_notice})
+                with db:
+                    save(db, state)
+
             # Provider change handling (portable Tier 2 handoff across replay families).
             if state["provider"] != provider.identity:
                 previous = state["provider"]
                 if previous.get("replay_family") != provider.replay_family:
-                    _apply_tier2_compaction(
-                        db,
-                        state,
-                        provider,
-                        workspace,
-                        snapshot_callback=snapshot_callback,
-                        tail_tokens=effective_tail_tokens,
-                        transport=transport,
-                        wait=wait,
-                        clean=clean,
-                        portable=True,
-                        reason="provider_conversion",
-                        should_stop=_should_stop,
-                    )
+                    if not _run_tier2("provider_conversion", portable=True):
+                        return state
                     state["portable_for"] = provider.identity
                 elif provider.protocol == "chat_completions":
                     prev_field = previous.get("reasoning_field", "reasoning_content")
@@ -1140,53 +1349,54 @@ def run_session(
                 state.update(provider=provider.identity, pending_hash=None, logical_id=new_id())
                 checkpoint(db, state, "provider_change", {"from": previous, "to": provider.identity})
 
-            # Step A: Tier 1 deterministic folding of older bulky raw tool outputs.
-            t1 = compact_tier1(
+            # Step A: Cache-friendly batch/threshold-gated Tier 1 folding of older bulky tool outputs.
+            # Oversized single tool outputs are already head/tail truncated append-only in `_execute_next_tool`,
+            # so gating historical folding avoids busting the provider KV prefix cache every turn.
+            if should_run_tier1_fold(
                 state["messages"],
-                max_tool_chars=tier1_max_tool_chars,
+                estimated_prompt_tokens=_estimate_input_tokens(state),
+                trigger_tokens=effective_tier1_trigger_tokens,
+                min_batch_chars=effective_tier1_min_batch_chars,
                 fold_min_chars=tier1_fold_min_chars,
                 keep_recent_tools=tier1_keep_recent_tools,
-            )
-            if t1.folded_count > 0 or t1.truncated_count > 0:
-                state["messages"] = t1.messages
-                state["compaction_tier1_count"] = (
-                    int(state.get("compaction_tier1_count", 0)) + t1.folded_count + t1.truncated_count
+            ):
+                t1 = compact_tier1(
+                    state["messages"],
+                    max_tool_chars=tier1_max_tool_chars,
+                    fold_min_chars=tier1_fold_min_chars,
+                    keep_recent_tools=tier1_keep_recent_tools,
                 )
-                # Invalidate exact prompt token cache because earlier messages shrank.
-                state["last_prompt_tokens"] = 0
-                state["last_prompt_msg_count"] = 0
-                checkpoint(
-                    db,
-                    state,
-                    "compaction_tier1",
-                    {
-                        "folded_count": t1.folded_count,
-                        "truncated_count": t1.truncated_count,
-                        "chars_saved": t1.chars_saved,
-                        "tokens_saved_est": t1.tokens_saved_est,
-                    },
-                )
+                if t1.folded_count > 0 or t1.truncated_count > 0:
+                    state["messages"] = t1.messages
+                    state["compaction_tier1_count"] = (
+                        int(state.get("compaction_tier1_count", 0)) + t1.folded_count + t1.truncated_count
+                    )
+                    # Invalidate exact prompt token cache because earlier messages shrank.
+                    state["last_prompt_tokens"] = 0
+                    state["last_prompt_msg_count"] = 0
+                    checkpoint(
+                        db,
+                        state,
+                        "compaction_tier1",
+                        {
+                            "folded_count": t1.folded_count,
+                            "truncated_count": t1.truncated_count,
+                            "chars_saved": t1.chars_saved,
+                            "tokens_saved_est": t1.tokens_saved_est,
+                        },
+                    )
 
             # Step B: Tier 2 provider-driven structured 5-section compaction if over threshold.
             if _needs_tier2_compaction(state, provider, compact_threshold_tokens=compact_threshold_tokens):
-                try:
-                    _apply_tier2_compaction(
-                        db,
-                        state,
-                        provider,
-                        workspace,
-                        snapshot_callback=snapshot_callback,
-                        tail_tokens=effective_tail_tokens,
-                        transport=transport,
-                        wait=wait,
-                        clean=clean,
-                        portable=False,
-                        reason="tier2_threshold",
-                        should_stop=_should_stop,
-                    )
-                except GoUsageLimitError as err:
-                    state["pause"] = str(PauseReason.USAGE_LIMIT)
-                    checkpoint(db, state, "usage_limit", {"during": "compaction", "message": clean(str(err))})
+                if not _run_tier2("tier2_threshold", portable=False):
+                    return state
+                if pause_requested is not None and pause_requested():
+                    state["pause"] = str(PauseReason.OPERATOR_STOP)
+                    checkpoint(db, state, "operator_stop", {"phase": state["phase"], "after": "compaction"})
+                    return state
+                if wall_deadline is not None and time.monotonic() >= wall_deadline:
+                    state["pause"] = str(PauseReason.WALL_TIMEOUT)
+                    checkpoint(db, state, "wall_timeout", {"phase": state["phase"], "after": "compaction"})
                     return state
 
             # Step C: Check token fuse before dispatching request.
@@ -1207,7 +1417,16 @@ def run_session(
                 save(db, state)
 
             try:
-                message = clean(transport(provider, state["id"], body, observed))
+                message = clean(
+                    _call_transport(
+                        transport,
+                        provider,
+                        state["id"],
+                        body,
+                        observed,
+                        should_cancel=_should_stop,
+                    )
+                )
             except GoUsageLimitError as error:
                 state["pause"] = str(PauseReason.USAGE_LIMIT)
                 with db:
@@ -1220,10 +1439,42 @@ def run_session(
                         response=clean(error.partial_response) if error.partial_response else None,
                         error=clean(str(error)),
                     )
+                    usage_summary = summarize_session_usage(db)
+                    state["total_tokens"] = usage_summary.total_tokens
                     event(db, "usage_limit", {"physical_attempt": number, "message": clean(str(error))})
                     save(db, state)
+                _notify_progress()
                 return state
-            except (ProviderError, KeyboardInterrupt) as error:
+            except BaseException as error:
+                if _is_request_cancelled(error, should_stop=_should_stop):
+                    stop_reason = _cancellation_pause_reason()
+                    state["phase"] = "paused"
+                    state["pause"] = stop_reason
+                    state["pending_hash"] = None
+                    with db:
+                        finish_attempt(
+                            db,
+                            number,
+                            time.monotonic() - start_ts,
+                            "interrupted",
+                            clean(observed),
+                            response=None,
+                            error=clean(str(error)),
+                        )
+                        db.execute("UPDATE attempts SET charge_for_fuse = 0 WHERE id = ?", (number,))
+                        event(
+                            db,
+                            "request_cancelled",
+                            {
+                                "physical_attempt": number,
+                                "pause": stop_reason,
+                                "message": clean(str(error)),
+                            },
+                        )
+                        save(db, state)
+                    return state
+                if not isinstance(error, (ProviderError, KeyboardInterrupt)):
+                    raise
                 kind = error.kind if isinstance(error, ProviderError) else "interrupted"
                 retryable_incomplete = isinstance(error, ProviderError) and kind == "incomplete" and error.retryable
                 partial = (
@@ -1242,44 +1493,23 @@ def run_session(
                         response=partial,
                         error=clean(str(error)),
                     )
+                    usage_summary = summarize_session_usage(db)
+                    state["total_tokens"] = usage_summary.total_tokens
                     event(db, kind, {"physical_attempt": number, "message": clean(str(error))})
                     save(db, state)
+                _notify_progress()
 
                 if kind == "incompatible_history" and state.get("portable_for") != provider.identity:
                     state["portable_for"] = provider.identity
-                    _apply_tier2_compaction(
-                        db,
-                        state,
-                        provider,
-                        workspace,
-                        snapshot_callback=snapshot_callback,
-                        tail_tokens=effective_tail_tokens,
-                        transport=transport,
-                        wait=wait,
-                        clean=clean,
-                        portable=True,
-                        reason="incompatible_history",
-                        should_stop=_should_stop,
-                    )
+                    if not _run_tier2("incompatible_history", portable=True):
+                        return state
                     continue
 
                 if kind == "context_length" and len(state["messages"]) > 4 and (
                     input_item_limit_error(str(error)) or _estimate_input_tokens(state) > effective_tail_tokens
                 ):
-                    _apply_tier2_compaction(
-                        db,
-                        state,
-                        provider,
-                        workspace,
-                        snapshot_callback=snapshot_callback,
-                        tail_tokens=effective_tail_tokens,
-                        transport=transport,
-                        wait=wait,
-                        clean=clean,
-                        portable=False,
-                        reason="context_length_recovery",
-                        should_stop=_should_stop,
-                    )
+                    if not _run_tier2("context_length_recovery", portable=False):
+                        return state
                     continue
 
                 if kind == "transient" and (
@@ -1369,6 +1599,7 @@ def run_session(
             state["total_tokens"] = usage_summary.total_tokens
             with db:
                 save(db, state)
+            _notify_progress()
 
             # If no tools were queued and fork threshold was hit, record cleanly.
             if state["phase"] == "complete" and (

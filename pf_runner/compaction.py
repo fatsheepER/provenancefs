@@ -25,6 +25,7 @@ Tier 2 (provider-driven structured handoff):
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 import sqlite3
@@ -34,11 +35,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import pf_runner.host_provider as host_provider
 from pf_runner.contracts import DEFAULT_COMPACT_TAIL_TOKENS
 from pf_runner.host_archive import encode, event, finish_attempt, start_attempt
 from pf_runner.host_provider import (
     ModelUsage,
     Provider,
+    ProviderError,
     send,
     send_with_retry,
 )
@@ -55,6 +58,9 @@ DEFAULT_TIER1_MAX_TOOL_CHARS = 12_000
 DEFAULT_TIER1_FOLD_MIN_CHARS = 800
 DEFAULT_TIER1_KEEP_RECENT_TOOLS = 4
 DEFAULT_TIER1_SNIPPET_CHARS = 240
+DEFAULT_TIER1_FOLD_TRIGGER_TOKENS = 40_000
+DEFAULT_TIER1_FOLD_TRIGGER_FRACTION = 0.50
+DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS = 16_000
 DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS = 4_096
 
 _COMPACTION_SUMMARY_HEADER = "[Compacted Session Handoff Summary]"
@@ -258,6 +264,67 @@ def truncate_tool_result(
     return out, changed
 
 
+def _is_folded_tier1_payload(raw_content: str) -> bool:
+    if '"folded_tier1"' not in raw_content:
+        return False
+    try:
+        parsed = json.loads(raw_content)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and parsed.get("folded_tier1") is True
+
+
+def estimate_tier1_foldable_chars(
+    messages: Sequence[dict[str, Any]],
+    *,
+    fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
+    keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
+) -> tuple[int, int]:
+    """Count older unfolded tool messages eligible for Tier 1 folding and their total chars.
+
+    Read-only helper used to gate Tier 1 folding into coarse cache-friendly batches.
+    """
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    protected_start = max(0, len(tool_indices) - max(0, int(keep_recent_tools)))
+    foldable_count = 0
+    foldable_chars = 0
+    for idx in tool_indices[:protected_start]:
+        raw_content = messages[idx].get("content")
+        if not isinstance(raw_content, str) or len(raw_content) < fold_min_chars:
+            continue
+        if _is_folded_tier1_payload(raw_content):
+            continue
+        foldable_count += 1
+        foldable_chars += len(raw_content)
+    return foldable_count, foldable_chars
+
+
+def should_run_tier1_fold(
+    messages: Sequence[dict[str, Any]],
+    *,
+    estimated_prompt_tokens: int,
+    trigger_tokens: int = DEFAULT_TIER1_FOLD_TRIGGER_TOKENS,
+    min_batch_chars: int = DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
+    fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
+    keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
+) -> bool:
+    """Return True when prompt size and accumulated foldable older tool output justify a batch fold.
+
+    Gating historical message mutation behind both a prompt-token floor and a
+    minimum batch size prevents per-turn KV prefix cache invalidation.
+    """
+    if estimated_prompt_tokens < trigger_tokens:
+        return False
+    foldable_count, foldable_chars = estimate_tier1_foldable_chars(
+        messages,
+        fold_min_chars=fold_min_chars,
+        keep_recent_tools=keep_recent_tools,
+    )
+    if foldable_count <= 0:
+        return False
+    return foldable_chars >= min_batch_chars
+
+
 @dataclass(frozen=True, slots=True)
 class Tier1CompactionResult:
     """Outcome of Tier 1 deterministic tool-output truncation and folding."""
@@ -276,6 +343,7 @@ def compact_tier1(
     fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
     keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
     snippet_chars: int = DEFAULT_TIER1_SNIPPET_CHARS,
+    min_batch_chars: int = 0,
 ) -> Tier1CompactionResult:
     """Apply Tier 1 compaction in-memory without invoking any LLM.
 
@@ -283,7 +351,9 @@ def compact_tier1(
        using bounded head/tail preservation.
     2. Folds older bulky tool messages (outside the newest `keep_recent_tools` tool
        messages and longer than `fold_min_chars`) into concise structured summaries
-       retaining command/path, exit code, and head/tail snippets.
+       retaining command/path, exit code, and head/tail snippets. When
+       `min_batch_chars > 0`, historical folding is skipped unless total foldable
+       chars across older tool outputs reaches `min_batch_chars`.
     """
     copied = [copy.deepcopy(m) for m in messages]
     call_index = _build_tool_call_index(copied)
@@ -291,6 +361,15 @@ def compact_tier1(
     tool_indices = [i for i, m in enumerate(copied) if m.get("role") == "tool"]
     protected_start = max(0, len(tool_indices) - max(0, int(keep_recent_tools)))
     foldable_indices = set(tool_indices[:protected_start])
+
+    allow_fold = True
+    if min_batch_chars > 0:
+        _cnt, foldable_chars = estimate_tier1_foldable_chars(
+            copied,
+            fold_min_chars=fold_min_chars,
+            keep_recent_tools=keep_recent_tools,
+        )
+        allow_fold = foldable_chars >= min_batch_chars
 
     folded_count = 0
     truncated_count = 0
@@ -303,7 +382,7 @@ def compact_tier1(
             continue
         orig_len = len(raw_content)
 
-        if idx in foldable_indices and orig_len >= fold_min_chars:
+        if allow_fold and idx in foldable_indices and orig_len >= fold_min_chars:
             cid = str(msg.get("tool_call_id") or "")
             tool_name, tool_args = call_index.get(cid, ("", {}))
             folded = _fold_tool_payload(raw_content, tool_name, tool_args, snippet_chars=snippet_chars)
@@ -598,6 +677,31 @@ class Tier2CompactionResult:
     attempt_id: int | None = None
 
 
+def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _is_cancelled_exception(exc: BaseException, *, should_stop: Callable[[], bool] | None = None) -> bool:
+    req_cancelled_cls = getattr(host_provider, "RequestCancelled", None)
+    if isinstance(req_cancelled_cls, type) and isinstance(exc, req_cancelled_cls):
+        return True
+    if type(exc).__name__ == "RequestCancelled":
+        return True
+    return isinstance(exc, ProviderError) and should_stop is not None and should_stop()
+
+
 def compact_tier2(
     messages: Sequence[dict[str, Any]],
     provider: Provider,
@@ -656,20 +760,30 @@ def compact_tier2(
             )
 
     try:
+        retry_kwargs: dict[str, Any] = {
+            "transport": transport,
+            "wait": wait,
+            "should_stop": should_stop,
+        }
+        if should_stop is not None and _callable_accepts_kwarg(send_with_retry, "should_cancel"):
+            retry_kwargs["should_cancel"] = should_stop
         response_msg = clean(
             send_with_retry(
                 provider,
                 session_id,
                 req_body,
                 observed,
-                transport=transport,
-                wait=wait,
-                should_stop=should_stop,
+                **retry_kwargs,
             )
         )
     except BaseException as exc:
         if db is not None and attempt_id is not None:
-            status = getattr(exc, "kind", "interrupted") if not isinstance(exc, KeyboardInterrupt) else "interrupted"
+            cancelled = _is_cancelled_exception(exc, should_stop=should_stop)
+            status = (
+                "interrupted"
+                if (cancelled or isinstance(exc, KeyboardInterrupt))
+                else getattr(exc, "kind", "interrupted")
+            )
             with db:
                 finish_attempt(
                     db,
@@ -680,6 +794,8 @@ def compact_tier2(
                     response=None,
                     error=clean(str(exc)),
                 )
+                if cancelled:
+                    db.execute("UPDATE attempts SET charge_for_fuse = 0 WHERE id = ?", (attempt_id,))
         raise
 
     raw_summary = str(response_msg.get("content") or "")
