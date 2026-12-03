@@ -560,6 +560,8 @@ def test_board_rpc_all_actions_and_axi_validation(tmp_path: Path) -> None:
 
         action_invocations = [
             ["list"],
+            ["list", "--status", "all"],
+            ["show", "t1", "--json"],
             ["post", "Fix parser edge case"],
             ["claim", "t1", "--json"],
             ["note", "t1", "Checked failing case"],
@@ -600,7 +602,7 @@ def test_board_rpc_all_actions_and_axi_validation(tmp_path: Path) -> None:
     assert "unknown flag --wat" in bad_flag.stdout
 
     # Local help works with zero socket
-    for help_argv in (["--help"], ["post", "--help"]):
+    for help_argv in (["--help"], ["list", "--help"], ["show", "--help"], ["post", "--help"]):
         hproc = subprocess.run([str(BOARD_BIN), *help_argv], env=env, capture_output=True, text=True, check=True)
         assert "usage:" in hproc.stdout
 

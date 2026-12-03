@@ -1293,6 +1293,38 @@ class BoardService:
             row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return _row_to_task(row) if row is not None else None
 
+    def show_task(self, task_id: str, *, notes_limit: int = 20) -> dict[str, Any]:
+        """Return full task details and recent notes for `board show <task_id>`."""
+        clean_id = task_id.strip()
+        if not clean_id:
+            raise BoardError(
+                "task_id is required for `show`",
+                help_text="Run `board show <task_id>`",
+                code="missing_task_id",
+                exit_code=2,
+            )
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (clean_id,)).fetchone()
+            if row is None:
+                raise BoardError(
+                    f"task '{clean_id}' not found",
+                    help_text="Run `board list` to inspect current task IDs",
+                    code="task_not_found",
+                    exit_code=1,
+                )
+            task = _row_to_task(row)
+            notes = self.list_notes(limit=notes_limit, task_id=clean_id) if notes_limit > 0 else []
+            notes_total_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM notes WHERE task_id = ?",
+                (clean_id,),
+            ).fetchone()
+            notes_total = int(notes_total_row["cnt"] or 0) if notes_total_row is not None else 0
+            return {
+                "task": task.to_dict(),
+                "notes": [n.to_dict() for n in notes],
+                "notes_total": notes_total,
+            }
+
     def list_tasks(
         self,
         *,
@@ -1737,6 +1769,49 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
     return "\n".join(lines) + "\n"
 
 
+def _format_show_text(detail: dict[str, Any]) -> str:
+    task: dict[str, Any] = detail["task"]
+    lines = [
+        "task:",
+        f"  id: {task['id']}",
+        f"  title: {task['title']}",
+        f"  status: {task['status']}",
+        f"  claimed_by: {task['claimed_by'] or '-'}",
+        f"  created_by: {task['created_by']}",
+        f"  created_at: {task['created_at']}",
+        f"  updated_at: {task['updated_at']}",
+    ]
+    if task.get("completed_at"):
+        lines.append(f"  completed_at: {task['completed_at']}")
+    if task.get("result"):
+        lines.append(f"  result: {task['result']}")
+    desc = str(task.get("description") or "")
+    if "\n" in desc:
+        lines.append("  description:")
+        for dline in desc.splitlines():
+            lines.append(f"    {dline}")
+    elif desc:
+        lines.append(f"  description: {desc}")
+    else:
+        lines.append("  description: (none)")
+
+    notes: list[dict[str, Any]] = detail["notes"]
+    notes_total = int(detail.get("notes_total", len(notes)))
+    if not notes:
+        lines.append(f"notes: 0 notes for task {task['id']}")
+    else:
+        lines.append(f"notes[{len(notes)}]{{id,worker,ts,body}}:")
+        for n in notes:
+            lines.append(
+                f"  {n['id']},{_toon_cell(n['worker_id'])},"
+                f"{_toon_cell(n['ts'])},{_toon_cell(n['body'])}"
+            )
+        if notes_total > len(notes):
+            lines.append(f"notes_showing: {len(notes)} of {notes_total} total")
+
+    return "\n".join(lines) + "\n"
+
+
 def dispatch_board_cli(
     board: BoardService,
     argv: Sequence[str],
@@ -1763,26 +1838,30 @@ def dispatch_board_cli(
                 "list",
                 sub_args,
                 value_flags={"--status": "status", "--limit": "limit", "--notes": "notes"},
-                valid_flags_help="--status <open|in_progress|done>, --limit <N>, --notes <N>, --json",
+                valid_flags_help="--status <all|open|in_progress|done>, --limit <N>, --notes <N>, --json",
             )
             if pos:
                 raise BoardError(
                     f"unexpected positional argument(s) for `list`: {' '.join(pos)}",
-                    help_text="Run `board list [--status <open|in_progress|done>] [--limit <N>] [--json]`",
+                    help_text="Run `board list [--status <all|open|in_progress|done>] [--limit <N>] [--json]`",
                     code="unexpected_args",
                     exit_code=2,
                 )
             status_filter: BoardTaskStatus | None = None
             if "status" in opts:
-                try:
-                    status_filter = BoardTaskStatus(opts["status"])
-                except ValueError as exc:
-                    raise BoardError(
-                        f"invalid --status value '{opts['status']}'",
-                        help_text="Valid statuses: open, in_progress, done",
-                        code="invalid_status",
-                        exit_code=2,
-                    ) from exc
+                raw_status = opts["status"].strip().lower()
+                if raw_status == "all":
+                    status_filter = None
+                else:
+                    try:
+                        status_filter = BoardTaskStatus(raw_status)
+                    except ValueError as exc:
+                        raise BoardError(
+                            f"invalid --status value '{opts['status']}'",
+                            help_text="Valid statuses: all, open, in_progress, done",
+                            code="invalid_status",
+                            exit_code=2,
+                        ) from exc
             limit = 100
             if "limit" in opts:
                 try:
@@ -1814,6 +1893,38 @@ def dispatch_board_cli(
             if json_mode:
                 return _format_ok_json(state)
             return RpcResponseFrame(exit_code=0, stdout=_format_list_text(state, status_filter=status_filter))
+
+        if subcmd == "show":
+            pos, opts = _parse_subcommand_args(
+                "show",
+                sub_args,
+                value_flags={"--notes": "notes"},
+                valid_flags_help="--notes <N>, --json",
+            )
+            if len(pos) != 1:
+                raise BoardError(
+                    "exactly one <task_id> is required for `show`",
+                    help_text="Run `board show <task_id>`",
+                    code="missing_task_id",
+                    exit_code=2,
+                )
+            notes_limit = 20
+            if "notes" in opts:
+                try:
+                    notes_limit = int(opts["notes"])
+                    if notes_limit < 0:
+                        raise ValueError("notes must be >= 0")
+                except ValueError as exc:
+                    raise BoardError(
+                        f"invalid --notes value '{opts['notes']}' (must be >= 0 integer)",
+                        help_text="Run `board show <task_id> --notes 20`",
+                        code="invalid_notes_limit",
+                        exit_code=2,
+                    ) from exc
+            detail = board.show_task(pos[0], notes_limit=notes_limit)
+            if json_mode:
+                return _format_ok_json(detail)
+            return RpcResponseFrame(exit_code=0, stdout=_format_show_text(detail))
 
         if subcmd == str(BoardAction.POST):
             pos, opts = _parse_subcommand_args(
@@ -1872,7 +1983,10 @@ def dispatch_board_cli(
             if task.description:
                 desc_preview = task.description
                 if len(desc_preview) > 500:
-                    desc_preview = f"{desc_preview[:500]}... (truncated, {len(task.description)} chars total)"
+                    desc_preview = (
+                        f"{desc_preview[:500]}... (truncated, {len(task.description)} chars total; "
+                        f"run `board show {task.id}` for full description)"
+                    )
                 lines.append(f"desc: {desc_preview}")
             if task.is_integration:
                 lines.append(
@@ -2017,7 +2131,7 @@ def dispatch_board_cli(
 
         raise BoardError(
             f"unknown subcommand '{subcmd}'",
-            help_text="valid subcommands: list, post, claim, done, note, release, finalize",
+            help_text="valid subcommands: list, show, post, claim, done, note, release, finalize",
             code="unknown_subcommand",
             exit_code=2,
         )

@@ -6,9 +6,13 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
-from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind
+import pytest
+
+from pf_core.contracts import PF_TRACE_DIR, STORE_DB_FILENAME, PassiveNoticeKind
 from pf_core.store import Store
+from pf_plugins.harbor.docker import ExecResult
 from pf_plugins.harbor.results import VerificationResult
 from pf_runner.board import BoardService
 from pf_runner.cli import build_parser, resolve_provider
@@ -28,12 +32,18 @@ from pf_runner.contracts import (
 from pf_runner.git_runtime import (
     GIT_EVENTS_FILENAME,
     GIT_STATE_DIRNAME,
+    GitRpcServer,
+    GitRuntime,
+    GitWorkerHandle,
+    _chown_container_paths_best_effort,
+    _find_foreign_owned_relpaths,
     _rewrite_push_main_refspec,
+    _run_host_git,
     build_git_workspace_prompt,
 )
 from pf_runner.host_archive import archive, encode, event, finish_attempt, save, start_attempt
 from pf_runner.metrics import collect_summary_metrics, write_summary_metrics
-from pf_runner.pf_runtime import build_pf_workspace_prompt
+from pf_runner.pf_runtime import PFRuntime, PFWorkerHandle, build_pf_workspace_prompt
 
 
 def test_workspace_prompts_are_symmetric_in_length_and_structure() -> None:
@@ -45,8 +55,35 @@ def test_workspace_prompts_are_symmetric_in_length_and_structure() -> None:
     assert "[INTEGRATION]" in pf_p
     assert "pf publish" not in git_p
     assert "git push" not in pf_p
+    assert "pf log <path>[@vN]" in pf_p
+    assert "pf show <path@vN|dN|aN>" in pf_p
     # Keep prompt length balanced within a reasonable symmetric margin.
     assert abs(len(git_p) - len(pf_p)) < 120
+
+
+def test_run_host_git_forces_c_locale_despite_chinese_host_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LANG", "zh_CN.UTF-8")
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    monkeypatch.setenv("LANGUAGE", "zh_CN:zh")
+
+    _run_host_git(["init", "--initial-branch=main"], cwd=tmp_path)
+    proc = _run_host_git(["status"], cwd=tmp_path)
+    assert "On branch main" in proc.stdout
+    assert "位于分支" not in proc.stdout
+
+    captured_env: dict[str, str] = {}
+
+    def _fake_run(*args: Any, **kwargs: Any) -> Any:
+        captured_env.update(kwargs["env"])
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("pf_runner.git_runtime.subprocess.run", _fake_run)
+    _run_host_git(["status"], cwd=tmp_path)
+    assert captured_env["LC_ALL"] == "C"
+    assert captured_env["LANG"] == "C"
+    assert captured_env["LANGUAGE"] == "C"
 
 
 def test_git_push_main_refspec_translation() -> None:
@@ -350,6 +387,219 @@ def test_metrics_aggregates_git_arm_events(tmp_path: Path) -> None:
     assert summary.collaboration.trunk_publishes == 2
     assert summary.collaboration.merge_conflicts == 1
     assert summary.negative_exp_compaction.discard_total == 0
+
+
+def test_metrics_git_conflicts_detects_english_localized_and_events_fallback(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-git-conflicts"
+    (run_dir / GIT_STATE_DIRNAME).mkdir(parents=True)
+
+    # w1: localized Chinese git pull conflict + intermediate `git status` showing 未合并的路径 + resolve commit.
+    w1_dir = run_dir / WORKERS_DIRNAME / "w1"
+    with archive(w1_dir) as db, db:
+        _insert_receipt(db, "L1", "c0", "bash", {"command": "board note '讨论冲突策略'"}, {"exit_code": 0, "output": "冲突"})
+        _insert_receipt(
+            db,
+            "L1",
+            "c1",
+            "bash",
+            {"command": "git pull"},
+            {"exit_code": 1, "output": "自动合并 a.py\n冲突（内容）：合并冲突于 a.py\n自动合并失败，修正冲突然后提交修正的结果。"},
+        )
+        _insert_receipt(
+            db,
+            "L1",
+            "c2",
+            "bash",
+            {"command": "git status"},
+            {"exit_code": 0, "output": "未合并的路径：\n  双方修改： a.py"},
+        )
+        _insert_receipt(db, "L1", "c3", "edit_file", {"path": "a.py"}, {"ok": True})
+        _insert_receipt(db, "L1", "c4", "bash", {"command": "git add a.py && git commit -m 'resolve'"}, {"exit_code": 0, "output": "[worker/w1]"})
+
+    # w2: English conflict detected via Unmerged paths / CONFLICT + resolve commit.
+    w2_dir = run_dir / WORKERS_DIRNAME / "w2"
+    with archive(w2_dir) as db, db:
+        _insert_receipt(
+            db,
+            "L1",
+            "c1",
+            "bash",
+            {"command": "git merge origin/main"},
+            {"exit_code": 1, "output": "CONFLICT (content): Merge conflict in b.py\nAutomatic merge failed"},
+        )
+        _insert_receipt(db, "L1", "c2", "bash", {"command": "git commit -m 'fix b.py'"}, {"exit_code": 0, "output": "ok"})
+
+    # w3: Unrecognized locale/truncated stdout, backed by `git-state/events.jsonl` conflict_detected=true.
+    w3_dir = run_dir / WORKERS_DIRNAME / "w3"
+    with archive(w3_dir) as db, db:
+        _insert_receipt(db, "L1", "c1", "bash", {"command": "git pull"}, {"exit_code": 1, "output": "fatal: truncated"})
+        _insert_receipt(db, "L1", "c2", "edit_file", {"path": "c.py"}, {"ok": True})
+        _insert_receipt(db, "L1", "c3", "bash", {"command": "git commit -m 'resolve c.py'"}, {"exit_code": 0, "output": "ok"})
+
+    events = [
+        {"ts": "2026-12-03T00:00:01Z", "worker_id": "w1", "subcommand": "pull", "exit_code": 1, "conflict_detected": True},
+        {"ts": "2026-12-03T00:00:02Z", "worker_id": "w2", "subcommand": "merge", "exit_code": 1, "conflict_detected": True},
+        {"ts": "2026-12-03T00:00:03Z", "worker_id": "w3", "subcommand": "pull", "exit_code": 1, "conflict_detected": True},
+    ]
+    (run_dir / GIT_STATE_DIRNAME / GIT_EVENTS_FILENAME).write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n",
+        encoding="utf-8",
+    )
+
+    run_state = RunState(
+        run_id="TB4-R1-4.1-Git-002",
+        task_slug="wal-recovery-ordering",
+        arm=Arm.GIT,
+        mode=RunMode.TRACK_A,
+        status=RunStatus.COMPLETED,
+        workers_count=3,
+        model="deepseek-v4.1-flash",
+        provider="opencode",
+        git_commit_short="1d0a21e",
+    )
+    (run_dir / RUN_STATE_FILENAME).write_text(run_state.to_json(), encoding="utf-8")
+
+    summary = collect_summary_metrics(run_dir)
+    assert summary.collaboration.merge_conflicts == 3
+    # w1: 3 turns (git status + edit_file + git commit), w2: 1 turn (git commit), w3: 2 turns (edit_file + git commit).
+    assert summary.collaboration.conflict_resolution_turns == 6
+
+
+def test_chown_container_paths_best_effort_and_teardown_hooks(tmp_path: Path) -> None:
+    ctr = MagicMock()
+    ctr.exec.return_value = ExecResult(exit_code=0, stdout="", stderr="", duration_ms=5)
+
+    # Runs chown -Rh <uid>:<gid> when container runs as root and host uid != 0.
+    ok = _chown_container_paths_best_effort(
+        ctr,
+        ("/app", "/", PF_TRACE_DIR),
+        runs_as_root=True,
+        host_uid=1000,
+        host_gid=1000,
+        timeout_sec=3.0,
+    )
+    assert ok is True
+    ctr.exec.assert_called_once_with(
+        ["chown", "-Rh", "1000:1000", "/app", PF_TRACE_DIR],
+        user="0:0",
+        timeout_sec=3.0,
+    )
+
+    # Skips when container does not run as root or host uid is 0.
+    ctr.reset_mock()
+    assert _chown_container_paths_best_effort(ctr, ("/app",), runs_as_root=False, host_uid=1000, host_gid=1000) is False
+    assert _chown_container_paths_best_effort(ctr, ("/app",), runs_as_root=True, host_uid=0, host_gid=0) is False
+    ctr.exec.assert_not_called()
+
+    # Suppresses exceptions without raising so teardown never blocks.
+    ctr.exec.side_effect = RuntimeError("container stopped")
+    assert _chown_container_paths_best_effort(ctr, ("/app",), runs_as_root=True, host_uid=1000, host_gid=1000) is False
+
+    # Verify GitRuntime.stop_worker runs chown BEFORE container.remove(force=True).
+    call_order: list[str] = []
+    git_ctr = MagicMock()
+    git_ctr.exec.side_effect = lambda cmd, **kw: (
+        call_order.append(f"exec:{' '.join(cmd)}"),
+        ExecResult(exit_code=0, stdout="", stderr="", duration_ms=1),
+    )[1]
+    git_ctr.remove.side_effect = lambda **kw: call_order.append("remove")
+
+    git_rt = GitRuntime.__new__(GitRuntime)
+    git_rt._lock = MagicMock()
+    git_rt._lock.__enter__.return_value = None
+    git_rt._lock.__exit__.return_value = None
+    git_rt._rpc_server = None
+    git_rt.spec = MagicMock(workdir="/app")
+    git_rt._workers = {
+        "w1": GitWorkerHandle(
+            worker_id="w1",
+            session_id="w1",
+            worktree_dir=tmp_path,
+            container=git_ctr,
+            container_name="c-git",
+            workspace=MagicMock(),
+            compaction_snapshot=lambda: "",
+            runs_as_root=True,
+        )
+    }
+    git_rt.stop_worker("w1")
+    assert len(call_order) == 2
+    assert call_order[0].startswith("exec:chown -Rh ") and call_order[0].endswith(" /app")
+    assert call_order[1] == "remove"
+
+    # Verify PFRuntime.stop_worker runs chown on PF_TRACE_DIR BEFORE container.remove(force=True) and mounted.stop().
+    pf_order: list[str] = []
+    pf_ctr = MagicMock()
+    pf_ctr.exec.side_effect = lambda cmd, **kw: (
+        pf_order.append(f"exec:{' '.join(cmd)}"),
+        ExecResult(exit_code=0, stdout="", stderr="", duration_ms=1),
+    )[1]
+    pf_ctr.remove.side_effect = lambda **kw: pf_order.append("remove")
+    mounted = MagicMock()
+    mounted.stop.side_effect = lambda: pf_order.append("unmount")
+
+    pf_rt = PFRuntime.__new__(PFRuntime)
+    pf_rt._lock = MagicMock()
+    pf_rt._lock.__enter__.return_value = None
+    pf_rt._lock.__exit__.return_value = None
+    pf_rt._rpc_server = None
+    pf_rt._workers = {
+        "w1": PFWorkerHandle(
+            worker_id="w1",
+            session_id="w1",
+            mountpoint=tmp_path,
+            mounted=mounted,
+            container=pf_ctr,
+            container_name="c-pf",
+            workspace=MagicMock(),
+            compaction_snapshot=lambda: "",
+            tool_store=MagicMock(),
+            rpc_store=MagicMock(),
+            rpc_runner=MagicMock(),
+            runs_as_root=True,
+        )
+    }
+    pf_rt.stop_worker("w1")
+    assert len(pf_order) == 3
+    assert pf_order[0].startswith("exec:chown -Rh ") and pf_order[0].endswith(f" {PF_TRACE_DIR}")
+    assert pf_order[1] == "remove"
+    assert pf_order[2] == "unmount"
+
+
+def test_git_rpc_reclaims_foreign_owned_paths_before_worktree_git_cmd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pf_core.contracts import RpcRequestFrame
+
+    wt = tmp_path / "wt"
+    (wt / ".git").mkdir(parents=True)
+    (wt / "results").mkdir()
+    (wt / "results" / "walk.npz").write_bytes(b"npz")
+
+    # Using a different host_uid simulates root-created entries while skipping `.git`.
+    foreign = _find_foreign_owned_relpaths(wt, host_uid=999999)
+    assert foreign == ["results"]
+
+    reclaimed_batches: list[tuple[str, ...]] = []
+    srv = GitRpcServer(
+        tmp_path / "git.sock",
+        container_workdir="/app",
+        events_log_path=tmp_path / "events.jsonl",
+    )
+    srv.register_worker(
+        "w1",
+        wt,
+        reclaim_ownership=lambda paths: (reclaimed_batches.append(tuple(paths)), True)[1],
+    )
+    monkeypatch.setattr("pf_runner.git_runtime._find_foreign_owned_relpaths", lambda root, uid: ["results"])
+    monkeypatch.setattr(
+        "pf_runner.git_runtime._run_host_git",
+        lambda argv, **kw: MagicMock(returncode=0, stdout="Already up to date.\n", stderr=""),
+    )
+
+    resp = srv._execute_git(RpcRequestFrame(argv=("pull", "--no-edit"), cwd="/app", worker_id="w1"))
+    assert resp.exit_code == 0
+    assert reclaimed_batches == [("/app/results",)]
 
 
 def test_view_freeze_all_flushes_active_cpr_command_window_and_merges_result(tmp_path: Path) -> None:
