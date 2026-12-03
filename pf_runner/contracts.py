@@ -1,0 +1,617 @@
+"""Cross-module runner, coordination board, monitoring, and metrics contracts.
+
+This module defines the persisted run layout, status enums, operator-sovereignty
+warning records, decentralized board actions, and the 5-group symmetric evaluation
+metrics schema (`summary.json`).
+
+Any modification to persisted filenames, enums, Docker labels, or systemd prefixes
+here MUST be synchronized with `~/codes/swe-milestone-watch/contracts.py`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any
+
+from pf_core.contracts import PassiveNoticeKind, validate_identifier
+
+# ---------------------------------------------------------------------------
+# Schema versions & on-disk run layout constants
+# ---------------------------------------------------------------------------
+
+RUN_STATE_SCHEMA_VERSION = "pf.run_state.v1"
+SUMMARY_SCHEMA_VERSION = "pf.summary.v1"
+BOARD_SCHEMA_VERSION = "pf.board.v1"
+
+RUN_STATE_FILENAME = "run_state.json"
+SUMMARY_FILENAME = "summary.json"
+BOARD_DB_FILENAME = "board.sqlite3"
+PF_STATE_DIRNAME = "pf-state"
+WORKERS_DIRNAME = "workers"
+SESSION_DB_FILENAME = "session.sqlite3"
+VERIFIER_DIRNAME = "verifier"
+CHECKPOINTS_DIRNAME = "checkpoints"
+
+# Runtime process / container / systemd conventions (monitored by swe-watch)
+SYSTEMD_UNIT_PREFIX = "tb4-r1-"
+DOCKER_LABEL_RUN_ID = "org.provenancefs.run-id"
+DOCKER_LABEL_ARM = "org.provenancefs.arm"
+DOCKER_LABEL_WORKER_ID = "org.provenancefs.worker-id"
+DOCKER_LABEL_SESSION_ID = "org.provenancefs.session-id"
+
+# Operational defaults (Section 5 & 6 of TB4 Round 1 Plan)
+DEFAULT_WALL_TIMEOUT_SEC = 3600
+DEFAULT_MAX_TOTAL_TOKENS = 300_000_000
+DEFAULT_COMPACT_TAIL_TOKENS = 16_000
+DEFAULT_BOARD_NOTE_MAX_CHARS = 500
+INTEGRATION_TASK_TAG = "[INTEGRATION]"
+
+STANDARD_RUN_ID_RE = re.compile(r"^TB4-R1-[0-9]+\.[0-9]+[a-z]?-(?:(?:Git|PF)-)?[0-9]{3}$")
+
+# Required SQLite tables for read-only monitor schema_drift verification.
+RUNNER_REQUIRED_TABLES: dict[str, dict[str, frozenset[str]]] = {
+    "board": {
+        "tasks": frozenset({"id", "title", "status", "claimed_by", "created_at", "updated_at"}),
+        "events": frozenset({"id", "ts", "worker_id", "action", "task_id"}),
+    },
+    "session": {
+        "attempts": frozenset({"id", "logical_id", "started", "status", "charge_for_fuse"}),
+        "events": frozenset({"id", "kind", "detail"}),
+        "receipts": frozenset({"id", "logical_id", "name", "result"}),
+        "checkpoint": frozenset({"id", "state"}),
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+
+
+class Arm(StrEnum):
+    """Symmetric evaluation arm."""
+
+    GIT = "git"
+    PF = "pf"
+
+
+class RunMode(StrEnum):
+    """Execution mode covering Track A multi-agent and Track B fork interfaces."""
+
+    TRACK_A = "track-a"
+    SILENT_PREFIX = "silent-prefix"
+    RESUME_FORK = "resume-fork"
+
+
+class RunStatus(StrEnum):
+    """Top-level run lifecycle status persisted in `run_state.json`."""
+
+    INITIALIZING = "initializing"
+    RUNNING = "running"
+    HOLD = "hold"
+    CAP_REACHED = "cap_reached"
+    COMPLETED = "completed"
+    PAUSED = "paused"
+    FAILED = "failed"
+
+
+class WorkerStatus(StrEnum):
+    """Per-worker lifecycle status inside a multi-worker run."""
+
+    WAITING = "waiting"
+    RUNNING = "running"
+    HOLD = "hold"
+    ISOLATED = "isolated"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class PauseReason(StrEnum):
+    """Canonical pause/hold reasons consumed by both runner and swe-watch."""
+
+    WALL_TIMEOUT = "wall_timeout"
+    TOKEN_FUSE = "token_fuse"
+    USAGE_LIMIT = "usage_limit"
+    TRANSIENT = "transient"
+    CONTEXT_LENGTH = "context_length"
+    WORKSPACE_ERROR = "workspace_error"
+    WORKER_ISOLATED = "worker_isolated"
+    OPERATOR_STOP = "operator_stop"
+    CONFIGURATION = "configuration"
+
+
+class BoardAction(StrEnum):
+    """Deterministic attachment-free task board actions."""
+
+    LIST = "list"
+    POST = "post"
+    CLAIM = "claim"
+    DONE = "done"
+    NOTE = "note"
+    RELEASE = "release"
+    FINALIZE = "finalize"
+
+
+class BoardTaskStatus(StrEnum):
+    """Task lifecycle on `board.sqlite3`."""
+
+    OPEN = "open"
+    IN_PROGRESS = "in_progress"
+    DONE = "done"
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Operator Sovereignty warnings (warn-only, never hard-block!)
+# ---------------------------------------------------------------------------
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def is_standard_run_id(run_id: str) -> bool:
+    """Check whether `run_id` matches the TB4-R1 naming convention (advisory only)."""
+    return bool(STANDARD_RUN_ID_RE.match(run_id))
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrityWarning:
+    """Structured warning recorded on drift/mismatch without ever blocking launch or resume."""
+
+    code: str
+    message: str
+    expected: str | None = None
+    actual: str | None = None
+    recorded_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "expected": self.expected,
+            "actual": self.actual,
+            "recorded_at": self.recorded_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> IntegrityWarning:
+        return cls(
+            code=str(data["code"]),
+            message=str(data["message"]),
+            expected=data.get("expected"),
+            actual=data.get("actual"),
+            recorded_at=str(data.get("recorded_at") or utc_now_iso()),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Run state contract (`run_state.json`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerStateSnapshot:
+    """Per-worker runtime state written into `run_state.json`."""
+
+    worker_id: str
+    session_id: str
+    status: WorkerStatus
+    container_name: str | None = None
+    pause_reason: PauseReason | None = None
+    active_task_id: str | None = None
+    turns: int = 0
+    total_tokens: int = 0
+    updated_at: str = field(default_factory=utc_now_iso)
+
+    def __post_init__(self) -> None:
+        validate_identifier(self.worker_id, field_name="worker_id")
+        validate_identifier(self.session_id, field_name="session_id")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "worker_id": self.worker_id,
+            "session_id": self.session_id,
+            "status": str(self.status),
+            "container_name": self.container_name,
+            "pause_reason": str(self.pause_reason) if self.pause_reason is not None else None,
+            "active_task_id": self.active_task_id,
+            "turns": self.turns,
+            "total_tokens": self.total_tokens,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkerStateSnapshot:
+        raw_pause = data.get("pause_reason")
+        return cls(
+            worker_id=str(data["worker_id"]),
+            session_id=str(data["session_id"]),
+            status=WorkerStatus(data["status"]),
+            container_name=data.get("container_name"),
+            pause_reason=PauseReason(raw_pause) if raw_pause else None,
+            active_task_id=data.get("active_task_id"),
+            turns=int(data.get("turns", 0)),
+            total_tokens=int(data.get("total_tokens", 0)),
+            updated_at=str(data.get("updated_at") or utc_now_iso()),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RunState:
+    """Top-level persisted run state consumed by `--resume` and `swe-watch`."""
+
+    run_id: str
+    task_slug: str
+    arm: Arm
+    mode: RunMode
+    status: RunStatus
+    workers_count: int
+    model: str
+    provider: str
+    git_commit_short: str
+    wall_timeout_sec: int = DEFAULT_WALL_TIMEOUT_SEC
+    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
+    pause_reason: PauseReason | None = None
+    started_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+    ended_at: str | None = None
+    workers: tuple[WorkerStateSnapshot, ...] = ()
+    warnings: tuple[IntegrityWarning, ...] = ()
+    schema_version: str = RUN_STATE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        validate_identifier(self.run_id, field_name="run_id")
+        validate_identifier(self.task_slug, field_name="task_slug")
+        if self.workers_count < 1:
+            raise ValueError(f"workers_count must be >= 1: {self.workers_count}")
+        if self.wall_timeout_sec <= 0:
+            raise ValueError(f"wall_timeout_sec must be > 0: {self.wall_timeout_sec}")
+        if self.max_total_tokens <= 0:
+            raise ValueError(f"max_total_tokens must be > 0: {self.max_total_tokens}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "task_slug": self.task_slug,
+            "arm": str(self.arm),
+            "mode": str(self.mode),
+            "status": str(self.status),
+            "pause_reason": str(self.pause_reason) if self.pause_reason is not None else None,
+            "workers_count": self.workers_count,
+            "model": self.model,
+            "provider": self.provider,
+            "git_commit_short": self.git_commit_short,
+            "wall_timeout_sec": self.wall_timeout_sec,
+            "max_total_tokens": self.max_total_tokens,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "ended_at": self.ended_at,
+            "workers": [w.to_dict() for w in self.workers],
+            "warnings": [w.to_dict() for w in self.warnings],
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RunState:
+        raw_pause = data.get("pause_reason")
+        return cls(
+            schema_version=str(data.get("schema_version", RUN_STATE_SCHEMA_VERSION)),
+            run_id=str(data["run_id"]),
+            task_slug=str(data["task_slug"]),
+            arm=Arm(data["arm"]),
+            mode=RunMode(data["mode"]),
+            status=RunStatus(data["status"]),
+            pause_reason=PauseReason(raw_pause) if raw_pause else None,
+            workers_count=int(data["workers_count"]),
+            model=str(data["model"]),
+            provider=str(data["provider"]),
+            git_commit_short=str(data["git_commit_short"]),
+            wall_timeout_sec=int(data.get("wall_timeout_sec", DEFAULT_WALL_TIMEOUT_SEC)),
+            max_total_tokens=int(data.get("max_total_tokens", DEFAULT_MAX_TOTAL_TOKENS)),
+            started_at=str(data.get("started_at") or utc_now_iso()),
+            updated_at=str(data.get("updated_at") or utc_now_iso()),
+            ended_at=data.get("ended_at"),
+            workers=tuple(WorkerStateSnapshot.from_dict(w) for w in data.get("workers", ())),
+            warnings=tuple(IntegrityWarning.from_dict(w) for w in data.get("warnings", ())),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> RunState:
+        return cls.from_dict(json.loads(raw))
+
+
+# ---------------------------------------------------------------------------
+# 5-Group Symmetric Evaluation Metrics (`summary.json`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeMetrics:
+    """Group 1: Official verifier reward and fine-grained CTRF/reward-details breakdown."""
+
+    reward: float | None = None
+    verified: bool = False
+    cap_reached: bool = False
+    ctrf_passed: int = 0
+    ctrf_failed: int = 0
+    ctrf_skipped: int = 0
+    ctrf_total: int = 0
+    reward_details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reward": self.reward,
+            "verified": self.verified,
+            "cap_reached": self.cap_reached,
+            "ctrf_passed": self.ctrf_passed,
+            "ctrf_failed": self.ctrf_failed,
+            "ctrf_skipped": self.ctrf_skipped,
+            "ctrf_total": self.ctrf_total,
+            "reward_details": dict(self.reward_details),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> OutcomeMetrics:
+        raw_reward = data.get("reward")
+        return cls(
+            reward=float(raw_reward) if raw_reward is not None else None,
+            verified=bool(data.get("verified", False)),
+            cap_reached=bool(data.get("cap_reached", False)),
+            ctrf_passed=int(data.get("ctrf_passed", 0)),
+            ctrf_failed=int(data.get("ctrf_failed", 0)),
+            ctrf_skipped=int(data.get("ctrf_skipped", 0)),
+            ctrf_total=int(data.get("ctrf_total", 0)),
+            reward_details=dict(data.get("reward_details") or {}),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CostTimingMetrics:
+    """Group 2: Retained/waste tokens (including compaction), logical LLM time, and wall time."""
+
+    retained_input_tokens: int = 0
+    retained_output_tokens: int = 0
+    retained_cached_tokens: int = 0
+    compaction_tokens: int = 0
+    waste_tokens: int = 0
+    total_tokens: int = 0
+    logical_llm_ms: int = 0
+    wall_clock_ms: int = 0
+    avg_task_duration_ms: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "retained_input_tokens": self.retained_input_tokens,
+            "retained_output_tokens": self.retained_output_tokens,
+            "retained_cached_tokens": self.retained_cached_tokens,
+            "compaction_tokens": self.compaction_tokens,
+            "waste_tokens": self.waste_tokens,
+            "total_tokens": self.total_tokens,
+            "logical_llm_ms": self.logical_llm_ms,
+            "wall_clock_ms": self.wall_clock_ms,
+            "avg_task_duration_ms": self.avg_task_duration_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CostTimingMetrics:
+        avg_ms = data.get("avg_task_duration_ms")
+        return cls(
+            retained_input_tokens=int(data.get("retained_input_tokens", 0)),
+            retained_output_tokens=int(data.get("retained_output_tokens", 0)),
+            retained_cached_tokens=int(data.get("retained_cached_tokens", 0)),
+            compaction_tokens=int(data.get("compaction_tokens", 0)),
+            waste_tokens=int(data.get("waste_tokens", 0)),
+            total_tokens=int(data.get("total_tokens", 0)),
+            logical_llm_ms=int(data.get("logical_llm_ms", 0)),
+            wall_clock_ms=int(data.get("wall_clock_ms", 0)),
+            avg_task_duration_ms=float(avg_ms) if avg_ms is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CollaborationMetrics:
+    """Group 3: Board actions, trunk sync/publish counts, and merge conflict friction."""
+
+    board_posts: int = 0
+    board_claims: int = 0
+    board_dones: int = 0
+    board_releases: int = 0
+    board_notes: int = 0
+    trunk_syncs: int = 0
+    trunk_publishes: int = 0
+    merge_conflicts: int = 0
+    conflict_resolution_turns: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "board_posts": self.board_posts,
+            "board_claims": self.board_claims,
+            "board_dones": self.board_dones,
+            "board_releases": self.board_releases,
+            "board_notes": self.board_notes,
+            "trunk_syncs": self.trunk_syncs,
+            "trunk_publishes": self.trunk_publishes,
+            "merge_conflicts": self.merge_conflicts,
+            "conflict_resolution_turns": self.conflict_resolution_turns,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CollaborationMetrics:
+        return cls(
+            board_posts=int(data.get("board_posts", 0)),
+            board_claims=int(data.get("board_claims", 0)),
+            board_dones=int(data.get("board_dones", 0)),
+            board_releases=int(data.get("board_releases", 0)),
+            board_notes=int(data.get("board_notes", 0)),
+            trunk_syncs=int(data.get("trunk_syncs", 0)),
+            trunk_publishes=int(data.get("trunk_publishes", 0)),
+            merge_conflicts=int(data.get("merge_conflicts", 0)),
+            conflict_resolution_turns=int(data.get("conflict_resolution_turns", 0)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactFreshnessMetrics:
+    """Group 4: Duplicate builds/simulations and stale artifact/command detections."""
+
+    repeated_builds_or_sims: int = 0
+    stale_artifacts_notices: int = 0
+    stale_commands_notices: int = 0
+    stale_triggered_reruns: int = 0
+    integration_stale_detections: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repeated_builds_or_sims": self.repeated_builds_or_sims,
+            "stale_artifacts_notices": self.stale_artifacts_notices,
+            "stale_commands_notices": self.stale_commands_notices,
+            "stale_triggered_reruns": self.stale_triggered_reruns,
+            "integration_stale_detections": self.integration_stale_detections,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ArtifactFreshnessMetrics:
+        return cls(
+            repeated_builds_or_sims=int(data.get("repeated_builds_or_sims", 0)),
+            stale_artifacts_notices=int(data.get("stale_artifacts_notices", 0)),
+            stale_commands_notices=int(data.get("stale_commands_notices", 0)),
+            stale_triggered_reruns=int(data.get("stale_triggered_reruns", 0)),
+            integration_stale_detections=int(data.get("integration_stale_detections", 0)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NegativeExpCompactionMetrics:
+    """Group 5: Dead-end discards, passive reminder causal hit rate, and compaction recovery."""
+
+    discard_total: int = 0
+    discard_with_note: int = 0
+    passive_notices_by_kind: dict[str, int] = field(
+        default_factory=lambda: {str(k): 0 for k in PassiveNoticeKind}
+    )
+    passive_causal_hits_within_3_turns: int = 0
+    passive_causal_hit_rate: float | None = None
+    compaction_tier1_count: int = 0
+    compaction_tier2_count: int = 0
+    post_compaction_rereads: int = 0
+    post_compaction_repeats: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "discard_total": self.discard_total,
+            "discard_with_note": self.discard_with_note,
+            "passive_notices_by_kind": dict(self.passive_notices_by_kind),
+            "passive_causal_hits_within_3_turns": self.passive_causal_hits_within_3_turns,
+            "passive_causal_hit_rate": self.passive_causal_hit_rate,
+            "compaction_tier1_count": self.compaction_tier1_count,
+            "compaction_tier2_count": self.compaction_tier2_count,
+            "post_compaction_rereads": self.post_compaction_rereads,
+            "post_compaction_repeats": self.post_compaction_repeats,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NegativeExpCompactionMetrics:
+        raw_notices = data.get("passive_notices_by_kind") or {}
+        notices = {str(k): int(raw_notices.get(str(k), 0)) for k in PassiveNoticeKind}
+        raw_rate = data.get("passive_causal_hit_rate")
+        return cls(
+            discard_total=int(data.get("discard_total", 0)),
+            discard_with_note=int(data.get("discard_with_note", 0)),
+            passive_notices_by_kind=notices,
+            passive_causal_hits_within_3_turns=int(data.get("passive_causal_hits_within_3_turns", 0)),
+            passive_causal_hit_rate=float(raw_rate) if raw_rate is not None else None,
+            compaction_tier1_count=int(data.get("compaction_tier1_count", 0)),
+            compaction_tier2_count=int(data.get("compaction_tier2_count", 0)),
+            post_compaction_rereads=int(data.get("post_compaction_rereads", 0)),
+            post_compaction_repeats=int(data.get("post_compaction_repeats", 0)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SummaryMetrics:
+    """Canonical `summary.json` ledger uniting run identity with all 5 symmetric metric groups."""
+
+    run_id: str
+    task_slug: str
+    arm: Arm
+    mode: RunMode
+    status: RunStatus
+    workers_count: int
+    model: str
+    provider: str
+    git_commit_short: str
+    started_at: str
+    ended_at: str | None = None
+    outcome: OutcomeMetrics = field(default_factory=OutcomeMetrics)
+    cost_timing: CostTimingMetrics = field(default_factory=CostTimingMetrics)
+    collaboration: CollaborationMetrics = field(default_factory=CollaborationMetrics)
+    artifact_freshness: ArtifactFreshnessMetrics = field(default_factory=ArtifactFreshnessMetrics)
+    negative_exp_compaction: NegativeExpCompactionMetrics = field(default_factory=NegativeExpCompactionMetrics)
+    integrity_warnings: tuple[IntegrityWarning, ...] = ()
+    schema_version: str = SUMMARY_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        validate_identifier(self.run_id, field_name="run_id")
+        validate_identifier(self.task_slug, field_name="task_slug")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "task_slug": self.task_slug,
+            "arm": str(self.arm),
+            "mode": str(self.mode),
+            "status": str(self.status),
+            "workers_count": self.workers_count,
+            "model": self.model,
+            "provider": self.provider,
+            "git_commit_short": self.git_commit_short,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "outcome": self.outcome.to_dict(),
+            "cost_timing": self.cost_timing.to_dict(),
+            "collaboration": self.collaboration.to_dict(),
+            "artifact_freshness": self.artifact_freshness.to_dict(),
+            "negative_exp_compaction": self.negative_exp_compaction.to_dict(),
+            "integrity_warnings": [w.to_dict() for w in self.integrity_warnings],
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SummaryMetrics:
+        return cls(
+            schema_version=str(data.get("schema_version", SUMMARY_SCHEMA_VERSION)),
+            run_id=str(data["run_id"]),
+            task_slug=str(data["task_slug"]),
+            arm=Arm(data["arm"]),
+            mode=RunMode(data["mode"]),
+            status=RunStatus(data["status"]),
+            workers_count=int(data["workers_count"]),
+            model=str(data["model"]),
+            provider=str(data["provider"]),
+            git_commit_short=str(data["git_commit_short"]),
+            started_at=str(data["started_at"]),
+            ended_at=data.get("ended_at"),
+            outcome=OutcomeMetrics.from_dict(data.get("outcome") or {}),
+            cost_timing=CostTimingMetrics.from_dict(data.get("cost_timing") or {}),
+            collaboration=CollaborationMetrics.from_dict(data.get("collaboration") or {}),
+            artifact_freshness=ArtifactFreshnessMetrics.from_dict(data.get("artifact_freshness") or {}),
+            negative_exp_compaction=NegativeExpCompactionMetrics.from_dict(
+                data.get("negative_exp_compaction") or {}
+            ),
+            integrity_warnings=tuple(IntegrityWarning.from_dict(w) for w in data.get("integrity_warnings", ())),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> SummaryMetrics:
+        return cls.from_dict(json.loads(raw))

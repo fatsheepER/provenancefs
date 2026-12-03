@@ -1,0 +1,39 @@
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+.env_private*
+.pypirc
+
+# Python environments, caches, and build outputs
+.venv/
+venv/
+__pycache__/
+*.py[codz]
+*.egg-info/
+build/
+dist/
+.coverage*
+.pytest_cache/
+.ruff_cache/
+
+# Native C11 build outputs
+native/build/
+*.o
+*.a
+
+# Experiment runs, local data, and temporary state
+runs/
+trials/
+worktrees/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+
+# Local IDE / editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

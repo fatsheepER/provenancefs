@@ -1,0 +1,56 @@
+# AGENTS.md
+
+本仓库（`~/codes/provenancefs`）是 ProvenanceFS v2 的独立主仓库，承接「PF 通用底座 + C11 静态工具链 + 生态与基准插件层 + 对称多 Agent 实验执行器」。动手前请先阅读根目录 [VISION.md](./VISION.md)。
+
+## 仓库分层与只读边界
+
+- `pf_core/`：100% 语言与基准无关的核心存储、FUSE 视图、三层 Tier / Btrfs CAS / CPR、通用命令血缘、`publish`/`discard`、被动提醒门控与 UDS RPC 服务端；核心跨模块契约定义在 `pf_core/contracts.py`。
+- `native/`：纯 C11 零依赖静态 ELF 容器工具链（`pf`、`board`、`pf-fsop`、`pf-trace`），统一使用 `gcc -O2 -Wall -Wextra -Werror -static` 构建，不依赖容器内 Python 运行时。
+- `pf_plugins/`：可插拔适配器层，包括自包含 Harbor 适配器（`pf_plugins/harbor/`）、测试框架解析器（`pf_plugins/test_parsers/`）与多语言 AST 语义插件（`pf_plugins/semantics/`）。
+- `pf_runner/`：双臂 100% 对称的宿主机执行循环、Provider 适配、Codex 两级上下文压缩、无中心平权抢单板（`board.sqlite3`）、Track B 分叉接口、Git `worktree` vs PF 运行器与指标账本；运行态与监控契约定义在 `pf_runner/contracts.py`。
+- **外部只读基准仓库（严禁修改）**：`~/codes/terminal-bench`（Terminal-Bench 4.0 锁定提交 `def9e92`）与 `~/codes/Multi-step-SWE`（Harbor `schema_version = "1.4"` 兼容参照）均为只读数据源，只由 `pf_plugins/harbor/` 消费。
+- **历史归档仓库**：`~/codes/SWE-Milestone` 冻结在已验收基线，仅作历史设计参照，不反向耦合。
+
+## 实验文档与实施进度拆分
+
+实验规划、进度与复盘文档统一维护在 Notion “ProvenanceFS 研究” 项目下：
+- 权威计划：[Terminal-Bench 4.0 第一轮实验计划](https://app.notion.com/p/42a2b646455381de91e0d615c12acfed)（`NOTE-419`）
+- 权威进度：[Terminal-Bench 4.0 第一轮实施进度](https://app.notion.com/p/42a2b64645538139bde4f62ea5116850)（`NOTE-420`）
+
+维护与推进实施进度时，除极短的单元测试或局部冒烟外，**长时运行实验必须与事后轨迹分析、工程演练及代码修改拆分为独立条目**：
+- **纯实验运行条目**：交由 `swe-watch` + Hermes Agent 负责启动、低 Token 监控、异常止血 / 续跑与完结汇报，不占用 coding agent 挂机盯跑；
+- **分析与验收条目**：以对应运行条目为前置，待实验完结（或止血停稳）并通知后，再派给 coding agent 只读审计冻结现场、判断是否需要改代码并撰写报告。
+
+领取任务卡开工时更新卡片的「执行状态」「开始日期」；验收通过后将合入短哈希（7 位）、完整验证命令、关键实测指标与本地证据目录回填卡片正文「验收回填」小节，再勾选完成。原始轨迹留宿主机，凭据绝不写入轨迹或 Notion。
+
+## Git 工作流
+
+- `dev` 用于日常集成；`main` 保持为最近通过阶段验收的可运行冻结版本。
+- 按实施进度中的直接依赖派工。可并行任务**在创建任何本地或远端 Git 分支前，必须获得用户明确授权**，授权后各自从 `dev` 创建任务分支与 worktree；依赖任务从已合入并验收前置改动的 `dev` 开工。
+- 任务串行合入 `dev`。合入者在合并结果上执行任务验收与受影响回归（涉及 FUSE / C11 / `ptrace` / Docker 权限等真实组件时必须跑对应真实专项），通过后更新 `dev`；若 `dev` 前进，重新合并并复验。
+- 阶段验收时固定一个 `dev` 提交，跑端到端联调通过后合入 `main`。同一正式配对的 Git 与 PF 双臂必须使用同一个已验收 `main` 提交。
+- 所有 commit 如无明确要求只要单行 title（如 `feat:`、`fix:`、`docs:`、`chore:` 前缀），不要冗长 body。
+
+## 开发、验收与 AXI 规范
+
+- **Python 环境与质量门禁**：使用 `uv` 管理虚拟环境（Python >= 3.11），合入前须保证 `uv run pytest` 与 `uv run ruff check .` 零报错。
+- **C11 静态工具链门禁**：修改 `native/` 后须确保 `gcc -O2 -Wall -Wextra -Werror -static` 零警告编过，`file` 确认为 `statically linked` ELF，`ldd` 无动态库依赖，并在真实无 Python 容器中验证关键路径。
+- **宿主机环境校验**：宿主机依赖状态由 `scripts/check_host_env.py` 统一只读核验（Btrfs `FICLONE`、`gcc -static`、Docker、`fusermount3` 与 `/etc/fuse.conf` 的 `user_allow_other`），脚本绝不擅自改写系统文件。
+- **操作者最高控制权红线**：任何 checkpoint、代码短哈希变更、配置差异或账本完整性校验只能输出清晰 `Warning` 日志与元数据标记，**绝不得硬性阻断实验启动或 `--resume` 续跑**。墙钟触顶或 `HOLD` 退出前必须确保 SQLite / CAS / 工作区现场完整落盘。
+- **PF / Board CLI 设计准则**：工具输出与交互遵循仓库内 [.agents/skills/axi/SKILL.md](.agents/skills/axi/SKILL.md) 给出的 AXI 标准（短句柄、正交命令、紧凑机读/人读输出、低噪音）。
+
+## 实验监控套件与跨仓契约联动
+
+- **权威监控方案文档**：当前 `Hermes Agent + swe-watch` 实验监控与值守体系的完整架构、本机路径、告警分级处置与运维约定，统一维护在 Notion 文档 [SWE-Milestone 实验监控方案](https://app.notion.com/p/4232b646455381849365fc1827587c12)（`NOTE-385`，页面 ID `4232b646-4553-8184-9365-fc1827587c12`）。
+- **独立监控仓库**：监控代码保持独立在 `~/codes/swe-milestone-watch`（零第三方依赖，运行于系统 `/usr/bin/python3`，只读巡检落盘状态并按需唤醒 Hermes，故障域与本仓库完全隔离）。
+- **跨仓契约联动义务**：凡修改 `pf_core/contracts.py`、`pf_runner/contracts.py` 中的持久化 SQLite 表结构、运行目录布局、`run_state.json` / 暂停原因枚举、核心进程名、Docker 容器标签、FUSE 挂点约定或 `tb4-r1-*` systemd unit 命名，合并前必须同步核验 `~/codes/swe-milestone-watch/contracts.py` 是否需要更新。
+
+### 实验命名与简称约定
+
+- **任务卡编号**：统一采用 `TB4-R1-x.y`（如 `TB4-R1-1.1`、`TB4-R1-4.2`）。
+- **标准实验运行名**：统一采用 `TB4-R1-<卡号>-{Git,PF}-<3位序号>`（如 `TB4-R1-4.2-Git-001`、`TB4-R1-4.2-PF-001`）；user systemd unit 统一采用小写前缀 `tb4-r1-*`（如 `tb4-r1-4.2-pf-001.service`）。
+- **对话简称解析**：与用户、Hermes 或 coding agent 交流时，可用 `Git-001` / `PF-001` 指代当前最新阶段对应臂的第 `001` 次 attempt；执行分析或运维前须对照运行目录与 `~/.local/state/swe-milestone/watch/targets.json` 复述完整实验名及路径确认。
+
+## 实验相关提问
+
+- 当用户询问实验原理、机制取舍或实验结果分析等问题时，默认采用 ELI5（通俗直白）方式解释，待用户追问时再深入底层细节。

@@ -1,0 +1,539 @@
+"""Cross-module core contracts for ProvenanceFS v2.
+
+This module is the single source of truth for:
+- 3-tier storage classification (Tier 1 Source, Tier 2 Artifact, Tier 3 Scratch)
+- Container mount paths, environment variables, and limits shared with C11 `native/`
+- Line-delimited JSON UDS RPC wire frames (request, cancel, response)
+- `pf-trace` JSONL syscall/command observation event frames
+- Core lineage, staleness, dead-end, and passive-notice value types
+
+Any change to persisted schema constants or wire frames here MUST be checked
+against `native/`, `pf_runner/contracts.py`, and `~/codes/swe-milestone-watch/contracts.py`.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from dataclasses import dataclass, field
+from enum import IntEnum, StrEnum
+from pathlib import PurePosixPath
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Schema & wire protocol versions
+# ---------------------------------------------------------------------------
+
+STORE_SCHEMA_VERSION = "pf.store.v2"
+RPC_SCHEMA_VERSION = "pf.rpc.v2"
+PF_TRACE_SCHEMA_VERSION = "pf.trace.v2"
+
+# ---------------------------------------------------------------------------
+# Container paths, environment variables, and limits (shared with native/)
+# ---------------------------------------------------------------------------
+
+CONTAINER_BIN_DIR = "/e2e_workspace/bin"
+CONTAINER_PF_BIN = f"{CONTAINER_BIN_DIR}/pf"
+CONTAINER_BOARD_BIN = f"{CONTAINER_BIN_DIR}/board"
+CONTAINER_FSOP_BIN = f"{CONTAINER_BIN_DIR}/pf-fsop"
+CONTAINER_TRACE_BIN = f"{CONTAINER_BIN_DIR}/pf-trace"
+
+PF_RPC_DIR = "/e2e_workspace/pf-rpc"
+PF_RPC_SOCK = f"{PF_RPC_DIR}/pf.sock"
+BOARD_RPC_DIR = "/e2e_workspace/board-rpc"
+BOARD_RPC_SOCK = f"{BOARD_RPC_DIR}/board.sock"
+PF_TRACE_DIR = "/e2e_workspace/pf-trace"
+
+PF_RPC_SOCK_ENV = "PF_RPC_SOCK"
+BOARD_RPC_SOCK_ENV = "PF_BOARD_SOCK"
+PF_ATTEMPT_ENV = "PF_ATTEMPT_ID"
+PF_SESSION_ENV = "PF_SESSION_ID"
+
+DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024  # 2 MiB Tier 1 vs Tier 2 boundary
+MAX_AT_BASE_STDIN_BYTES = 512 * 1024  # 512 KiB bounded stdin for `pf run --at-base`
+MAX_RPC_REQUEST_BYTES = 1024 * 1024  # 1 MiB hard cap on a single RPC line
+RPC_CANCEL_GRACE_SECONDS = 2.0
+DEAD_END_AUTOSILENCE_TRUNK_ADVANCES = 2
+
+STORE_DB_FILENAME = "store.sqlite3"
+CAS_ROOT_RELPATH = "cas/sha256"
+
+# Required store.sqlite3 tables verified by read-only monitors (swe-watch).
+STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
+    "events": frozenset({"id", "session", "op", "path"}),
+    "versions": frozenset({"path", "version", "tier", "sha256"}),
+    "activities": frozenset({"act_id", "session_id", "cmd", "cwd", "exit_code", "duration_ms"}),
+    "pf_dead_ends": frozenset({"dead_end_id", "session_id", "base_pub", "note", "created_at"}),
+}
+
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DEAD_END_ID_RE = re.compile(r"^d[1-9][0-9]*$")
+
+
+# ---------------------------------------------------------------------------
+# Validation and normalization helpers
+# ---------------------------------------------------------------------------
+
+
+def validate_identifier(value: str, *, field_name: str = "id") -> str:
+    """Validate a cross-module identifier (run_id, session_id, attempt_id, worker_id)."""
+    if not isinstance(value, str) or not _ID_RE.match(value):
+        raise ValueError(f"invalid {field_name}: {value!r}")
+    return value
+
+
+def validate_sha256(digest: str) -> str:
+    """Validate a lowercase 64-hex SHA-256 digest."""
+    if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+        raise ValueError(f"invalid sha256 digest: {digest!r}")
+    return digest
+
+
+def cas_relpath_for_sha256(digest: str) -> str:
+    """Return the canonical two-level sharded CAS relative path for a SHA-256 digest."""
+    clean = validate_sha256(digest)
+    return f"{CAS_ROOT_RELPATH}/{clean[:2]}/{clean[2:4]}/{clean}"
+
+
+def normalize_relpath(path: str) -> str:
+    """Normalize a workspace-relative POSIX path without leading '/' or '..' escape."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError(f"invalid relative path: {path!r}")
+    stripped = path.lstrip("/")
+    if not stripped:
+        raise ValueError(f"path resolves to workspace root, not a file: {path!r}")
+    parts: list[str] = []
+    for part in PurePosixPath(stripped).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                raise ValueError(f"path escapes workspace root: {path!r}")
+            parts.pop()
+        else:
+            parts.append(part)
+    if not parts:
+        raise ValueError(f"path resolves to workspace root: {path!r}")
+    return "/".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 3-Tier storage and policy contracts
+# ---------------------------------------------------------------------------
+
+
+class Tier(IntEnum):
+    """Three-tier ProvenanceFS v2 file classification."""
+
+    SOURCE = 1  # UTF-8 text <= 2 MiB; chunk-deduped + AST symbol deltas
+    ARTIFACT = 2  # Binary / derived outputs / > 2 MiB; Btrfs reflink CAS + first-class lineage
+    SCRATCH = 3  # Ephemeral caches/build junk; local pass-through, excluded from lineage
+
+    @property
+    def label(self) -> str:
+        return self.name.lower()
+
+
+class PolicySource(StrEnum):
+    """Precedence layers for pf.toml classification (BUILTIN < HOST_TASK < REPO_PF_TOML)."""
+
+    BUILTIN = "builtin"
+    HOST_TASK = "host_task"
+    REPO_PF_TOML = "repo_pf_toml"
+
+
+class PassiveNoticeKind(StrEnum):
+    """Four bounded, high-SNR passive pf_context reminder channels."""
+
+    PEER_UPDATE = "peer_update"
+    FILE_NOTE = "file_note"
+    DEAD_END = "dead_end"
+    IN_FLIGHT = "in_flight"
+
+
+@dataclass(frozen=True, slots=True)
+class CasObjectRef:
+    """Metadata pointer stored in SQLite for a Tier 2 CAS artifact."""
+
+    path: str
+    sha256: str
+    size: int
+    mtime_ns: int
+
+    def __post_init__(self) -> None:
+        normalize_relpath(self.path)
+        validate_sha256(self.sha256)
+        if self.size < 0:
+            raise ValueError(f"size must be non-negative: {self.size}")
+        if self.mtime_ns < 0:
+            raise ValueError(f"mtime_ns must be non-negative: {self.mtime_ns}")
+
+    @property
+    def cas_relpath(self) -> str:
+        return cas_relpath_for_sha256(self.sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class VersionedPathRef:
+    """First-class version handle for Tier 1 source or Tier 2 artifact."""
+
+    path: str
+    version: int
+    tier: Tier
+    sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        normalize_relpath(self.path)
+        if self.version < 0:
+            raise ValueError(f"version must be >= 0: {self.version}")
+        if self.tier == Tier.SCRATCH:
+            raise ValueError("Tier.SCRATCH objects cannot have version handles")
+        if self.sha256 is not None:
+            validate_sha256(self.sha256)
+
+    @property
+    def handle(self) -> str:
+        return f"{self.path}@v{self.version}"
+
+
+@dataclass(frozen=True, slots=True)
+class StaleArtifactRecord:
+    """Non-blocking staleness derivation for a Tier 2 derived artifact."""
+
+    artifact_path: str
+    artifact_version: int
+    producer_act_id: str
+    input_path: str
+    built_from_version: int
+    current_version: int
+
+    def format_compact(self) -> str:
+        return (
+            f"{self.artifact_path}@v{self.artifact_version} "
+            f"(from {self.input_path}@v{self.built_from_version}, now @v{self.current_version})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DeadEndRecord:
+    """Persisted `pf discard` dead-end branch record (`pf_dead_ends` table)."""
+
+    dead_end_id: str
+    session_id: str
+    base_pub: int
+    target_paths: tuple[str, ...]
+    touched_symbols: tuple[str, ...]
+    last_failed_act_id: str | None
+    last_exit_code: int | None
+    diff_blob_sha256: str | None
+    note: str
+    created_at: str
+
+    def __post_init__(self) -> None:
+        if not _DEAD_END_ID_RE.match(self.dead_end_id):
+            raise ValueError(f"invalid dead_end_id: {self.dead_end_id!r}")
+        validate_identifier(self.session_id, field_name="session_id")
+        if self.base_pub < 0:
+            raise ValueError(f"base_pub must be >= 0: {self.base_pub}")
+        for rel in self.target_paths:
+            normalize_relpath(rel)
+        if self.diff_blob_sha256 is not None:
+            validate_sha256(self.diff_blob_sha256)
+
+    @property
+    def eligible_for_passive_notice(self) -> bool:
+        """Only explicit `-m` notes enter passive reminders; silent discards remain query-only."""
+        return bool(self.note.strip())
+
+
+# ---------------------------------------------------------------------------
+# UDS RPC wire frames (C11 pf/board <-> Python host servers)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RpcRequestFrame:
+    """Line-delimited JSON request sent by C11 `pf` or `board` over AF_UNIX."""
+
+    argv: tuple[str, ...]
+    cwd: str
+    attempt_id: str | None = None
+    session_id: str | None = None
+    worker_id: str | None = None
+    stdin_b64: str | None = None
+    schema_version: str = RPC_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.argv, tuple) or not all(isinstance(a, str) for a in self.argv):
+            raise ValueError("argv must be a tuple of strings")
+        if not isinstance(self.cwd, str):
+            raise ValueError("cwd must be a string")
+        if self.attempt_id is not None:
+            validate_identifier(self.attempt_id, field_name="attempt_id")
+        if self.session_id is not None:
+            validate_identifier(self.session_id, field_name="session_id")
+        if self.worker_id is not None:
+            validate_identifier(self.worker_id, field_name="worker_id")
+        if self.stdin_b64 is not None:
+            raw = base64.b64decode(self.stdin_b64.encode("ascii"), validate=True)
+            if len(raw) > MAX_AT_BASE_STDIN_BYTES:
+                raise ValueError(f"stdin payload exceeds {MAX_AT_BASE_STDIN_BYTES} bytes")
+
+    def decode_stdin(self) -> bytes | None:
+        if self.stdin_b64 is None:
+            return None
+        return base64.b64decode(self.stdin_b64.encode("ascii"), validate=True)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+        }
+        if self.attempt_id is not None:
+            payload["attempt_id"] = self.attempt_id
+        if self.session_id is not None:
+            payload["session_id"] = self.session_id
+        if self.worker_id is not None:
+            payload["worker_id"] = self.worker_id
+        if self.stdin_b64 is not None:
+            payload["stdin_b64"] = self.stdin_b64
+        return payload
+
+    def to_jsonl(self) -> bytes:
+        line = (json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        if len(line) > MAX_RPC_REQUEST_BYTES:
+            raise ValueError(f"RPC request frame exceeds {MAX_RPC_REQUEST_BYTES} bytes")
+        return line
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RpcRequestFrame:
+        raw_argv = data.get("argv")
+        if not isinstance(raw_argv, list) or not all(isinstance(x, str) for x in raw_argv):
+            raise ValueError("RPC request requires string list 'argv'")
+        # Accept legacy 'attempt' key alongside canonical 'attempt_id'.
+        attempt_id = data.get("attempt_id", data.get("attempt"))
+        return cls(
+            argv=tuple(raw_argv),
+            cwd=str(data.get("cwd", "")),
+            attempt_id=attempt_id if attempt_id else None,
+            session_id=data.get("session_id") or None,
+            worker_id=data.get("worker_id") or None,
+            stdin_b64=data.get("stdin_b64") or None,
+            schema_version=str(data.get("schema_version", RPC_SCHEMA_VERSION)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RpcCancelFrame:
+    """Explicit cancel frame sent by C11 `pf` on SIGTERM/SIGINT while socket stays open."""
+
+    cancel: bool = True
+    signal: int | None = None
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.cancel:
+            raise ValueError("RpcCancelFrame.cancel must be True")
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"cancel": True}
+        if self.signal is not None:
+            payload["signal"] = self.signal
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        return payload
+
+    def to_jsonl(self) -> bytes:
+        return (json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RpcCancelFrame:
+        if data.get("cancel") is not True:
+            raise ValueError("not a cancel frame")
+        sig = data.get("signal")
+        if sig is not None and not isinstance(sig, int):
+            raise ValueError(f"invalid signal: {sig!r}")
+        reason = data.get("reason")
+        return cls(cancel=True, signal=sig, reason=str(reason) if reason is not None else None)
+
+
+@dataclass(frozen=True, slots=True)
+class RpcResponseFrame:
+    """Line-delimited JSON response returned by host UDS RPC server."""
+
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    cancelled: bool = False
+    schema_version: str = RPC_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "exit_code": self.exit_code,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "cancelled": self.cancelled,
+        }
+
+    def to_jsonl(self) -> bytes:
+        return (json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+    @classmethod
+    def from_jsonl(cls, raw: bytes | str) -> RpcResponseFrame:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        data = json.loads(text)
+        if not isinstance(data, dict) or "exit_code" not in data:
+            raise ValueError("invalid RPC response frame")
+        return cls(
+            exit_code=int(data["exit_code"]),
+            stdout=str(data.get("stdout", "")),
+            stderr=str(data.get("stderr", "")),
+            cancelled=bool(data.get("cancelled", False)),
+            schema_version=str(data.get("schema_version", RPC_SCHEMA_VERSION)),
+        )
+
+
+def parse_rpc_client_frame(raw: bytes | str) -> RpcRequestFrame | RpcCancelFrame:
+    """Parse a single line-delimited JSON frame sent by a container RPC client."""
+    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
+    if len(raw_bytes) > MAX_RPC_REQUEST_BYTES:
+        raise ValueError(f"RPC client frame exceeds {MAX_RPC_REQUEST_BYTES} bytes")
+    data = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("RPC frame must be a JSON object")
+    if data.get("cancel") is True:
+        return RpcCancelFrame.from_dict(data)
+    return RpcRequestFrame.from_dict(data)
+
+
+# ---------------------------------------------------------------------------
+# pf-trace JSONL event frame contract (native/pf-trace -> pf_core/observer.py)
+# ---------------------------------------------------------------------------
+
+
+class TraceEventKind(StrEnum):
+    """Structured event kinds emitted by C11 `pf-trace`."""
+
+    CMD_START = "cmd_start"
+    OPEN = "open"
+    RENAME = "rename"
+    UNLINK = "unlink"
+    EXEC = "exec"
+    CMD_END = "cmd_end"
+    TRUNCATED = "truncated"
+
+
+class AccessMode(StrEnum):
+    """Normalized file access modes decoded from Linux open/openat/openat2 flags."""
+
+    READ = "r"
+    WRITE = "w"
+    READ_WRITE = "rw"
+    TRUNCATE = "w_trunc"
+    EXEC = "x"
+
+
+@dataclass(frozen=True, slots=True)
+class TraceEventFrame:
+    """Single JSONL event emitted by `pf-trace` to the host-mounted event stream."""
+
+    kind: TraceEventKind
+    ts_ns: int
+    pid: int
+    ppid: int | None = None
+    attempt_id: str | None = None
+    syscall: str | None = None
+    path: str | None = None
+    dst_path: str | None = None
+    mode: AccessMode | None = None
+    flags: int | None = None
+    exit_code: int | None = None
+    signal: int | None = None
+    duration_ms: int | None = None
+    cmd: str | None = None
+    cwd: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+    schema_version: str = PF_TRACE_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if self.ts_ns < 0:
+            raise ValueError(f"ts_ns must be >= 0: {self.ts_ns}")
+        if self.pid <= 0:
+            raise ValueError(f"pid must be > 0: {self.pid}")
+        if self.attempt_id is not None:
+            validate_identifier(self.attempt_id, field_name="attempt_id")
+        if self.kind in (TraceEventKind.OPEN, TraceEventKind.UNLINK, TraceEventKind.EXEC) and not self.path:
+            raise ValueError(f"{self.kind} event requires 'path'")
+        if self.kind == TraceEventKind.RENAME and (not self.path or not self.dst_path):
+            raise ValueError("rename event requires both 'path' and 'dst_path'")
+        if self.kind == TraceEventKind.CMD_START and not self.cmd:
+            raise ValueError("cmd_start event requires 'cmd'")
+        if self.kind == TraceEventKind.CMD_END and self.exit_code is None and self.signal is None:
+            raise ValueError("cmd_end event requires 'exit_code' or 'signal'")
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "kind": str(self.kind),
+            "ts_ns": self.ts_ns,
+            "pid": self.pid,
+        }
+        optional_fields: dict[str, Any] = {
+            "ppid": self.ppid,
+            "attempt_id": self.attempt_id,
+            "syscall": self.syscall,
+            "path": self.path,
+            "dst_path": self.dst_path,
+            "mode": str(self.mode) if self.mode is not None else None,
+            "flags": self.flags,
+            "exit_code": self.exit_code,
+            "signal": self.signal,
+            "duration_ms": self.duration_ms,
+            "cmd": self.cmd,
+            "cwd": self.cwd,
+        }
+        for key, value in optional_fields.items():
+            if value is not None:
+                payload[key] = value
+        if self.extra:
+            payload["extra"] = dict(self.extra)
+        return payload
+
+    def to_jsonl(self) -> str:
+        return json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False) + "\n"
+
+    @classmethod
+    def from_jsonl(cls, raw: bytes | str) -> TraceEventFrame:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("trace event must be a JSON object")
+        kind = TraceEventKind(data["kind"])
+        raw_mode = data.get("mode")
+        mode = AccessMode(raw_mode) if raw_mode is not None else None
+        extra = data.get("extra") or {}
+        if not isinstance(extra, dict):
+            raise ValueError("trace event 'extra' must be an object")
+        return cls(
+            kind=kind,
+            ts_ns=int(data["ts_ns"]),
+            pid=int(data["pid"]),
+            ppid=int(data["ppid"]) if data.get("ppid") is not None else None,
+            attempt_id=data.get("attempt_id") or None,
+            syscall=data.get("syscall") or None,
+            path=data.get("path") or None,
+            dst_path=data.get("dst_path") or None,
+            mode=mode,
+            flags=int(data["flags"]) if data.get("flags") is not None else None,
+            exit_code=int(data["exit_code"]) if data.get("exit_code") is not None else None,
+            signal=int(data["signal"]) if data.get("signal") is not None else None,
+            duration_ms=int(data["duration_ms"]) if data.get("duration_ms") is not None else None,
+            cmd=data.get("cmd") or None,
+            cwd=data.get("cwd") or None,
+            extra=extra,
+            schema_version=str(data.get("schema_version", PF_TRACE_SCHEMA_VERSION)),
+        )
