@@ -1,0 +1,2269 @@
+"""POSIX FUSE session view with 3-Tier routing, deferred CAS hashing, and CPR command folding.
+
+Responsibilities:
+- Tier 1 (Source): chunk-deduplicated SQLite storage via `Store`.
+- Tier 2 (Artifact): staging files on the store's host filesystem, deferred single-pass
+  SHA-256 + Btrfs `FICLONE` ingestion into `CasStore` at command boundary or close,
+  with automatic GC of unreferenced old draft objects.
+- Tier 3 (Scratch / Ignored): direct host pass-through under `sessions/<session>/scratch/`,
+  completely excluded from SQLite `versions`, `nodes`, `changes`, `events`, and lineage.
+- CPR (Command-Level Path Reduction): `begin_command()` / `end_command()` buffers all
+  Tier 1 & Tier 2 mutations within a command execution window and freezes them into at
+  most one continuous version transition per surviving path (`path@vN -> path@vN+1`,
+  unbroken `previous` chain), pruning ephemeral create+unlink and `.tmp -> rename` churn.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import stat
+import threading
+import time
+import uuid
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from .cas import CasGcResult, stream_sha256
+from .contracts import Tier
+from .policy import REPO_POLICY_RELPATH, PolicyEngine
+from .store import (
+    Store,
+    _rmtree_force,
+    _unlink_force,
+    basename_of,
+    check_relative_symlink,
+    child_path,
+    digest_bytes,
+    fail,
+    parent_path,
+    path_key,
+)
+
+SPILL_THRESHOLD = 256 * 1024  # 256 KiB before spilling provisional Tier 1 writes to staging disk
+SCRATCH_INODE_BASE = 1 << 48
+CMD_INODE_BASE = 1 << 40
+
+
+@dataclass(slots=True)
+class OpenHandle:
+    fh: int
+    inode: int
+    writable: bool
+    pid: int
+    is_dir: bool = False
+    is_scratch: bool = False
+    os_fd: int | None = None
+    scratch_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CommandFreezeResult:
+    """Summary returned by `View.end_command()` after CPR folding."""
+
+    command_id: str
+    created_versions: dict[str, int] = field(default_factory=dict)
+    modified_versions: dict[str, int] = field(default_factory=dict)
+    deleted_versions: dict[str, int] = field(default_factory=dict)
+    folded_ops_count: int = 0
+    ephemeral_pruned_paths: tuple[str, ...] = ()
+    cas_methods: dict[str, str] = field(default_factory=dict)
+    gc_result: CasGcResult | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "command_id": self.command_id,
+            "created_versions": dict(self.created_versions),
+            "modified_versions": dict(self.modified_versions),
+            "deleted_versions": dict(self.deleted_versions),
+            "folded_ops_count": self.folded_ops_count,
+            "ephemeral_pruned_paths": list(self.ephemeral_pruned_paths),
+            "cas_methods": dict(self.cas_methods),
+            "gc_removed": self.gc_result.removed_objects if self.gc_result else 0,
+            "gc_bytes_freed": self.gc_result.bytes_freed if self.gc_result else 0,
+        }
+
+
+@dataclass(slots=True)
+class _DirtyState:
+    """Buffered dirty state for a regular file mutated outside a CPR command window."""
+
+    inode: int
+    path: str
+    live_path: str | None
+    base_version_id: int
+    base_tier: int
+    base_mode: int
+    base_sha256: str | None
+    base_size: int
+    base_mtime_ns: int
+    size: int
+    mtime_ns: int
+    last_writer_pid: int
+    op: str
+    buf: bytearray | None = None
+    staging_path: Path | None = None
+    staging_fp: BinaryIO | None = None
+    write_offset: int | None = None
+    write_chunk: bytes | None = None
+    multi_write: bool = False
+
+    def close_and_cleanup(self, *, delete_staging: bool = True) -> None:
+        if self.staging_fp is not None:
+            try:
+                self.staging_fp.close()
+            finally:
+                self.staging_fp = None
+        if delete_staging and self.staging_path is not None:
+            _unlink_force(self.staging_path)
+            self.staging_path = None
+
+
+@dataclass(slots=True)
+class _CmdEntry:
+    """Mutable overlay entry inside an active CPR command window."""
+
+    inode: int
+    path: str | None  # canonical store path, or None if detached while open
+    mode: int  # 0 == tombstone (deleted)
+    mtime_ns: int
+    size: int = 0
+    symlink_target: bytes | None = None
+    buf: bytearray | None = None
+    staging_path: Path | None = None
+    staging_fp: BinaryIO | None = None
+    clean_source: dict[str, Any] | None = None  # original SQLite version row if bytes untouched
+    content_dirty: bool = False
+
+    def close_and_cleanup(self, *, delete_staging: bool = True) -> None:
+        if self.staging_fp is not None:
+            try:
+                self.staging_fp.close()
+            finally:
+                self.staging_fp = None
+        if delete_staging and self.staging_path is not None:
+            _unlink_force(self.staging_path)
+            self.staging_path = None
+
+
+@dataclass(slots=True)
+class _ActiveCommand:
+    command_id: str
+    entries: dict[str, _CmdEntry] = field(default_factory=dict)
+    pre: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    inodes: dict[int, _CmdEntry] = field(default_factory=dict)
+    folded_ops: int = 0
+    next_temp_inode: int = CMD_INODE_BASE
+
+
+def _ensure_parent_dirs(path: Path) -> None:
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+
+class View:
+    """Durable per-session POSIX view supporting libfuse3, 3-Tier storage, CAS, and CPR."""
+
+    SPILL_THRESHOLD = SPILL_THRESHOLD
+
+    def __init__(
+        self,
+        store: Store,
+        session: str,
+        *,
+        auto_gc: bool = True,
+        prefer_reflink: bool = True,
+        strict_symlinks: bool = False,
+    ) -> None:
+        self.store = store
+        self.db = store.db
+        self.session = session
+        self.auto_gc = auto_gc
+        self.prefer_reflink = prefer_reflink
+        self.strict_symlinks = strict_symlinks
+        self._lock = threading.RLock()
+
+        # Verify session exists.
+        self.store.session(session)
+
+        self._policy: PolicyEngine = self.store.resolve_policy(session)
+        self._local_epoch = 0
+        self._cached_dv: int | None = None
+        self._cached_epoch: int | None = None
+        self._cached_write_epoch: int | None = None
+
+        self._node_by_path: dict[str, dict[str, Any]] = {}
+        self._node_by_inode_cache: dict[int, dict[str, Any]] = {}
+        self._missing_paths: set[str] = set()
+        self._children_by_path: dict[str, list[str]] = {}
+        self._basis: int | None = None
+
+        self._handles: dict[int, OpenHandle] = {}
+        self._next_fh = 1
+        self._dirty: dict[int, _DirtyState] = {}
+        self._coalesce_created: dict[int, int] = {}  # inode -> freshly created 0-byte version id
+        self._recent_trunc_zero: dict[int, tuple[int, int, int]] = {}  # inode -> (zero_vid, prior_vid, pid)
+        self._kernel_cached_version: dict[int, int] = {}
+        self._detached_inodes: set[int] = set()
+
+        # Scratch synthetic inode map (host (dev, ino) -> scratch_inode)
+        self._scratch_inode_map: dict[tuple[int, int], int] = {}
+        self._next_scratch_inode = SCRATCH_INODE_BASE
+
+        # Active CPR command window (None when outside a command)
+        self._cmd: _ActiveCommand | None = None
+
+    @property
+    def policy(self) -> PolicyEngine:
+        return self._policy
+
+    @property
+    def in_command(self) -> bool:
+        return self._cmd is not None
+
+    # ------------------------------------------------------------------
+    # Cache & transaction helpers
+    # ------------------------------------------------------------------
+
+    def _clear_cache(self) -> None:
+        self._node_by_path.clear()
+        self._node_by_inode_cache.clear()
+        self._missing_paths.clear()
+        self._children_by_path.clear()
+        self._basis = None
+
+    def _invalidate_cache(self) -> None:
+        self._local_epoch += 1
+        self._clear_cache()
+
+    def _sync_cache(self) -> None:
+        if self.db.in_transaction:
+            return
+        dv = int(self.db.execute("PRAGMA data_version").fetchone()[0])
+        write_epoch = self.store._write_epoch
+        external = dv != self._cached_dv or write_epoch != self._cached_write_epoch
+        if external or self._local_epoch != self._cached_epoch:
+            self._clear_cache()
+            self._cached_dv = dv
+            self._cached_epoch = self._local_epoch
+            self._cached_write_epoch = write_epoch
+            if external:
+                self._policy = self.store.resolve_policy(self.session)
+
+    @contextmanager
+    def _mutation_tx(self, *, reload_policy: bool = False):
+        prev_write_epoch = self.store._write_epoch
+        with self.store.transaction():
+            dv = int(self.db.execute("PRAGMA data_version").fetchone()[0])
+            external = (
+                (self._cached_dv is not None and dv != self._cached_dv)
+                or (self._cached_write_epoch is not None and prev_write_epoch != self._cached_write_epoch)
+            )
+            self._invalidate_cache()
+            yield
+        self._cached_dv = int(self.db.execute("PRAGMA data_version").fetchone()[0])
+        self._cached_write_epoch = self.store._write_epoch
+        self._cached_epoch = self._local_epoch
+        if reload_policy or external:
+            self._policy = self.store.resolve_policy(self.session)
+
+    def reload_policy(self) -> PolicyEngine:
+        """Reload `PolicyEngine` from BUILTIN < HOST_TASK < live repo `pf.toml`."""
+        with self._lock:
+            self._policy = self.store.resolve_policy(self.session)
+            return self._policy
+
+    def _get_basis(self) -> int:
+        if not self.db.in_transaction:
+            self._sync_cache()
+            if self._basis is not None:
+                return self._basis
+        basis = int(self.db.execute("SELECT basis FROM sessions WHERE id=?", (self.session,)).fetchone()[0])
+        if not self.db.in_transaction:
+            self._basis = basis
+        return basis
+
+    def _alloc_handle(
+        self,
+        inode: int,
+        *,
+        writable: bool,
+        pid: int,
+        is_dir: bool = False,
+        is_scratch: bool = False,
+        os_fd: int | None = None,
+        scratch_path: Path | None = None,
+    ) -> int:
+        fh = self._next_fh
+        self._next_fh += 1
+        self._handles[fh] = OpenHandle(
+            fh=fh,
+            inode=inode,
+            writable=writable,
+            pid=pid,
+            is_dir=is_dir,
+            is_scratch=is_scratch,
+            os_fd=os_fd,
+            scratch_path=scratch_path,
+        )
+        return fh
+
+    def _get_handle(self, fh: int) -> OpenHandle:
+        handle = self._handles.get(fh)
+        if handle is None:
+            fail(errno.EBADF, fh)
+            raise AssertionError  # unreachable
+        return handle
+
+    def _has_open_handles(self, inode: int) -> bool:
+        return any(h.inode == inode and not h.is_dir for h in self._handles.values())
+
+    def _alloc_staging_path(self, prefix: str = "stage") -> Path:
+        sdir = self.store.session_staging_dir(self.session)
+        sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return sdir / f".pf-{prefix}-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+
+    # ------------------------------------------------------------------
+    # Tier 3 Scratch helpers (direct host pass-through, zero SQLite!)
+    # ------------------------------------------------------------------
+
+    def _scratch_inode(self, st: os.stat_result) -> int:
+        key = (st.st_dev, st.st_ino)
+        existing = self._scratch_inode_map.get(key)
+        if existing is not None:
+            return existing
+        ino = self._next_scratch_inode
+        self._next_scratch_inode += 1
+        self._scratch_inode_map[key] = ino
+        return ino
+
+    def _scratch_host_path(self, key: str) -> Path:
+        return self.store.scratch_file_path(self.session, key)
+
+    def _is_scratch_path(self, key: str, *, mode: int = stat.S_IFREG | 0o644) -> bool:
+        if key == "/":
+            return False
+        return self._policy.is_scratch(key, mode=mode)
+
+    def _scratch_stat_row(self, key: str, host_path: Path, st: os.stat_result | None = None) -> dict[str, Any]:
+        if st is None:
+            try:
+                st = host_path.lstat()
+            except OSError as exc:
+                fail(exc.errno or errno.ENOENT, key)
+                raise AssertionError from exc
+        return {
+            "inode": self._scratch_inode(st),
+            "path": key,
+            "live_path": key,
+            "mode": st.st_mode,
+            "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "tier": int(Tier.SCRATCH),
+            "is_scratch": True,
+        }
+
+    def _scratch_children(self, dir_key: str) -> list[str]:
+        host_dir = self._scratch_host_path(dir_key)
+        if not host_dir.is_dir() or host_dir.is_symlink():
+            return []
+        try:
+            return sorted(os.listdir(host_dir))
+        except OSError:
+            return []
+
+    def _scratch_subdir_count(self, dir_key: str) -> int:
+        host_dir = self._scratch_host_path(dir_key)
+        if not host_dir.is_dir() or host_dir.is_symlink():
+            return 0
+        count = 0
+        try:
+            with os.scandir(host_dir) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        count += 1
+        except OSError:
+            return 0
+        return count
+
+    def _verify_parent_dir_exists(self, key: str) -> str:
+        if key == "/":
+            fail(errno.EBUSY, key)
+        parent = parent_path(key)
+        assert parent is not None
+        p_row = self._lookup_node(parent)
+        if not stat.S_ISDIR(p_row["mode"]):
+            fail(errno.ENOTDIR, key)
+        return parent
+
+    # ------------------------------------------------------------------
+    # SQLite node lookup helpers
+    # ------------------------------------------------------------------
+
+    def _db_node_by_inode(self, inode: int) -> dict[str, Any]:
+        if not self.db.in_transaction:
+            self._sync_cache()
+            cached = self._node_by_inode_cache.get(inode)
+            if cached is not None:
+                return cached
+        row = self.db.execute(
+            """
+            SELECT n.id AS inode, n.path AS live_path, v.*
+            FROM nodes n JOIN versions v ON v.id = n.version
+            WHERE n.session = ? AND n.id = ?
+            """,
+            (self.session, inode),
+        ).fetchone()
+        if row is None:
+            fail(errno.EBADF, inode)
+            raise AssertionError
+        record = dict(row)
+        if not self.db.in_transaction:
+            self._node_by_inode_cache[inode] = record
+            if record["live_path"] is not None:
+                self._node_by_path[record["live_path"]] = record
+                self._missing_paths.discard(record["live_path"])
+        return record
+
+    def _db_node_by_path_or_none(self, key: str) -> dict[str, Any] | None:
+        if not self.db.in_transaction:
+            self._sync_cache()
+            if key in self._missing_paths:
+                return None
+            cached = self._node_by_path.get(key)
+            if cached is not None:
+                return cached
+        row = self.db.execute(
+            """
+            SELECT n.id AS inode, n.path AS live_path, v.*
+            FROM nodes n JOIN versions v ON v.id = n.version
+            WHERE n.session = ? AND n.path = ?
+            """,
+            (self.session, key),
+        ).fetchone()
+        if row is None:
+            if not self.db.in_transaction:
+                self._missing_paths.add(key)
+            return None
+        record = dict(row)
+        if not self.db.in_transaction:
+            self._node_by_inode_cache[record["inode"]] = record
+            self._node_by_path[key] = record
+            self._missing_paths.discard(key)
+        return record
+
+    def _overlay_dirty(self, record: dict[str, Any]) -> dict[str, Any]:
+        dirty = self._dirty.get(record["inode"])
+        if dirty is None:
+            return record
+        overlaid = dict(record)
+        overlaid["size"] = dirty.size
+        overlaid["mtime_ns"] = dirty.mtime_ns
+        return overlaid
+
+    def _cmd_entry_to_row(self, entry: _CmdEntry) -> dict[str, Any]:
+        return {
+            "inode": entry.inode,
+            "path": entry.path or "",
+            "live_path": entry.path,
+            "mode": entry.mode,
+            "size": 0 if stat.S_ISDIR(entry.mode) else entry.size,
+            "mtime_ns": entry.mtime_ns,
+            "is_scratch": False,
+        }
+
+    def _lookup_node_or_none(self, key: str) -> dict[str, Any] | None:
+        # 1. Active CPR command overlay takes precedence for Tier 1/2 paths.
+        if self._cmd is not None and key in self._cmd.entries:
+            entry = self._cmd.entries[key]
+            if entry.mode == 0:
+                # Could still be a scratch entry if someone created a Tier 3 file at a tombstoned path.
+                host_p = self._scratch_host_path(key)
+                if key != "/" and (host_p.exists() or host_p.is_symlink()) and self._is_scratch_path(key, mode=host_p.lstat().st_mode):
+                    return self._scratch_stat_row(key, host_p)
+                return None
+            return self._cmd_entry_to_row(entry)
+
+        # 2. Check SQLite committed/session nodes.
+        db_row = self._db_node_by_path_or_none(key)
+        if db_row is not None:
+            return self._overlay_dirty(db_row)
+
+        # 3. Check Tier 3 scratch pass-through.
+        if key != "/":
+            host_p = self._scratch_host_path(key)
+            if host_p.exists() or host_p.is_symlink():
+                st = host_p.lstat()
+                if self._is_scratch_path(key, mode=st.st_mode):
+                    return self._scratch_stat_row(key, host_p, st)
+        return None
+
+    def _lookup_node(self, key: str) -> dict[str, Any]:
+        row = self._lookup_node_or_none(key)
+        if row is None:
+            fail(errno.ENOENT, key)
+            raise AssertionError
+        return row
+
+    def _event(
+        self,
+        op: str,
+        path: str,
+        vid: int | None,
+        pid: int,
+        *,
+        command_id: str | None = None,
+        offset: int | None = None,
+        data: bytes | None = None,
+        length: int | None = None,
+        range_hash: str | None = None,
+        detached: bool = False,
+    ) -> None:
+        if data is not None:
+            ev_len: int | None = len(data)
+            ev_hash: str | None = digest_bytes(data)
+        else:
+            ev_len = length
+            ev_hash = range_hash
+        self.db.execute(
+            """
+            INSERT INTO events(session, op, path, version, basis, pid, command_id, offset, length, range_hash, detached, ts_ns)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.session,
+                op,
+                path,
+                vid,
+                self._get_basis(),
+                pid,
+                command_id,
+                offset,
+                ev_len,
+                ev_hash,
+                1 if detached else 0,
+                time.time_ns(),
+            ),
+        )
+
+    def _record_change(self, path: str, vid: int) -> None:
+        self.db.execute(
+            """
+            INSERT INTO changes(session, path, version, base)
+            VALUES(?, ?, ?, (
+                SELECT version FROM history
+                WHERE path = ? AND publication <= (SELECT basis FROM sessions WHERE id = ?)
+                ORDER BY publication DESC LIMIT 1
+            ))
+            ON CONFLICT(session, path) DO UPDATE SET version = excluded.version
+            """,
+            (self.session, path, vid, path, self.session),
+        )
+
+    def _touch_parent_db(self, key: str) -> None:
+        parent = parent_path(key)
+        if parent is None:
+            return
+        row = self._db_node_by_path_or_none(parent)
+        if row is not None:
+            self.db.execute("UPDATE versions SET mtime_ns=? WHERE id=?", (time.time_ns(), row["id"]))
+
+    # ------------------------------------------------------------------
+    # Public POSIX read/inspect operations
+    # ------------------------------------------------------------------
+
+    def node(self, path: str | None = None, fh: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            if fh is not None:
+                handle = self._get_handle(fh)
+                if handle.is_scratch:
+                    assert handle.os_fd is not None or handle.scratch_path is not None
+                    st = os.fstat(handle.os_fd) if handle.os_fd is not None else handle.scratch_path.lstat()  # type: ignore[union-attr]
+                    return {
+                        "inode": handle.inode,
+                        "path": "",
+                        "live_path": str(handle.scratch_path) if handle.scratch_path else None,
+                        "mode": st.st_mode,
+                        "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "is_scratch": True,
+                    }
+                if self._cmd is not None and handle.inode in self._cmd.inodes:
+                    return self._cmd_entry_to_row(self._cmd.inodes[handle.inode])
+                return self._overlay_dirty(self._db_node_by_inode(handle.inode))
+            assert path is not None
+            return self._lookup_node(path_key(path))
+
+    def children(self, path: str) -> list[str]:
+        with self._lock:
+            key = path_key(path)
+            row = self._lookup_node(key)
+            if not stat.S_ISDIR(row["mode"]):
+                fail(errno.ENOTDIR, path)
+            if row.get("is_scratch"):
+                return self._scratch_children(key)
+
+            names: set[str] = set()
+            if not self.db.in_transaction:
+                self._sync_cache()
+            cached = self._children_by_path.get(key)
+            if cached is None:
+                cached = [
+                    basename_of(r[0])
+                    for r in self.db.execute(
+                        "SELECT path FROM nodes WHERE session=? AND parent=? ORDER BY path",
+                        (self.session, key),
+                    )
+                ]
+                if not self.db.in_transaction:
+                    self._children_by_path[key] = list(cached)
+            names.update(cached)
+
+            if self._cmd is not None:
+                for p, entry in self._cmd.entries.items():
+                    if parent_path(p) != key:
+                        continue
+                    bname = basename_of(p)
+                    if entry.mode == 0:
+                        names.discard(bname)
+                    else:
+                        names.add(bname)
+
+            # Union Tier 3 scratch children residing inside this directory.
+            for sc_name in self._scratch_children(key):
+                sc_key = child_path(key, sc_name)
+                sc_host = self._scratch_host_path(sc_key)
+                try:
+                    sc_st = sc_host.lstat()
+                except OSError:
+                    continue
+                if self._is_scratch_path(sc_key, mode=sc_st.st_mode):
+                    names.add(sc_name)
+
+            return sorted(names)
+
+    def directory_links(self, path: str) -> int:
+        with self._lock:
+            key = path_key(path)
+            row = self._lookup_node(key)
+            if not stat.S_ISDIR(row["mode"]):
+                return 1
+            if row.get("is_scratch"):
+                return 2 + self._scratch_subdir_count(key)
+            subdir_count = 0
+            for name in self.children(key):
+                c_row = self._lookup_node_or_none(child_path(key, name))
+                if c_row is not None and stat.S_ISDIR(c_row["mode"]):
+                    subdir_count += 1
+            return 2 + subdir_count
+
+    def opendir(self, path: str, pid: int = 0) -> int:
+        with self._lock:
+            key = path_key(path)
+            row = self._lookup_node(key)
+            if not stat.S_ISDIR(row["mode"]):
+                fail(errno.ENOTDIR, path)
+            return self._alloc_handle(
+                row["inode"],
+                writable=False,
+                pid=pid,
+                is_dir=True,
+                is_scratch=bool(row.get("is_scratch")),
+                scratch_path=self._scratch_host_path(key) if row.get("is_scratch") else None,
+            )
+
+    def releasedir(self, fh: int | None) -> None:
+        with self._lock:
+            if fh is not None:
+                self._handles.pop(fh, None)
+
+    def readlink(self, path: str) -> str:
+        with self._lock:
+            key = path_key(path)
+            row = self._lookup_node(key)
+            if not stat.S_ISLNK(row["mode"]):
+                fail(errno.EINVAL, path)
+            if row.get("is_scratch"):
+                return os.readlink(self._scratch_host_path(key))
+            if self._cmd is not None and key in self._cmd.entries:
+                entry = self._cmd.entries[key]
+                if entry.symlink_target is not None:
+                    return os.fsdecode(entry.symlink_target)
+                assert entry.clean_source is not None
+                return os.fsdecode(self.store.read_version_bytes(int(entry.clean_source["id"])))
+            return os.fsdecode(self.store.read_version_bytes(int(row["id"])))
+
+    # ------------------------------------------------------------------
+    # Dirty buffer & staging helpers (outside command window)
+    # ------------------------------------------------------------------
+
+    def _ensure_dirty(self, row: dict[str, Any], pid: int, *, op: str, truncate_empty: bool = False) -> _DirtyState:
+        inode = int(row["inode"])
+        dirty = self._dirty.get(inode)
+        if dirty is not None:
+            if truncate_empty:
+                self._dirty_truncate(dirty, 0)
+                dirty.op = op
+                dirty.multi_write = True
+                dirty.write_offset = None
+                dirty.write_chunk = None
+            dirty.last_writer_pid = pid
+            dirty.mtime_ns = time.time_ns()
+            return dirty
+
+        use_staging = False
+        if row["live_path"] is not None:
+            dec = self._policy.classify_path(row["live_path"], mode=row["mode"])
+            use_staging = dec.tier == Tier.ARTIFACT
+        elif int(row["tier"]) == int(Tier.ARTIFACT):
+            use_staging = True
+
+        if not use_staging and not truncate_empty and int(row["size"]) > self.SPILL_THRESHOLD:
+            use_staging = True
+
+        if use_staging:
+            stg_path = self._alloc_staging_path(f"dirty-{inode}")
+            if truncate_empty or int(row["size"]) == 0:
+                stg_fp = stg_path.open("w+b")
+                size = 0
+            else:
+                self.store.copy_version_to_file(row, stg_path, writable=True)
+                stg_fp = stg_path.open("r+b")
+                stg_fp.seek(0, os.SEEK_END)
+                size = stg_fp.tell()
+            dirty = _DirtyState(
+                inode=inode,
+                path=row["path"],
+                live_path=row["live_path"],
+                base_version_id=int(row["id"]),
+                base_tier=int(row["tier"]),
+                base_mode=int(row["mode"]),
+                base_sha256=row["sha256"],
+                base_size=int(row["size"]),
+                base_mtime_ns=int(row["mtime_ns"]),
+                size=size,
+                mtime_ns=time.time_ns(),
+                last_writer_pid=pid,
+                op=op,
+                staging_path=stg_path,
+                staging_fp=stg_fp,
+            )
+            self._dirty[inode] = dirty
+            return dirty
+
+        if truncate_empty or int(row["size"]) == 0:
+            buf = bytearray()
+        else:
+            buf = bytearray(self.store.read_version_range(row, 0, int(row["size"])))
+        dirty = _DirtyState(
+            inode=inode,
+            path=row["path"],
+            live_path=row["live_path"],
+            base_version_id=int(row["id"]),
+            base_tier=int(row["tier"]),
+            base_mode=int(row["mode"]),
+            base_sha256=row["sha256"],
+            base_size=int(row["size"]),
+            base_mtime_ns=int(row["mtime_ns"]),
+            size=len(buf),
+            mtime_ns=time.time_ns(),
+            last_writer_pid=pid,
+            op=op,
+            buf=buf,
+        )
+        self._dirty[inode] = dirty
+        return dirty
+
+    def _spill_dirty(self, dirty: _DirtyState) -> None:
+        if dirty.staging_fp is not None:
+            return
+        stg_path = self._alloc_staging_path(f"spill-{dirty.inode}")
+        stg_fp = stg_path.open("w+b")
+        try:
+            if dirty.buf:
+                stg_fp.write(dirty.buf)
+                stg_fp.flush()
+        except BaseException:
+            stg_fp.close()
+            _unlink_force(stg_path)
+            raise
+        dirty.staging_path = stg_path
+        dirty.staging_fp = stg_fp
+        dirty.buf = None
+
+    def _dirty_write(self, dirty: _DirtyState, offset: int, data: bytes) -> None:
+        end = offset + len(data)
+        if dirty.staging_fp is None and end > self.SPILL_THRESHOLD:
+            self._spill_dirty(dirty)
+        if dirty.staging_fp is not None:
+            dirty.staging_fp.seek(offset)
+            dirty.staging_fp.write(data)
+            dirty.size = max(dirty.size, end)
+            return
+        assert dirty.buf is not None
+        if offset > len(dirty.buf):
+            dirty.buf.extend(b"\x00" * (offset - len(dirty.buf)))
+        dirty.buf[offset:end] = data
+        dirty.size = len(dirty.buf)
+
+    def _dirty_truncate(self, dirty: _DirtyState, length: int) -> None:
+        if dirty.staging_fp is None and length > self.SPILL_THRESHOLD:
+            self._spill_dirty(dirty)
+        if dirty.staging_fp is not None:
+            dirty.staging_fp.truncate(length)
+            dirty.size = length
+            return
+        assert dirty.buf is not None
+        if length < len(dirty.buf):
+            del dirty.buf[length:]
+        elif length > len(dirty.buf):
+            dirty.buf.extend(b"\x00" * (length - len(dirty.buf)))
+        dirty.size = length
+
+    def _dirty_read(self, dirty: _DirtyState, offset: int, size: int) -> bytes:
+        if size <= 0 or offset >= dirty.size:
+            return b""
+        if dirty.staging_fp is not None:
+            dirty.staging_fp.seek(offset)
+            return dirty.staging_fp.read(size)
+        assert dirty.buf is not None
+        return bytes(dirty.buf[offset : offset + size])
+
+    def _freeze_inode(self, inode: int, *, trigger_pid: int | None = None) -> None:
+        dirty = self._dirty.get(inode)
+        if dirty is None:
+            return
+        pid = dirty.last_writer_pid if trigger_pid is None else trigger_pid
+        touches_policy = dirty.live_path == REPO_POLICY_RELPATH
+        superseded_tier2 = False
+
+        try:
+            if dirty.staging_fp is not None:
+                assert dirty.staging_path is not None
+                dirty.staging_fp.flush()
+                os.fsync(dirty.staging_fp.fileno())
+                target_path = dirty.live_path or dirty.path
+                decision = self._policy.classify_file(target_path, dirty.staging_path, mode=dirty.base_mode)
+                final_tier = Tier.ARTIFACT if decision.tier == Tier.SCRATCH else decision.tier
+
+                if final_tier == Tier.ARTIFACT:
+                    if dirty.staging_path.stat().st_size == 0:
+                        sha, final_size = digest_bytes(b""), 0
+                    else:
+                        put = self.store.ingest_tier2_file(dirty.staging_path, prefer_reflink=self.prefer_reflink)
+                        sha, final_size = put.sha256, put.size
+                else:
+                    sha, final_size = stream_sha256(dirty.staging_path)
+            else:
+                assert dirty.buf is not None
+                raw = bytes(dirty.buf)
+                target_path = dirty.live_path or dirty.path
+                decision = self._policy.classify_content(target_path, raw, mode=dirty.base_mode)
+                final_tier = Tier.ARTIFACT if decision.tier == Tier.SCRATCH else decision.tier
+                if final_tier == Tier.ARTIFACT:
+                    # Write to staging file on same Btrfs volume so FICLONE can be used consistently.
+                    stg = self._alloc_staging_path(f"t2-{inode}")
+                    try:
+                        stg.write_bytes(raw)
+                        put = self.store.ingest_tier2_file(stg, prefer_reflink=self.prefer_reflink)
+                        sha, final_size = put.sha256, put.size
+                    finally:
+                        _unlink_force(stg)
+                else:
+                    sha, final_size = digest_bytes(raw), len(raw)
+
+            if (
+                sha == dirty.base_sha256
+                and final_size == dirty.base_size
+                and int(final_tier) == dirty.base_tier
+            ):
+                self._coalesce_created.pop(inode, None)
+                return
+
+            with self._mutation_tx(reload_policy=touches_policy):
+                row = self._db_node_by_inode(inode)
+                if final_tier == Tier.SOURCE:
+                    if dirty.staging_fp is not None:
+                        dirty.staging_fp.seek(0)
+                        sha, final_size = self.store.ingest_tier1(dirty.staging_fp)
+                    else:
+                        assert dirty.buf is not None
+                        sha, final_size = self.store.ingest_tier1(bytes(dirty.buf))
+
+                coalesce_vid = self._coalesce_created.pop(inode, None)
+                trunc_entry = self._recent_trunc_zero.pop(inode, None)
+
+                if coalesce_vid is not None and coalesce_vid == int(row["id"]) and row["author"] == self.session:
+                    vid = coalesce_vid
+                    self.db.execute(
+                        "UPDATE versions SET tier=?, sha256=?, size=?, mtime_ns=? WHERE id=?",
+                        (int(final_tier), sha, final_size, dirty.mtime_ns, vid),
+                    )
+                elif (
+                    trunc_entry is not None
+                    and trunc_entry[0] == int(row["id"])
+                    and trunc_entry[2] == pid
+                    and final_size > 0
+                    and row["author"] == self.session
+                ):
+                    vid = trunc_entry[0]
+                    self.db.execute(
+                        "UPDATE versions SET tier=?, sha256=?, size=?, mtime_ns=? WHERE id=?",
+                        (int(final_tier), sha, final_size, dirty.mtime_ns, vid),
+                    )
+                    self.db.execute("DELETE FROM events WHERE version=? AND op='truncate'", (vid,))
+                else:
+                    if int(row["tier"]) == int(Tier.ARTIFACT):
+                        superseded_tier2 = True
+                    vid = self.store.create_version(
+                        row["path"],
+                        final_tier,
+                        int(row["mode"]),
+                        dirty.mtime_ns,
+                        sha256=sha,
+                        size=final_size,
+                        previous=int(row["id"]),
+                        author=self.session,
+                    )
+                    self.db.execute("UPDATE nodes SET version=? WHERE id=?", (vid, inode))
+
+                if row["live_path"] is not None:
+                    self._record_change(row["path"], vid)
+                self._event(
+                    dirty.op,
+                    row["path"],
+                    vid,
+                    pid,
+                    offset=0 if dirty.multi_write else dirty.write_offset,
+                    data=None if dirty.multi_write else dirty.write_chunk,
+                    length=final_size if dirty.multi_write else None,
+                    range_hash=sha if dirty.multi_write else None,
+                    detached=row["live_path"] is None,
+                )
+        finally:
+            dirty.close_and_cleanup(delete_staging=True)
+            self._dirty.pop(inode, None)
+            self._kernel_cached_version.pop(inode, None)
+
+        if superseded_tier2 and self.auto_gc:
+            self.store.gc_cas()
+
+    def _freeze_matching_paths(self, *keys: str) -> None:
+        if not self._dirty:
+            return
+        targets: list[int] = []
+        for inode, dirty in list(self._dirty.items()):
+            lp = dirty.live_path
+            if lp is None:
+                continue
+            for k in keys:
+                if k == "/" or lp == k or lp.startswith(k + "/"):
+                    targets.append(inode)
+                    break
+        for inode in targets:
+            self._freeze_inode(inode)
+
+    def freeze_all(self) -> None:
+        """Freeze all currently buffered dirty inodes (outside command window)."""
+        with self._lock:
+            for inode in list(self._dirty):
+                self._freeze_inode(inode)
+
+    # ------------------------------------------------------------------
+    # CPR Command-Level Path Folding (`begin_command` / `end_command`)
+    # ------------------------------------------------------------------
+
+    def begin_command(self, command_id: str | None = None) -> str:
+        """Open a CPR command window; subsequent Tier 1/2 mutations fold until `end_command()`."""
+        with self._lock:
+            if self._cmd is not None:
+                raise RuntimeError(f"command window already active: {self._cmd.command_id!r}")
+            self.freeze_all()
+            cid = command_id or f"cmd-{uuid.uuid4().hex[:12]}"
+            self._cmd = _ActiveCommand(command_id=cid)
+            return cid
+
+    def _cmd_capture_pre(self, key: str) -> dict[str, Any] | None:
+        assert self._cmd is not None
+        if key not in self._cmd.pre:
+            self._cmd.pre[key] = self._db_node_by_path_or_none(key)
+        return self._cmd.pre[key]
+
+    def _cmd_alloc_inode(self) -> int:
+        assert self._cmd is not None
+        ino = self._cmd.next_temp_inode
+        self._cmd.next_temp_inode += 1
+        return ino
+
+    def _cmd_ensure_entry_for_path(self, key: str) -> _CmdEntry:
+        assert self._cmd is not None
+        existing = self._cmd.entries.get(key)
+        if existing is not None:
+            if existing.mode == 0:
+                fail(errno.ENOENT, key)
+            return existing
+        pre = self._cmd_capture_pre(key)
+        if pre is None:
+            fail(errno.ENOENT, key)
+            raise AssertionError
+        entry = _CmdEntry(
+            inode=int(pre["inode"]),
+            path=key,
+            mode=int(pre["mode"]),
+            mtime_ns=int(pre["mtime_ns"]),
+            size=int(pre["size"]),
+            clean_source=pre,
+            content_dirty=False,
+        )
+        self._cmd.entries[key] = entry
+        self._cmd.inodes[entry.inode] = entry
+        return entry
+
+    def _cmd_ensure_writable_backing(self, entry: _CmdEntry, *, truncate_empty: bool = False) -> None:
+        if entry.content_dirty:
+            if truncate_empty:
+                self._cmd_truncate_entry(entry, 0)
+            return
+        use_staging = False
+        if entry.path is not None:
+            dec = self._policy.classify_path(entry.path, mode=entry.mode)
+            use_staging = dec.tier == Tier.ARTIFACT
+        if not use_staging and not truncate_empty and entry.size > self.SPILL_THRESHOLD:
+            use_staging = True
+
+        if use_staging:
+            stg_path = self._alloc_staging_path(f"cmd-{entry.inode}")
+            if truncate_empty or entry.size == 0 or entry.clean_source is None:
+                stg_fp = stg_path.open("w+b")
+                entry.size = 0
+            else:
+                self.store.copy_version_to_file(entry.clean_source, stg_path, writable=True)
+                stg_fp = stg_path.open("r+b")
+                stg_fp.seek(0, os.SEEK_END)
+                entry.size = stg_fp.tell()
+            entry.staging_path = stg_path
+            entry.staging_fp = stg_fp
+            entry.buf = None
+            entry.content_dirty = True
+            return
+
+        if truncate_empty or entry.size == 0 or entry.clean_source is None:
+            entry.buf = bytearray()
+            entry.size = 0
+        else:
+            entry.buf = bytearray(self.store.read_version_range(entry.clean_source, 0, int(entry.clean_source["size"])))
+            entry.size = len(entry.buf)
+        entry.content_dirty = True
+
+    def _cmd_spill_entry(self, entry: _CmdEntry) -> None:
+        if entry.staging_fp is not None:
+            return
+        stg_path = self._alloc_staging_path(f"cmdspill-{entry.inode}")
+        stg_fp = stg_path.open("w+b")
+        try:
+            if entry.buf:
+                stg_fp.write(entry.buf)
+                stg_fp.flush()
+        except BaseException:
+            stg_fp.close()
+            _unlink_force(stg_path)
+            raise
+        entry.staging_path = stg_path
+        entry.staging_fp = stg_fp
+        entry.buf = None
+
+    def _cmd_write_entry(self, entry: _CmdEntry, offset: int, data: bytes) -> None:
+        end = offset + len(data)
+        if entry.staging_fp is None and end > self.SPILL_THRESHOLD:
+            self._cmd_spill_entry(entry)
+        if entry.staging_fp is not None:
+            entry.staging_fp.seek(offset)
+            entry.staging_fp.write(data)
+            entry.size = max(entry.size, end)
+        else:
+            assert entry.buf is not None
+            if offset > len(entry.buf):
+                entry.buf.extend(b"\x00" * (offset - len(entry.buf)))
+            entry.buf[offset:end] = data
+            entry.size = len(entry.buf)
+        entry.mtime_ns = time.time_ns()
+
+    def _cmd_truncate_entry(self, entry: _CmdEntry, length: int) -> None:
+        if entry.staging_fp is None and length > self.SPILL_THRESHOLD:
+            self._cmd_spill_entry(entry)
+        if entry.staging_fp is not None:
+            entry.staging_fp.truncate(length)
+            entry.size = length
+        else:
+            assert entry.buf is not None
+            if length < len(entry.buf):
+                del entry.buf[length:]
+            elif length > len(entry.buf):
+                entry.buf.extend(b"\x00" * (length - len(entry.buf)))
+            entry.size = length
+        entry.mtime_ns = time.time_ns()
+
+    def _cmd_read_entry(self, entry: _CmdEntry, offset: int, size: int) -> bytes:
+        if size <= 0 or offset >= entry.size:
+            return b""
+        if entry.content_dirty:
+            if entry.staging_fp is not None:
+                entry.staging_fp.seek(offset)
+                return entry.staging_fp.read(size)
+            assert entry.buf is not None
+            return bytes(entry.buf[offset : offset + size])
+        if entry.clean_source is not None:
+            return self.store.read_version_range(entry.clean_source, offset, size)
+        return b""
+
+    def _cmd_entry_bytes(self, entry: _CmdEntry) -> bytes:
+        if entry.content_dirty:
+            if entry.staging_fp is not None:
+                entry.staging_fp.flush()
+                entry.staging_fp.seek(0)
+                return entry.staging_fp.read()
+            assert entry.buf is not None
+            return bytes(entry.buf)
+        if entry.clean_source is not None:
+            return self.store.read_version_range(entry.clean_source, 0, int(entry.clean_source["size"]))
+        return b""
+
+    def end_command(self, command_id: str | None = None) -> CommandFreezeResult:
+        """Freeze the active CPR command window into minimal folded SQLite/CAS versions."""
+        with self._lock:
+            if self._cmd is None:
+                raise RuntimeError("no active command window to end")
+            cmd = self._cmd
+            if command_id is not None and command_id != cmd.command_id:
+                raise ValueError(f"mismatched command_id {command_id!r} (active: {cmd.command_id!r})")
+
+            created_versions: dict[str, int] = {}
+            modified_versions: dict[str, int] = {}
+            deleted_versions: dict[str, int] = {}
+            ephemeral_pruned: list[str] = []
+            cas_methods: dict[str, str] = {}
+            superseded_tier2 = False
+
+            try:
+                # Step 1: If `pf.toml` changed in this command, compute updated policy before classifying outputs.
+                effective_policy = self._policy
+                pf_entry = cmd.entries.get(REPO_POLICY_RELPATH)
+                if pf_entry is not None:
+                    if pf_entry.mode == 0:
+                        effective_policy = PolicyEngine(host_task=self.store.host_task_layer)
+                    elif stat.S_ISREG(pf_entry.mode):
+                        effective_policy = PolicyEngine(host_task=self.store.host_task_layer).with_repo_toml(
+                            self._cmd_entry_bytes(pf_entry)
+                        )
+
+                # Step 2: Pre-ingest Tier 2 files into host CAS outside the SQLite write lock (single-pass SHA + FICLONE).
+                # Map path -> (tier, sha256, size, mode, mtime_ns, tier1_source)
+                prepared_live: dict[str, tuple[Tier, str | None, int, int, int, _CmdEntry]] = {}
+                deleted_paths: list[str] = []
+
+                for p, entry in sorted(cmd.entries.items()):
+                    pre = cmd.pre.get(p)
+                    if entry.mode == 0:
+                        if pre is None:
+                            ephemeral_pruned.append(p)
+                        else:
+                            deleted_paths.append(p)
+                        continue
+
+                    if stat.S_ISDIR(entry.mode):
+                        prepared_live[p] = (Tier.SOURCE, None, 0, entry.mode, entry.mtime_ns, entry)
+                        continue
+
+                    if stat.S_ISLNK(entry.mode):
+                        raw_target = (
+                            entry.symlink_target
+                            if entry.symlink_target is not None
+                            else self.store.read_version_bytes(int(entry.clean_source["id"]))  # type: ignore[index]
+                        )
+                        prepared_live[p] = (
+                            Tier.SOURCE,
+                            digest_bytes(raw_target),
+                            len(raw_target),
+                            entry.mode,
+                            entry.mtime_ns,
+                            entry,
+                        )
+                        continue
+
+                    # Regular file: classify and compute single deferred hash / CAS put.
+                    if entry.content_dirty:
+                        if entry.staging_fp is not None:
+                            assert entry.staging_path is not None
+                            entry.staging_fp.flush()
+                            os.fsync(entry.staging_fp.fileno())
+                            dec = effective_policy.classify_file(p, entry.staging_path, mode=entry.mode)
+                            final_tier = Tier.ARTIFACT if dec.tier == Tier.SCRATCH else dec.tier
+                            if final_tier == Tier.ARTIFACT:
+                                if entry.staging_path.stat().st_size == 0:
+                                    sha, sz = digest_bytes(b""), 0
+                                    cas_methods[p] = "empty"
+                                else:
+                                    put = self.store.ingest_tier2_file(
+                                        entry.staging_path, prefer_reflink=self.prefer_reflink
+                                    )
+                                    sha, sz = put.sha256, put.size
+                                    cas_methods[p] = put.method
+                                prepared_live[p] = (final_tier, sha, sz, entry.mode, entry.mtime_ns, entry)
+                            else:
+                                sha, sz = stream_sha256(entry.staging_path)
+                                prepared_live[p] = (final_tier, sha, sz, entry.mode, entry.mtime_ns, entry)
+                        else:
+                            assert entry.buf is not None
+                            raw = bytes(entry.buf)
+                            dec = effective_policy.classify_content(p, raw, mode=entry.mode)
+                            final_tier = Tier.ARTIFACT if dec.tier == Tier.SCRATCH else dec.tier
+                            if final_tier == Tier.ARTIFACT:
+                                stg = self._alloc_staging_path("cmdt2")
+                                try:
+                                    stg.write_bytes(raw)
+                                    put = self.store.ingest_tier2_file(stg, prefer_reflink=self.prefer_reflink)
+                                    cas_methods[p] = put.method
+                                    prepared_live[p] = (
+                                        final_tier,
+                                        put.sha256,
+                                        put.size,
+                                        entry.mode,
+                                        entry.mtime_ns,
+                                        entry,
+                                    )
+                                finally:
+                                    _unlink_force(stg)
+                            else:
+                                prepared_live[p] = (
+                                    final_tier,
+                                    digest_bytes(raw),
+                                    len(raw),
+                                    entry.mode,
+                                    entry.mtime_ns,
+                                    entry,
+                                )
+                    else:
+                        # Bytes came untouched from an existing SQLite version (e.g. rename or chmod).
+                        assert entry.clean_source is not None
+                        src = entry.clean_source
+                        src_tier = Tier(int(src["tier"]))
+                        src_sha = src["sha256"]
+                        src_size = int(src["size"])
+                        dec = effective_policy.classify_path(p, mode=entry.mode)
+                        if dec.tier == Tier.ARTIFACT:
+                            final_tier = Tier.ARTIFACT
+                        elif dec.tier == Tier.SOURCE and not dec.needs_content_check:
+                            final_tier = Tier.SOURCE
+                        else:
+                            final_tier = src_tier
+
+                        if final_tier == Tier.ARTIFACT and src_tier == Tier.SOURCE:
+                            stg = self._alloc_staging_path("cmdconv")
+                            try:
+                                self.store.copy_version_to_file(src, stg, writable=True)
+                                put = self.store.ingest_tier2_file(stg, prefer_reflink=self.prefer_reflink)
+                                cas_methods[p] = put.method
+                                prepared_live[p] = (final_tier, put.sha256, put.size, entry.mode, entry.mtime_ns, entry)
+                            finally:
+                                _unlink_force(stg)
+                        else:
+                            prepared_live[p] = (final_tier, src_sha, src_size, entry.mode, entry.mtime_ns, entry)
+
+                # Step 3: Commit all folded net changes in a single atomic SQLite transaction.
+                # Order: live directories shallow->deep, live files/symlinks, deletions deep->shallow.
+                inode_remap: dict[int, int] = {}
+                with self._mutation_tx(reload_policy=(pf_entry is not None)):
+                    # First handle deletions (deepest first so children disappear before parents).
+                    for p in sorted(deleted_paths, key=lambda x: (-x.count("/"), x)):
+                        pre = cmd.pre[p]
+                        assert pre is not None
+                        pre_inode = int(pre["inode"])
+                        if int(pre["tier"]) == int(Tier.ARTIFACT):
+                            superseded_tier2 = True
+                        vid = self.store.create_version(
+                            p,
+                            Tier(int(pre["tier"])),
+                            0,
+                            time.time_ns(),
+                            previous=int(pre["id"]),
+                            author=self.session,
+                        )
+                        if self._has_open_handles(pre_inode):
+                            self.db.execute("UPDATE nodes SET path=NULL, parent=NULL WHERE id=?", (pre_inode,))
+                            self._detached_inodes.add(pre_inode)
+                        else:
+                            self.db.execute("DELETE FROM nodes WHERE id=?", (pre_inode,))
+                        self._record_change(p, vid)
+                        op = "rmdir" if stat.S_ISDIR(int(pre["mode"])) else "unlink"
+                        self._event(op, p, vid, 0, command_id=cmd.command_id)
+                        deleted_versions[p] = int(
+                            self.db.execute("SELECT version FROM versions WHERE id=?", (vid,)).fetchone()[0]
+                        )
+
+                    # Next handle live entries (directories shallow->deep, then files/symlinks).
+                    ordered_live = sorted(
+                        prepared_live.items(),
+                        key=lambda kv: (0 if stat.S_ISDIR(kv[1][3]) else 1, kv[0].count("/"), kv[0]),
+                    )
+                    for p, (final_tier, sha, sz, mode, mtime_ns, entry) in ordered_live:
+                        pre = cmd.pre.get(p)
+                        # Net no-op check: same tier, mode, sha256, size -> skip version bump!
+                        if (
+                            pre is not None
+                            and int(pre["tier"]) == int(final_tier)
+                            and int(pre["mode"]) == mode
+                            and pre["sha256"] == sha
+                            and int(pre["size"]) == sz
+                        ):
+                            if mtime_ns != int(pre["mtime_ns"]):
+                                self.db.execute("UPDATE versions SET mtime_ns=? WHERE id=?", (mtime_ns, pre["id"]))
+                            if entry.inode != int(pre["inode"]):
+                                inode_remap[entry.inode] = int(pre["inode"])
+                            continue
+
+                        # Ingest Tier 1 payload bytes into SQLite chunks if needed.
+                        if final_tier == Tier.SOURCE and stat.S_ISREG(mode):
+                            if entry.content_dirty:
+                                if entry.staging_fp is not None:
+                                    entry.staging_fp.seek(0)
+                                    sha, sz = self.store.ingest_tier1(entry.staging_fp)
+                                else:
+                                    assert entry.buf is not None
+                                    sha, sz = self.store.ingest_tier1(bytes(entry.buf))
+                            elif entry.clean_source is not None and int(entry.clean_source["tier"]) == int(
+                                Tier.ARTIFACT
+                            ):
+                                raw = self.store.read_version_bytes(int(entry.clean_source["id"]))
+                                sha, sz = self.store.ingest_tier1(raw)
+                        elif stat.S_ISLNK(mode):
+                            raw_target = (
+                                entry.symlink_target
+                                if entry.symlink_target is not None
+                                else self.store.read_version_bytes(int(entry.clean_source["id"]))  # type: ignore[index]
+                            )
+                            sha, sz = self.store.ingest_tier1(raw_target)
+
+                        prev_id = int(pre["id"]) if pre is not None else None
+                        if pre is not None and int(pre["tier"]) == int(Tier.ARTIFACT):
+                            superseded_tier2 = True
+                        vid = self.store.create_version(
+                            p,
+                            final_tier,
+                            mode,
+                            mtime_ns,
+                            sha256=sha,
+                            size=sz,
+                            previous=prev_id,
+                            author=self.session,
+                        )
+                        vnum = int(self.db.execute("SELECT version FROM versions WHERE id=?", (vid,)).fetchone()[0])
+
+                        if pre is not None:
+                            pre_inode = int(pre["inode"])
+                            if entry.inode != pre_inode and self._has_open_handles(pre_inode):
+                                # Detach old open inode and allocate fresh node row for new version.
+                                self.db.execute("UPDATE nodes SET path=NULL, parent=NULL WHERE id=?", (pre_inode,))
+                                self._detached_inodes.add(pre_inode)
+                                new_ino = int(
+                                    self.db.execute(
+                                        "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                                        (self.session, p, parent_path(p), vid),
+                                    ).lastrowid  # type: ignore[arg-type]
+                                )
+                                inode_remap[entry.inode] = new_ino
+                            else:
+                                self.db.execute("UPDATE nodes SET version=? WHERE id=?", (vid, pre_inode))
+                                if entry.inode != pre_inode:
+                                    inode_remap[entry.inode] = pre_inode
+                            modified_versions[p] = vnum
+                            op = "write"
+                        else:
+                            new_ino = int(
+                                self.db.execute(
+                                    "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                                    (self.session, p, parent_path(p), vid),
+                                ).lastrowid  # type: ignore[arg-type]
+                            )
+                            inode_remap[entry.inode] = new_ino
+                            created_versions[p] = vnum
+                            op = "create"
+
+                        self._record_change(p, vid)
+                        self._event(
+                            op,
+                            p,
+                            vid,
+                            0,
+                            command_id=cmd.command_id,
+                            offset=0 if stat.S_ISREG(mode) else None,
+                            length=sz if stat.S_ISREG(mode) else None,
+                            range_hash=sha if stat.S_ISREG(mode) else None,
+                        )
+
+                # Step 4: Remap any still-open FUSE handles pointing to temporary command inodes.
+                for handle in self._handles.values():
+                    if not handle.is_scratch and handle.inode in inode_remap:
+                        handle.inode = inode_remap[handle.inode]
+
+                self._policy = effective_policy
+            finally:
+                for entry in cmd.inodes.values():
+                    entry.close_and_cleanup(delete_staging=True)
+                self._cmd = None
+                self._kernel_cached_version.clear()
+
+            gc_res: CasGcResult | None = None
+            if superseded_tier2 and self.auto_gc:
+                gc_res = self.store.gc_cas()
+
+            return CommandFreezeResult(
+                command_id=cmd.command_id,
+                created_versions=created_versions,
+                modified_versions=modified_versions,
+                deleted_versions=deleted_versions,
+                folded_ops_count=cmd.folded_ops,
+                ephemeral_pruned_paths=tuple(sorted(ephemeral_pruned)),
+                cas_methods=cas_methods,
+                gc_result=gc_res,
+            )
+
+    # ------------------------------------------------------------------
+    # Public POSIX mutating operations (create, open, read, write, ...)
+    # ------------------------------------------------------------------
+
+    def create(self, path: str, mode: int, pid: int, data: bytes = b"") -> int:
+        with self._lock:
+            key = path_key(path)
+            self._verify_parent_dir_exists(key)
+            if self._lookup_node_or_none(key) is not None:
+                fail(errno.EEXIST, path)
+
+            # Tier 3 Scratch pass-through: direct host filesystem, ZERO SQLite rows!
+            if self._is_scratch_path(key, mode=mode):
+                host_p = self._scratch_host_path(key)
+                _ensure_parent_dirs(host_p)
+                if stat.S_ISDIR(mode):
+                    os.mkdir(host_p, stat.S_IMODE(mode) or 0o755)
+                    return self._scratch_inode(host_p.lstat())
+                if stat.S_ISLNK(mode):
+                    os.symlink(os.fsdecode(data), host_p)
+                    return self._scratch_inode(host_p.lstat())
+                if stat.S_ISREG(mode):
+                    fd = os.open(
+                        host_p,
+                        os.O_CREAT | os.O_EXCL | os.O_RDWR,
+                        stat.S_IMODE(mode) or 0o644,
+                    )
+                    if data:
+                        os.pwrite(fd, data, 0)
+                    ino = self._scratch_inode(os.fstat(fd))
+                    return self._alloc_handle(
+                        ino,
+                        writable=True,
+                        pid=pid,
+                        is_scratch=True,
+                        os_fd=fd,
+                        scratch_path=host_p,
+                    )
+                fail(errno.EOPNOTSUPP, path)
+
+            if stat.S_ISLNK(mode) and self.strict_symlinks:
+                check_relative_symlink(key, os.fsdecode(data))
+
+            # Inside CPR command window: buffer purely in overlay!
+            if self._cmd is not None:
+                self._cmd_capture_pre(key)
+                self._cmd.folded_ops += 1
+                ino = self._cmd_alloc_inode()
+                now_ns = time.time_ns()
+                entry = _CmdEntry(
+                    inode=ino,
+                    path=key,
+                    mode=mode,
+                    mtime_ns=now_ns,
+                    size=len(data) if not stat.S_ISDIR(mode) else 0,
+                    symlink_target=bytes(data) if stat.S_ISLNK(mode) else None,
+                    content_dirty=stat.S_ISREG(mode),
+                )
+                if stat.S_ISREG(mode):
+                    dec = self._policy.classify_path(key, mode=mode)
+                    if dec.tier == Tier.ARTIFACT or len(data) > self.SPILL_THRESHOLD:
+                        stg = self._alloc_staging_path(f"cmd-{ino}")
+                        fp = stg.open("w+b")
+                        if data:
+                            fp.write(data)
+                        entry.staging_path = stg
+                        entry.staging_fp = fp
+                    else:
+                        entry.buf = bytearray(data)
+                self._cmd.entries[key] = entry
+                self._cmd.inodes[ino] = entry
+                if stat.S_ISREG(mode):
+                    return self._alloc_handle(ino, writable=True, pid=pid)
+                return ino
+
+            # Outside command window: commit node immediately; coalesce initial 0-byte writes on flush/release.
+            now_ns = time.time_ns()
+            decision = self._policy.classify_content(key, data, mode=mode) if stat.S_ISREG(mode) else self._policy.classify_path(key, mode=mode)
+            tier = Tier.ARTIFACT if decision.tier == Tier.SCRATCH else decision.tier
+
+            with self._mutation_tx(reload_policy=(key == REPO_POLICY_RELPATH)):
+                if stat.S_ISDIR(mode):
+                    vid = self.store.create_version(key, Tier.SOURCE, mode, now_ns, author=self.session)
+                elif stat.S_ISLNK(mode):
+                    sha, sz = self.store.ingest_tier1(data)
+                    vid = self.store.create_version(key, Tier.SOURCE, mode, now_ns, sha256=sha, size=sz, author=self.session)
+                elif tier == Tier.ARTIFACT:
+                    if data:
+                        stg = self._alloc_staging_path("create-t2")
+                        try:
+                            stg.write_bytes(data)
+                            put = self.store.ingest_tier2_file(stg, prefer_reflink=self.prefer_reflink)
+                            sha, sz = put.sha256, put.size
+                        finally:
+                            _unlink_force(stg)
+                    else:
+                        sha, sz = digest_bytes(b""), 0
+                    vid = self.store.create_version(key, Tier.ARTIFACT, mode, now_ns, sha256=sha, size=sz, author=self.session)
+                else:
+                    sha, sz = self.store.ingest_tier1(data)
+                    vid = self.store.create_version(key, Tier.SOURCE, mode, now_ns, sha256=sha, size=sz, author=self.session)
+
+                inode = int(
+                    self.db.execute(
+                        "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                        (self.session, key, parent_path(key), vid),
+                    ).lastrowid  # type: ignore[arg-type]
+                )
+                self._record_change(key, vid)
+                self._event("create", key, vid, pid)
+                self._touch_parent_db(key)
+
+            if stat.S_ISREG(mode):
+                if len(data) == 0:
+                    self._coalesce_created[inode] = vid
+                return self._alloc_handle(inode, writable=True, pid=pid)
+            return inode
+
+    def open_with_cache(self, path: str, flags: int, pid: int) -> tuple[int, bool]:
+        with self._lock:
+            key = path_key(path)
+            row = self._lookup_node(key)
+            if not stat.S_ISREG(row["mode"]):
+                fail(errno.EISDIR if stat.S_ISDIR(row["mode"]) else errno.ELOOP, path)
+            writable = bool((flags & os.O_ACCMODE) != os.O_RDONLY or (flags & (os.O_TRUNC | os.O_APPEND)))
+
+            if row.get("is_scratch"):
+                host_p = self._scratch_host_path(key)
+                open_flags = flags & ~(os.O_CREAT | os.O_EXCL)
+                fd = os.open(host_p, open_flags)
+                ino = self._scratch_inode(os.fstat(fd))
+                return (
+                    self._alloc_handle(
+                        ino,
+                        writable=writable,
+                        pid=pid,
+                        is_scratch=True,
+                        os_fd=fd,
+                        scratch_path=host_p,
+                    ),
+                    False,
+                )
+
+            inode = int(row["inode"])
+
+            if self._cmd is not None:
+                if flags & os.O_TRUNC:
+                    entry = self._cmd_ensure_entry_for_path(key)
+                    self._cmd_ensure_writable_backing(entry, truncate_empty=True)
+                    self._cmd.folded_ops += 1
+                    inode = entry.inode
+                return self._alloc_handle(inode, writable=writable, pid=pid), False
+
+            if flags & os.O_TRUNC:
+                self._kernel_cached_version.pop(inode, None)
+                existing_dirty = self._dirty.get(inode)
+                if existing_dirty is not None and pid != existing_dirty.last_writer_pid:
+                    self._freeze_inode(inode)
+                raw_row = self._db_node_by_inode(inode)
+                self._ensure_dirty(raw_row, pid, op="truncate", truncate_empty=True)
+                return self._alloc_handle(inode, writable=True, pid=pid), False
+
+            dirty = self._dirty.get(inode)
+            if dirty is not None and pid != dirty.last_writer_pid:
+                self._freeze_inode(inode)
+                row = self._lookup_node(key)
+            trunc_entry = self._recent_trunc_zero.get(inode)
+            if trunc_entry is not None and pid != trunc_entry[2]:
+                self._recent_trunc_zero.pop(inode, None)
+
+            if not writable and inode not in self._dirty:
+                vid = int(row["id"])
+                keep_cache = self._kernel_cached_version.get(inode) == vid
+                self._kernel_cached_version[inode] = vid
+            else:
+                keep_cache = False
+                self._kernel_cached_version.pop(inode, None)
+            return self._alloc_handle(inode, writable=writable, pid=pid), keep_cache
+
+    def open(self, path: str, flags: int, pid: int) -> int:
+        return self.open_with_cache(path, flags, pid)[0]
+
+    def read(self, fh: int, size: int, offset: int, pid: int) -> bytes:
+        with self._lock:
+            handle = self._get_handle(fh)
+            if handle.is_scratch:
+                assert handle.os_fd is not None
+                return os.pread(handle.os_fd, size, offset)
+            inode = handle.inode
+            if self._cmd is not None and inode in self._cmd.inodes:
+                return self._cmd_read_entry(self._cmd.inodes[inode], offset, size)
+            dirty = self._dirty.get(inode)
+            if dirty is not None:
+                if pid != dirty.last_writer_pid:
+                    self._freeze_inode(inode)
+                else:
+                    return self._dirty_read(dirty, offset, size)
+            trunc_entry = self._recent_trunc_zero.get(inode)
+            if trunc_entry is not None and pid != trunc_entry[2]:
+                self._recent_trunc_zero.pop(inode, None)
+            row = self._db_node_by_inode(inode)
+            return self.store.read_version_range(row, offset, size)
+
+    def write(self, fh: int, data: bytes, offset: int, pid: int) -> int:
+        with self._lock:
+            handle = self._get_handle(fh)
+            if handle.is_scratch:
+                assert handle.os_fd is not None
+                return os.pwrite(handle.os_fd, data, offset)
+            inode = handle.inode
+            self._kernel_cached_version.pop(inode, None)
+
+            if self._cmd is not None:
+                entry = self._cmd.inodes.get(inode)
+                if entry is None:
+                    db_row = self._db_node_by_inode(inode)
+                    assert db_row["live_path"] is not None
+                    entry = self._cmd_ensure_entry_for_path(db_row["live_path"])
+                self._cmd_ensure_writable_backing(entry, truncate_empty=False)
+                self._cmd_write_entry(entry, offset, data)
+                self._cmd.folded_ops += 1
+                return len(data)
+
+            row = self._db_node_by_inode(inode)
+            already_dirty = inode in self._dirty
+            dirty = self._ensure_dirty(row, pid, op="write", truncate_empty=False)
+            if already_dirty:
+                dirty.multi_write = True
+                dirty.write_offset = None
+                dirty.write_chunk = None
+            else:
+                dirty.write_offset = offset
+                dirty.write_chunk = bytes(data) if len(data) <= self.SPILL_THRESHOLD else None
+                if dirty.write_chunk is None:
+                    dirty.multi_write = True
+            dirty.op = "write"
+            self._dirty_write(dirty, offset, data)
+            dirty.mtime_ns = time.time_ns()
+            return len(data)
+
+    def truncate(self, path: str | None, length: int, pid: int, fh: int | None = None) -> None:
+        with self._lock:
+            if fh is not None:
+                handle = self._get_handle(fh)
+                if handle.is_scratch:
+                    assert handle.os_fd is not None
+                    os.ftruncate(handle.os_fd, length)
+                    return
+                inode = handle.inode
+                if self._cmd is not None:
+                    entry = self._cmd.inodes.get(inode)
+                    if entry is None:
+                        db_row = self._db_node_by_inode(inode)
+                        assert db_row["live_path"] is not None
+                        entry = self._cmd_ensure_entry_for_path(db_row["live_path"])
+                    if not stat.S_ISREG(entry.mode):
+                        fail(errno.EISDIR, path or entry.path or "")
+                    self._cmd_ensure_writable_backing(entry, truncate_empty=(length == 0))
+                    if length != 0:
+                        self._cmd_truncate_entry(entry, length)
+                    self._cmd.folded_ops += 1
+                    return
+
+                self._kernel_cached_version.pop(inode, None)
+                existing_dirty = self._dirty.get(inode)
+                if existing_dirty is not None and pid != existing_dirty.last_writer_pid:
+                    self._freeze_inode(inode)
+                row = self._db_node_by_inode(inode)
+                if not stat.S_ISREG(row["mode"]):
+                    fail(errno.EISDIR, path or row["path"])
+                dirty = self._ensure_dirty(row, pid, op="truncate", truncate_empty=(length == 0))
+                if length != 0:
+                    self._dirty_truncate(dirty, length)
+                dirty.op = "truncate"
+                dirty.multi_write = True
+                dirty.write_offset = None
+                dirty.write_chunk = None
+                return
+
+            assert path is not None
+            key = path_key(path)
+            row = self._lookup_node(key)
+            if not stat.S_ISREG(row["mode"]):
+                fail(errno.EISDIR, path)
+            if row.get("is_scratch"):
+                os.truncate(self._scratch_host_path(key), length)
+                return
+
+            if self._cmd is not None:
+                entry = self._cmd_ensure_entry_for_path(key)
+                self._cmd_ensure_writable_backing(entry, truncate_empty=(length == 0))
+                if length != 0:
+                    self._cmd_truncate_entry(entry, length)
+                self._cmd.folded_ops += 1
+                return
+
+            inode = int(row["inode"])
+            self._kernel_cached_version.pop(inode, None)
+            if length == 0 and (inode in self._dirty or self._has_open_handles(inode)):
+                existing_dirty = self._dirty.get(inode)
+                if existing_dirty is not None and pid != existing_dirty.last_writer_pid:
+                    self._freeze_inode(inode)
+                raw_row = self._db_node_by_inode(inode)
+                dirty = self._ensure_dirty(raw_row, pid, op="truncate", truncate_empty=True)
+                dirty.op = "truncate"
+                dirty.multi_write = True
+                dirty.write_offset = None
+                dirty.write_chunk = None
+                return
+            if inode in self._dirty:
+                self._freeze_inode(inode)
+            raw_row = self._db_node_by_inode(inode)
+            if length == 0 and int(raw_row["size"]) == 0:
+                return
+            dirty = self._ensure_dirty(raw_row, pid, op="truncate", truncate_empty=(length == 0))
+            if length != 0:
+                self._dirty_truncate(dirty, length)
+            self._freeze_inode(inode, trigger_pid=pid)
+            if length == 0 and int(raw_row["size"]) > 0 and raw_row["live_path"] is not None:
+                new_row = self._db_node_by_inode(inode)
+                self._recent_trunc_zero[inode] = (int(new_row["id"]), int(raw_row["id"]), pid)
+
+    def metadata(
+        self,
+        path: str | None,
+        pid: int,
+        *,
+        permissions: int | None = None,
+        mtime: int | None = None,
+        fh: int | None = None,
+    ) -> None:
+        with self._lock:
+            if fh is not None:
+                handle = self._get_handle(fh)
+                if handle.is_scratch:
+                    if permissions is not None:
+                        if handle.os_fd is not None:
+                            os.fchmod(handle.os_fd, stat.S_IMODE(permissions))
+                        elif handle.scratch_path is not None:
+                            os.chmod(handle.scratch_path, stat.S_IMODE(permissions))
+                    if mtime is not None:
+                        if handle.os_fd is not None:
+                            os.utime(handle.os_fd, ns=(mtime, mtime))
+                        elif handle.scratch_path is not None:
+                            os.utime(handle.scratch_path, ns=(mtime, mtime))
+                    return
+                inode = handle.inode
+                if self._cmd is not None:
+                    entry = self._cmd.inodes.get(inode)
+                    if entry is None:
+                        db_row = self._db_node_by_inode(inode)
+                        assert db_row["live_path"] is not None
+                        entry = self._cmd_ensure_entry_for_path(db_row["live_path"])
+                    if permissions is not None:
+                        entry.mode = stat.S_IFMT(entry.mode) | stat.S_IMODE(permissions)
+                    if mtime is not None:
+                        entry.mtime_ns = mtime
+                    self._cmd.folded_ops += 1
+                    return
+                if inode in self._dirty:
+                    self._freeze_inode(inode)
+                row = self._db_node_by_inode(inode)
+            else:
+                assert path is not None
+                key = path_key(path)
+                row = self._lookup_node(key)
+                if row.get("is_scratch"):
+                    host_p = self._scratch_host_path(key)
+                    if permissions is not None:
+                        os.chmod(host_p, stat.S_IMODE(permissions))
+                    if mtime is not None:
+                        os.utime(host_p, ns=(mtime, mtime))
+                    return
+                if self._cmd is not None:
+                    entry = self._cmd_ensure_entry_for_path(key)
+                    if permissions is not None:
+                        entry.mode = stat.S_IFMT(entry.mode) | stat.S_IMODE(permissions)
+                    if mtime is not None:
+                        entry.mtime_ns = mtime
+                    self._cmd.folded_ops += 1
+                    return
+                inode = int(row["inode"])
+                if inode in self._dirty:
+                    self._freeze_inode(inode)
+                row = self._db_node_by_inode(inode)
+
+            new_mode = int(row["mode"]) if permissions is None else stat.S_IFMT(int(row["mode"])) | stat.S_IMODE(permissions)
+            new_mtime = int(row["mtime_ns"]) if mtime is None else int(mtime)
+            if new_mode == int(row["mode"]) and new_mtime == int(row["mtime_ns"]):
+                return
+            with self._mutation_tx():
+                self._recent_trunc_zero.pop(int(row["inode"]), None)
+                self._kernel_cached_version.pop(int(row["inode"]), None)
+                vid = self.store.create_version(
+                    row["path"],
+                    Tier(int(row["tier"])),
+                    new_mode,
+                    new_mtime,
+                    sha256=row["sha256"],
+                    size=int(row["size"]),
+                    previous=int(row["id"]),
+                    author=self.session,
+                )
+                self.db.execute("UPDATE nodes SET version=? WHERE id=?", (vid, row["inode"]))
+                if row["live_path"] is not None:
+                    self._record_change(row["path"], vid)
+                self._event("setattr", row["path"], vid, pid, detached=row["live_path"] is None)
+
+    def unlink(self, path: str, pid: int, *, directory: bool = False) -> None:
+        with self._lock:
+            key = path_key(path)
+            self._verify_parent_dir_exists(key)
+            row = self._lookup_node(key)
+            if stat.S_ISDIR(row["mode"]) != directory:
+                fail(errno.ENOTDIR if directory else errno.EISDIR, path)
+            if directory and self.children(key):
+                fail(errno.ENOTEMPTY, path)
+
+            if row.get("is_scratch"):
+                host_p = self._scratch_host_path(key)
+                if directory:
+                    os.rmdir(host_p)
+                else:
+                    os.unlink(host_p)
+                return
+
+            # Clean up any empty scratch mirror dir if removing a Tier 1/2 directory.
+            if directory:
+                mirror = self._scratch_host_path(key)
+                if mirror.is_dir() and not mirror.is_symlink():
+                    _rmtree_force(mirror)
+
+            if self._cmd is not None:
+                entry = self._cmd_ensure_entry_for_path(key)
+                old_ino = entry.inode
+                if self._has_open_handles(old_ino):
+                    # Keep detached open entry alive in `_cmd.inodes` until handle releases!
+                    entry.path = None
+                else:
+                    entry.close_and_cleanup(delete_staging=True)
+                    self._cmd.inodes.pop(old_ino, None)
+                # Place tombstone at `key` (preserving `_cmd.pre[key]`).
+                tomb = _CmdEntry(inode=self._cmd_alloc_inode(), path=key, mode=0, mtime_ns=time.time_ns())
+                self._cmd.entries[key] = tomb
+                self._cmd.folded_ops += 1
+                return
+
+            if self._dirty:
+                self._freeze_matching_paths(key)
+
+            superseded_tier2 = False
+            with self._mutation_tx(reload_policy=(key == REPO_POLICY_RELPATH)):
+                db_row = self._db_node_by_path_or_none(key)
+                if db_row is None:
+                    fail(errno.ENOENT, path)
+                    raise AssertionError
+                inode = int(db_row["inode"])
+                self._coalesce_created.pop(inode, None)
+                self._recent_trunc_zero.pop(inode, None)
+                self._kernel_cached_version.pop(inode, None)
+                if int(db_row["tier"]) == int(Tier.ARTIFACT):
+                    superseded_tier2 = True
+                vid = self.store.create_version(
+                    key,
+                    Tier(int(db_row["tier"])),
+                    0,
+                    time.time_ns(),
+                    previous=int(db_row["id"]),
+                    author=self.session,
+                )
+                if self._has_open_handles(inode):
+                    self.db.execute("UPDATE nodes SET path=NULL, parent=NULL WHERE id=?", (inode,))
+                    self._detached_inodes.add(inode)
+                else:
+                    self.db.execute("DELETE FROM nodes WHERE id=?", (inode,))
+                self._record_change(key, vid)
+                self._event("rmdir" if directory else "unlink", key, vid, pid)
+                self._touch_parent_db(key)
+
+            if superseded_tier2 and self.auto_gc:
+                self.store.gc_cas()
+
+    def _collect_live_subtree_keys(self, root_key: str) -> list[str]:
+        """Return sorted list of all live Tier 1/2 keys under `root_key` (including `root_key`)."""
+        prefix = root_key + "/"
+        upper = root_key + "0"
+        keys: set[str] = {
+            r[0]
+            for r in self.db.execute(
+                "SELECT path FROM nodes WHERE session=? AND (path=? OR (path>=? AND path<?))",
+                (self.session, root_key, prefix, upper),
+            )
+        }
+        if self._cmd is not None:
+            for p, entry in self._cmd.entries.items():
+                if p == root_key or p.startswith(prefix):
+                    if entry.mode == 0:
+                        keys.discard(p)
+                    else:
+                        keys.add(p)
+        return sorted(keys, key=lambda x: (x.count("/"), x))
+
+    def rename(self, old: str, new: str, pid: int, *, noreplace: bool = False) -> None:
+        with self._lock:
+            old_key = path_key(old)
+            new_key = path_key(new)
+            self._verify_parent_dir_exists(old_key)
+            self._verify_parent_dir_exists(new_key)
+
+            src_row = self._lookup_node(old_key)
+            if old_key == new_key:
+                if noreplace:
+                    fail(errno.EEXIST, new)
+                return
+            if new_key.startswith(old_key + "/"):
+                fail(errno.EINVAL, new)
+
+            dst_row = self._lookup_node_or_none(new_key)
+            if dst_row is not None:
+                if noreplace:
+                    fail(errno.EEXIST, new)
+                if stat.S_ISDIR(src_row["mode"]) != stat.S_ISDIR(dst_row["mode"]):
+                    fail(errno.ENOTDIR if stat.S_ISDIR(src_row["mode"]) else errno.EISDIR, new)
+                if stat.S_ISDIR(dst_row["mode"]) and self.children(new_key):
+                    fail(errno.ENOTEMPTY, new)
+
+            src_is_scratch = bool(src_row.get("is_scratch"))
+            dst_is_scratch = self._is_scratch_path(new_key, mode=src_row["mode"])
+
+            # Case 1: Scratch -> Scratch (zero SQLite!)
+            if src_is_scratch and dst_is_scratch:
+                src_host = self._scratch_host_path(old_key)
+                dst_host = self._scratch_host_path(new_key)
+                _ensure_parent_dirs(dst_host)
+                if dst_row is not None and not dst_row.get("is_scratch"):
+                    self.unlink(new_key, pid, directory=stat.S_ISDIR(dst_row["mode"]))
+                os.replace(src_host, dst_host)
+                return
+
+            # Case 2: Scratch -> Tier 1/2 (promote scratch file into tracked/CPR space)
+            if src_is_scratch and not dst_is_scratch:
+                src_host = self._scratch_host_path(old_key)
+                if stat.S_ISDIR(src_row["mode"]):
+                    if dst_row is not None:
+                        self.unlink(new_key, pid, directory=True)
+                    self.create(new_key, src_row["mode"], pid)
+                    for child in sorted(os.listdir(src_host)):
+                        self.rename(child_path(old_key, child), child_path(new_key, child), pid)
+                    _rmtree_force(src_host)
+                    return
+                if dst_row is not None:
+                    self.unlink(new_key, pid, directory=False)
+                if stat.S_ISLNK(src_row["mode"]):
+                    target = os.readlink(src_host)
+                    self.create(new_key, stat.S_IFLNK | 0o777, pid, os.fsencode(target))
+                    _unlink_force(src_host)
+                    return
+                # Regular file: move/copy via create + write/stage
+                data_bytes = src_host.read_bytes()
+                fh = self.create(new_key, src_row["mode"], pid, data_bytes)
+                self.release(fh, pid)
+                _unlink_force(src_host)
+                return
+
+            # Case 3: Tier 1/2 -> Scratch (demote to host scratch and remove Tier 1/2 source)
+            if not src_is_scratch and dst_is_scratch:
+                dst_host = self._scratch_host_path(new_key)
+                _ensure_parent_dirs(dst_host)
+                if stat.S_ISDIR(src_row["mode"]):
+                    if dst_row is not None and not dst_row.get("is_scratch"):
+                        self.unlink(new_key, pid, directory=True)
+                    dst_host.mkdir(mode=stat.S_IMODE(src_row["mode"]) or 0o755, exist_ok=True)
+                    for child in self.children(old_key):
+                        self.rename(child_path(old_key, child), child_path(new_key, child), pid)
+                    self.unlink(old_key, pid, directory=True)
+                    return
+                if dst_row is not None and not dst_row.get("is_scratch"):
+                    self.unlink(new_key, pid, directory=False)
+                if stat.S_ISLNK(src_row["mode"]):
+                    target = self.readlink(old_key)
+                    _unlink_force(dst_host)
+                    os.symlink(target, dst_host)
+                else:
+                    if self._cmd is not None and old_key in self._cmd.entries:
+                        dst_host.write_bytes(self._cmd_entry_bytes(self._cmd.entries[old_key]))
+                    else:
+                        if self._dirty:
+                            self._freeze_matching_paths(old_key)
+                        db_r = self._db_node_by_path_or_none(old_key)
+                        assert db_r is not None
+                        self.store.copy_version_to_file(db_r, dst_host, writable=True)
+                    os.chmod(dst_host, stat.S_IMODE(src_row["mode"]) or 0o644)
+                self.unlink(old_key, pid, directory=False)
+                return
+
+            # Case 4: Tier 1/2 -> Tier 1/2
+            if self._cmd is not None:
+                # Fold entire rename in CPR command overlay!
+                subtree_keys = self._collect_live_subtree_keys(old_key)
+                moved: list[tuple[str, str, _CmdEntry]] = []
+                for src_k in subtree_keys:
+                    entry = self._cmd_ensure_entry_for_path(src_k)
+                    dst_k = new_key + src_k[len(old_key) :]
+                    if stat.S_ISLNK(entry.mode) and self.strict_symlinks:
+                        target = (
+                            os.fsdecode(entry.symlink_target)
+                            if entry.symlink_target is not None
+                            else os.fsdecode(self.store.read_version_bytes(int(entry.clean_source["id"])))  # type: ignore[index]
+                        )
+                        check_relative_symlink(dst_k, target)
+                    moved.append((src_k, dst_k, entry))
+
+                # Handle victim at destination (if any).
+                if dst_row is not None:
+                    if dst_row.get("is_scratch"):
+                        _rmtree_force(self._scratch_host_path(new_key))
+                    else:
+                        victim = self._cmd_ensure_entry_for_path(new_key)
+                        v_ino = victim.inode
+                        if self._has_open_handles(v_ino):
+                            victim.path = None
+                        else:
+                            victim.close_and_cleanup(delete_staging=True)
+                            self._cmd.inodes.pop(v_ino, None)
+
+                for src_k, dst_k, entry in moved:
+                    self._cmd_capture_pre(dst_k)
+                    # Mark source tombstoned (preserving `_cmd.pre[src_k]`).
+                    self._cmd.entries[src_k] = _CmdEntry(
+                        inode=self._cmd_alloc_inode(),
+                        path=src_k,
+                        mode=0,
+                        mtime_ns=time.time_ns(),
+                    )
+                    entry.path = dst_k
+                    self._cmd.entries[dst_k] = entry
+                    self._cmd.inodes[entry.inode] = entry
+
+                self._cmd.folded_ops += 1
+                return
+
+            # Outside command window: atomic SQLite rename (folding regular replacement cleanly).
+            if self._dirty:
+                self._freeze_matching_paths(old_key, new_key)
+
+            superseded_tier2 = False
+            reload_pol = old_key == REPO_POLICY_RELPATH or new_key == REPO_POLICY_RELPATH
+            with self._mutation_tx(reload_policy=reload_pol):
+                subtree_keys = self._collect_live_subtree_keys(old_key)
+                items: list[tuple[str, str, dict[str, Any]]] = []
+                for src_k in subtree_keys:
+                    item = self._db_node_by_path_or_none(src_k)
+                    if item is None:
+                        continue
+                    dst_k = new_key + src_k[len(old_key) :]
+                    if stat.S_ISLNK(int(item["mode"])) and self.strict_symlinks:
+                        check_relative_symlink(dst_k, os.fsdecode(self.store.read_version_bytes(int(item["id"]))))
+                    items.append((src_k, dst_k, item))
+
+                victim_db = self._db_node_by_path_or_none(new_key)
+                if victim_db is not None:
+                    v_ino = int(victim_db["inode"])
+                    self._coalesce_created.pop(v_ino, None)
+                    self._recent_trunc_zero.pop(v_ino, None)
+                    self._kernel_cached_version.pop(v_ino, None)
+                    if int(victim_db["tier"]) == int(Tier.ARTIFACT):
+                        superseded_tier2 = True
+                    if self._has_open_handles(v_ino):
+                        self.db.execute("UPDATE nodes SET path=NULL, parent=NULL WHERE id=?", (v_ino,))
+                        self._detached_inodes.add(v_ino)
+                    else:
+                        self.db.execute("DELETE FROM nodes WHERE id=?", (v_ino,))
+
+                for src_k, dst_k, item in items:
+                    ino = int(item["inode"])
+                    self._coalesce_created.pop(ino, None)
+                    self._recent_trunc_zero.pop(ino, None)
+                    self._kernel_cached_version.pop(ino, None)
+
+                    src_tier = Tier(int(item["tier"]))
+                    sha = item["sha256"]
+                    sz = int(item["size"])
+                    mode = int(item["mode"])
+                    dst_tier = src_tier
+
+                    if stat.S_ISREG(mode):
+                        dec = self._policy.classify_path(dst_k, mode=mode)
+                        if dec.tier == Tier.ARTIFACT and src_tier == Tier.SOURCE:
+                            stg = self._alloc_staging_path("ren-t2")
+                            try:
+                                self.store.copy_version_to_file(item, stg, writable=True)
+                                put = self.store.ingest_tier2_file(stg, prefer_reflink=self.prefer_reflink)
+                                sha, sz = put.sha256, put.size
+                                dst_tier = Tier.ARTIFACT
+                            finally:
+                                _unlink_force(stg)
+                        elif dec.tier == Tier.SOURCE and not dec.needs_content_check and src_tier == Tier.ARTIFACT:
+                            raw = self.store.read_version_bytes(int(item["id"]))
+                            sha, sz = self.store.ingest_tier1(raw)
+                            dst_tier = Tier.SOURCE
+                            superseded_tier2 = True
+
+                    # Tombstone old path.
+                    tomb_vid = self.store.create_version(
+                        src_k,
+                        src_tier,
+                        0,
+                        time.time_ns(),
+                        previous=int(item["id"]),
+                        author=self.session,
+                    )
+                    self._record_change(src_k, tomb_vid)
+                    self._event("rename_from", src_k, tomb_vid, pid)
+
+                    # New version at destination (chaining `previous` to victim if regular file replacement!).
+                    prev_dst_id = (
+                        int(victim_db["id"])
+                        if (src_k == old_key and victim_db is not None and stat.S_ISREG(mode))
+                        else int(item["id"])
+                    )
+                    new_vid = self.store.create_version(
+                        dst_k,
+                        dst_tier,
+                        mode,
+                        int(item["mtime_ns"]),
+                        sha256=sha,
+                        size=sz,
+                        previous=prev_dst_id,
+                        author=self.session,
+                    )
+                    self.db.execute(
+                        "UPDATE nodes SET path=?, parent=?, version=? WHERE id=?",
+                        (dst_k, parent_path(dst_k), new_vid, ino),
+                    )
+                    self._record_change(dst_k, new_vid)
+                    self._event("rename_to", dst_k, new_vid, pid)
+
+                self._touch_parent_db(old_key)
+                self._touch_parent_db(new_key)
+
+            if superseded_tier2 and self.auto_gc:
+                self.store.gc_cas()
+
+    def flush(self, fh: int, pid: int = 0) -> None:
+        with self._lock:
+            handle = self._handles.get(fh)
+            if handle is None:
+                return
+            if handle.is_scratch:
+                return
+            if self._cmd is not None:
+                entry = self._cmd.inodes.get(handle.inode)
+                if entry is not None and entry.staging_fp is not None:
+                    entry.staging_fp.flush()
+                return
+            if handle.inode in self._dirty:
+                self._freeze_inode(handle.inode, trigger_pid=pid)
+
+    def release(self, fh: int, pid: int = 0) -> None:
+        with self._lock:
+            handle = self._handles.pop(fh, None)
+            if handle is None:
+                return
+            if handle.is_scratch:
+                if handle.os_fd is not None:
+                    with suppress(OSError):
+                        os.close(handle.os_fd)
+                return
+            if self._cmd is not None:
+                entry = self._cmd.inodes.get(handle.inode)
+                if entry is not None:
+                    if entry.staging_fp is not None:
+                        entry.staging_fp.flush()
+                    if entry.path is None and not self._has_open_handles(handle.inode):
+                        entry.close_and_cleanup(delete_staging=True)
+                        self._cmd.inodes.pop(handle.inode, None)
+                return
+            if handle.inode in self._dirty:
+                self._freeze_inode(handle.inode, trigger_pid=pid)
+            if (
+                not handle.is_dir
+                and not self._has_open_handles(handle.inode)
+                and handle.inode in self._detached_inodes
+            ):
+                self._detached_inodes.discard(handle.inode)
+                self._kernel_cached_version.pop(handle.inode, None)
+                with self.store.transaction(invalidate_meta=False):
+                    self.db.execute("DELETE FROM nodes WHERE id=? AND path IS NULL", (handle.inode,))
+
+    def fsync(self, fh: int, pid: int = 0) -> None:
+        with self._lock:
+            handle = self._handles.get(fh)
+            if handle is not None:
+                if handle.is_scratch:
+                    if handle.os_fd is not None:
+                        os.fsync(handle.os_fd)
+                    return
+                if self._cmd is not None:
+                    entry = self._cmd.inodes.get(handle.inode)
+                    if entry is not None and entry.staging_fp is not None:
+                        entry.staging_fp.flush()
+                        os.fsync(entry.staging_fp.fileno())
+                    return
+                if handle.inode in self._dirty:
+                    self._freeze_inode(handle.inode, trigger_pid=pid)
+            self.store.sync()
+
+    def destroy(self) -> None:
+        with self._lock:
+            if self._cmd is not None:
+                self.end_command()
+            for inode in list(self._dirty):
+                self._freeze_inode(inode)
+            for handle in list(self._handles.values()):
+                if handle.is_scratch and handle.os_fd is not None:
+                    with suppress(OSError):
+                        os.close(handle.os_fd)
+            self._handles.clear()
+            self._coalesce_created.clear()
+            self._recent_trunc_zero.clear()
+            self._kernel_cached_version.clear()
+            if self._detached_inodes:
+                with self.store.transaction(invalidate_meta=False):
+                    for ino in list(self._detached_inodes):
+                        self.db.execute("DELETE FROM nodes WHERE id=? AND path IS NULL", (ino,))
+                self._detached_inodes.clear()
+            self.store.sync(truncate=True)
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "session": self.session,
+                "in_command": self._cmd is not None,
+                "active_command_id": self._cmd.command_id if self._cmd else None,
+                "open_handles": len(self._handles),
+                "dirty_inodes": len(self._dirty),
+                "cas_stats": self.store.cas.stats.to_dict(),
+                "db_size_bytes": self.store.db_size_bytes(),
+            }

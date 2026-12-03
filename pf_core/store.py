@@ -1,0 +1,1212 @@
+"""SQLite WAL v2 storage engine for ProvenanceFS v2.
+
+Unifies:
+- Tier 1 (Source): chunk-deduplicated zlib/raw blobs in SQLite (`blobs` + `chunks`)
+- Tier 2 (Artifact): host-side Btrfs FICLONE CAS (`cas/sha256/aa/bb/<sha256>`) with
+  lightweight metadata pointers `(path, version, tier=2, sha256, size, mtime_ns)` in SQLite
+- Tier 3 (Scratch): excluded completely from SQLite versions, nodes, events, and lineage;
+  served from per-session local host scratch directories.
+
+Canonical path convention:
+- Root directory is `"/"`.
+- All other workspace paths are normalized workspace-relative POSIX paths without a
+  leading slash (e.g. `"submission/solve.py"`, `"results/walk.npz"`), matching
+  `pf_core.contracts.normalize_relpath` and `pf_core.observer`.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import shutil
+import sqlite3
+import stat
+import tempfile
+import zlib
+from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from .cas import CasGcResult, CasPutResult, CasStore
+from .contracts import (
+    STORE_SCHEMA_VERSION,
+    CasObjectRef,
+    PolicySource,
+    Tier,
+    VersionedPathRef,
+    normalize_relpath,
+    validate_identifier,
+    validate_sha256,
+)
+from .policy import REPO_POLICY_RELPATH, PolicyEngine, PolicyLayer, load_pf_toml_file
+
+CHUNK_SIZE = 1024 * 1024  # 1 MiB chunking for Tier 1 blobs
+COMPRESSION_RAW = 0
+COMPRESSION_ZLIB = 1
+ZLIB_LEVEL = 6
+USER_VERSION = 2
+
+SESSION_STATUSES = frozenset({"active", "done", "superseded"})
+
+SCHEMA_V2 = """
+CREATE TABLE store_meta(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE blobs(
+    sha256 TEXT PRIMARY KEY,
+    size INTEGER NOT NULL
+);
+
+CREATE TABLE chunks(
+    sha256 TEXT NOT NULL REFERENCES blobs(sha256),
+    idx INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    encoding INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(sha256, idx)
+);
+
+CREATE TABLE versions(
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    tier INTEGER NOT NULL CHECK(tier IN (1, 2)),
+    mode INTEGER NOT NULL,
+    sha256 TEXT,
+    size INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL,
+    previous INTEGER REFERENCES versions(id),
+    author TEXT,
+    UNIQUE(path, version)
+);
+CREATE INDEX versions_path_version ON versions(path, version);
+CREATE INDEX versions_tier_sha256 ON versions(tier, sha256);
+
+CREATE TABLE publications(
+    id INTEGER PRIMARY KEY,
+    session TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    parent_pub INTEGER REFERENCES publications(id),
+    origin TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE history(
+    publication INTEGER NOT NULL REFERENCES publications(id),
+    path TEXT NOT NULL,
+    version INTEGER NOT NULL REFERENCES versions(id),
+    note TEXT,
+    PRIMARY KEY(publication, path)
+);
+CREATE INDEX history_path ON history(path, publication);
+
+CREATE TABLE sessions(
+    id TEXT PRIMARY KEY,
+    worker_id TEXT,
+    dispatch INTEGER NOT NULL REFERENCES publications(id),
+    basis INTEGER NOT NULL REFERENCES publications(id),
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE nodes(
+    id INTEGER PRIMARY KEY,
+    session TEXT NOT NULL REFERENCES sessions(id),
+    path TEXT,
+    parent TEXT,
+    version INTEGER NOT NULL REFERENCES versions(id),
+    UNIQUE(session, path)
+);
+CREATE INDEX nodes_children ON nodes(session, parent);
+CREATE INDEX nodes_version ON nodes(version);
+
+CREATE TABLE changes(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    path TEXT NOT NULL,
+    version INTEGER NOT NULL REFERENCES versions(id),
+    base INTEGER REFERENCES versions(id),
+    PRIMARY KEY(session, path)
+);
+
+CREATE TABLE events(
+    id INTEGER PRIMARY KEY,
+    session TEXT NOT NULL REFERENCES sessions(id),
+    op TEXT NOT NULL,
+    path TEXT NOT NULL,
+    version INTEGER REFERENCES versions(id),
+    basis INTEGER REFERENCES publications(id),
+    pid INTEGER,
+    command_id TEXT,
+    offset INTEGER,
+    length INTEGER,
+    range_hash TEXT,
+    detached INTEGER NOT NULL DEFAULT 0,
+    ts_ns INTEGER NOT NULL
+);
+CREATE INDEX events_by_session ON events(session, id);
+
+CREATE TABLE activities(
+    act_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    cmd TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    exit_code INTEGER,
+    duration_ms INTEGER,
+    started_ns INTEGER NOT NULL,
+    ended_ns INTEGER
+);
+CREATE INDEX activities_session ON activities(session_id, started_ns);
+
+CREATE TABLE pf_activity_reads(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    path TEXT NOT NULL,
+    version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, path, version)
+);
+CREATE INDEX pf_activity_reads_path ON pf_activity_reads(path, version);
+
+CREATE TABLE pf_activity_writes(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    path TEXT NOT NULL,
+    version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, path, version)
+);
+CREATE INDEX pf_activity_writes_path ON pf_activity_writes(path, version);
+
+CREATE TABLE pf_dead_ends(
+    dead_end_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    base_pub INTEGER NOT NULL REFERENCES publications(id),
+    target_paths TEXT NOT NULL DEFAULT '[]',
+    touched_symbols TEXT NOT NULL DEFAULT '[]',
+    last_failed_act_id TEXT,
+    last_exit_code INTEGER,
+    diff_blob_sha256 TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX pf_dead_ends_session ON pf_dead_ends(session_id, created_at);
+
+PRAGMA user_version = 2;
+"""
+
+
+class CasObjectMissingError(FileNotFoundError):
+    """Raised when a Tier 2 version's CAS backing file has been garbage-collected or is absent."""
+
+    def __init__(self, version_id: int | None, path: str | None, sha256: str | None) -> None:
+        self.version_id = version_id
+        self.path = path
+        self.sha256 = sha256
+        super().__init__(
+            f"Tier 2 CAS object missing for version={version_id} path={path!r} sha256={sha256!r}"
+        )
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def fail(code: int, path: object = "") -> None:
+    """Raise a POSIX `OSError` with `errno` code."""
+    raise OSError(code, os.strerror(code), str(path))
+
+
+def path_key(path: str) -> str:
+    """Normalize a FUSE or workspace path to canonical store key (`"/"` or relative POSIX path)."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        fail(errno.EINVAL, path)
+    if path == "/":
+        return "/"
+    if path.startswith("//"):
+        fail(errno.EINVAL, path)
+    try:
+        return normalize_relpath(path)
+    except ValueError:
+        fail(errno.EINVAL, path)
+        raise  # pragma: no cover
+
+
+def parent_path(path: str) -> str | None:
+    """Return canonical parent key for a canonical store path."""
+    if path == "/":
+        return None
+    if "/" not in path:
+        return "/"
+    return path.rsplit("/", 1)[0]
+
+
+def child_path(parent: str, name: str) -> str:
+    """Join a canonical parent key and child basename."""
+    if parent == "/":
+        return name
+    return f"{parent}/{name}"
+
+
+def basename_of(path: str) -> str:
+    if path == "/":
+        return ""
+    return path.rsplit("/", 1)[-1]
+
+
+def check_relative_symlink(path: str, target: str) -> None:
+    """Validate that a relative symlink does not escape the workspace root."""
+    rel = path_key(path)
+    depth = 0 if rel == "/" else rel.count("/")
+    seen_name = False
+    if not target or target.startswith("/"):
+        fail(errno.EPERM, path)
+    for part in target.split("/"):
+        if part == "..":
+            if seen_name or depth == 0:
+                fail(errno.EPERM, path)
+            depth -= 1
+        elif part not in ("", "."):
+            seen_name = True
+
+
+def digest_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def hash_stream(stream: BinaryIO) -> tuple[str, int]:
+    checksum = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = stream.read(CHUNK_SIZE)
+        if not chunk:
+            break
+        checksum.update(chunk)
+        total += len(chunk)
+    return checksum.hexdigest(), total
+
+
+def _decode_chunk(data: bytes, encoding: int) -> bytes:
+    if encoding == COMPRESSION_ZLIB:
+        return zlib.decompress(data)
+    if encoding == COMPRESSION_RAW:
+        return bytes(data)
+    raise ValueError(f"unsupported PF chunk encoding: {encoding}")
+
+
+def _safe_session_name(session: str) -> str:
+    return validate_identifier(session, field_name="session")
+
+
+def _unlink_force(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        with suppress(OSError):
+            path.chmod(0o600)
+        path.unlink(missing_ok=True)
+
+
+def _rmtree_force(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or not path.is_dir():
+        _unlink_force(path)
+        return
+
+    def _onexc(func: Any, target: str, _exc: BaseException) -> None:
+        with suppress(OSError):
+            os.chmod(target, 0o700)
+        with suppress(OSError):
+            os.chmod(os.path.dirname(target), 0o700)
+        func(target)
+
+    shutil.rmtree(path, onexc=_onexc)
+
+
+def _resolve_host_task_layer(host_task_policy: PolicyLayer | str | Path | None) -> PolicyLayer | None:
+    if host_task_policy is None:
+        return None
+    if isinstance(host_task_policy, PolicyLayer):
+        return host_task_policy
+    return load_pf_toml_file(host_task_policy, source=PolicySource.HOST_TASK)
+
+
+class Store:
+    """Host-side ProvenanceFS v2 store backed by SQLite WAL + Btrfs FICLONE CAS."""
+
+    def __init__(
+        self,
+        database: str | Path,
+        *,
+        create: bool = False,
+        read_only: bool = False,
+        max_cache_bytes: int = 64 * 1024 * 1024,
+        sessions_root: str | Path | None = None,
+        host_task_policy: PolicyLayer | str | Path | None = None,
+    ) -> None:
+        self.path = Path(database).resolve()
+        self.state_dir = self.path.parent
+        self._read_only = read_only
+        self._max_cache_bytes = max_cache_bytes
+        self._chunk_cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self._cache_bytes = 0
+        self._write_epoch = 0
+        self._closed = False
+        self._host_task_layer = _resolve_host_task_layer(host_task_policy)
+        self._sessions_root = (
+            Path(sessions_root).resolve() if sessions_root is not None else (self.state_dir / "sessions")
+        )
+        self.cas = CasStore(self.state_dir)
+
+        mode = "ro" if read_only else "rwc" if create else "rw"
+        self.db = sqlite3.connect(
+            f"{self.path.as_uri()}?mode={mode}",
+            uri=True,
+            isolation_level=None,
+            timeout=30.0,
+            check_same_thread=False,
+        )
+        self.db.row_factory = sqlite3.Row
+        self.db.create_function("pf_parent", 1, parent_path, deterministic=True)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA busy_timeout=30000")
+
+        if not create:
+            uv = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if uv != USER_VERSION:
+                self.db.close()
+                raise ValueError(f"unsupported or uninitialized PF v2 store (user_version={uv}, expected {USER_VERSION})")
+            if read_only:
+                self.db.execute("PRAGMA query_only=ON")
+            else:
+                mode_row = self.db.execute("PRAGMA journal_mode").fetchone()
+                if mode_row and str(mode_row[0]).lower() == "wal":
+                    self.db.execute("PRAGMA synchronous=NORMAL")
+                else:
+                    self.db.execute("PRAGMA synchronous=FULL")
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self.db.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self.close()
+        return False
+
+    @property
+    def sessions_root(self) -> Path:
+        return self._sessions_root
+
+    @property
+    def host_task_layer(self) -> PolicyLayer | None:
+        return self._host_task_layer
+
+    def session_dir(self, session: str) -> Path:
+        return self._sessions_root / _safe_session_name(session)
+
+    def session_scratch_dir(self, session: str) -> Path:
+        return self.session_dir(session) / "scratch"
+
+    def session_staging_dir(self, session: str) -> Path:
+        return self.session_dir(session) / "staging"
+
+    def session_detached_dir(self, session: str) -> Path:
+        return self.session_dir(session) / "detached"
+
+    def mount_lock_path(self, session: str) -> Path:
+        sdir = self.session_dir(session)
+        sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return sdir / "mount.lock"
+
+    def scratch_file_path(self, session: str, relpath: str) -> Path:
+        key = path_key(relpath)
+        if key == "/":
+            return self.session_scratch_dir(session)
+        base = self.session_scratch_dir(session)
+        target = base / key
+        if not target.is_relative_to(base):
+            fail(errno.EINVAL, relpath)
+        return target
+
+    def detached_file_path(self, session: str, inode: int) -> Path:
+        return self.session_detached_dir(session) / str(int(inode))
+
+    def sync(self, *, truncate: bool = False) -> None:
+        if not self._read_only:
+            mode = "TRUNCATE" if truncate else "PASSIVE"
+            self.db.execute(f"PRAGMA wal_checkpoint({mode})")
+
+    def db_size_bytes(self) -> int:
+        """Return total on-disk byte size of store.sqlite3 plus its WAL/SHM files."""
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.path}{suffix}")
+            with suppress(OSError):
+                total += p.stat().st_size
+        return total
+
+    @contextmanager
+    def read_transaction(self) -> Iterator[None]:
+        if self.db.in_transaction:
+            yield
+            return
+        self.db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.db.rollback()
+
+    @contextmanager
+    def transaction(self, *, invalidate_meta: bool = True) -> Iterator[None]:
+        if self._read_only:
+            raise ValueError("cannot start write transaction on read-only PF store")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.commit()
+            if invalidate_meta:
+                self._write_epoch += 1
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    # ------------------------------------------------------------------
+    # Initialization (seeding from a workspace directory)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def initialize(
+        cls,
+        database: str | Path,
+        source: str | Path,
+        origin: str = "seed",
+        *,
+        host_task_policy: PolicyLayer | str | Path | None = None,
+        sessions_root: str | Path | None = None,
+        strict_symlinks: bool = False,
+        prefer_reflink: bool = True,
+    ) -> Store:
+        """Create and seed a new ProvenanceFS v2 store from `source` directory."""
+        src_root = Path(source).resolve(strict=True)
+        db_path = Path(database).resolve()
+        if not src_root.is_dir() or db_path.is_relative_to(src_root) or not origin.strip():
+            raise ValueError("supply a source directory, a separate database path, and a non-empty origin")
+        if db_path.exists():
+            fail(errno.EEXIST, db_path)
+
+        db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        host_layer = _resolve_host_task_layer(host_task_policy)
+
+        repo_layer: PolicyLayer | None = None
+        repo_pf_toml = src_root / REPO_POLICY_RELPATH
+        if repo_pf_toml.is_file() and not repo_pf_toml.is_symlink():
+            repo_layer = load_pf_toml_file(repo_pf_toml, source=PolicySource.REPO_PF_TOML)
+        policy = PolicyEngine(host_task=host_layer, repo_pf_toml=repo_layer)
+
+        fd, tmp_db = tempfile.mkstemp(prefix=".pf-seed-", dir=db_path.parent)
+        os.close(fd)
+        store = cls(
+            tmp_db,
+            create=True,
+            sessions_root=sessions_root,
+            host_task_policy=host_layer,
+        )
+        # Ensure CAS writes go directly into final state_dir (`db_path.parent`).
+        store.cas.ensure_initialized()
+        now_iso = _utc_now_iso()
+
+        try:
+            store.db.execute("PRAGMA journal_mode=WAL")
+            store.db.execute("PRAGMA synchronous=NORMAL")
+            store.db.executescript(SCHEMA_V2)
+            with store.transaction():
+                store.db.executemany(
+                    "INSERT INTO store_meta(key, value) VALUES(?, ?)",
+                    [
+                        ("schema_version", STORE_SCHEMA_VERSION),
+                        ("origin", origin),
+                        ("created_at", now_iso),
+                    ],
+                )
+                pub = store.db.execute(
+                    "INSERT INTO publications(session, reason, parent_pub, origin, created_at) VALUES(NULL, ?, NULL, ?, ?)",
+                    ("initial seed", origin, now_iso),
+                ).lastrowid
+                assert pub is not None
+
+                def _add_seeded(
+                    key: str,
+                    tier: Tier,
+                    mode: int,
+                    mtime_ns: int,
+                    *,
+                    sha256: str | None = None,
+                    size: int = 0,
+                ) -> None:
+                    vid = store.create_version(
+                        key,
+                        tier,
+                        mode,
+                        mtime_ns,
+                        sha256=sha256,
+                        size=size,
+                        author=None,
+                    )
+                    store.db.execute(
+                        "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
+                        (pub, key, vid),
+                    )
+
+                def _raise_err(err: OSError) -> None:
+                    raise err
+
+                for dirpath, dirnames, filenames, dirfd in os.fwalk(src_root, onerror=_raise_err):
+                    rel_dir = Path(dirpath).relative_to(src_root)
+                    if rel_dir == Path("."):
+                        root_st = os.fstat(dirfd)
+                        _add_seeded("/", Tier.SOURCE, stat.S_IFDIR | stat.S_IMODE(root_st.st_mode), root_st.st_mtime_ns)
+
+                    # Prune Tier 3 directories from traversal so scratch trees are never indexed.
+                    kept_dirs: list[str] = []
+                    for dname in sorted(dirnames):
+                        rel = dname if rel_dir == Path(".") else f"{rel_dir.as_posix()}/{dname}"
+                        st = os.stat(dname, dir_fd=dirfd, follow_symlinks=False)
+                        if stat.S_ISLNK(st.st_mode):
+                            # Symlink to dir is handled as a symlink entry, not traversed.
+                            filenames.append(dname)
+                            continue
+                        decision = policy.classify_path(rel, mode=st.st_mode)
+                        if decision.tier == Tier.SCRATCH:
+                            continue
+                        _add_seeded(rel, Tier.SOURCE, stat.S_IFDIR | stat.S_IMODE(st.st_mode), st.st_mtime_ns)
+                        kept_dirs.append(dname)
+                    dirnames[:] = kept_dirs
+
+                    for fname in sorted(set(filenames)):
+                        rel = fname if rel_dir == Path(".") else f"{rel_dir.as_posix()}/{fname}"
+                        st = os.stat(fname, dir_fd=dirfd, follow_symlinks=False)
+                        if stat.S_ISLNK(st.st_mode):
+                            if policy.is_scratch(rel, mode=st.st_mode):
+                                continue
+                            target = os.readlink(fname, dir_fd=dirfd)
+                            if strict_symlinks:
+                                check_relative_symlink(rel, target)
+                            raw_target = os.fsencode(target)
+                            sha, sz = store.ingest_tier1(raw_target)
+                            _add_seeded(rel, Tier.SOURCE, stat.S_IFLNK | 0o777, st.st_mtime_ns, sha256=sha, size=sz)
+                            continue
+
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+
+                        full_src = Path(dirpath) / fname
+                        decision = policy.classify_file(rel, full_src, mode=st.st_mode)
+                        if decision.tier == Tier.SCRATCH:
+                            continue
+                        if decision.tier == Tier.ARTIFACT:
+                            put = store.cas.put_file(full_src, prefer_reflink=prefer_reflink)
+                            _add_seeded(
+                                rel,
+                                Tier.ARTIFACT,
+                                stat.S_IFREG | stat.S_IMODE(st.st_mode),
+                                st.st_mtime_ns,
+                                sha256=put.sha256,
+                                size=put.size,
+                            )
+                        else:
+                            with full_src.open("rb") as fh:
+                                sha, sz = store.ingest_tier1(fh)
+                            _add_seeded(
+                                rel,
+                                Tier.SOURCE,
+                                stat.S_IFREG | stat.S_IMODE(st.st_mode),
+                                st.st_mtime_ns,
+                                sha256=sha,
+                                size=sz,
+                            )
+            store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            store.close()
+            # Clean any empty WAL/SHM sidecars of tmp_db before linking final db_path.
+            for suffix in ("-wal", "-shm"):
+                Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
+            os.link(tmp_db, db_path)
+        finally:
+            store.close()
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
+
+        return cls(db_path, sessions_root=sessions_root, host_task_policy=host_layer)
+
+    # ------------------------------------------------------------------
+    # Tier 1 chunked blob storage + LRU cache
+    # ------------------------------------------------------------------
+
+    def ingest_tier1(self, data_or_stream: bytes | bytearray | memoryview | BinaryIO) -> tuple[str, int]:
+        """Store Tier 1 bytes/stream into chunk-deduplicated SQLite `blobs` + `chunks`."""
+        if isinstance(data_or_stream, (bytes, bytearray, memoryview)):
+            raw = bytes(data_or_stream)
+            sha = digest_bytes(raw)
+            size = len(raw)
+            if self.db.execute("INSERT OR IGNORE INTO blobs(sha256, size) VALUES(?, ?)", (sha, size)).rowcount:
+                for idx in range(0, len(raw), CHUNK_SIZE):
+                    chunk = raw[idx : idx + CHUNK_SIZE]
+                    compressed = zlib.compress(chunk, ZLIB_LEVEL)
+                    if len(compressed) < len(chunk):
+                        stored, encoding = compressed, COMPRESSION_ZLIB
+                    else:
+                        stored, encoding = chunk, COMPRESSION_RAW
+                    self.db.execute(
+                        "INSERT INTO chunks(sha256, idx, data, encoding) VALUES(?, ?, ?, ?)",
+                        (sha, idx // CHUNK_SIZE, stored, encoding),
+                    )
+            return sha, size
+
+        stream = data_or_stream
+        stream.seek(0)
+        sha, size = hash_stream(stream)
+        if self.db.execute("INSERT OR IGNORE INTO blobs(sha256, size) VALUES(?, ?)", (sha, size)).rowcount:
+            stream.seek(0)
+            verify = hashlib.sha256()
+            idx = 0
+            while True:
+                chunk = stream.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                verify.update(chunk)
+                compressed = zlib.compress(chunk, ZLIB_LEVEL)
+                if len(compressed) < len(chunk):
+                    stored, encoding = compressed, COMPRESSION_ZLIB
+                else:
+                    stored, encoding = chunk, COMPRESSION_RAW
+                self.db.execute(
+                    "INSERT INTO chunks(sha256, idx, data, encoding) VALUES(?, ?, ?, ?)",
+                    (sha, idx, stored, encoding),
+                )
+                idx += 1
+            if verify.hexdigest() != sha:
+                raise ValueError("file changed during Tier 1 ingest")
+        return sha, size
+
+    def iter_tier1_chunks(self, sha256: str | None) -> Iterator[bytes]:
+        if sha256 is None:
+            return
+        rows = self.db.execute("SELECT data, encoding FROM chunks WHERE sha256=? ORDER BY idx", (sha256,))
+        for data, encoding in rows:
+            yield _decode_chunk(data, encoding)
+
+    def _cache_get(self, key: tuple[str, int]) -> bytes | None:
+        chunk = self._chunk_cache.get(key)
+        if chunk is not None:
+            self._chunk_cache.move_to_end(key)
+        return chunk
+
+    def _cache_put(self, key: tuple[str, int], chunk: bytes) -> None:
+        chunk_len = len(chunk)
+        if self._max_cache_bytes <= 0 or chunk_len > self._max_cache_bytes:
+            return
+        existing = self._chunk_cache.pop(key, None)
+        if existing is not None:
+            self._cache_bytes -= len(existing)
+        while self._chunk_cache and self._cache_bytes + chunk_len > self._max_cache_bytes:
+            _, evicted = self._chunk_cache.popitem(last=False)
+            self._cache_bytes -= len(evicted)
+        self._chunk_cache[key] = chunk
+        self._cache_bytes += chunk_len
+
+    def read_tier1_range(self, sha256: str | None, offset: int, size: int) -> bytes:
+        if size <= 0 or sha256 is None:
+            return b""
+        first, skip = divmod(offset, CHUNK_SIZE)
+        last = (offset + size - 1) // CHUNK_SIZE
+        chunks: dict[int, bytes] = {}
+        missing: list[int] = []
+        for idx in range(first, last + 1):
+            cached = self._cache_get((sha256, idx))
+            if cached is None:
+                missing.append(idx)
+            else:
+                chunks[idx] = cached
+        if missing:
+            if missing == list(range(missing[0], missing[-1] + 1)):
+                rows = self.db.execute(
+                    "SELECT idx, data, encoding FROM chunks WHERE sha256=? AND idx BETWEEN ? AND ? ORDER BY idx",
+                    (sha256, missing[0], missing[-1]),
+                )
+            else:
+                placeholders = ",".join("?" for _ in missing)
+                rows = self.db.execute(
+                    f"SELECT idx, data, encoding FROM chunks WHERE sha256=? AND idx IN ({placeholders}) ORDER BY idx",
+                    (sha256, *missing),
+                )
+            for idx, data, encoding in rows:
+                chunk = _decode_chunk(data, encoding)
+                self._cache_put((sha256, idx), chunk)
+                chunks[idx] = chunk
+        if not chunks:
+            return b""
+        return b"".join(chunks[idx] for idx in range(first, last + 1) if idx in chunks)[skip : skip + size]
+
+    # ------------------------------------------------------------------
+    # Tier 2 CAS ingestion
+    # ------------------------------------------------------------------
+
+    def ingest_tier2_file(
+        self,
+        src_path: str | Path,
+        *,
+        known_sha256: str | None = None,
+        known_size: int | None = None,
+        immutable_src: bool = False,
+        prefer_reflink: bool = True,
+    ) -> CasPutResult:
+        """Ingest a Tier 2 artifact file into host CAS (FICLONE preferred)."""
+        return self.cas.put_file(
+            src_path,
+            known_sha256=known_sha256,
+            known_size=known_size,
+            immutable_src=immutable_src,
+            prefer_reflink=prefer_reflink,
+        )
+
+    def ingest_tier2_bytes(self, data: bytes) -> CasPutResult:
+        """Ingest Tier 2 raw bytes into host CAS."""
+        return self.cas.put_bytes(data)
+
+    # ------------------------------------------------------------------
+    # First-class versions (Tier 1 & Tier 2)
+    # ------------------------------------------------------------------
+
+    def create_version(
+        self,
+        path: str,
+        tier: Tier | int,
+        mode: int,
+        mtime_ns: int,
+        *,
+        sha256: str | None = None,
+        size: int = 0,
+        previous: int | None = None,
+        author: str | None = None,
+        data: bytes | None = None,
+    ) -> int:
+        """Insert the next consecutive version row for `path` (Tier 1 or Tier 2 only)."""
+        key = path_key(path)
+        tier_enum = Tier(int(tier))
+        if tier_enum == Tier.SCRATCH:
+            raise ValueError("Tier.SCRATCH files must never be recorded in versions table")
+        if data is not None:
+            if tier_enum == Tier.SOURCE:
+                sha256, size = self.ingest_tier1(data)
+            else:
+                put = self.ingest_tier2_bytes(data)
+                sha256, size = put.sha256, put.size
+        if sha256 is not None:
+            validate_sha256(sha256)
+        cur = self.db.execute(
+            """
+            INSERT INTO versions(path, version, tier, mode, sha256, size, mtime_ns, previous, author)
+            SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?
+            FROM versions WHERE path = ?
+            """,
+            (key, int(tier_enum), int(mode), sha256, int(size), int(mtime_ns), previous, author, key),
+        )
+        assert cur.lastrowid is not None
+        return int(cur.lastrowid)
+
+    def read_version_range(self, version_row: dict[str, Any] | sqlite3.Row, offset: int, size: int) -> bytes:
+        """Read a byte range from either Tier 1 SQLite chunks or Tier 2 host CAS."""
+        if size <= 0 or version_row["size"] == 0 or version_row["sha256"] is None:
+            return b""
+        tier = int(version_row["tier"])
+        sha = str(version_row["sha256"])
+        if tier == int(Tier.SOURCE):
+            return self.read_tier1_range(sha, offset, size)
+        if tier == int(Tier.ARTIFACT):
+            try:
+                return self.cas.read_range(sha, offset, size)
+            except FileNotFoundError as exc:
+                raise CasObjectMissingError(version_row["id"], version_row["path"], sha) from exc
+        raise ValueError(f"unsupported version tier: {tier}")
+
+    def read_version_bytes(self, version_id: int) -> bytes:
+        """Read the full content of a version (Tier 1 or Tier 2)."""
+        row = self.db.execute(
+            "SELECT id, path, tier, mode, sha256, size FROM versions WHERE id=?",
+            (version_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown version id: {version_id}")
+        if not row["mode"] or stat.S_ISDIR(row["mode"]):
+            raise ValueError(f"version {version_id} ({row['path']}) is not a file or symlink")
+        if row["size"] == 0 or row["sha256"] is None:
+            return b""
+        return self.read_version_range(row, 0, int(row["size"]))
+
+    def copy_version_to_file(self, version_row: dict[str, Any] | sqlite3.Row, dst_path: Path, *, writable: bool = True) -> str:
+        """Copy or FICLONE a committed version's content to a host file."""
+        tier = int(version_row["tier"])
+        sha = version_row["sha256"]
+        size = int(version_row["size"])
+        mode = stat.S_IMODE(int(version_row["mode"])) or 0o644
+        if size == 0 or sha is None:
+            dst_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            dst_path.write_bytes(b"")
+            os.chmod(dst_path, mode | (0o200 if writable else 0))
+            return "empty"
+        if tier == int(Tier.ARTIFACT):
+            return self.cas.materialize(str(sha), dst_path, mode=mode, writable=writable)
+        dst_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        with dst_path.open("wb") as out:
+            for chunk in self.iter_tier1_chunks(str(sha)):
+                out.write(chunk)
+        os.chmod(dst_path, mode | (0o200 if writable else 0))
+        return "tier1_chunks"
+
+    def version_ref(self, version_id: int) -> VersionedPathRef:
+        row = self.db.execute(
+            "SELECT path, version, tier, sha256 FROM versions WHERE id=?",
+            (version_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown version id: {version_id}")
+        return VersionedPathRef(
+            path=row["path"],
+            version=int(row["version"]),
+            tier=Tier(int(row["tier"])),
+            sha256=row["sha256"],
+        )
+
+    def cas_object_ref(self, version_id: int) -> CasObjectRef:
+        row = self.db.execute(
+            "SELECT path, tier, sha256, size, mtime_ns FROM versions WHERE id=?",
+            (version_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown version id: {version_id}")
+        if int(row["tier"]) != int(Tier.ARTIFACT) or not row["sha256"]:
+            raise ValueError(f"version {version_id} is not a Tier 2 CAS artifact")
+        return CasObjectRef(
+            path=row["path"],
+            sha256=row["sha256"],
+            size=int(row["size"]),
+            mtime_ns=int(row["mtime_ns"]),
+        )
+
+    # ------------------------------------------------------------------
+    # Policy resolution (BUILTIN < HOST_TASK < live repo pf.toml)
+    # ------------------------------------------------------------------
+
+    def resolve_policy(self, session: str | None = None) -> PolicyEngine:
+        """Build effective PolicyEngine merging BUILTIN < HOST_TASK < live `pf.toml`."""
+        repo_bytes: bytes | None = None
+        if session is not None:
+            row = self.db.execute(
+                """
+                SELECT v.id, v.mode FROM nodes n JOIN versions v ON v.id = n.version
+                WHERE n.session = ? AND n.path = ?
+                """,
+                (session, REPO_POLICY_RELPATH),
+            ).fetchone()
+            if row is not None and stat.S_ISREG(int(row["mode"])):
+                repo_bytes = self.read_version_bytes(int(row["id"]))
+        else:
+            row = self.db.execute(
+                """
+                SELECT v.id, v.mode FROM history h JOIN versions v ON v.id = h.version
+                WHERE h.path = ? ORDER BY h.publication DESC LIMIT 1
+                """,
+                (REPO_POLICY_RELPATH,),
+            ).fetchone()
+            if row is not None and stat.S_ISREG(int(row["mode"])):
+                repo_bytes = self.read_version_bytes(int(row["id"]))
+
+        engine = PolicyEngine(host_task=self._host_task_layer)
+        if repo_bytes is not None:
+            return engine.with_repo_toml(repo_bytes)
+        return engine
+
+    # ------------------------------------------------------------------
+    # Sessions, Publications, and CAS GC
+    # ------------------------------------------------------------------
+
+    def dispatch(
+        self,
+        session: str,
+        *,
+        worker_id: str | None = None,
+        publication: int | None = None,
+    ) -> int:
+        """Create a new isolated session branched from `publication` (default: latest trunk)."""
+        sid = _safe_session_name(session)
+        if worker_id is not None:
+            validate_identifier(worker_id, field_name="worker_id")
+        now_iso = _utc_now_iso()
+        with self.transaction():
+            if publication is None:
+                row = self.db.execute("SELECT MAX(id) FROM publications").fetchone()
+                if row is None or row[0] is None:
+                    raise ValueError("store has no publications")
+                publication = int(row[0])
+            else:
+                exists = self.db.execute("SELECT 1 FROM publications WHERE id=?", (int(publication),)).fetchone()
+                if exists is None:
+                    raise ValueError(f"unknown publication: {publication}")
+                publication = int(publication)
+
+            self.db.execute(
+                "INSERT INTO sessions(id, worker_id, dispatch, basis, status, created_at) VALUES(?, ?, ?, ?, 'active', ?)",
+                (sid, worker_id, publication, publication, now_iso),
+            )
+            self.db.execute(
+                """
+                INSERT INTO nodes(session, path, parent, version)
+                SELECT ?, v.path, pf_parent(v.path), v.id
+                FROM (
+                    SELECT path, MAX(publication) AS pub
+                    FROM history WHERE publication <= ?
+                    GROUP BY path
+                ) s
+                JOIN history h ON h.path = s.path AND h.publication = s.pub
+                JOIN versions v ON v.id = h.version
+                WHERE v.mode != 0
+                """,
+                (sid, publication),
+            )
+        return publication
+
+    def session(self, session: str) -> sqlite3.Row:
+        row = self.db.execute("SELECT * FROM sessions WHERE id=?", (session,)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown session: {session!r}")
+        return row
+
+    def session_status(self, session: str) -> str:
+        return str(self.session(session)["status"])
+
+    def set_session_status(self, session: str, status: str, *, run_gc: bool = True) -> CasGcResult | None:
+        if status not in SESSION_STATUSES:
+            raise ValueError(f"invalid session status: {status!r} (expected one of {sorted(SESSION_STATUSES)})")
+        with self.transaction():
+            updated = self.db.execute("UPDATE sessions SET status=? WHERE id=?", (status, session)).rowcount
+            if not updated:
+                raise ValueError(f"unknown session: {session!r}")
+        if run_gc and status != "active":
+            return self.gc_cas()
+        return None
+
+    def publish_trunk(
+        self,
+        session: str,
+        reason: str,
+        *,
+        paths: list[str] | tuple[str, ...] | None = None,
+        notes: dict[str, str] | None = None,
+        run_gc: bool = True,
+    ) -> int:
+        """Publish session draft changes (Tier 1 & Tier 2) to trunk when basis matches head.
+
+        Note: Full 3-way DAG merge and partial-path conflict resolution are layered in TB4-R1-2.4.
+        """
+        if not reason.strip():
+            raise ValueError("a publish reason is required")
+        notes_map = {path_key(k): v for k, v in (notes or {}).items()}
+        selected_keys = {path_key(p) for p in paths} if paths is not None else None
+        now_iso = _utc_now_iso()
+
+        with self.transaction():
+            info = self.session(session)
+            head = int(self.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
+            if head != int(info["basis"]):
+                raise ValueError(f"trunk head (#{head}) moved ahead of session basis (#{info['basis']})")
+
+            change_rows = self.db.execute(
+                "SELECT path, version FROM changes WHERE session=? ORDER BY path",
+                (session,),
+            ).fetchall()
+            if selected_keys is not None:
+                change_rows = [r for r in change_rows if r["path"] in selected_keys]
+            if not change_rows:
+                raise ValueError("no changes to publish")
+
+            changed_paths = {r["path"] for r in change_rows}
+            extra_notes = set(notes_map) - changed_paths
+            if extra_notes:
+                raise ValueError(f"notes reference unchanged paths: {sorted(extra_notes)}")
+
+            pub = self.db.execute(
+                "INSERT INTO publications(session, reason, parent_pub, origin, created_at) VALUES(?, ?, ?, NULL, ?)",
+                (session, reason.strip(), head, now_iso),
+            ).lastrowid
+            assert pub is not None
+            self.db.executemany(
+                "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, ?)",
+                [(pub, r["path"], r["version"], notes_map.get(r["path"])) for r in change_rows],
+            )
+            if selected_keys is None:
+                self.db.execute("DELETE FROM changes WHERE session=?", (session,))
+                self.db.execute("UPDATE sessions SET basis=? WHERE id=?", (pub, session))
+            else:
+                placeholders = ",".join("?" for _ in changed_paths)
+                self.db.execute(
+                    f"DELETE FROM changes WHERE session=? AND path IN ({placeholders})",
+                    (session, *sorted(changed_paths)),
+                )
+                self.db.execute("UPDATE sessions SET basis=? WHERE id=?", (pub, session))
+
+        if run_gc:
+            self.gc_cas()
+        return int(pub)
+
+    def referenced_cas_hashes(self) -> set[str]:
+        """Return all Tier 2 SHA-256 hashes referenced by trunk publications or active session drafts."""
+        with self.read_transaction():
+            rows = self.db.execute(
+                """
+                SELECT DISTINCT v.sha256
+                FROM history h
+                JOIN versions v ON v.id = h.version
+                WHERE v.tier = 2 AND v.sha256 IS NOT NULL
+                UNION
+                SELECT DISTINCT v.sha256
+                FROM nodes n
+                JOIN sessions s ON s.id = n.session
+                JOIN versions v ON v.id = n.version
+                WHERE s.status = 'active' AND v.tier = 2 AND v.sha256 IS NOT NULL
+                """
+            ).fetchall()
+        return {str(r[0]) for r in rows if r[0]}
+
+    def gc_cas(self) -> CasGcResult:
+        """Garbage-collect unreferenced Tier 2 draft objects from host CAS."""
+        if self._read_only:
+            raise ValueError("cannot run CAS GC on read-only PF store")
+        return self.cas.gc(self.referenced_cas_hashes())
+
+    # ------------------------------------------------------------------
+    # Query helpers
+    # ------------------------------------------------------------------
+
+    def versions_for_path(self, path: str) -> list[dict[str, Any]]:
+        key = path_key(path)
+        return [
+            dict(r)
+            for r in self.db.execute(
+                "SELECT * FROM versions WHERE path=? ORDER BY version ASC",
+                (key,),
+            ).fetchall()
+        ]
+
+    def drafts(self, session: str) -> list[dict[str, Any]]:
+        self.session(session)
+        return [
+            dict(r)
+            for r in self.db.execute(
+                """
+                SELECT c.path, c.version AS version_id, v.version, v.tier, v.mode, v.sha256,
+                       v.size, v.mtime_ns, v.previous, c.base AS base_version_id,
+                       b.version AS base_version
+                FROM changes c
+                JOIN versions v ON v.id = c.version
+                LEFT JOIN versions b ON b.id = c.base
+                WHERE c.session = ?
+                ORDER BY c.path
+                """,
+                (session,),
+            ).fetchall()
+        ]
+
+    def snapshot(self, session: str) -> list[dict[str, Any]]:
+        self.session(session)
+        return [
+            dict(r)
+            for r in self.db.execute(
+                """
+                SELECT n.id AS inode, n.path, v.id AS version_id, v.version, v.tier,
+                       v.mode, v.sha256, v.size, v.mtime_ns, v.previous
+                FROM nodes n
+                JOIN versions v ON v.id = n.version
+                WHERE n.session = ? AND n.path IS NOT NULL
+                ORDER BY n.path
+                """,
+                (session,),
+            ).fetchall()
+        ]
+
+    def publication_snapshot(self, publication: int) -> list[dict[str, Any]]:
+        exists = self.db.execute("SELECT 1 FROM publications WHERE id=?", (int(publication),)).fetchone()
+        if exists is None:
+            raise ValueError(f"unknown publication: {publication}")
+        return [
+            dict(r)
+            for r in self.db.execute(
+                """
+                SELECT v.path, v.id AS version_id, v.version, v.tier, v.mode,
+                       v.sha256, v.size, v.mtime_ns, v.previous
+                FROM (
+                    SELECT path, MAX(publication) AS pub
+                    FROM history WHERE publication <= ?
+                    GROUP BY path
+                ) s
+                JOIN history h ON h.path = s.path AND h.publication = s.pub
+                JOIN versions v ON v.id = h.version
+                WHERE v.mode != 0
+                ORDER BY v.path
+                """,
+                (int(publication),),
+            ).fetchall()
+        ]
+
+    def history(self, path: str) -> list[dict[str, Any]]:
+        key = path_key(path)
+        return [
+            dict(r)
+            for r in self.db.execute(
+                """
+                SELECT h.path, v.id AS version_id, v.version, v.tier, v.sha256, v.mode,
+                       v.size, v.mtime_ns, p.id AS publication, p.session AS author,
+                       p.reason, h.note, p.origin, p.created_at
+                FROM history h
+                JOIN publications p ON p.id = h.publication
+                JOIN versions v ON v.id = h.version
+                WHERE h.path = ?
+                ORDER BY p.id ASC
+                """,
+                (key,),
+            ).fetchall()
+        ]
+
+    def events(self, session: str, *, after: int = 0) -> list[dict[str, Any]]:
+        return [
+            dict(r)
+            for r in self.db.execute(
+                """
+                SELECT e.*, v.version AS version_num, v.tier, v.sha256 AS file_sha256
+                FROM events e
+                LEFT JOIN versions v ON v.id = e.version
+                WHERE e.session = ? AND e.id > ?
+                ORDER BY e.id ASC
+                """,
+                (session, int(after)),
+            ).fetchall()
+        ]
+
+    def live_content(self, session: str, path: str) -> bytes:
+        key = path_key(path)
+        row = self.db.execute(
+            """
+            SELECT v.id, v.path, v.tier, v.mode, v.sha256, v.size
+            FROM nodes n JOIN versions v ON v.id = n.version
+            WHERE n.session = ? AND n.path = ?
+            """,
+            (session, key),
+        ).fetchone()
+        if row is None:
+            fail(errno.ENOENT, key)
+        if not row["mode"] or stat.S_ISDIR(row["mode"]):
+            raise ValueError(f"{key} has no file content")
+        return self.read_version_range(row, 0, int(row["size"]))
