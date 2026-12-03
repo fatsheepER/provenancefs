@@ -156,6 +156,7 @@ class _ActiveCommand:
     inodes: dict[int, _CmdEntry] = field(default_factory=dict)
     folded_ops: int = 0
     next_temp_inode: int = CMD_INODE_BASE
+    prior_flushes: list[CommandFreezeResult] = field(default_factory=list)
 
 
 def _ensure_parent_dirs(path: Path) -> None:
@@ -970,10 +971,18 @@ class View:
             self._freeze_inode(inode)
 
     def freeze_all(self) -> None:
-        """Freeze all currently buffered dirty inodes (outside command window)."""
+        """Freeze all currently buffered dirty inodes, including mid-command CPR writes."""
         with self._lock:
             for inode in list(self._dirty):
                 self._freeze_inode(inode)
+            # If called from `pf publish` / `pf sync` / `pf discard` chained inside an
+            # active `bash` CPR window (e.g. `python3 solve.py && pf publish`), flush
+            # buffered command entries to SQLite/CAS and immediately reopen the same
+            # command window so the outer `end_command(cid)` still succeeds and merges results.
+            if self._cmd is not None and self._cmd.entries:
+                cid = self._cmd.command_id
+                flushed = self.end_command(cid)
+                self._cmd = _ActiveCommand(command_id=cid, prior_flushes=[flushed])
 
     # ------------------------------------------------------------------
     # CPR Command-Level Path Folding (`begin_command` / `end_command`)
@@ -1422,7 +1431,7 @@ class View:
             if superseded_tier2 and self.auto_gc:
                 gc_res = self.store.gc_cas()
 
-            return CommandFreezeResult(
+            current_result = CommandFreezeResult(
                 command_id=cmd.command_id,
                 created_versions=created_versions,
                 modified_versions=modified_versions,
@@ -1431,6 +1440,35 @@ class View:
                 ephemeral_pruned_paths=tuple(sorted(ephemeral_pruned)),
                 cas_methods=cas_methods,
                 gc_result=gc_res,
+            )
+            if not cmd.prior_flushes:
+                return current_result
+
+            merged_created: dict[str, int] = {}
+            merged_modified: dict[str, int] = {}
+            merged_deleted: dict[str, int] = {}
+            merged_folded = 0
+            merged_ephemeral: set[str] = set()
+            merged_cas: dict[str, str] = {}
+            last_gc: CasGcResult | None = None
+            for part in (*cmd.prior_flushes, current_result):
+                merged_created.update(part.created_versions)
+                merged_modified.update(part.modified_versions)
+                merged_deleted.update(part.deleted_versions)
+                merged_folded += part.folded_ops_count
+                merged_ephemeral.update(part.ephemeral_pruned_paths)
+                merged_cas.update(part.cas_methods)
+                if part.gc_result is not None:
+                    last_gc = part.gc_result
+            return CommandFreezeResult(
+                command_id=cmd.command_id,
+                created_versions=merged_created,
+                modified_versions=merged_modified,
+                deleted_versions=merged_deleted,
+                folded_ops_count=merged_folded,
+                ephemeral_pruned_paths=tuple(sorted(merged_ephemeral)),
+                cas_methods=merged_cas,
+                gc_result=last_gc,
             )
 
     # ------------------------------------------------------------------

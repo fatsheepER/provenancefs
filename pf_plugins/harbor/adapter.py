@@ -200,6 +200,7 @@ class HarborAdapter:
         anti_cheat_mounts: Sequence[MountSpec] = (),
         cap_add: Sequence[str] = (),
         security_opt: Sequence[str] = (),
+        workspace_bind_propagation: str | None = None,
     ) -> ContainerRunConfig:
         """Construct a `ContainerRunConfig` honoring Harbor resource limits, USER, network, and labels."""
         if user_override is not None:
@@ -219,6 +220,7 @@ class HarborAdapter:
             container_name=container_name or generate_container_name("pf-agent", spec.slug),
             workdir=spec.workdir,
             workspace_mount=workspace_dir.resolve(),
+            workspace_bind_propagation=workspace_bind_propagation,
             allow_internet=allow_internet,
             user=effective_user,
             cpus=spec.environment.cpus,
@@ -253,6 +255,7 @@ class HarborAdapter:
         runtime_info: ImageRuntimeInfo | None = None,
         cap_add: Sequence[str] = (),
         security_opt: Sequence[str] = (),
+        workspace_bind_propagation: str | None = None,
     ) -> AgentContainer:
         """Create and start an agent container with workspace mount and optional anti-cheat overlays."""
         img = image or self.ensure_agent_image(spec)
@@ -278,6 +281,7 @@ class HarborAdapter:
             anti_cheat_mounts=ac_mounts,
             cap_add=cap_add,
             security_opt=security_opt,
+            workspace_bind_propagation=workspace_bind_propagation,
         )
         ctr = AgentContainer(cfg, docker_bin=self.docker_bin)
         ctr.start()

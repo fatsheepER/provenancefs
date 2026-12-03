@@ -138,6 +138,7 @@ class ContainerRunConfig:
     container_name: str
     workdir: str = "/app"
     workspace_mount: Path | None = None
+    workspace_bind_propagation: str | None = None
     allow_internet: bool = False
     user: str | None = None  # None honors image native USER; set e.g. "1000:1000" for host fallback
     cpus: float | None = None
@@ -274,7 +275,17 @@ def build_docker_run_args(config: ContainerRunConfig, *, docker_bin: str = "dock
 
     # Mount main workspace first so overlay mounts (like anti-cheat `:ro` mounts) sit on top.
     if config.workspace_mount is not None:
-        args.extend(["-v", f"{config.workspace_mount.resolve()}:{config.workdir}"])
+        src_path = config.workspace_mount.resolve()
+        if config.workspace_bind_propagation:
+            args.extend(
+                [
+                    "--mount",
+                    f"type=bind,source={src_path},target={config.workdir},"
+                    f"bind-propagation={config.workspace_bind_propagation}",
+                ]
+            )
+        else:
+            args.extend(["-v", f"{src_path}:{config.workdir}"])
 
     for mount in config.extra_mounts:
         args.extend(["-v", mount.to_docker_flag()])

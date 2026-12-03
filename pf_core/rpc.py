@@ -37,6 +37,19 @@ class RpcRequestDispatcher(Protocol):
     ) -> RpcResponseFrame: ...
 
 
+def _bind_unix_socket(sock: socket.socket, path: Path) -> None:
+    """Bind AF_UNIX socket safely even when the absolute path exceeds Linux's 104-byte sun_path limit."""
+    raw = os.fsencode(str(path))
+    if len(raw) <= 104:
+        sock.bind(str(path))
+        return
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        sock.bind(f"/proc/self/fd/{dfd}/{path.name}")
+    finally:
+        os.close(dfd)
+
+
 class PFRpcServer:
     """Line-delimited JSON AF_UNIX RPC server compatible with C11 static `native/build/pf`."""
 
@@ -90,7 +103,7 @@ class PFRpcServer:
         os.chmod(self.sock_path.parent, self._dir_mode)
         self.sock_path.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.sock_path))
+        _bind_unix_socket(srv, self.sock_path)
         os.chmod(self.sock_path, self._sock_mode)
         srv.listen(32)
         srv.settimeout(0.2)
