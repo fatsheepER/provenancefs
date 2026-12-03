@@ -13,11 +13,16 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import http.client
+import inspect
 import json
 import os
 import re
+import selectors
+import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -688,6 +693,25 @@ class GoUsageLimitError(ProviderError):
         )
 
 
+class RequestCancelled(ProviderError):
+    """Raised when an in-flight provider HTTP/SSE request is cancelled via `should_cancel`."""
+
+    def __init__(
+        self,
+        message: str = "request cancelled",
+        partial_response: dict[str, Any] | None = None,
+        *,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(
+            "interrupted",
+            message,
+            partial_response=partial_response,
+            retryable=False,
+            http_status=http_status,
+        )
+
+
 def input_item_limit_error(description: str) -> bool:
     """Return True when a gateway error reports exceeding the input item or message count limit."""
     return bool(
@@ -978,13 +1002,313 @@ def _record_unknown_delta(unknown_deltas: dict[str, str], key: str, value: Any) 
         unknown_deltas[key] = existing + chunk
 
 
-def _set_response_timeout(response: Any, seconds: float) -> None:
+def _get_response_socket(response: Any) -> Any | None:
     fp = getattr(response, "fp", None)
     raw = getattr(fp, "raw", None)
     sock = getattr(raw, "_sock", None)
+    if sock is not None:
+        return sock
+    for attr in ("_sock", "sock"):
+        candidate = getattr(response, attr, None)
+        if candidate is not None and hasattr(candidate, "shutdown"):
+            return candidate
+    return None
+
+
+def _close_response(response: Any) -> None:
+    close_fn = getattr(response, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
+def _set_response_timeout(response: Any, seconds: float) -> None:
+    sock = _get_response_socket(response)
     if sock is not None and hasattr(sock, "settimeout"):
         with contextlib.suppress(OSError):
             sock.settimeout(seconds)
+
+
+_CANCEL_POLL_INTERVAL_SECONDS = 0.1
+
+
+class _CancelGuard:
+    """Watches `should_cancel()` in the background and aborts active sockets/streams promptly."""
+
+    def __init__(
+        self,
+        should_cancel: Callable[[], bool],
+        *,
+        poll_interval: float = _CANCEL_POLL_INTERVAL_SECONDS,
+    ) -> None:
+        self._should_cancel = should_cancel
+        self._poll_interval = max(0.02, float(poll_interval))
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._cancelled = False
+        self._sockets: set[Any] = set()
+        self._closers: list[Callable[[], None]] = []
+        self._thread: threading.Thread | None = None
+
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            if self._cancelled:
+                return True
+        if self._should_cancel():
+            self.abort_all()
+            return True
+        return False
+
+    def register_socket(self, sock: Any) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            self._sockets.add(sock)
+            already = self._cancelled
+        if already:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+    def unregister_socket(self, sock: Any) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            self._sockets.discard(sock)
+
+    def register_closer(self, fn: Callable[[], None]) -> None:
+        with self._lock:
+            self._closers.append(fn)
+            already = self._cancelled
+        if already:
+            with contextlib.suppress(Exception):
+                fn()
+
+    def abort_all(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            sockets = list(self._sockets)
+            closers = list(self._closers)
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        for fn in closers:
+            with contextlib.suppress(Exception):
+                fn()
+
+    def _watch(self) -> None:
+        while not self._done.wait(self._poll_interval):
+            try:
+                if self._should_cancel():
+                    self.abort_all()
+                    return
+            except Exception:
+                return
+
+    def __enter__(self) -> _CancelGuard:
+        if self.is_cancelled():
+            raise RequestCancelled("request cancelled")
+        self._thread = threading.Thread(target=self._watch, name="pf-http-cancel-watch", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self._done.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+
+
+def _cancellable_create_connection(
+    address: tuple[str, int],
+    timeout: float | None,
+    source_address: tuple[str, int] | None = None,
+    *,
+    guard: _CancelGuard,
+) -> socket.socket:
+    host, port = address
+    last_err: OSError | None = None
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    for af, socktype, proto, _canonname, sa in infos:
+        if guard.is_cancelled():
+            raise RequestCancelled("request cancelled")
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if source_address:
+                sock.bind(source_address)
+            sock.setblocking(False)
+            err = sock.connect_ex(sa)
+            if err in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN):
+                deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(sock, selectors.EVENT_WRITE)
+                    while True:
+                        if guard.is_cancelled():
+                            raise RequestCancelled("request cancelled")
+                        if deadline is not None:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                raise TimeoutError("timed out")
+                            slice_s = min(_CANCEL_POLL_INTERVAL_SECONDS, rem)
+                        else:
+                            slice_s = _CANCEL_POLL_INTERVAL_SECONDS
+                        if sel.select(timeout=slice_s):
+                            break
+                finally:
+                    sel.close()
+                if guard.is_cancelled():
+                    raise RequestCancelled("request cancelled")
+                so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if so_err != 0:
+                    raise OSError(so_err, os.strerror(so_err))
+            elif err != 0:
+                raise OSError(err, os.strerror(err))
+            if timeout is None:
+                sock.setblocking(True)
+            else:
+                sock.settimeout(timeout)
+            guard.register_socket(sock)
+            if guard.is_cancelled():
+                raise RequestCancelled("request cancelled")
+            return sock
+        except RequestCancelled:
+            if sock is not None:
+                guard.unregister_socket(sock)
+                with contextlib.suppress(OSError):
+                    sock.close()
+            raise
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                guard.unregister_socket(sock)
+                with contextlib.suppress(OSError):
+                    sock.close()
+    if last_err is not None:
+        raise last_err
+    raise OSError("Unable to connect to remote host")
+
+
+class _CancellableHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, _cancel_guard: _CancelGuard, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cancel_guard = _cancel_guard
+
+    def connect(self) -> None:
+        self.sock = _cancellable_create_connection(
+            (self.host, self.port),
+            self.timeout,
+            self.source_address,
+            guard=self._cancel_guard,
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _CancellableHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, _cancel_guard: _CancelGuard, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._cancel_guard = _cancel_guard
+
+    def connect(self) -> None:
+        raw_sock = _cancellable_create_connection(
+            (self.host, self.port),
+            self.timeout,
+            self.source_address,
+            guard=self._cancel_guard,
+        )
+        self.sock = raw_sock
+        if self._tunnel_host:
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        if self._cancel_guard.is_cancelled():
+            with contextlib.suppress(OSError):
+                raw_sock.close()
+            raise RequestCancelled("request cancelled")
+        wrapped = self._context.wrap_socket(
+            raw_sock,
+            server_hostname=server_hostname,
+            do_handshake_on_connect=False,
+        )
+        self.sock = wrapped
+        self._cancel_guard.register_socket(wrapped)
+        self._cancel_guard.unregister_socket(raw_sock)
+        if self._cancel_guard.is_cancelled():
+            with contextlib.suppress(OSError):
+                wrapped.close()
+            raise RequestCancelled("request cancelled")
+        try:
+            wrapped.do_handshake()
+        except BaseException:
+            if self._cancel_guard.is_cancelled():
+                with contextlib.suppress(OSError):
+                    wrapped.close()
+                raise RequestCancelled("request cancelled") from None
+            raise
+
+
+class _CancellableHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, guard: _CancelGuard) -> None:
+        super().__init__()
+        self._guard = guard
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(
+            lambda host, **kw: _CancellableHTTPConnection(host, _cancel_guard=self._guard, **kw),
+            req,
+        )
+
+
+class _CancellableHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, guard: _CancelGuard) -> None:
+        super().__init__()
+        self._guard = guard
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(
+            lambda host, **kw: _CancellableHTTPSConnection(host, _cancel_guard=self._guard, **kw),
+            req,
+            context=self._context,
+        )
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _sleep_cancellable(
+    delay: float,
+    *,
+    wait: Callable[[float], None],
+    should_cancel: Callable[[], bool] | None,
+) -> None:
+    if delay <= 0:
+        return
+    if should_cancel is None:
+        wait(delay)
+        return
+    if wait is not time.sleep:
+        if should_cancel():
+            raise RequestCancelled("request cancelled")
+        wait(delay)
+        if should_cancel():
+            raise RequestCancelled("request cancelled")
+        return
+    end = time.monotonic() + delay
+    while True:
+        if should_cancel():
+            raise RequestCancelled("request cancelled")
+        rem = end - time.monotonic()
+        if rem <= 0:
+            return
+        wait(min(_CANCEL_POLL_INTERVAL_SECONDS, rem))
 
 
 def read_stream(
@@ -995,8 +1319,10 @@ def read_stream(
     total_timeout: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     started: float | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    _cancel_guard: _CancelGuard | None = None,
 ) -> dict[str, Any]:
-    """Read an OpenAI-compatible Chat Completions SSE stream with layered timeouts."""
+    """Read an OpenAI-compatible Chat Completions SSE stream with layered timeouts and cancellation."""
     message: dict[str, Any] = {"role": "assistant", "content": ""}
     calls: dict[int, dict[str, Any]] = {}
     seen_delta_keys: set[str] = set()
@@ -1013,6 +1339,18 @@ def read_stream(
         "empty_delta_events": 0,
         "first_progress_s": None,
     }
+    own_guard = _CancelGuard(should_cancel) if (should_cancel is not None and _cancel_guard is None) else None
+    active_guard = _cancel_guard or own_guard
+
+    def _is_cancelled() -> bool:
+        if active_guard is not None and active_guard.is_cancelled():
+            return True
+        return should_cancel is not None and bool(should_cancel())
+
+    def _raise_if_cancelled() -> None:
+        if _is_cancelled():
+            _close_response(lines)
+            raise RequestCancelled("request cancelled", _partial_chat_message(message, calls))
 
     def _attach_stream_diagnostics() -> None:
         now = clock()
@@ -1035,6 +1373,7 @@ def read_stream(
             observed["unknown_delta"] = unknown_deltas
 
     def _check_deadlines() -> None:
+        _raise_if_cancelled()
         now = clock()
         limits: list[float] = []
         if total_deadline is not None:
@@ -1067,7 +1406,12 @@ def read_stream(
             try:
                 raw = next(iterator)
             except StopIteration:
+                _raise_if_cancelled()
                 return
+            except BaseException:
+                _raise_if_cancelled()
+                raise
+            _raise_if_cancelled()
             stats["raw_lines"] += 1
             if raw.startswith(b":"):
                 stats["comment_lines"] += 1
@@ -1081,7 +1425,18 @@ def read_stream(
             observed["unknown_delta"] = unknown_deltas
         return ProviderError("incomplete", reason, _partial_chat_message(message, calls), retryable=retryable)
 
+    entered_own_guard = False
     try:
+        if own_guard is not None:
+            own_guard.__enter__()
+            entered_own_guard = True
+        if active_guard is not None:
+            sock = _get_response_socket(lines)
+            if sock is not None:
+                active_guard.register_socket(sock)
+            elif callable(getattr(lines, "close", None)):
+                active_guard.register_closer(lambda: _close_response(lines))
+        _raise_if_cancelled()
         for ev in events(_timed_lines()):
             stats["sse_events"] += 1
             if ev == "[DONE]":
@@ -1161,6 +1516,7 @@ def read_stream(
                 stats["empty_delta_events"] += 1
                 _check_deadlines()
 
+        _raise_if_cancelled()
         if not observed.get("done") or not observed.get("finish"):
             raise ProviderError(
                 "transient",
@@ -1183,7 +1539,15 @@ def read_stream(
         if unknown_deltas:
             observed["unknown_delta"] = unknown_deltas
         return message
+    except RequestCancelled:
+        _close_response(lines)
+        _attach_stream_diagnostics()
+        raise
     except TimeoutError:
+        if _is_cancelled():
+            _close_response(lines)
+            _attach_stream_diagnostics()
+            raise RequestCancelled("request cancelled", _partial_chat_message(message, calls)) from None
         now = clock()
         _attach_stream_diagnostics()
         if total_deadline is not None and now >= total_deadline - 0.05:
@@ -1202,8 +1566,15 @@ def read_stream(
             ) from None
         raise
     except BaseException:
+        if _is_cancelled():
+            _close_response(lines)
+            _attach_stream_diagnostics()
+            raise RequestCancelled("request cancelled", _partial_chat_message(message, calls)) from None
         _attach_stream_diagnostics()
         raise
+    finally:
+        if entered_own_guard and own_guard is not None:
+            own_guard.__exit__(None, None, None)
 
 
 _RESPONSES_PROGRESS_EVENTS = frozenset(
@@ -1282,8 +1653,10 @@ def read_responses_stream(
     total_timeout: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     started: float | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    _cancel_guard: _CancelGuard | None = None,
 ) -> dict[str, Any]:
-    """Read an OpenAI Responses API SSE stream with layered timeouts."""
+    """Read an OpenAI Responses API SSE stream with layered timeouts and cancellation."""
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     items_by_index: dict[int, dict[str, Any]] = {}
@@ -1299,6 +1672,8 @@ def read_responses_stream(
         "empty_delta_events": 0,
         "first_progress_s": None,
     }
+    own_guard = _CancelGuard(should_cancel) if (should_cancel is not None and _cancel_guard is None) else None
+    active_guard = _cancel_guard or own_guard
 
     def _current_output_items() -> list[dict[str, Any]]:
         return [item for _, item in sorted(items_by_index.items())]
@@ -1323,6 +1698,16 @@ def read_responses_stream(
             partial["tool_calls"] = calls
         return partial
 
+    def _is_cancelled() -> bool:
+        if active_guard is not None and active_guard.is_cancelled():
+            return True
+        return should_cancel is not None and bool(should_cancel())
+
+    def _raise_if_cancelled() -> None:
+        if _is_cancelled():
+            _close_response(lines)
+            raise RequestCancelled("request cancelled", _partial_message())
+
     def _attach_stream_diagnostics() -> None:
         now = clock()
         items = _current_output_items()
@@ -1341,6 +1726,7 @@ def read_responses_stream(
         }
 
     def _check_deadlines() -> None:
+        _raise_if_cancelled()
         now = clock()
         limits: list[float] = []
         if total_deadline is not None:
@@ -1373,7 +1759,12 @@ def read_responses_stream(
             try:
                 raw = next(iterator)
             except StopIteration:
+                _raise_if_cancelled()
                 return
+            except BaseException:
+                _raise_if_cancelled()
+                raise
+            _raise_if_cancelled()
             stats["raw_lines"] += 1
             if raw.startswith(b":"):
                 stats["comment_lines"] += 1
@@ -1388,7 +1779,18 @@ def read_responses_stream(
         if stats["first_progress_s"] is None:
             stats["first_progress_s"] = round(max(0.0, now - request_started), 3)
 
+    entered_own_guard = False
     try:
+        if own_guard is not None:
+            own_guard.__enter__()
+            entered_own_guard = True
+        if active_guard is not None:
+            sock = _get_response_socket(lines)
+            if sock is not None:
+                active_guard.register_socket(sock)
+            elif callable(getattr(lines, "close", None)):
+                active_guard.register_closer(lambda: _close_response(lines))
+        _raise_if_cancelled()
         for event_name, payload in sse_events(_timed_lines()):
             stats["sse_events"] += 1
             if payload == "[DONE]":
@@ -1538,13 +1940,22 @@ def read_responses_stream(
                     message["tool_calls"] = tool_calls
                 return message
 
+        _raise_if_cancelled()
         raise ProviderError(
             "transient",
             "Stream ended before response.completed",
             _partial_message(),
             retryable=True,
         )
+    except RequestCancelled:
+        _close_response(lines)
+        _attach_stream_diagnostics()
+        raise
     except TimeoutError:
+        if _is_cancelled():
+            _close_response(lines)
+            _attach_stream_diagnostics()
+            raise RequestCancelled("request cancelled", _partial_message()) from None
         now = clock()
         _attach_stream_diagnostics()
         if total_deadline is not None and now >= total_deadline - 0.05:
@@ -1563,8 +1974,15 @@ def read_responses_stream(
             ) from None
         raise
     except BaseException:
+        if _is_cancelled():
+            _close_response(lines)
+            _attach_stream_diagnostics()
+            raise RequestCancelled("request cancelled", _partial_message()) from None
         _attach_stream_diagnostics()
         raise
+    finally:
+        if entered_own_guard and own_guard is not None:
+            own_guard.__exit__(None, None, None)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1572,8 +1990,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def send(provider: Provider, session_id: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
-    """Execute one streaming HTTP request against `provider` with layered timeouts."""
+def send(
+    provider: Provider,
+    session_id: str,
+    body: str,
+    observed: dict[str, Any],
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Execute one streaming HTTP request against `provider` with layered timeouts and cancellation."""
+    if should_cancel is not None and should_cancel():
+        raise RequestCancelled("request cancelled")
     key = os.environ.get(provider.api_key_env)
     if not key:
         raise ProviderError("configuration", f"Set host variable {provider.api_key_env}")
@@ -1589,18 +2016,42 @@ def send(provider: Provider, session_id: str, body: str, observed: dict[str, Any
     req = urllib.request.Request(provider.endpoint, data=body.encode("utf-8"), headers=headers, method="POST")
     started = time.monotonic()
     open_timeout = min(provider.connect_timeout_seconds, provider.timeout_seconds, provider.max_request_seconds)
+    guard = _CancelGuard(should_cancel) if should_cancel is not None else None
+    guard_cm: Any = guard if guard is not None else contextlib.nullcontext()
     try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=open_timeout) as response:
-            observed["http_status"] = response.status
-            reader = read_responses_stream if provider.protocol == "responses" else read_stream
-            return reader(
-                response,
-                observed,
-                idle_timeout=provider.timeout_seconds,
-                total_timeout=provider.max_request_seconds,
-                started=started,
-            )
+        with guard_cm:
+            if guard is not None:
+                opener = urllib.request.build_opener(
+                    NoRedirect(),
+                    _CancellableHTTPHandler(guard),
+                    _CancellableHTTPSHandler(guard),
+                )
+            else:
+                opener = urllib.request.build_opener(NoRedirect())
+            with opener.open(req, timeout=open_timeout) as response:
+                observed["http_status"] = response.status
+                if guard is not None:
+                    guard.register_socket(_get_response_socket(response))
+                    if guard.is_cancelled():
+                        _close_response(response)
+                        raise RequestCancelled("request cancelled")
+                reader = read_responses_stream if provider.protocol == "responses" else read_stream
+                return reader(
+                    response,
+                    observed,
+                    idle_timeout=provider.timeout_seconds,
+                    total_timeout=provider.max_request_seconds,
+                    started=started,
+                    should_cancel=should_cancel,
+                    _cancel_guard=guard,
+                )
+    except RequestCancelled:
+        raise
     except urllib.error.HTTPError as e:
+        if (guard is not None and guard.is_cancelled()) or (should_cancel is not None and should_cancel()):
+            with contextlib.suppress(Exception):
+                e.close()
+            raise RequestCancelled("request cancelled", http_status=e.code) from None
         observed["http_status"] = e.code
         retry_after_header = _parse_retry_after(e.headers.get("Retry-After")) if e.headers else None
         raw = b""
@@ -1615,6 +2066,8 @@ def send(provider: Provider, session_id: str, body: str, observed: dict[str, Any
             raw = b""
         finally:
             e.close()
+        if (guard is not None and guard.is_cancelled()) or (should_cancel is not None and should_cancel()):
+            raise RequestCancelled("request cancelled", http_status=e.code) from None
         if read_error is not None:
             observed["error_body_read_error"] = f"{type(read_error).__name__}: {read_error}"
         if raw:
@@ -1637,6 +2090,8 @@ def send(provider: Provider, session_id: str, body: str, observed: dict[str, Any
             ) from None
         raise err from None
     except (OSError, ssl.SSLError, http.client.HTTPException, UnicodeError, ValueError, KeyError) as e:
+        if (guard is not None and guard.is_cancelled()) or (should_cancel is not None and should_cancel()):
+            raise RequestCancelled("request cancelled") from None
         raise ProviderError("transient", f"{type(e).__name__}: {e}", retryable=True) from None
 
 
@@ -1646,25 +2101,43 @@ def send_with_retry(
     body: str,
     observed: dict[str, Any],
     *,
-    transport: Callable[[Provider, str, str, dict[str, Any]], dict[str, Any]] = send,
+    transport: Callable[..., dict[str, Any]] = send,
     wait: Callable[[float], None] = time.sleep,
     should_stop: Callable[[], bool] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
     on_retry: Callable[[int, float, ProviderError], None] | None = None,
 ) -> dict[str, Any]:
     """Send a provider request with infinite (or configured) exponential-backoff retry on transient errors.
 
-    `GoUsageLimitError` and non-transient errors are raised immediately without retry.
+    `GoUsageLimitError`, `RequestCancelled`, and non-transient errors are raised immediately without retry.
     """
     transient_retries = 0
     incomplete_retries = 0
+    effective_cancel: Callable[[], bool] | None = None
+    if should_cancel is not None or should_stop is not None:
+        def _combined_cancel() -> bool:
+            return bool(
+                (should_cancel is not None and should_cancel())
+                or (should_stop is not None and should_stop())
+            )
+
+        effective_cancel = _combined_cancel
+    pass_cancel = effective_cancel is not None and _accepts_kwarg(transport, "should_cancel")
+
     while True:
+        if should_cancel is not None and should_cancel():
+            raise RequestCancelled("request cancelled")
         observed.clear()
         observed.update({"done": False, "finish": None, "model": None, "usage": None})
         try:
+            if pass_cancel:
+                return transport(provider, session_id, body, observed, should_cancel=effective_cancel)
             return transport(provider, session_id, body, observed)
-        except GoUsageLimitError:
+        except (GoUsageLimitError, RequestCancelled):
             raise
         except ProviderError as err:
+            if should_cancel is not None and should_cancel():
+                raise RequestCancelled("request cancelled", err.partial_response, http_status=err.http_status) from None
             if should_stop is not None and should_stop():
                 raise
             if err.kind == "transient":
@@ -1679,7 +2152,7 @@ def send_with_retry(
                 transient_retries += 1
                 if on_retry is not None:
                     on_retry(transient_retries, delay, err)
-                wait(delay)
+                _sleep_cancellable(delay, wait=wait, should_cancel=should_cancel)
                 continue
             if err.kind == "incomplete" and err.retryable and incomplete_retries < provider.max_incomplete_retries:
                 delay = compute_backoff_delay(
@@ -1690,6 +2163,6 @@ def send_with_retry(
                 incomplete_retries += 1
                 if on_retry is not None:
                     on_retry(incomplete_retries, delay, err)
-                wait(delay)
+                _sleep_cancellable(delay, wait=wait, should_cancel=should_cancel)
                 continue
             raise
