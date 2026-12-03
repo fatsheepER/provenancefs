@@ -249,6 +249,7 @@ class View:
             self._cached_epoch = self._local_epoch
             self._cached_write_epoch = write_epoch
             if external:
+                self._kernel_cached_version.clear()
                 self._policy = self.store.resolve_policy(self.session)
 
     @contextmanager

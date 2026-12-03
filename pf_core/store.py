@@ -223,7 +223,101 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
 
+CREATE TABLE IF NOT EXISTS pf_merge_parents(
+    version INTEGER NOT NULL REFERENCES versions(id),
+    parent INTEGER NOT NULL REFERENCES versions(id),
+    role TEXT NOT NULL,
+    PRIMARY KEY(version, role)
+);
+
+CREATE TABLE IF NOT EXISTS pf_conflicts(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    path TEXT NOT NULL,
+    work INTEGER REFERENCES versions(id),
+    peer INTEGER REFERENCES versions(id),
+    detail TEXT NOT NULL,
+    PRIMARY KEY(session, path)
+);
+
+CREATE TABLE IF NOT EXISTS file_notes(
+    version INTEGER NOT NULL REFERENCES versions(id),
+    session TEXT NOT NULL REFERENCES sessions(id),
+    note TEXT NOT NULL,
+    PRIMARY KEY(version, session)
+);
+
+CREATE TABLE IF NOT EXISTS pf_activity_outputs(
+    act_id TEXT PRIMARY KEY REFERENCES activities(act_id),
+    stdout_sha256 TEXT,
+    stderr_sha256 TEXT,
+    stdout_tail TEXT NOT NULL DEFAULT '',
+    stderr_tail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS named_touches(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    path TEXT NOT NULL,
+    version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(session, path, version)
+);
+
+CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    kind TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    delivered_at TEXT NOT NULL,
+    PRIMARY KEY(session, kind, target_key)
+);
+
 PRAGMA user_version = 2;
+"""
+
+COLLAB_SATELLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pf_merge_parents(
+    version INTEGER NOT NULL REFERENCES versions(id),
+    parent INTEGER NOT NULL REFERENCES versions(id),
+    role TEXT NOT NULL,
+    PRIMARY KEY(version, role)
+);
+
+CREATE TABLE IF NOT EXISTS pf_conflicts(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    path TEXT NOT NULL,
+    work INTEGER REFERENCES versions(id),
+    peer INTEGER REFERENCES versions(id),
+    detail TEXT NOT NULL,
+    PRIMARY KEY(session, path)
+);
+
+CREATE TABLE IF NOT EXISTS file_notes(
+    version INTEGER NOT NULL REFERENCES versions(id),
+    session TEXT NOT NULL REFERENCES sessions(id),
+    note TEXT NOT NULL,
+    PRIMARY KEY(version, session)
+);
+
+CREATE TABLE IF NOT EXISTS pf_activity_outputs(
+    act_id TEXT PRIMARY KEY REFERENCES activities(act_id),
+    stdout_sha256 TEXT,
+    stderr_sha256 TEXT,
+    stdout_tail TEXT NOT NULL DEFAULT '',
+    stderr_tail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS named_touches(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    path TEXT NOT NULL,
+    version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(session, path, version)
+);
+
+CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
+    session TEXT NOT NULL REFERENCES sessions(id),
+    kind TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    delivered_at TEXT NOT NULL,
+    PRIMARY KEY(session, kind, target_key)
+);
 """
 
 PLUGIN_SATELLITE_SCHEMA = """
@@ -443,6 +537,7 @@ class Store:
                 else:
                     self.db.execute("PRAGMA synchronous=FULL")
                 self.ensure_plugin_tables()
+                self.ensure_collab_tables()
 
     @property
     def plugins(self) -> PluginRegistry:
@@ -453,6 +548,12 @@ class Store:
         if self._read_only:
             return
         self.db.executescript(PLUGIN_SATELLITE_SCHEMA)
+
+    def ensure_collab_tables(self) -> None:
+        """Idempotently ensure collaboration, merge, notes, and notice tables exist on writable v2 stores."""
+        if self._read_only:
+            return
+        self.db.executescript(COLLAB_SATELLITE_SCHEMA)
 
     def close(self) -> None:
         if not self._closed:
@@ -767,6 +868,12 @@ class Store:
         rows = self.db.execute("SELECT data, encoding FROM chunks WHERE sha256=? ORDER BY idx", (sha256,))
         for data, encoding in rows:
             yield _decode_chunk(data, encoding)
+
+    def read_tier1_bytes(self, sha256: str | None) -> bytes:
+        """Read full bytes of a Tier 1 blob from chunked SQLite storage."""
+        if sha256 is None:
+            return b""
+        return b"".join(self.iter_tier1_chunks(sha256))
 
     def _cache_get(self, key: tuple[str, int]) -> bytes | None:
         chunk = self._chunk_cache.get(key)
@@ -1088,6 +1195,111 @@ class Store:
             for r in rows
         )
         return TestParseResult(framework=framework, act_id=act_id, cases=cases)
+
+    def record_activity_output(
+        self,
+        act_id: str,
+        stdout: str = "",
+        stderr: str = "",
+        *,
+        max_tail_chars: int = 4000,
+    ) -> None:
+        """Persist stdout/stderr blobs and bounded tails for an observed command activity."""
+        if self._read_only:
+            return
+        out_text = stdout or ""
+        err_text = stderr or ""
+        out_tail = out_text[-max_tail_chars:] if len(out_text) > max_tail_chars else out_text
+        err_tail = err_text[-max_tail_chars:] if len(err_text) > max_tail_chars else err_text
+
+        def _persist() -> None:
+            out_sha = self.ingest_tier1(out_text.encode("utf-8"))[0] if out_text else None
+            err_sha = self.ingest_tier1(err_text.encode("utf-8"))[0] if err_text else None
+            self.db.execute(
+                """
+                INSERT INTO pf_activity_outputs(act_id, stdout_sha256, stderr_sha256, stdout_tail, stderr_tail)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(act_id) DO UPDATE SET
+                    stdout_sha256=excluded.stdout_sha256,
+                    stderr_sha256=excluded.stderr_sha256,
+                    stdout_tail=excluded.stdout_tail,
+                    stderr_tail=excluded.stderr_tail
+                """,
+                (act_id, out_sha, err_sha, out_tail, err_tail),
+            )
+
+        if self.db.in_transaction:
+            _persist()
+        else:
+            with self.transaction(invalidate_meta=False):
+                _persist()
+
+    def get_activity_output(self, act_id: str) -> dict[str, Any] | None:
+        """Load persisted stdout/stderr for `act_id`, or `None` if unavailable."""
+        try:
+            row = self.db.execute(
+                "SELECT stdout_sha256, stderr_sha256, stdout_tail, stderr_tail FROM pf_activity_outputs WHERE act_id=?",
+                (act_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None:
+            return None
+        stdout = (
+            self.read_tier1_bytes(str(row["stdout_sha256"])).decode("utf-8", errors="replace")
+            if row["stdout_sha256"]
+            else str(row["stdout_tail"] or "")
+        )
+        stderr = (
+            self.read_tier1_bytes(str(row["stderr_sha256"])).decode("utf-8", errors="replace")
+            if row["stderr_sha256"]
+            else str(row["stderr_tail"] or "")
+        )
+        return {
+            "act_id": act_id,
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_tail": str(row["stdout_tail"] or ""),
+            "stderr_tail": str(row["stderr_tail"] or ""),
+        }
+
+    def set_file_note(self, version_id: int, session: str, note: str) -> None:
+        """Attach or update an explicit per-file note on `version_id` by `session`."""
+        cleaned = note.strip()
+        if not cleaned:
+            raise ValueError("file note must be non-empty")
+        sql = """
+            INSERT INTO file_notes(version, session, note)
+            VALUES(?, ?, ?)
+            ON CONFLICT(version, session) DO UPDATE SET note=excluded.note
+        """
+        if self.db.in_transaction:
+            self.db.execute(sql, (int(version_id), session, cleaned))
+        else:
+            with self.transaction(invalidate_meta=False):
+                self.db.execute(sql, (int(version_id), session, cleaned))
+
+    def get_file_notes(self, version_ids: Iterable[int]) -> dict[int, list[dict[str, Any]]]:
+        """Return `file_notes` entries grouped by `version_id`."""
+        ids = sorted({int(v) for v in version_ids if v is not None})
+        if not ids:
+            return {}
+        out: dict[int, list[dict[str, Any]]] = {}
+        try:
+            for i in range(0, len(ids), 400):
+                chunk = ids[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.db.execute(
+                    f"SELECT version, session, note FROM file_notes WHERE version IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    out.setdefault(int(r["version"]), []).append(
+                        {"version": int(r["version"]), "session": str(r["session"]), "note": str(r["note"])}
+                    )
+        except sqlite3.OperationalError:
+            return {}
+        return out
 
     def read_version_range(self, version_row: dict[str, Any] | sqlite3.Row, offset: int, size: int) -> bytes:
         """Read a byte range from either Tier 1 SQLite chunks or Tier 2 host CAS."""
