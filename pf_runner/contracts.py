@@ -47,7 +47,7 @@ DOCKER_LABEL_SESSION_ID = "org.provenancefs.session-id"
 DEFAULT_WALL_TIMEOUT_SEC = 3600
 DEFAULT_MAX_TOTAL_TOKENS = 300_000_000
 DEFAULT_COMPACT_TAIL_TOKENS = 16_000
-DEFAULT_BOARD_NOTE_MAX_CHARS = 500
+DEFAULT_BOARD_NOTE_MAX_CHARS = 800
 INTEGRATION_TASK_TAG = "[INTEGRATION]"
 
 STANDARD_RUN_ID_RE = re.compile(r"^TB4-R1-[0-9]+\.[0-9]+[a-z]?-(?:(?:Git|PF)-)?[0-9]{3}$")
@@ -420,7 +420,7 @@ class CostTimingMetrics:
 
 @dataclass(frozen=True, slots=True)
 class CollaborationMetrics:
-    """Group 3: Board actions, trunk sync/publish counts, and merge conflict friction."""
+    """Group 3: Board actions, trunk sync/publish counts, and merge conflicts."""
 
     board_posts: int = 0
     board_claims: int = 0
@@ -430,7 +430,6 @@ class CollaborationMetrics:
     trunk_syncs: int = 0
     trunk_publishes: int = 0
     merge_conflicts: int = 0
-    conflict_resolution_turns: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -442,7 +441,6 @@ class CollaborationMetrics:
             "trunk_syncs": self.trunk_syncs,
             "trunk_publishes": self.trunk_publishes,
             "merge_conflicts": self.merge_conflicts,
-            "conflict_resolution_turns": self.conflict_resolution_turns,
         }
 
     @classmethod
@@ -456,84 +454,61 @@ class CollaborationMetrics:
             trunk_syncs=int(data.get("trunk_syncs", 0)),
             trunk_publishes=int(data.get("trunk_publishes", 0)),
             merge_conflicts=int(data.get("merge_conflicts", 0)),
-            conflict_resolution_turns=int(data.get("conflict_resolution_turns", 0)),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class ArtifactFreshnessMetrics:
-    """Group 4: Duplicate builds/simulations and stale artifact/command detections."""
+    """Group 4: Stale artifact and stale command notice counts."""
 
-    repeated_builds_or_sims: int = 0
     stale_artifacts_notices: int = 0
     stale_commands_notices: int = 0
-    stale_triggered_reruns: int = 0
-    integration_stale_detections: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "repeated_builds_or_sims": self.repeated_builds_or_sims,
             "stale_artifacts_notices": self.stale_artifacts_notices,
             "stale_commands_notices": self.stale_commands_notices,
-            "stale_triggered_reruns": self.stale_triggered_reruns,
-            "integration_stale_detections": self.integration_stale_detections,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ArtifactFreshnessMetrics:
         return cls(
-            repeated_builds_or_sims=int(data.get("repeated_builds_or_sims", 0)),
             stale_artifacts_notices=int(data.get("stale_artifacts_notices", 0)),
             stale_commands_notices=int(data.get("stale_commands_notices", 0)),
-            stale_triggered_reruns=int(data.get("stale_triggered_reruns", 0)),
-            integration_stale_detections=int(data.get("integration_stale_detections", 0)),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class NegativeExpCompactionMetrics:
-    """Group 5: Dead-end discards, passive reminder causal hit rate, and compaction recovery."""
+    """Group 5: Dead-end discards, passive notice deliveries, and compaction counts."""
 
     discard_total: int = 0
     discard_with_note: int = 0
     passive_notices_by_kind: dict[str, int] = field(
         default_factory=lambda: {str(k): 0 for k in PassiveNoticeKind}
     )
-    passive_causal_hits_within_3_turns: int = 0
-    passive_causal_hit_rate: float | None = None
     compaction_tier1_count: int = 0
     compaction_tier2_count: int = 0
-    post_compaction_rereads: int = 0
-    post_compaction_repeats: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "discard_total": self.discard_total,
             "discard_with_note": self.discard_with_note,
             "passive_notices_by_kind": dict(self.passive_notices_by_kind),
-            "passive_causal_hits_within_3_turns": self.passive_causal_hits_within_3_turns,
-            "passive_causal_hit_rate": self.passive_causal_hit_rate,
             "compaction_tier1_count": self.compaction_tier1_count,
             "compaction_tier2_count": self.compaction_tier2_count,
-            "post_compaction_rereads": self.post_compaction_rereads,
-            "post_compaction_repeats": self.post_compaction_repeats,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NegativeExpCompactionMetrics:
         raw_notices = data.get("passive_notices_by_kind") or {}
         notices = {str(k): int(raw_notices.get(str(k), 0)) for k in PassiveNoticeKind}
-        raw_rate = data.get("passive_causal_hit_rate")
         return cls(
             discard_total=int(data.get("discard_total", 0)),
             discard_with_note=int(data.get("discard_with_note", 0)),
             passive_notices_by_kind=notices,
-            passive_causal_hits_within_3_turns=int(data.get("passive_causal_hits_within_3_turns", 0)),
-            passive_causal_hit_rate=float(raw_rate) if raw_rate is not None else None,
             compaction_tier1_count=int(data.get("compaction_tier1_count", 0)),
             compaction_tier2_count=int(data.get("compaction_tier2_count", 0)),
-            post_compaction_rereads=int(data.get("post_compaction_rereads", 0)),
-            post_compaction_repeats=int(data.get("post_compaction_repeats", 0)),
         )
 
 

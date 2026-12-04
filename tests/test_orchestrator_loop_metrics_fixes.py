@@ -15,10 +15,7 @@ import pytest
 
 import pf_runner.cli as cli_mod
 import pf_runner.orchestrator as orch_mod
-from pf_core.contracts import STORE_DB_FILENAME
-from pf_core.store import Store
 from pf_runner.contracts import (
-    PF_STATE_DIRNAME,
     RUN_STATE_FILENAME,
     SESSION_DB_FILENAME,
     WORKERS_DIRNAME,
@@ -32,9 +29,7 @@ from pf_runner.host_archive import archive, encode, event, save
 from pf_runner.host_loop import _record_tool, _sleep_interruptible, run_session
 from pf_runner.host_provider import Provider, ProviderError, RequestCancelled
 from pf_runner.metrics import (
-    _canonicalize_build_sim_cmd,
     _count_stale_mentions,
-    _is_build_or_sim_cmd,
     collect_summary_metrics,
 )
 from pf_runner.orchestrator import (
@@ -151,20 +146,6 @@ def _make_tool_call(call_id: str, name: str, args: dict[str, Any]) -> dict[str, 
         "type": "function",
         "function": {"name": name, "arguments": encode(args)},
     }
-
-
-def _insert_receipt(
-    db: Any,
-    logical_id: str,
-    call_id: str,
-    name: str,
-    args: dict[str, Any],
-    result: dict[str, Any],
-) -> None:
-    db.execute(
-        "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
-        (logical_id, call_id, name, json.dumps(args), json.dumps(result)),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +607,7 @@ def test_orchestrator_guards_non_positive_remaining_wall_before_run_session(
 
 
 # ---------------------------------------------------------------------------
-# 4. Metrics accuracy: stale mentions, compaction_tier1_count, repeated_builds_or_sims, draft_paths
+# 4. Metrics accuracy: stale mentions, compaction_tier1_count, draft_paths
 # ---------------------------------------------------------------------------
 
 
@@ -748,99 +729,6 @@ def test_compaction_tier1_count_counts_passes_consistently(tmp_path: Path) -> No
         event(db, "compaction_tier1", {"folded_count": 2})
     summary2 = collect_summary_metrics(run_dir, run_state=rs, wall_clock_ms=100)
     assert summary2.negative_exp_compaction.compaction_tier1_count == 4
-
-
-def test_repeated_builds_or_sims_normalizes_cd_and_timeout_wrappers(tmp_path: Path) -> None:
-    assert _canonicalize_build_sim_cmd("cd /app && timeout 60 python3 solve.py") == "python3 solve.py"
-    assert _canonicalize_build_sim_cmd('cd "/app/sub" && timeout -k 5 120s python3 solve.py') == "python3 solve.py"
-    assert (
-        _canonicalize_build_sim_cmd("/usr/bin/timeout --signal=TERM -- 30 python3 solve.py") == "python3 solve.py"
-    )
-    assert _is_build_or_sim_cmd("timeout 60 python3 solve.py") is True
-    assert _is_build_or_sim_cmd("cd /app && timeout 30 pytest -q") is True
-    assert _is_build_or_sim_cmd("cd /app && git commit -m 'fix pytest'") is False
-    assert _is_build_or_sim_cmd("cd /app && board post 'run python3'") is False
-    assert _is_build_or_sim_cmd("cd /app && pf status") is False
-
-    # Distinct scripts / heredocs remain distinct.
-    h1 = "cd /app && timeout 60 python3 - <<'EOF'\nx = 1\nprint(x)\nEOF"
-    h2 = "timeout 30 python3 - <<'EOF'\nx = 2\nprint(x)\nEOF"
-    h1_same = "timeout 120 python3 - <<'EOF'\nx = 1\nprint(x)\nEOF"
-    assert _canonicalize_build_sim_cmd(h1) == _canonicalize_build_sim_cmd(h1_same)
-    assert _canonicalize_build_sim_cmd(h1) != _canonicalize_build_sim_cmd(h2)
-
-    # End-to-end summary.json check on Git arm (receipts) and PF arm (activities).
-    run_git = tmp_path / "run-git-norm"
-    w1_git = run_git / WORKERS_DIRNAME / "w1"
-    with archive(w1_git) as db, db:
-        _insert_receipt(db, "L1", "c1", "bash", {"command": "python3 solve.py"}, {"exit_code": 0, "output": "ok"})
-        _insert_receipt(
-            db, "L1", "c2", "bash", {"command": "cd /app && python3 solve.py"}, {"exit_code": 0, "output": "ok"}
-        )
-        _insert_receipt(
-            db,
-            "L1",
-            "c3",
-            "bash",
-            {"command": "cd /app && timeout 60 python3 solve.py"},
-            {"exit_code": 0, "output": "ok"},
-        )
-        _insert_receipt(db, "L1", "c4", "bash", {"command": h1}, {"exit_code": 0, "output": "1"})
-        _insert_receipt(db, "L1", "c5", "bash", {"command": h2}, {"exit_code": 0, "output": "2"})
-        _insert_receipt(db, "L1", "c6", "bash", {"command": h1_same}, {"exit_code": 0, "output": "1"})
-
-    rs_git = RunState(
-        run_id="TB4-R1-4.1-Git-008",
-        task_slug="synthetic-task",
-        arm=Arm.GIT,
-        mode=RunMode.TRACK_A,
-        status=RunStatus.COMPLETED,
-        workers_count=1,
-        model="m",
-        provider="p",
-        git_commit_short="abcdef1",
-    )
-    (run_git / RUN_STATE_FILENAME).write_text(rs_git.to_json(), encoding="utf-8")
-    summary_git = collect_summary_metrics(run_git, run_state=rs_git, wall_clock_ms=100)
-    # 3x `python3 solve.py` -> 2 repeats; 2x h1 + 1x h2 -> 1 repeat => total 3.
-    assert summary_git.artifact_freshness.repeated_builds_or_sims == 3
-
-    # PF arm activities table canonicalization.
-    run_pf = tmp_path / "run-pf-norm"
-    seed = tmp_path / "seed-pf-norm"
-    seed.mkdir()
-    (seed / "solve.py").write_text("print(1)\n", encoding="utf-8")
-    store = Store.initialize(run_pf / PF_STATE_DIRNAME / STORE_DB_FILENAME, seed, origin="norm-test")
-    try:
-        store.dispatch("w1", worker_id="w1")
-        with store.transaction():
-            for idx, cmd in enumerate(
-                ("cd /app && timeout 30 python3 solve.py", "python3 solve.py", h1, h2),
-                start=1,
-            ):
-                store.db.execute(
-                    """
-                    INSERT INTO activities(act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns)
-                    VALUES(?, 'w1', ?, '/app', 0, 10, ?, ?)
-                    """,
-                    (f"act_{idx}", cmd, idx * 1000, idx * 1000 + 500),
-                )
-    finally:
-        store.close()
-    rs_pf = RunState(
-        run_id="TB4-R1-4.1-PF-008",
-        task_slug="synthetic-task",
-        arm=Arm.PF,
-        mode=RunMode.TRACK_A,
-        status=RunStatus.COMPLETED,
-        workers_count=1,
-        model="m",
-        provider="p",
-        git_commit_short="abcdef1",
-    )
-    (run_pf / RUN_STATE_FILENAME).write_text(rs_pf.to_json(), encoding="utf-8")
-    summary_pf = collect_summary_metrics(run_pf, run_state=rs_pf, wall_clock_ms=100)
-    assert summary_pf.artifact_freshness.repeated_builds_or_sims == 1
 
 
 def test_record_tool_draft_paths_handles_missing_key_and_errors(tmp_path: Path) -> None:

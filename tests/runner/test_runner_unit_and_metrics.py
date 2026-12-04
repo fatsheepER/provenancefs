@@ -55,7 +55,7 @@ def test_workspace_prompts_are_symmetric_in_length_and_structure() -> None:
     assert "[INTEGRATION]" in pf_p
     assert "pf publish" not in git_p
     assert "git push" not in pf_p
-    assert "pf log <path>[@vN]" in pf_p
+    assert "pf log [path[@vN]]" in pf_p or "pf log <path>[@vN]" in pf_p
     assert "pf show <path@vN|dN|aN>" in pf_p
     # Keep prompt length balanced within a reasonable symmetric margin.
     assert abs(len(git_p) - len(pf_p)) < 120
@@ -351,23 +351,16 @@ def test_metrics_aggregates_all_five_groups_for_pf_arm(tmp_path: Path) -> None:
     assert loaded.collaboration.trunk_publishes == 2
     assert loaded.collaboration.trunk_syncs == 1
     assert loaded.collaboration.merge_conflicts == 1
-    assert loaded.collaboration.conflict_resolution_turns == 1
 
-    assert loaded.artifact_freshness.repeated_builds_or_sims == 1
     assert loaded.artifact_freshness.stale_artifacts_notices == 1
-    assert loaded.artifact_freshness.stale_triggered_reruns == 1
-    assert loaded.artifact_freshness.integration_stale_detections == 1
+    assert loaded.artifact_freshness.stale_commands_notices == 0
 
     assert loaded.negative_exp_compaction.discard_total == 2
     assert loaded.negative_exp_compaction.discard_with_note == 1
     assert loaded.negative_exp_compaction.passive_notices_by_kind[str(PassiveNoticeKind.DEAD_END)] == 1
     assert loaded.negative_exp_compaction.passive_notices_by_kind[str(PassiveNoticeKind.IN_FLIGHT)] == 1
-    assert loaded.negative_exp_compaction.passive_causal_hits_within_3_turns == 1
-    assert loaded.negative_exp_compaction.passive_causal_hit_rate == 0.5
     assert loaded.negative_exp_compaction.compaction_tier1_count == 3
     assert loaded.negative_exp_compaction.compaction_tier2_count == 1
-    assert loaded.negative_exp_compaction.post_compaction_rereads == 1
-    assert loaded.negative_exp_compaction.post_compaction_repeats == 1
     assert len(loaded.integrity_warnings) == 2
     assert {w.code for w in loaded.integrity_warnings} == {"git_commit_drift", "compaction_tier1_count_drift"}
 
@@ -478,8 +471,6 @@ def test_metrics_git_conflicts_detects_english_localized_and_events_fallback(tmp
 
     summary = collect_summary_metrics(run_dir)
     assert summary.collaboration.merge_conflicts == 3
-    # w1: 3 turns (git status + edit_file + git commit), w2: 1 turn (git commit), w3: 2 turns (edit_file + git commit).
-    assert summary.collaboration.conflict_resolution_turns == 6
 
 
 def test_chown_container_paths_best_effort_and_teardown_hooks(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Unit and offline replay tests for WP3: Git sync facts, symmetric trunk_syncs, causal stale reruns, Tier-1 drift."""
+"""Unit and offline replay tests for WP3: Git sync facts, symmetric trunk_syncs, stale notices, Tier-1 drift."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from pf_core.contracts import STORE_DB_FILENAME, RpcRequestFrame, Tier
+from pf_core.contracts import STORE_DB_FILENAME, RpcRequestFrame
 from pf_core.store import Store
 from pf_runner.contracts import (
     PF_STATE_DIRNAME,
@@ -332,102 +332,12 @@ def test_pf_legacy_sync_receipt_fallback_excludes_noop_and_help(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# 3. Causal `stale_triggered_reruns` (PF graph + `pf run` + controlled text fallback)
+# 3. Stale artifact / command notice counting
 # ---------------------------------------------------------------------------
 
 
-def _seed_store_with_activities(run_dir: Path, tmp_path: Path) -> Store:
-    seed = tmp_path / f"seed-{run_dir.name}"
-    seed.mkdir(parents=True, exist_ok=True)
-    (seed / "tools").mkdir(exist_ok=True)
-    (seed / "tools" / "check.py").write_text("print('v1')\n", encoding="utf-8")
-    (seed / "planar_walker.urdf").write_text("<robot/>\n", encoding="utf-8")
-    (seed / "make_trajectories.py").write_text("print('traj')\n", encoding="utf-8")
-    store_db = run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME
-    store = Store.initialize(store_db, seed, origin="wp3-causal")
-    store.dispatch("w1", worker_id="w1")
-    return store
-
-
-def _version_id(store: Store, path: str) -> int:
-    row = store.db.execute("SELECT id FROM versions WHERE path = ? ORDER BY version DESC LIMIT 1", (path,)).fetchone()
-    assert row is not None
-    return int(row["id"])
-
-
-def test_causal_stale_triggered_reruns_pf_graph_rules(tmp_path: Path) -> None:
-    run_dir = tmp_path / "run-pf-causal"
-    store = _seed_store_with_activities(run_dir, tmp_path)
-
-    check_vid = _version_id(store, "tools/check.py")
-    urdf_vid = _version_id(store, "planar_walker.urdf")
-    make_vid = _version_id(store, "make_trajectories.py")
-
-    with store.transaction():
-        # Create a Tier-2 artifact version and a separate Tier-1 report version.
-        store.db.execute(
-            """
-            INSERT INTO versions(path, version, tier, mode, sha256, size, mtime_ns, author)
-            VALUES('results/walk.npz', 1, ?, 33188, NULL, 128, 1000, 'w1')
-            """,
-            (int(Tier.ARTIFACT),),
-        )
-        walk_vid = _version_id(store, "results/walk.npz")
-
-        store.db.execute(
-            """
-            INSERT INTO versions(path, version, tier, mode, sha256, size, mtime_ns, author)
-            VALUES('report.json', 1, ?, 33188, NULL, 32, 1000, 'w1')
-            """,
-            (int(Tier.SOURCE),),
-        )
-        report_vid = _version_id(store, "report.json")
-
-        # Stale activity a35 (previously ran python tools/check.py)
-        store.db.execute(
-            "INSERT INTO activities(act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns) "
-            "VALUES('a35', 'w1', 'python tools/check.py --config configs/visible.json', '/app', 0, 50, 10, 20)"
-        )
-        store.db.execute("INSERT INTO pf_activity_reads(act_id, path, version) VALUES('a35', 'tools/check.py', ?)", (check_vid,))
-
-        # a46: Unrelated cross-task URDF heredoc probe (reads planar_walker.urdf only) -> MUST NOT count.
-        store.db.execute(
-            "INSERT INTO activities(act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns) "
-            "VALUES('a46', 'w1', 'python - <<EOF\nopen(\"planar_walker.urdf\").read()\nEOF', '/app', 0, 10, 30, 40)"
-        )
-        store.db.execute("INSERT INTO pf_activity_reads(act_id, path, version) VALUES('a46', 'planar_walker.urdf', ?)", (urdf_vid,))
-
-        # a47: In-place Tier-1 source edit on tools/check.py (reads AND writes tools/check.py Tier 1) -> MUST NOT count.
-        store.db.execute(
-            "INSERT INTO activities(act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns) "
-            "VALUES('a47', 'w1', 'python - <<EOF\np=\"tools/check.py\"; open(p,\"w\").write(open(p).read())\nEOF', '/app', 0, 10, 50, 60)"
-        )
-        store.db.execute("INSERT INTO pf_activity_reads(act_id, path, version) VALUES('a47', 'tools/check.py', ?)", (check_vid,))
-        store.db.execute("INSERT INTO pf_activity_writes(act_id, path, version) VALUES('a47', 'tools/check.py', ?)", (check_vid,))
-
-        # a48: True rerun reading drifted tools/check.py and writing separate report.json -> MUST count.
-        store.db.execute(
-            "INSERT INTO activities(act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns) "
-            "VALUES('a48', 'w1', 'python tools/check.py > report.json', '/app', 0, 40, 70, 80)"
-        )
-        store.db.execute("INSERT INTO pf_activity_reads(act_id, path, version) VALUES('a48', 'tools/check.py', ?)", (check_vid,))
-        store.db.execute("INSERT INTO pf_activity_writes(act_id, path, version) VALUES('a48', 'report.json', ?)", (report_vid,))
-
-        # a49: True rerun rebuilding stale Tier-2 artifact results/walk.npz -> MUST count.
-        store.db.execute(
-            "INSERT INTO activities(act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns) "
-            "VALUES('a49', 'w1', 'python make_trajectories.py', '/app', 0, 90, 90, 100)"
-        )
-        store.db.execute(
-            "INSERT INTO pf_activity_reads(act_id, path, version) VALUES('a49', 'make_trajectories.py', ?)",
-            (make_vid,),
-        )
-        store.db.execute(
-            "INSERT INTO pf_activity_writes(act_id, path, version) VALUES('a49', 'results/walk.npz', ?)",
-            (walk_vid,),
-        )
-    store.close()
-
+def test_stale_notice_counting_from_pf_status_and_check_receipts(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-pf-stale-notices"
     stale_cmd_out = (
         "session: w1 | basis: #2 | head: #2\n"
         "drafts: 0 | stale_artifacts: 0 | stale_commands: 1\n"
@@ -439,126 +349,23 @@ def test_causal_stale_triggered_reruns_pf_graph_rules(tmp_path: Path) -> None:
         "STALE ARTIFACTS (1):\n"
         "  results/walk.npz@v1 (from make_trajectories.py@v1, now @v2)\n"
     )
-
     w1_dir = run_dir / WORKERS_DIRNAME / "w1"
     with archive(w1_dir) as db, db:
-        # Case 1: Stale notice followed by board commands + unrelated URDF heredoc probe -> 0 reruns.
         _insert_receipt(db, "L1", "c1", "bash", {"command": "pf status"}, {"exit_code": 0, "output": stale_cmd_out})
-        _insert_receipt(db, "L1", "c2", "bash", {"command": "board done t1 -m 'ok'"}, {"exit_code": 0, "output": "done"})
-        _insert_receipt(db, "L1", "c3", "bash", {"command": "board claim t3"}, {"exit_code": 0, "output": "claimed"})
-        _insert_receipt(
-            db,
-            "L1",
-            "c4",
-            "bash",
-            {"command": "cd /app && python - <<'EOF'\nimport re\ns=open('planar_walker.urdf').read()\nEOF"},
-            {"exit_code": 0, "output": "urdf", "act_id": "a46"},
-        )
-
-        # Case 2: Stale notice followed by read-only cat + in-place Tier-1 edit + anonymous `-c` probe -> 0 reruns.
-        _insert_receipt(db, "L2", "c5", "bash", {"command": "pf status"}, {"exit_code": 0, "output": stale_cmd_out})
-        _insert_receipt(db, "L2", "c6", "bash", {"command": "cat tools/check.py"}, {"exit_code": 0, "output": "src"})
-        _insert_receipt(
-            db,
-            "L2",
-            "c7",
-            "bash",
-            {"command": "python - <<'EOF'\np='tools/check.py'\nopen(p,'w').write(open(p).read())\nEOF"},
-            {"exit_code": 0, "output": "", "act_id": "a47"},
-        )
-        _insert_receipt(
-            db,
-            "L2",
-            "c8",
-            "bash",
-            {"command": "python -c \"import os; print(os.getcwd())\""},
-            {"exit_code": 0, "output": "/app"},
-        )
-
-        # Case 3: Stale notice followed by true rerun reading drifted tools/check.py (writing report.json) -> +1 rerun.
-        _insert_receipt(db, "L3", "c9", "bash", {"command": "pf status"}, {"exit_code": 0, "output": stale_cmd_out})
+        _insert_receipt(db, "L2", "c2", "bash", {"command": "pf check"}, {"exit_code": 0, "output": stale_art_out})
         _insert_receipt(
             db,
             "L3",
-            "c10",
-            "bash",
-            {"command": "python tools/check.py > report.json"},
-            {"exit_code": 0, "output": "PASS", "act_id": "a48"},
-        )
-        # Pad 3 neutral receipts so Case 3 & Case 4 windows do not overlap.
-        _insert_receipt(db, "L3", "c11", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-        _insert_receipt(db, "L3", "c12", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-        _insert_receipt(db, "L3", "c13", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-
-        # Case 4: Stale artifact notice followed by true rerun rebuilding Tier-2 results/walk.npz -> +1 rerun.
-        _insert_receipt(db, "L4", "c14", "bash", {"command": "pf check"}, {"exit_code": 0, "output": stale_art_out})
-        _insert_receipt(
-            db,
-            "L4",
-            "c15",
-            "bash",
-            {"command": "python make_trajectories.py"},
-            {"exit_code": 0, "output": "wrote walk.npz", "act_id": "a49"},
-        )
-        _insert_receipt(db, "L4", "c16", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-        _insert_receipt(db, "L4", "c17", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-        _insert_receipt(db, "L4", "c18", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-
-        # Case 5: Header-only truncated stale notice followed by explicit `pf run` -> +1 rerun.
-        _insert_receipt(
-            db,
-            "L5",
-            "c19",
+            "c3",
             "bash",
             {"command": "pf status | head -2"},
             {"exit_code": 0, "output": "session: w1 | basis: #2 | head: #2\ndrafts: 0 | stale_artifacts: 0 | stale_commands: 1\n"},
         )
-        _insert_receipt(
-            db,
-            "L5",
-            "c20",
-            "bash",
-            {"command": "pf run -- pytest -q"},
-            {"exit_code": 0, "output": "1 passed"},
-        )
 
     _write_run_state(run_dir, arm=Arm.PF, run_id="TB4-R1-4.1-PF-012")
     summary = collect_summary_metrics(run_dir)
-    assert summary.artifact_freshness.stale_commands_notices == 4
-    assert summary.artifact_freshness.stale_artifacts_notices == 1
-    assert summary.artifact_freshness.stale_triggered_reruns == 3
-
-
-def test_causal_stale_triggered_reruns_controlled_text_fallback(tmp_path: Path) -> None:
-    """When no PF store / act_id is available, fallback requires stale path or command key match."""
-    run_dir = tmp_path / "run-pf-text-fallback"
-    stale_out = (
-        "STALE COMMANDS (1):\n"
-        "  a10: cd /app && python3 tools/check.py --fast (exit=0; from tools/check.py@v1, now @v2)\n"
-    )
-    w1_dir = run_dir / WORKERS_DIRNAME / "w1"
-    with archive(w1_dir) as db, db:
-        # Unrelated python command -> NOT counted.
-        _insert_receipt(db, "L1", "c1", "bash", {"command": "pf status"}, {"exit_code": 0, "output": stale_out})
-        _insert_receipt(db, "L1", "c2", "bash", {"command": "python3 other_tool.py"}, {"exit_code": 0, "output": "ok"})
-        _insert_receipt(db, "L1", "c3", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-        _insert_receipt(db, "L1", "c4", "bash", {"command": "ls"}, {"exit_code": 0, "output": ""})
-
-        # Matching stale path -> COUNTED.
-        _insert_receipt(db, "L2", "c5", "bash", {"command": "pf status"}, {"exit_code": 0, "output": stale_out})
-        _insert_receipt(
-            db,
-            "L2",
-            "c6",
-            "bash",
-            {"command": "cd /app && python3 tools/check.py --strict"},
-            {"exit_code": 0, "output": "ok"},
-        )
-
-    _write_run_state(run_dir, arm=Arm.PF, run_id="TB4-R1-4.1-PF-013")
-    summary = collect_summary_metrics(run_dir)
     assert summary.artifact_freshness.stale_commands_notices == 2
-    assert summary.artifact_freshness.stale_triggered_reruns == 1
+    assert summary.artifact_freshness.stale_artifacts_notices == 1
 
 
 # ---------------------------------------------------------------------------
@@ -610,7 +417,6 @@ _GIT_002_FIXTURE = Path("/home/feiyang/codes/provenancefs/runs/TB4-R1-4.1-Git-00
 def test_offline_replay_tb4_r1_41_pf_003() -> None:
     summary = collect_summary_metrics(_PF_003_FIXTURE)
     assert summary.collaboration.trunk_syncs == 0
-    assert summary.artifact_freshness.stale_triggered_reruns == 0
 
 
 @pytest.mark.skipif(not _GIT_002_FIXTURE.is_dir(), reason="TB4-R1-4.1-Git-002 fixture not present")
