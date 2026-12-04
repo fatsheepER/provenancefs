@@ -13,14 +13,17 @@ Completely language- and test-framework-agnostic:
 from __future__ import annotations
 
 import posixpath
+import re
 import sqlite3
 import stat
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any
 
 from .contracts import StaleArtifactRecord, Tier, normalize_relpath, validate_identifier
 from .plugin_api import TestCaseOutcome, TestCaseStatus
+from .queries import ShellSegment, is_pf_control_plane_subcommand, parse_shell_command
 from .store import Store
 
 
@@ -421,6 +424,514 @@ def _dedupe_drifts(drifts: Sequence[InputDrift]) -> tuple[InputDrift, ...]:
     return tuple(sorted(seen.values(), key=lambda x: (x.input_path, x.built_from_version)))
 
 
+_PYTHON_BIN_RE = re.compile(r"^python(?:[23](?:\.\d+)?)?$")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_BIN_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ash", "ksh"})
+_SHELL_COMPOUND_PREFIXES = frozenset({"do", "then", "else", "elif", "if", "while", "until", "!"})
+_SHELL_SYNTAX_NOOPS = frozenset({"done", "fi", "esac", "for", "{", "}"})
+
+_READONLY_GIT_SUBCMDS = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "show",
+        "rev-parse",
+        "rev-list",
+        "ls-files",
+        "ls-tree",
+        "cat-file",
+        "grep",
+        "blame",
+        "annotate",
+        "describe",
+        "shortlog",
+        "whatchanged",
+        "name-rev",
+        "merge-base",
+        "for-each-ref",
+        "show-ref",
+        "symbolic-ref",
+        "check-ignore",
+        "check-attr",
+        "var",
+        "help",
+        "version",
+        "count-objects",
+        "reflog",
+    }
+)
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+
+_READONLY_INSPECTION_CMDS = frozenset(
+    {
+        "cd",
+        "pwd",
+        "true",
+        "false",
+        ":",
+        "pushd",
+        "popd",
+        "dirs",
+        "ls",
+        "ll",
+        "dir",
+        "tree",
+        "stat",
+        "file",
+        "readlink",
+        "realpath",
+        "dirname",
+        "basename",
+        "du",
+        "df",
+        "find",
+        "fd",
+        "locate",
+        "cat",
+        "tac",
+        "nl",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "wc",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "ack",
+        "cut",
+        "tr",
+        "sort",
+        "uniq",
+        "comm",
+        "diff",
+        "cmp",
+        "colordiff",
+        "strings",
+        "od",
+        "hexdump",
+        "xxd",
+        "jq",
+        "yq",
+        "md5sum",
+        "sha1sum",
+        "sha256sum",
+        "cksum",
+        "echo",
+        "printf",
+        "which",
+        "type",
+        "command",
+        "whereis",
+        "hash",
+        "env",
+        "printenv",
+        "id",
+        "whoami",
+        "uname",
+        "hostname",
+        "date",
+        "uptime",
+        "nproc",
+        "free",
+        "lscpu",
+        "lsblk",
+        "ps",
+        "top",
+        "pgrep",
+        "test",
+        "[",
+        "[[",
+    }
+)
+_FIND_MUTATING_OR_EXEC_FLAGS = frozenset(
+    {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+)
+
+
+def _unwrap_segment_command(seg: ShellSegment) -> tuple[str | None, tuple[str, ...]]:
+    """Unwrap shell compound keywords (`do`, `then`, `!`) and transparent wrappers (`time`, `nohup`, `timeout`)."""
+    cmd_name = seg.cmd_name
+    args = list(seg.args)
+
+    while cmd_name is not None:
+        if cmd_name in _SHELL_COMPOUND_PREFIXES:
+            idx = 0
+            while idx < len(args) and _ENV_ASSIGN_RE.match(args[idx]):
+                idx += 1
+            if idx >= len(args):
+                return None, ()
+            cmd_name = PurePosixPath(args[idx]).name
+            args = args[idx + 1 :]
+            continue
+
+        if cmd_name == "command":
+            idx = 0
+            lookup_only = False
+            while idx < len(args):
+                a = args[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if not a.startswith("-") or a == "-":
+                    break
+                if any(ch in ("v", "V") for ch in a[1:]):
+                    lookup_only = True
+                    break
+                idx += 1
+            if lookup_only or idx >= len(args):
+                break
+            cmd_name = PurePosixPath(args[idx]).name
+            args = args[idx + 1 :]
+            continue
+
+        if cmd_name == "time":
+            idx = 0
+            while idx < len(args) and args[idx].startswith("-") and args[idx] != "--":
+                idx += 1
+            if idx < len(args) and args[idx] == "--":
+                idx += 1
+            if idx >= len(args):
+                break
+            cmd_name = PurePosixPath(args[idx]).name
+            args = args[idx + 1 :]
+            continue
+
+        if cmd_name == "nohup":
+            if not args:
+                break
+            cmd_name = PurePosixPath(args[0]).name
+            args = args[1:]
+            continue
+
+        if cmd_name == "timeout":
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if a == "--":
+                    idx += 1
+                    break
+                if a in ("-k", "-s", "--kill-after", "--signal"):
+                    idx += 2
+                    continue
+                if a.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            # Skip duration positional argument.
+            if idx + 1 >= len(args):
+                break
+            idx += 1
+            cmd_name = PurePosixPath(args[idx]).name
+            args = args[idx + 1 :]
+            continue
+
+        break
+
+    return cmd_name, tuple(args)
+
+
+def _is_sed_inplace(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg == "--in-place" or arg.startswith("--in-place="):
+            return True
+        if arg in ("-e", "-f", "--expression", "--file"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            for ch in arg[1:]:
+                if ch == "i":
+                    return True
+                if ch in ("e", "f"):
+                    break
+        i += 1
+    return False
+
+
+def _is_sed_readonly(args: Sequence[str]) -> bool:
+    if _is_sed_inplace(args):
+        return False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg in ("--quiet", "--silent"):
+            return True
+        if arg in ("-e", "-f", "--expression", "--file"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            for ch in arg[1:]:
+                if ch == "n":
+                    return True
+                if ch in ("e", "f"):
+                    break
+        i += 1
+    return False
+
+
+def _is_perl_inplace(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg in ("-e", "-E", "-I", "-M", "-m", "-x", "-C"):
+            i += 2
+            continue
+        if not arg.startswith("-") or arg == "-":
+            break
+        if arg.startswith("--"):
+            i += 1
+            continue
+        for ch in arg[1:]:
+            if ch == "i":
+                return True
+            if ch in ("e", "E", "I", "M", "m"):
+                break
+        i += 1
+    return False
+
+
+def _has_python_inline_flag(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--", "-") or not arg.startswith("-"):
+            return False
+        if arg == "-m":
+            return False
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        for ch in arg[1:]:
+            if ch == "c":
+                return True
+            if ch == "m":
+                return False
+            if ch in ("W", "X"):
+                break
+        i += 1
+    return False
+
+
+def _has_shell_inline_flag(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--", "-") or (not arg.startswith("-") and not arg.startswith("+")):
+            return False
+        if arg in ("-o", "+o", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if arg.startswith("--") or arg.startswith("+"):
+            i += 1
+            continue
+        if "c" in arg[1:]:
+            return True
+        i += 1
+    return False
+
+
+def _has_node_inline_flag(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--", "-") or not arg.startswith("-"):
+            return False
+        if arg in ("-e", "--eval", "-p", "--print") or arg.startswith("--eval=") or arg.startswith("--print="):
+            return True
+        if arg in ("-r", "--require", "-C", "--conditions", "--import", "--loader", "--input-type"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if any(ch in ("e", "p") for ch in arg[1:]):
+            return True
+        i += 1
+    return False
+
+
+def _has_perl_inline_flag(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--", "-") or not arg.startswith("-"):
+            return False
+        if arg in ("-I", "-M", "-m", "-x", "-C"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        for ch in arg[1:]:
+            if ch in ("e", "E"):
+                return True
+            if ch in ("I", "M", "m"):
+                break
+        i += 1
+    return False
+
+
+def _has_ruby_inline_flag(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--", "-") or not arg.startswith("-"):
+            return False
+        if arg in ("-I", "-r", "-C", "-E", "-K", "-F"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        for ch in arg[1:]:
+            if ch == "e":
+                return True
+            if ch in ("I", "r", "C", "E", "K", "F"):
+                break
+        i += 1
+    return False
+
+
+def _is_readonly_git(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-h", "--help", "-v", "--version"):
+            return True
+        if arg in _GIT_GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        subcmd = arg
+        rest = args[i + 1 :]
+        if subcmd in _READONLY_GIT_SUBCMDS:
+            return True
+        if subcmd == "branch":
+            if not rest:
+                return True
+            mutating = {"-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy", "-f", "--force", "--set-upstream-to", "-u", "--unset-upstream"}
+            if any(a in mutating or a.startswith("--set-upstream-to=") for a in rest):
+                return False
+            readonly_flags = {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "-l", "--show-current", "--contains", "--no-contains", "--merged", "--no-merged"}
+            return all(a.startswith("-") and (a in readonly_flags or a.startswith("--contains=") or a.startswith("--merged=")) for a in rest)
+        return False
+    return True
+
+
+def _is_explicit_file_mutator_segment(cmd_name: str, args: Sequence[str], seg: ShellSegment) -> bool:
+    if cmd_name in ("mv", "cp", "tee"):
+        return True
+    if cmd_name == "cat" and seg.has_file_output_redirect:
+        return True
+    if cmd_name == "sed" and _is_sed_inplace(args):
+        return True
+    return bool(cmd_name == "perl" and _is_perl_inplace(args))
+
+
+def _is_inline_script_segment(cmd_name: str, args: Sequence[str]) -> bool:
+    if _PYTHON_BIN_RE.fullmatch(cmd_name):
+        return _has_python_inline_flag(args)
+    if cmd_name in _SHELL_BIN_NAMES:
+        return _has_shell_inline_flag(args)
+    if cmd_name in ("node", "nodejs"):
+        return _has_node_inline_flag(args)
+    if cmd_name == "perl":
+        return _has_perl_inline_flag(args)
+    if cmd_name == "ruby":
+        return _has_ruby_inline_flag(args)
+    return False
+
+
+def _is_readonly_or_control_plane_segment(
+    cmd_name: str | None,
+    args: Sequence[str],
+    seg: ShellSegment,
+) -> bool:
+    if seg.has_file_output_redirect:
+        return False
+    if cmd_name is None or cmd_name in _SHELL_SYNTAX_NOOPS:
+        return True
+    if cmd_name == "pf":
+        return is_pf_control_plane_subcommand(args)
+    if cmd_name == "board":
+        return True
+    if cmd_name == "git":
+        return _is_readonly_git(args)
+    if cmd_name == "sed":
+        return _is_sed_readonly(args)
+    if cmd_name == "find":
+        return not any(a in _FIND_MUTATING_OR_EXEC_FLAGS for a in args)
+    return cmd_name in _READONLY_INSPECTION_CMDS
+
+
+def _is_staleness_eligible_command(
+    act: _ActivityInfo,
+    producer_act_ids: Collection[str],
+) -> bool:
+    """Return True if `act` belongs in `STALE COMMANDS` / `FRESH COMMANDS` reporting.
+
+    Underlying `activities` / `pf_activity_reads` / `pf_activity_writes` remain lossless;
+    this predicate filters out one-off edits, inline scripts, and pure inspection/control-plane
+    noise while keeping artifact producers, parsed test runs, and repeatable validations.
+    """
+    # Rule 1 (strong keep): live Tier-2 artifact producers or activities with parsed test cases.
+    if act.act_id in producer_act_ids or bool(act.test_cases):
+        return True
+
+    # Rule 2a (exclude in-place Tier-1 source read-modify-write).
+    if any(p in act.reads and tier == Tier.SOURCE for p, (_, _, tier) in act.writes.items()):
+        return False
+
+    parsed = parse_shell_command(act.cmd)
+
+    # Rule 4a (exclude heredoc / here-string inline scripts).
+    if parsed.has_heredoc:
+        return False
+
+    if parsed.parse_error:
+        return True
+    if not parsed.segments:
+        return False
+
+    all_readonly_or_control_plane = True
+    for seg in parsed.segments:
+        cmd_name, args = _unwrap_segment_command(seg)
+        if cmd_name is not None:
+            # Rule 2b (explicit in-place / file mutator without Tier-2 artifact production).
+            if _is_explicit_file_mutator_segment(cmd_name, args, seg):
+                return False
+            # Rule 4b (interpreter inline-code flags).
+            if _is_inline_script_segment(cmd_name, args):
+                return False
+        if not _is_readonly_or_control_plane_segment(cmd_name, args, seg):
+            all_readonly_or_control_plane = False
+
+    # Rule 3 (exclude pure control-plane & read-only inspection commands).
+    return not (all_readonly_or_control_plane and not parsed.has_cmd_subst)
+
+
 class StalenessEngine:
     """Computes `STALE ARTIFACTS`, `STALE COMMANDS`, and reverse impact graphs."""
 
@@ -729,9 +1240,12 @@ class StalenessEngine:
                     changed = True
 
         # Pass 3: Stale commands across latest run of each normalized (cmd, cwd).
+        producer_act_ids = {prod.act_id for prod in producers.values()}
         stale_commands: list[StaleCommandRecord] = []
         for _, act in sorted(latest_by_cmd.items(), key=lambda kv: (kv[1].started_ns, kv[1].act_id)):
             if not act.reads:
+                continue
+            if not _is_staleness_eligible_command(act, producer_act_ids):
                 continue
             direct = self._direct_drifts_for_activity(act, live, known_paths=known_paths)
             via: list[str] = []
@@ -984,11 +1498,14 @@ class StalenessEngine:
                 )
 
         # Select impacted stale vs fresh latest commands.
+        producer_act_ids = {prod.act_id for prod in producers.values()}
         stale_cmd_by_id = {sc.act_id: sc for sc in stale_commands}
         impacted_stale_commands: list[StaleCommandRecord] = []
         impacted_fresh_commands: list[DependentCommand] = []
 
         for _, act in sorted(latest_by_cmd.items(), key=lambda kv: (kv[1].started_ns, kv[1].act_id)):
+            if not _is_staleness_eligible_command(act, producer_act_ids):
+                continue
             matched_reads = sorted(p for p in act.reads if p in closure_paths)
             if not matched_reads:
                 continue

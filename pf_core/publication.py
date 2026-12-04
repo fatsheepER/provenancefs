@@ -395,6 +395,31 @@ def sync(
                     summary=raw_summary,
                 )
                 pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
+                to_basis = int(store.session(sid)["basis"])
+                event_state = (
+                    "conflict"
+                    if conflicts
+                    else ("noop" if head == old_basis and not pulled and not merged else "synced")
+                )
+                store.db.execute(
+                    """
+                    INSERT INTO pf_sync_events(
+                        session_id, from_basis, to_basis,
+                        pulled_count, merged_count, conflict_count,
+                        state, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        old_basis,
+                        to_basis,
+                        len(pulled),
+                        len(merged),
+                        len(conflicts),
+                        event_state,
+                        _utc_now_iso(),
+                    ),
+                )
                 return SyncResult(
                     state="conflict" if conflicts else "synced",
                     session_id=sid,

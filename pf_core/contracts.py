@@ -67,6 +67,11 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
     "pf_dead_ends": frozenset({"dead_end_id", "session_id", "base_pub", "note", "created_at"}),
 }
 
+# Incremental v2 satellite tables (not in STORE_REQUIRED_TABLES to keep older stores and
+# swe-milestone-watch backward-compatible):
+# - pf_sync_events(id, session_id, from_basis, to_basis, pulled_count, merged_count,
+#   conflict_count, state, created_at)
+
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DEAD_END_ID_RE = re.compile(r"^d[1-9][0-9]*$")
