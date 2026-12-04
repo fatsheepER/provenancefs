@@ -200,14 +200,14 @@ def test_cli_axi_validation_attachment_bans_and_note_cap(tmp_path: Path) -> None
         assert tdata["task"]["id"] == "t1"
         assert tdata["task"]["description"] == "Implement A and add unit test"
 
-        # Note cap boundary: exact 500 chars passes, 501 chars rejected
-        exact_500 = "x" * DEFAULT_BOARD_NOTE_MAX_CHARS
-        ok_note = dispatch_board_cli(board, ["note", exact_500, "--json"], worker_id="w1")
+        # Note cap boundary: exact max chars passes, max+1 chars rejected
+        exact_max = "x" * DEFAULT_BOARD_NOTE_MAX_CHARS
+        ok_note = dispatch_board_cli(board, ["note", exact_max, "--json"], worker_id="w1")
         assert ok_note.exit_code == 0
         assert len(json.loads(ok_note.stdout)["note"]["body"]) == DEFAULT_BOARD_NOTE_MAX_CHARS
 
-        over_501 = "y" * (DEFAULT_BOARD_NOTE_MAX_CHARS + 1)
-        bad_note = dispatch_board_cli(board, ["note", over_501, "--json"], worker_id="w1")
+        over_max = "y" * (DEFAULT_BOARD_NOTE_MAX_CHARS + 1)
+        bad_note = dispatch_board_cli(board, ["note", over_max, "--json"], worker_id="w1")
         assert bad_note.exit_code == 1
         err_obj = json.loads(bad_note.stdout)
         assert err_obj["error_code"] == "note_too_long"
@@ -347,7 +347,7 @@ def test_acceptance_a_three_way_race_wakeup_exclusivity_and_note_cap_via_c11_uds
     """Acceptance (a):
     W1 posts 3 tasks & claims 1 via C11 `board` -> W2 & W3 wake by event in < 200ms
     and mutually exclusively claim the remaining 2 tasks (zero double-claim);
-    2nd claim by same worker deterministically rejected; >500-char note rejected.
+    2nd claim by same worker deterministically rejected; oversized note rejected.
     """
     db_path = tmp_path / BOARD_DB_FILENAME
     sock_path = tmp_path / "board-rpc" / "board.sock"
@@ -450,13 +450,14 @@ def test_acceptance_a_three_way_race_wakeup_exclusivity_and_note_cap_via_c11_uds
         assert sc_err["active_task_id"] == "t1"
         assert board.get_task("t4").status == BoardTaskStatus.OPEN
 
-        # Verify oversized board note (> 500 chars) is explicitly rejected via C11 `board`.
-        oversized = _run_c11_board(sock_path, ["note", "A" * 501, "--json"], worker_id="w2")
+        # Verify oversized board note (> DEFAULT_BOARD_NOTE_MAX_CHARS) is explicitly rejected via C11 `board`.
+        over_len = DEFAULT_BOARD_NOTE_MAX_CHARS + 1
+        oversized = _run_c11_board(sock_path, ["note", "A" * over_len, "--json"], worker_id="w2")
         assert oversized.returncode == 1
         ov_err = json.loads(oversized.stdout)
         assert ov_err["error_code"] == "note_too_long"
         assert ov_err["max_chars"] == DEFAULT_BOARD_NOTE_MAX_CHARS
-        assert ov_err["actual_chars"] == 501
+        assert ov_err["actual_chars"] == over_len
 
         # Concise broadcast note succeeds and shows up in `board list`.
         ok_note = _run_c11_board(sock_path, ["note", "t2 interface stabilized"], worker_id="w2")

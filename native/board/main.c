@@ -39,12 +39,16 @@ static void print_top_help(void) {
         "  list      List tasks on the board (default when run with no args)\n"
         "  show      Show full details and notes for a task\n"
         "  post      Post a new work task to the board (use `note` for announcements)\n"
-        "  claim     Claim an open task\n"
+        "  claim     Claim ONE open task (max 1 in_progress task per worker)\n"
         "  done      Mark a claimed task as done\n"
         "  cancel    Cancel an open or self-claimed duplicate/withdrawn task\n"
-        "  note      Broadcast a short note (`board note \"<msg>\"`) or attach to a task\n"
+        "  note      Broadcast a concise note (`board note \"<msg>\"`) or attach to a task\n"
         "  release   Release a claimed task back to open\n"
         "  finalize  Finalize the board after all tasks are complete\n"
+        "rules:\n"
+        "  - Hold at most 1 in_progress task per worker (`done` or `release` before claiming another).\n"
+        "  - Never pass multiple task IDs, chain multiple `board claim` calls, or announce unclaimed tasks.\n"
+        "  - Chain post-claim `board note` with `&&` (not `;`) and only announce the task actually claimed.\n"
         "flags:\n"
         "  --json          Output structured JSON\n"
         "  -h, --help      Show help (use `board <subcommand> --help` for details)\n"
@@ -81,6 +85,10 @@ static void print_subcommand_help(const char *cmd) {
     } else if (strcmp(cmd, "claim") == 0) {
         text =
             "usage: board claim <task_id> [--json]\n"
+            "rules: Each worker may hold at most 1 in_progress task at a time.\n"
+            "  Finish with `board done <id>` or release with `board release <id>` before claiming another.\n"
+            "  Never pass multiple task IDs, chain multiple `board claim` commands, or announce unclaimed tasks.\n"
+            "  If broadcasting a note after claiming, chain with `&&` (not `;`) and only announce the claimed task.\n"
             "examples:\n"
             "  board claim t1\n"
             "  board claim t2 --json\n";
@@ -101,7 +109,8 @@ static void print_subcommand_help(const char *cmd) {
         text =
             "usage: board note \"<short broadcast>\" [--json]\n"
             "       board note <task_id> \"<message>\" [--json]\n"
-            "description: Post a short attachment-free announcement (max 500 chars) globally or on a task.\n"
+            "description: Post a concise attachment-free announcement (max 800 chars) globally or on a task.\n"
+            "note: Only announce ownership of a task you have successfully claimed (chain with `&&`, not `;`).\n"
             "examples:\n"
             "  board note \"API schema frozen; check src/api.py before editing\"\n"
             "  board note t1 \"Blocked on schema update\"\n";
