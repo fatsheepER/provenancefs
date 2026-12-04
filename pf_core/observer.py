@@ -108,6 +108,8 @@ class CommandObservation:
     renamed_paths: tuple[RenameRecord, ...] = ()
     unlinked_paths: tuple[str, ...] = ()
     exec_paths: tuple[str, ...] = ()
+    read_first_ns: tuple[tuple[str, int], ...] = ()
+    write_done_ns: tuple[tuple[str, int], ...] = ()
     exit_code: int | None = None
     signal: int | None = None
     duration_ms: int | None = None
@@ -139,6 +141,16 @@ class CommandObservation:
             seen.setdefault(path, None)
         return tuple(seen)
 
+    @property
+    def read_first_ns_map(self) -> dict[str, int]:
+        """Return mapping of path -> earliest observed read/exec timestamp in ns."""
+        return dict(self.read_first_ns)
+
+    @property
+    def write_done_ns_map(self) -> dict[str, int]:
+        """Return mapping of path -> causal write-completion upper-bound timestamp in ns."""
+        return dict(self.write_done_ns)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "attempt_id": self.attempt_id,
@@ -150,6 +162,8 @@ class CommandObservation:
             "renamed_paths": [{"src": r.src, "dst": r.dst} for r in self.renamed_paths],
             "unlinked_paths": list(self.unlinked_paths),
             "exec_paths": list(self.exec_paths),
+            "read_first_ns": dict(self.read_first_ns),
+            "write_done_ns": dict(self.write_done_ns),
             "exit_code": self.exit_code,
             "signal": self.signal,
             "effective_exit_code": self.effective_exit_code,
@@ -307,6 +321,150 @@ def _scope_path(path: str, root: PurePosixPath | None) -> str | None:
     return normalize_relpath(rel)
 
 
+def _compute_causal_timestamps(
+    events: Sequence[TraceEventFrame],
+    *,
+    root: PurePosixPath | None,
+    root_pid: int | None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Compute OS-level happens-before timestamps from `pf-trace` syscall events.
+
+    Returns `(read_first_ns, write_done_ns)` keyed by workspace-scoped path:
+    - `read_first_ns[path]`: earliest `ts_ns` at which any traced process opened
+      (`r` / `rw` / `x`) or executed (`exec`) `path`.
+    - `write_done_ns[path]`: causal write-completion upper-bound `ts_ns` for writes
+      or atomic renames targeting `path`. Uses process-subtree execution intervals
+      (over all traced syscalls, not just workspace paths) merged across temporally
+      overlapping sibling jobs so concurrent pipelines (`a | b > out`) and parallel
+      jobs remain connected, while strictly sequential sibling commands (`cmd1 && cmd2`)
+      stay causally separated.
+    """
+    pid_first: dict[int, int] = {}
+    pid_last: dict[int, int] = {}
+    parent_of: dict[int, int] = {}
+    max_all_ts: int | None = None
+
+    for ev in events:
+        if max_all_ts is None or ev.ts_ns > max_all_ts:
+            max_all_ts = ev.ts_ns
+        if ev.kind in (
+            TraceEventKind.OPEN,
+            TraceEventKind.RENAME,
+            TraceEventKind.UNLINK,
+            TraceEventKind.EXEC,
+        ):
+            pid = ev.pid
+            prev_first = pid_first.get(pid)
+            if prev_first is None or ev.ts_ns < prev_first:
+                pid_first[pid] = ev.ts_ns
+            prev_last = pid_last.get(pid)
+            if prev_last is None or ev.ts_ns > prev_last:
+                pid_last[pid] = ev.ts_ns
+            if ev.ppid is not None and ev.ppid != pid:
+                parent_of.setdefault(pid, ev.ppid)
+
+    def _job_root(pid: int) -> int:
+        if root_pid is not None and pid == root_pid:
+            return root_pid
+        cur = pid
+        visited: set[int] = {cur}
+        while True:
+            parent = parent_of.get(cur)
+            if parent is None:
+                return cur
+            if root_pid is not None and parent == root_pid:
+                return cur
+            if parent not in pid_first or parent in visited:
+                return cur
+            visited.add(parent)
+            cur = parent
+
+    # Aggregate [first_ts, last_ts] for each non-root top-level child subtree (job).
+    job_spans: dict[int, list[int]] = {}
+    for pid, first_ts in pid_first.items():
+        if root_pid is not None and pid == root_pid:
+            continue
+        jr = _job_root(pid)
+        last_ts = pid_last[pid]
+        span = job_spans.get(jr)
+        if span is None:
+            job_spans[jr] = [first_ts, last_ts]
+        else:
+            if first_ts < span[0]:
+                span[0] = first_ts
+            if last_ts > span[1]:
+                span[1] = last_ts
+
+    # Merge temporally overlapping job intervals into connected execution components
+    # so concurrent pipelines (`gen | transform > out`) share the component's end time.
+    sorted_jobs = sorted(job_spans.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0]))
+    job_comp_end: dict[int, int] = {}
+    comp_members: list[int] = []
+    comp_end = -1
+    for jr, (start_ts, end_ts) in sorted_jobs:
+        if not comp_members:
+            comp_members = [jr]
+            comp_end = end_ts
+        elif start_ts <= comp_end:
+            comp_members.append(jr)
+            if end_ts > comp_end:
+                comp_end = end_ts
+        else:
+            for member in comp_members:
+                job_comp_end[member] = comp_end
+            comp_members = [jr]
+            comp_end = end_ts
+    for member in comp_members:
+        job_comp_end[member] = comp_end
+
+    def _write_completion_ts(ev_pid: int, ev_ts: int) -> int:
+        # A file descriptor opened by `root_pid` can be inherited by any descendant it
+        # spawns (e.g. `exec 3>out; cmd >&3` or direct non-shell process), so bound
+        # conservatively by the full trace end. Non-root child jobs are bounded by
+        # their merged concurrent execution component.
+        if root_pid is not None and ev_pid == root_pid:
+            return max(ev_ts, max_all_ts) if max_all_ts is not None else ev_ts
+        jr = _job_root(ev_pid)
+        end = job_comp_end.get(jr, ev_ts)
+        return max(ev_ts, end)
+
+    read_first_ns: dict[str, int] = {}
+    write_done_ns: dict[str, int] = {}
+
+    for ev in events:
+        if ev.kind == TraceEventKind.OPEN:
+            assert ev.path is not None
+            scoped = _scope_path(ev.path, root)
+            if scoped is None:
+                continue
+            if ev.mode in (AccessMode.READ, AccessMode.READ_WRITE, AccessMode.EXEC):
+                prev_r = read_first_ns.get(scoped)
+                if prev_r is None or ev.ts_ns < prev_r:
+                    read_first_ns[scoped] = ev.ts_ns
+            if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
+                done_ts = _write_completion_ts(ev.pid, ev.ts_ns)
+                prev_w = write_done_ns.get(scoped)
+                if prev_w is None or done_ts > prev_w:
+                    write_done_ns[scoped] = done_ts
+        elif ev.kind == TraceEventKind.RENAME:
+            assert ev.dst_path is not None
+            dst_scoped = _scope_path(ev.dst_path, root)
+            if dst_scoped is not None:
+                done_ts = _write_completion_ts(ev.pid, ev.ts_ns)
+                prev_w = write_done_ns.get(dst_scoped)
+                if prev_w is None or done_ts > prev_w:
+                    write_done_ns[dst_scoped] = done_ts
+        elif ev.kind == TraceEventKind.EXEC:
+            assert ev.path is not None
+            scoped = _scope_path(ev.path, root)
+            if scoped is not None:
+                prev_r = read_first_ns.get(scoped)
+                if prev_r is None or ev.ts_ns < prev_r:
+                    read_first_ns[scoped] = ev.ts_ns
+
+    return read_first_ns, write_done_ns
+
+
 def summarize_trace(
     source: TraceParseResult | Iterable[TraceEventFrame],
     *,
@@ -414,6 +572,12 @@ def summarize_trace(
             if ev.duration_ms is not None:
                 duration_ms = ev.duration_ms
 
+    read_first_map, write_done_map = _compute_causal_timestamps(
+        events,
+        root=root,
+        root_pid=root_pid,
+    )
+
     return CommandObservation(
         attempt_id=attempt_id,
         cmd=cmd,
@@ -424,6 +588,8 @@ def summarize_trace(
         renamed_paths=tuple(renames),
         unlinked_paths=tuple(unlink_seen),
         exec_paths=tuple(exec_seen),
+        read_first_ns=tuple(read_first_map.items()),
+        write_done_ns=tuple(write_done_map.items()),
         exit_code=exit_code,
         signal=sig,
         duration_ms=duration_ms,
