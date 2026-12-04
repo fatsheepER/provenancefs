@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本仓库（`~/codes/provenancefs`）是 ProvenanceFS v2 的独立主仓库，承接「PF 通用底座 + C11 静态工具链 + 生态与基准插件层 + 对称多 Agent 实验执行器」。动手前请先阅读根目录 [VISION.md](./VISION.md)。
+本仓库是 ProvenanceFS v2 的独立主仓库，承接 “PF 通用底座 + C11 静态工具链 + 生态与基准插件层 + 对称多 Agent 实验执行器”。动手前请先阅读根目录 [VISION.md](./VISION.md)。
 
 ## 仓库分层与只读边界
 
@@ -14,8 +14,8 @@
 ## 实验文档与实施进度拆分
 
 实验规划、进度与复盘文档统一维护在 Notion “ProvenanceFS 研究” 项目下：
-- 权威计划：[Terminal-Bench 4.0 第一轮实验计划](https://app.notion.com/p/42a2b646455381de91e0d615c12acfed)（`NOTE-419`）
-- 权威进度：[Terminal-Bench 4.0 第一轮实施进度](https://app.notion.com/p/42a2b64645538139bde4f62ea5116850)（`NOTE-420`）
+- 权威计划文档：Terminal-Bench 4.0 第一轮实验计划（NOTE-419）
+- 权威进度文档：Terminal-Bench 4.0 第一轮实施进度（NOTE-420）
 
 维护与推进实施进度时，除极短的单元测试或局部冒烟外，**长时运行实验必须与事后轨迹分析、工程演练及代码修改拆分为独立条目**：
 - **纯实验运行条目**：交由 `swe-watch` + Hermes Agent 负责启动、低 Token 监控、异常止血 / 续跑与完结汇报，不占用 coding agent 挂机盯跑；
