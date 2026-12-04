@@ -301,6 +301,12 @@ def _build_peer_kickoff_prompt(
     workers_count: int,
     barrier_timed_out: bool = False,
 ) -> str:
+    single_claim_rule = (
+        "Each worker may hold at most 1 `in_progress` task at a time "
+        '(finish with `board done <id> -m "<summary>"` or release with `board release <id>` before claiming the next). '
+        "Never chain multiple `board claim` commands or claim/announce ownership of tasks you have not successfully claimed; "
+        "if you want to broadcast a note after claiming, chain with `&&` (not `;`) and only announce the task actually claimed. "
+    )
     if barrier_timed_out:
         return (
             f"You are Worker {worker_index} of {workers_count} peer workers sharing a decentralized task board. "
@@ -312,6 +318,7 @@ def _build_peer_kickoff_prompt(
             "re-run `board list` again immediately before calling `board post` so you never create a duplicate "
             "subtask after a peer posts in the meantime. "
             "Do NOT post a monolithic ticket covering the whole task. "
+            f"{single_claim_rule}"
             'Use `board note "<short broadcast>"` (never `board post`) for announcements or status notes, '
             'and `board cancel <id> -m "<reason>"` to withdraw any duplicate or mistaken task. '
             'Complete each claimed task with `board done <id> -m "<summary>"` and converge through the automatic '
@@ -319,9 +326,10 @@ def _build_peer_kickoff_prompt(
         )
     return (
         f"You are Worker {worker_index} of {workers_count} peer workers sharing a decentralized task board; "
-        "inspect `board list --status open`, claim an open task with `board claim <id>` "
+        "inspect `board list --status open`, claim ONE open task with `board claim <id>` "
         "(or if all posted tasks are already claimed, run `board list` and post a distinct non-overlapping subtask "
         'with `board post`), and coordinate cleanly without duplicating peers\' work. '
+        f"{single_claim_rule}"
         'Use `board note "<short broadcast>"` (never `board post`) for announcements or status notes, '
         'and `board cancel <id> -m "<reason>"` to withdraw any duplicate or mistaken task. '
         'Complete each claimed task with `board done <id> -m "<summary>"` and converge through the automatic '
@@ -340,10 +348,11 @@ def _build_worker_initial_prompt(
     if worker_index == 1:
         role_prompt = (
             build_worker1_kickoff_prompt(workers_count=workers_count)
-            + " Post all 2-4 concrete, independent subtasks together in a single batch/turn "
+            + " Keep your kickoff fast: do a brief structural read-only inspection (task statement, config, entrypoints), "
+            "post all 2-4 concrete, independent subtasks together in a single batch/turn "
             '(e.g. chained `board post ... && board post ...`) promptly within your first 1-2 quick '
-            "exploration turns immediately after quick read-only inspection, BEFORE running exploratory/prototype "
-            "Python scripts, editing source files, or doing deep implementation, so every waiting peer worker "
+            "exploration turns, BEFORE running exploratory/prototype Python scripts, editing source files, "
+            "or doing deep mathematical derivation or implementation, so every waiting peer worker "
             "wakes with a distinct task to claim right away. "
             'Use `board note "<short broadcast>"` (never `board post`) for announcements or status notes, '
             'and `board cancel <id> -m "<reason>"` to withdraw any duplicate or mistaken task.'
@@ -1283,8 +1292,9 @@ class MultiWorkerOrchestrator:
                         )
                 elif open_tasks:
                     task_prompt = (
-                        "There are open tasks on the board. Run `board list --status open`, claim an available task "
-                        "(or `[INTEGRATION]` if unlocked), and complete it."
+                        "There are open tasks on the board. Run `board list --status open`, claim ONE available task "
+                        "(or `[INTEGRATION]` if unlocked; max 1 `in_progress` task per worker—never chain multiple "
+                        "`board claim` commands or announce unclaimed tasks), and complete it."
                     )
                 else:
                     # Worker 1 returned without posting any tasks yet.

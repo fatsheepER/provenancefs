@@ -6,7 +6,8 @@ Implements TB4-R1-3.2:
 - Atomic transactional board operations (`BEGIN IMMEDIATE` + in-process lock)
   for `list`, `post`, `claim`, `done`, `note`, `release`, and `finalize`.
 - Hard invariants: at most 1 `in_progress` task per worker, strictly
-  attachment-free tasks/notes, configurable 500-char cap on `board note`.
+  attachment-free tasks/notes, configurable character cap
+  (`DEFAULT_BOARD_NOTE_MAX_CHARS`) on `board note`.
 - Cold-start coordination: 2-sentence Worker 1 kickoff prompt helper and
   sub-200ms event-driven blocking waiter for Worker 2..N.
 - `[INTEGRATION]` finalization state machine with automatic unlock, clean
@@ -275,8 +276,8 @@ def build_worker1_kickoff_prompt(*, workers_count: int = 3) -> str:
         raise ValueError(f"workers_count must be >= 1: {workers_count}")
     return (
         f"You are Worker 1 of {workers_count} peer workers sharing a decentralized task board; "
-        'first inspect the workspace and post all 2-4 concrete, independent subtasks together in one batch using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers wake with work ready. '
-        'Then claim one task with `board claim <id>`, complete it with `board done <id> -m "<summary>"` (use `board note "<short broadcast>"` for announcements instead of `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
+        'first do a brief structural inspection (task statement, config, entrypoints), quickly post all 2-4 concrete, independent subtasks together in one batch/turn using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers can start immediately, and save deep mathematical derivation, prototyping, or coding for AFTER posting and claiming your own subtask. '
+        'Then claim ONE task with `board claim <id>` (each worker may hold at most 1 `in_progress` task at a time—never chain multiple `board claim` commands or claim/announce ownership of tasks you have not successfully claimed; if broadcasting a note after claiming, chain with `&&`, not `;`, and only announce the task actually claimed), finish with `board done <id> -m "<summary>"` or release with `board release <id>` before claiming another (use `board note "<short broadcast>"` for announcements instead of `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
     )
 
 
@@ -799,10 +800,11 @@ class BoardService:
                     held_id = str(held["id"])
                     raise BoardError(
                         f"worker '{clean_worker}' already holds active task '{held_id}' "
-                        "(max 1 in_progress task per worker)",
+                        f"(cannot claim '{clean_id}': max 1 in_progress task per worker)",
                         help_text=(
                             f'Finish it with `board done {held_id} -m "<summary>"` '
-                            f"or release it with `board release {held_id}` before claiming another task"
+                            f"or release it with `board release {held_id}` before claiming '{clean_id}'; "
+                            f"do NOT announce ownership of '{clean_id}'"
                         ),
                         code="worker_already_has_active_task",
                         exit_code=1,
@@ -1104,7 +1106,7 @@ class BoardService:
         if not clean_body:
             raise BoardError(
                 "note text cannot be empty",
-                help_text='Run `board note "<short broadcast>"` (max 500 chars)',
+                help_text=f'Run `board note "<short broadcast>"` (max {self.max_note_chars} chars)',
                 code="empty_note",
                 exit_code=2,
             )
@@ -1712,7 +1714,6 @@ class BoardService:
         trunk_syncs: int = 0,
         trunk_publishes: int = 0,
         merge_conflicts: int = 0,
-        conflict_resolution_turns: int = 0,
     ) -> CollaborationMetrics:
         """Build a `CollaborationMetrics` record from board events plus optional trunk stats."""
         s = self.summary()
@@ -1725,7 +1726,6 @@ class BoardService:
             trunk_syncs=trunk_syncs,
             trunk_publishes=trunk_publishes,
             merge_conflicts=merge_conflicts,
-            conflict_resolution_turns=conflict_resolution_turns,
         )
 
 
@@ -1735,7 +1735,6 @@ def load_collaboration_metrics(
     trunk_syncs: int = 0,
     trunk_publishes: int = 0,
     merge_conflicts: int = 0,
-    conflict_resolution_turns: int = 0,
 ) -> CollaborationMetrics:
     """Offline helper: load `CollaborationMetrics` from an existing `board.sqlite3`."""
     with BoardService(db_path) as board:
@@ -1743,7 +1742,6 @@ def load_collaboration_metrics(
             trunk_syncs=trunk_syncs,
             trunk_publishes=trunk_publishes,
             merge_conflicts=merge_conflicts,
-            conflict_resolution_turns=conflict_resolution_turns,
         )
 
 
@@ -1791,10 +1789,11 @@ def _format_ok_json(payload: dict[str, Any]) -> RpcResponseFrame:
     )
 
 
-def _extract_global_flags(argv: Sequence[str]) -> tuple[list[str], bool, str | None]:
-    """Extract `--json` and `--worker <id>` from any position before `--`."""
+def _extract_global_flags(argv: Sequence[str]) -> tuple[list[str], bool, str | None, bool]:
+    """Extract `--json`, `--help`/`-h`, and `--worker <id>` from any position before `--`."""
     remaining: list[str] = []
     json_mode = False
+    help_requested = False
     worker_override: str | None = None
     i = 0
     end_of_flags = False
@@ -1811,6 +1810,10 @@ def _extract_global_flags(argv: Sequence[str]) -> tuple[list[str], bool, str | N
             continue
         if tok == "--json":
             json_mode = True
+            i += 1
+            continue
+        if tok in ("-h", "--help"):
+            help_requested = True
             i += 1
             continue
         if tok == "--worker":
@@ -1830,7 +1833,104 @@ def _extract_global_flags(argv: Sequence[str]) -> tuple[list[str], bool, str | N
             continue
         remaining.append(tok)
         i += 1
-    return remaining, json_mode, worker_override
+    return remaining, json_mode, worker_override, help_requested
+
+
+def _format_help_text(subcmd: str | None = None, *, max_note_chars: int = DEFAULT_BOARD_NOTE_MAX_CHARS) -> str:
+    """Return concise AXI help text for `board --help` or `board <subcommand> --help`."""
+    if subcmd == "list":
+        return (
+            "usage: board list [--status <all|open|in_progress|done|cancelled>] [--limit <N>] [--notes <N>] [--json]\n"
+            "examples:\n"
+            "  board list\n"
+            "  board list --status open\n"
+            "  board list --status cancelled --json\n"
+        )
+    if subcmd == "show":
+        return (
+            "usage: board show <task_id> [--notes <N>] [--json]\n"
+            "examples:\n"
+            "  board show t1\n"
+            "  board show t1 --json\n"
+        )
+    if subcmd == "post":
+        return (
+            'usage: board post "<title>" [--desc "<scope & acceptance>"] [--json]\n'
+            'note: Use `board note "<short broadcast>"` for announcements or status updates, not `board post`.\n'
+            "examples:\n"
+            '  board post "Implement parser unit tests" --desc "Cover edge cases"\n'
+            '  board post "Fix solver boundary condition" --json\n'
+        )
+    if subcmd == "claim":
+        return (
+            "usage: board claim <task_id> [--json]\n"
+            "rules: Each worker may hold at most 1 in_progress task at a time.\n"
+            "  Finish with `board done <id>` or release with `board release <id>` before claiming another.\n"
+            "  Never pass multiple task IDs, chain multiple `board claim` commands, or announce unclaimed tasks.\n"
+            "  If broadcasting a note after claiming, chain with `&&` (not `;`) and only announce the claimed task.\n"
+            "examples:\n"
+            "  board claim t1\n"
+            "  board claim t2 --json\n"
+        )
+    if subcmd == "done":
+        return (
+            'usage: board done <task_id> [-m "<summary>"] [--note "<summary>"] [--json]\n'
+            "examples:\n"
+            "  board done t1\n"
+            '  board done t1 -m "Verified with pytest"\n'
+        )
+    if subcmd == "cancel":
+        return (
+            'usage: board cancel <task_id> [-m "<reason>"] [--reason "<reason>"] [--json]\n'
+            "description: Withdraw an open or self-claimed duplicate/mistaken task without claiming first.\n"
+            "examples:\n"
+            '  board cancel t5 -m "duplicate of t1"\n'
+            '  board cancel t6 --reason "posted as note by mistake" --json\n'
+        )
+    if subcmd == "note":
+        return (
+            'usage: board note "<short broadcast>" [--json]\n'
+            '       board note <task_id> "<message>" [--json]\n'
+            f"description: Post a concise attachment-free announcement (max {max_note_chars} chars) globally or on a task.\n"
+            "note: Only announce ownership of a task you have successfully claimed (chain with `&&`, not `;`).\n"
+            "examples:\n"
+            '  board note "API schema frozen; check src/api.py before editing"\n'
+            '  board note t1 "Blocked on schema update"\n'
+        )
+    if subcmd == "release":
+        return (
+            "usage: board release <task_id> [--note <reason>] [--json]\n"
+            "examples:\n"
+            '  board release t1 --note "Switching to integration task"\n'
+        )
+    if subcmd == "finalize":
+        return (
+            "usage: board finalize [--note <summary>] [--json]\n"
+            "examples:\n"
+            "  board finalize\n"
+            "  board finalize --json\n"
+        )
+    return (
+        "usage: board [--json] <subcommand> [args...]\n"
+        "description: Decentralized attachment-free task board RPC client\n"
+        "subcommands:\n"
+        "  list      List tasks on the board (default when run with no args)\n"
+        "  show      Show full details and notes for a task\n"
+        "  post      Post a new work task to the board (use `note` for announcements)\n"
+        "  claim     Claim ONE open task (max 1 in_progress task per worker)\n"
+        "  done      Mark a claimed task as done\n"
+        "  cancel    Cancel an open or self-claimed duplicate/withdrawn task\n"
+        '  note      Broadcast a concise note (`board note "<msg>"`) or attach to a task\n'
+        "  release   Release a claimed task back to open\n"
+        "  finalize  Finalize the board after all tasks are complete\n"
+        "rules:\n"
+        "  - Hold at most 1 in_progress task per worker (`done` or `release` before claiming another).\n"
+        "  - Never pass multiple task IDs, chain multiple `board claim` calls, or announce unclaimed tasks.\n"
+        "  - Chain post-claim `board note` with `&&` (not `;`) and only announce the task actually claimed.\n"
+        "flags:\n"
+        "  --json          Output structured JSON\n"
+        "  -h, --help      Show help (use `board <subcommand> --help` for details)\n"
+    )
 
 
 def _parse_subcommand_args(
@@ -1966,7 +2066,11 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
         help_hints.append('Run `board note "<short broadcast>"` for announcements (not `board post`)')
     else:
         if counts["open"] > 0:
-            help_hints.append("Run `board claim <id>` to claim an open task")
+            help_hints.append(
+                "Run `board claim <id>` to claim ONE open task "
+                "(max 1 in_progress task per worker; finish with `board done` or `board release` first, "
+                "never chain multiple claims or announce unclaimed tasks—chain notes with `&&`, not `;`)"
+            )
         help_hints.append(
             'Run `board post "<title>" --desc "<scope & acceptance>"` to add a work task, '
             'or `board note "<short broadcast>"` for announcements'
@@ -2035,8 +2139,15 @@ def dispatch_board_cli(
     _ = session_id  # Reserved for future trace correlation; worker identity comes from worker_id.
     json_mode = "--json" in argv
     try:
-        tokens, json_mode, worker_override = _extract_global_flags(argv)
+        tokens, json_mode, worker_override, help_requested = _extract_global_flags(argv)
         effective_worker = worker_override if worker_override is not None else worker_id
+
+        if help_requested:
+            target_subcmd = tokens[0] if tokens else None
+            return RpcResponseFrame(
+                exit_code=0,
+                stdout=_format_help_text(target_subcmd, max_note_chars=board.max_note_chars),
+            )
 
         if not tokens:
             subcmd = str(BoardAction.LIST)
@@ -2236,12 +2347,28 @@ def dispatch_board_cli(
                 value_flags={},
                 valid_flags_help="--json",
             )
-            if len(pos) != 1:
+            if len(pos) == 0:
                 raise BoardError(
                     "exactly one <task_id> is required for `claim`",
-                    help_text="Run `board claim <task_id>`",
+                    help_text="Run `board claim <task_id>` (max 1 in_progress task per worker)",
                     code="missing_task_id",
                     exit_code=2,
+                )
+            if len(pos) > 1:
+                joined = ", ".join(pos)
+                first_id = pos[0]
+                raise BoardError(
+                    f"cannot claim multiple tasks at once ({joined}): "
+                    "each worker may hold at most 1 in_progress task at a time",
+                    help_text=(
+                        f"Claim one task first with `board claim {first_id}`; finish it with "
+                        f'`board done {first_id} -m "<summary>"` or release it with '
+                        f"`board release {first_id}` before claiming another "
+                        "(never chain multiple claims or announce ownership of unclaimed tasks)"
+                    ),
+                    code="multiple_claim_not_allowed",
+                    exit_code=2,
+                    extra={"requested_task_ids": list(pos)},
                 )
             actor = _require_worker(effective_worker, "claim")
             task = board.claim_task(pos[0], worker_id=actor)
@@ -2264,7 +2391,8 @@ def dispatch_board_cli(
             else:
                 lines.append(
                     f'help: Run `board done {task.id} -m "<summary>"` when finished, '
-                    f"or `board release {task.id}` to release"
+                    f"or `board release {task.id}` to release before claiming another task "
+                    "(max 1 in_progress task per worker)"
                 )
             return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
@@ -2354,7 +2482,7 @@ def dispatch_board_cli(
             if not pos:
                 raise BoardError(
                     "note message is required for `note`",
-                    help_text='Run `board note "<short broadcast>"` (max 500 chars)',
+                    help_text=f'Run `board note "<short broadcast>"` (max {board.max_note_chars} chars)',
                     code="missing_note",
                     exit_code=2,
                 )
