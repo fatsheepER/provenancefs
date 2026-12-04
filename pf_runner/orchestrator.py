@@ -96,7 +96,23 @@ RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS_ROOT = Path.home() / "codes" / "terminal-bench" / "tasks"
 DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC = 300.0
+DEFAULT_COLD_START_STALL_TIMEOUT_SEC = 120.0
+DEFAULT_COLD_START_PLANNING_MAX_TURNS = 8
 DEFAULT_SHUTDOWN_GRACE_SEC = 20.0
+
+
+def _compute_cold_start_barrier_hard_cap(barrier_soft_sec: float, wall_timeout_sec: float) -> float:
+    """Compute the hard cap (in seconds) for dynamically extending the cold-start barrier.
+
+    Formula: `min(barrier_soft * 2.0, max(barrier_soft, wall_timeout_sec * 0.4))`,
+    clamped so it never exceeds 50% of the available wall budget from start.
+    """
+    soft = max(0.0, float(barrier_soft_sec))
+    wall = max(0.0, float(wall_timeout_sec))
+    if soft <= 0.0:
+        return 0.0
+    raw_cap = min(soft * 2.0, max(soft, wall * 0.4))
+    return min(raw_cap, wall * 0.5)
 
 
 class _WorkerContainerDeadError(RuntimeError):
@@ -272,6 +288,9 @@ def _build_peer_kickoff_prompt(
             "before posting anything, claim an open subtask if any exist, and ONLY if no open subtask exists post "
             "and claim a small, independent, non-overlapping subtask with "
             '`board post "<title>" --desc "<scope & acceptance>"` without duplicating Worker 1\'s work. '
+            "Even if you ran `board list` earlier (e.g. on turn 1 or before a long/retried request), you MUST "
+            "re-run `board list` again immediately before calling `board post` so you never create a duplicate "
+            "subtask after a peer posts in the meantime. "
             "Do NOT post a monolithic ticket covering the whole task. "
             'Complete each claimed task with `board done <id> -m "<summary>"` and converge through the automatic '
             "`[INTEGRATION]` task and `board finalize`."
@@ -296,8 +315,10 @@ def _build_worker_initial_prompt(
     if worker_index == 1:
         role_prompt = (
             build_worker1_kickoff_prompt(workers_count=workers_count)
-            + " Post initial subtasks promptly within your first 1-2 quick exploration turns (before doing deep "
-            "implementation) so waiting peer workers can start in parallel right away."
+            + " Post 2-4 concrete, independent subtasks via `board post` promptly within your first 1-2 quick "
+            "exploration turns immediately after quick read-only inspection, BEFORE running exploratory/prototype "
+            "Python scripts, editing source files, or doing deep implementation, so waiting peer workers can start "
+            "in parallel right away."
         )
     else:
         role_prompt = _build_peer_kickoff_prompt(
@@ -370,6 +391,7 @@ class RunConfig:
     max_idle_completions: int = 4
     watchdog_interval_sec: float = 0.25
     cold_start_barrier_timeout_sec: float = DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC
+    cold_start_stall_timeout_sec: float = DEFAULT_COLD_START_STALL_TIMEOUT_SEC
     shutdown_grace_sec: float = DEFAULT_SHUTDOWN_GRACE_SEC
     git_commit_short: str | None = None
     # Injectable hooks for deterministic unit & Mock Provider E2E testing.
@@ -409,6 +431,7 @@ class MultiWorkerOrchestrator:
         self._warnings: list[IntegrityWarning] = []
         self._worker_snapshots: dict[str, WorkerStateSnapshot] = {}
         self._worker_isolated_events: dict[str, threading.Event] = {wid: threading.Event() for wid in self.worker_ids}
+        self._worker_last_progress_mono: dict[str, float] = {}
         self._handles: dict[str, Any] = {}
         self._runtime: GitRuntime | PFRuntime | None = None
         self._board: BoardService | None = None
@@ -416,6 +439,7 @@ class MultiWorkerOrchestrator:
         self._started_at: str = utc_now_iso()
         self._accumulated_wall_ms: int = 0
         self._segment_start_mono: float = time.monotonic()
+        self._run_start_mono: float | None = None
         self._original_wall_timeout_sec: int | None = None
         self._last_resume_wall_timeout_sec: int | None = None
 
@@ -667,6 +691,7 @@ class MultiWorkerOrchestrator:
             "protocol": self.config.provider.protocol,
             "reasoning_effort": self.config.provider.reasoning_effort,
             "api_key_env": self.config.provider.api_key_env,
+            "max_request_seconds": self.config.provider.max_request_seconds,
             "git_commit_short": self.git_commit_short,
             "wall_timeout_sec": persisted_wall_timeout,
             "max_total_tokens": self.config.max_total_tokens,
@@ -698,6 +723,80 @@ class MultiWorkerOrchestrator:
         state = self._snapshot_run_state(status=status, pause_reason=pause_reason, ended_at=ended_at)
         return self._persist_run_state_snapshot(state)
 
+    def _record_worker_progress(self, worker_id: str, *, now_mono: float | None = None) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            prev = self._worker_last_progress_mono.get(worker_id)
+            if prev is None or ts > prev:
+                self._worker_last_progress_mono[worker_id] = ts
+
+    def _inspect_worker_session_progress(self, worker_id: str) -> tuple[bool, int, bool]:
+        """Read-only probe of `session.sqlite3` for cold-start barrier progress gating.
+
+        Returns `(has_inflight_llm, checkpoint_turns, has_draft_paths)`.
+        """
+        sdb = self.run_dir / WORKERS_DIRNAME / worker_id / SESSION_DB_FILENAME
+        if not sdb.is_file():
+            return False, 0, False
+        has_inflight = False
+        turns = 0
+        has_draft_paths = False
+        with contextlib.suppress(Exception):
+            conn = sqlite3.connect(f"file:{sdb.resolve()}?mode=ro", uri=True, timeout=1.0)
+            try:
+                row = conn.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
+                if row and row[0]:
+                    st = json.loads(str(row[0]))
+                    if isinstance(st, dict):
+                        turns = int(st.get("turns") or 0)
+                        drafts = st.get("draft_paths")
+                        if isinstance(drafts, list) and len(drafts) > 0:
+                            has_draft_paths = True
+                att_row = conn.execute(
+                    "SELECT started FROM attempts WHERE status = 'in_flight' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if att_row is not None:
+                    started_ts = att_row[0]
+                    if isinstance(started_ts, (int, float)):
+                        if (time.time() - float(started_ts)) < (float(self.config.provider.max_request_seconds) + 30.0):
+                            has_inflight = True
+                    else:
+                        has_inflight = True
+            finally:
+                conn.close()
+        return has_inflight, turns, has_draft_paths
+
+    def _should_extend_cold_start_barrier(
+        self,
+        leader_id: str,
+        *,
+        now_mono: float,
+    ) -> tuple[bool, str]:
+        """Decide whether peer workers should dynamically wait past soft cold-start timeout."""
+        with self._lock:
+            snap = self._worker_snapshots.get(leader_id)
+            last_prog = self._worker_last_progress_mono.get(leader_id)
+            iso_ev = self._worker_isolated_events.get(leader_id)
+            is_isolated_ev = iso_ev.is_set() if iso_ev is not None else False
+        if snap is None or is_isolated_ev or snap.status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED):
+            return False, "leader_unhealthy"
+
+        has_inflight_llm, ckpt_turns, has_draft_paths = self._inspect_worker_session_progress(leader_id)
+        if has_inflight_llm:
+            self._record_worker_progress(leader_id, now_mono=now_mono)
+        effective_turns = max(int(snap.turns), ckpt_turns)
+
+        if has_draft_paths:
+            return False, "leader_has_drafts"
+        if effective_turns > DEFAULT_COLD_START_PLANNING_MAX_TURNS:
+            return False, "leader_exceeded_planning_turns"
+
+        stall_timeout = max(0.0, float(self.config.cold_start_stall_timeout_sec))
+        recent_progress = last_prog is not None and (now_mono - last_prog) < stall_timeout
+        if has_inflight_llm or recent_progress:
+            return True, ("inflight_llm" if has_inflight_llm else "recent_progress")
+        return False, "leader_stalled"
+
     def _refresh_worker_snapshots_from_db(self) -> None:
         """Best-effort read-only refresh of worker turns/tokens from session.sqlite3."""
         for wid in self.worker_ids:
@@ -714,6 +813,9 @@ class MultiWorkerOrchestrator:
                     if row and row[0]:
                         st = json.loads(str(row[0]))
                         turns = int(st.get("turns") or 0)
+                    has_inflight = (
+                        conn.execute("SELECT 1 FROM attempts WHERE status = 'in_flight' LIMIT 1").fetchone() is not None
+                    )
                 finally:
                     conn.close()
                 with self._lock:
@@ -723,7 +825,10 @@ class MultiWorkerOrchestrator:
                     next_turns = max(prev.turns, turns)
                     next_tokens = max(prev.total_tokens, usage.total_tokens)
                 if next_turns != prev.turns or next_tokens != prev.total_tokens:
+                    self._record_worker_progress(wid)
                     self._update_worker_snapshot(wid, turns=next_turns, total_tokens=next_tokens)
+                elif has_inflight:
+                    self._record_worker_progress(wid)
 
     def _update_worker_snapshot(
         self,
@@ -857,7 +962,13 @@ class MultiWorkerOrchestrator:
         has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
         prompt_sent = has_saved_session
         idle_completions = 0
-        barrier_deadline = time.monotonic() + max(0.0, float(self.config.cold_start_barrier_timeout_sec))
+        barrier_start = self._run_start_mono if self._run_start_mono is not None else time.monotonic()
+        wall_budget_from_start = max(0.0, wall_deadline - barrier_start)
+        barrier_soft_sec = max(0.0, float(self.config.cold_start_barrier_timeout_sec))
+        barrier_hard_cap_sec = _compute_cold_start_barrier_hard_cap(barrier_soft_sec, wall_budget_from_start)
+        soft_deadline = barrier_start + barrier_soft_sec
+        hard_deadline = barrier_start + barrier_hard_cap_sec
+        barrier_extended_logged = False
 
         def _should_pause() -> bool:
             return (
@@ -886,6 +997,7 @@ class MultiWorkerOrchestrator:
             return self._board is not None and self._board.is_finalized()
 
         def _on_progress(turns_now: int, tokens_now: int) -> None:
+            self._record_worker_progress(worker_id)
             self._update_worker_snapshot(worker_id, turns=int(turns_now), total_tokens=int(tokens_now))
             if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
                 self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
@@ -920,7 +1032,57 @@ class MultiWorkerOrchestrator:
                     )
                 is_kickoff_leader = worker_id == first_healthy
                 now_mono = time.monotonic()
-                cold_start_expired = now_mono >= barrier_deadline
+                soft_expired = now_mono >= soft_deadline
+                hard_expired = now_mono >= hard_deadline
+                barrier_extended = False
+                if (
+                    (not prompt_sent)
+                    and (not is_kickoff_leader)
+                    and active_task is None
+                    and len(open_tasks) == 0
+                ):
+                    if not soft_expired:
+                        cold_start_expired = False
+                    elif hard_expired:
+                        cold_start_expired = True
+                        logger.info(
+                            "Cold-start barrier released %s at hard cap (%.1fs; soft=%.1fs, leader=%s)",
+                            worker_id,
+                            barrier_hard_cap_sec,
+                            barrier_soft_sec,
+                            first_healthy,
+                        )
+                    else:
+                        can_extend, ext_reason = self._should_extend_cold_start_barrier(
+                            first_healthy,
+                            now_mono=now_mono,
+                        )
+                        if can_extend:
+                            barrier_extended = True
+                            cold_start_expired = False
+                            if not barrier_extended_logged:
+                                barrier_extended_logged = True
+                                logger.info(
+                                    "Extending cold-start barrier for %s past soft timeout (%.1fs -> hard cap %.1fs) "
+                                    "while leader %s is actively planning (%s)",
+                                    worker_id,
+                                    barrier_soft_sec,
+                                    barrier_hard_cap_sec,
+                                    first_healthy,
+                                    ext_reason,
+                                )
+                        else:
+                            cold_start_expired = True
+                            logger.info(
+                                "Cold-start barrier released %s past soft timeout (%.1fs; leader=%s, reason=%s)",
+                                worker_id,
+                                barrier_soft_sec,
+                                first_healthy,
+                                ext_reason,
+                            )
+                else:
+                    cold_start_expired = soft_expired
+
                 must_wait_cold_start = (
                     (not prompt_sent)
                     and (not is_kickoff_leader)
@@ -939,7 +1101,8 @@ class MultiWorkerOrchestrator:
                     self._update_worker_snapshot(worker_id, status=WorkerStatus.WAITING, clear_pause=True)
                     rem = max(0.01, min(0.25, wall_deadline - now_mono))
                     if must_wait_cold_start:
-                        rem = max(0.01, min(rem, barrier_deadline - now_mono))
+                        next_barrier_deadline = hard_deadline if barrier_extended else soft_deadline
+                        rem = max(0.01, min(rem, max(0.01, next_barrier_deadline - now_mono)))
                     wake = self._board.wait_for_open_task(timeout=rem, poll_fallback_sec=min(0.05, rem))
                     if wake.reason in ("finalized", "shutdown"):
                         break
@@ -990,6 +1153,7 @@ class MultiWorkerOrchestrator:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
+                self._record_worker_progress(worker_id)
                 self._update_worker_snapshot(worker_id, status=WorkerStatus.RUNNING, clear_pause=True)
 
                 session_kwargs: dict[str, Any] = {
@@ -1022,6 +1186,7 @@ class MultiWorkerOrchestrator:
                 turns = int(state.get("turns") or 0)
                 tokens = int(state.get("total_tokens") or 0)
                 pause = state.get("pause")
+                self._record_worker_progress(worker_id)
                 self._update_worker_snapshot(worker_id, turns=turns, total_tokens=tokens)
 
                 if self._active_total_tokens() >= self.config.max_total_tokens:
@@ -1190,7 +1355,8 @@ class MultiWorkerOrchestrator:
             if self.config.on_workers_ready is not None:
                 self.config.on_workers_ready(dict(self._handles))
 
-            wall_deadline = time.monotonic() + float(self.config.wall_timeout_sec)
+            self._run_start_mono = time.monotonic()
+            wall_deadline = self._run_start_mono + float(self.config.wall_timeout_sec)
             self._persist_state(status=RunStatus.RUNNING)
 
             # 4. Launch N worker threads + supervise via host watchdog loop.
@@ -1415,6 +1581,8 @@ def run_multi_worker(config: RunConfig, *, adapter: HarborAdapter | None = None)
 
 __all__ = [
     "DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC",
+    "DEFAULT_COLD_START_PLANNING_MAX_TURNS",
+    "DEFAULT_COLD_START_STALL_TIMEOUT_SEC",
     "DEFAULT_SHUTDOWN_GRACE_SEC",
     "DEFAULT_TASKS_ROOT",
     "RUN_CONFIG_FILENAME",

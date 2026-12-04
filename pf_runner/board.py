@@ -1950,15 +1950,63 @@ def dispatch_board_cli(
                 )
             actor = _require_worker(effective_worker, "post")
             task, reverted_id = board.post_task(pos[0], desc=opts.get("desc", ""), worker_id=actor)
+            all_other = [t for t in board.list_tasks(limit=1000) if t.id != task.id]
+            if len(all_other) > 6:
+                active_other = [t for t in all_other if t.status != BoardTaskStatus.DONE]
+                done_other = [t for t in all_other if t.status == BoardTaskStatus.DONE]
+                if len(active_other) >= 6:
+                    shown_other = active_other[-6:]
+                else:
+                    need_done = 6 - len(active_other)
+                    shown_other = sorted(
+                        [*active_other, *done_other[-need_done:]],
+                        key=lambda item: item.seq,
+                    )
+            else:
+                shown_other = all_other
+
+            existing_entries = [
+                {
+                    "id": item.id,
+                    "status": str(item.status),
+                    "claimed_by": item.claimed_by,
+                    "title": item.title,
+                }
+                for item in shown_other
+            ]
+
             if json_mode:
-                return _format_ok_json({"task": task.to_dict(), "reverted_integration_task_id": reverted_id})
+                payload: dict[str, Any] = {
+                    "task": task.to_dict(),
+                    "reverted_integration_task_id": reverted_id,
+                }
+                if existing_entries:
+                    payload["existing_tasks"] = existing_entries
+                return _format_ok_json(payload)
             lines = [f'posted: {task.id} ({task.status}) "{task.title}"']
             if reverted_id is not None:
                 lines.append(
                     f"rework: reverted {INTEGRATION_TASK_TAG} task {reverted_id}; "
                     "integration will re-unlock once all normal tasks are done"
                 )
-            lines.append(f"help: Run `board claim {task.id}` to claim this task")
+            if existing_entries:
+                lines.append(f"existing_tasks[{len(existing_entries)}]{{id,status,claimed_by,title}}:")
+                for item in existing_entries:
+                    lines.append(
+                        f"  {_toon_cell(item['id'])},{_toon_cell(item['status'])},"
+                        f"{_toon_cell(item['claimed_by'])},{_toon_cell(item['title'])}"
+                    )
+                if len(all_other) > len(existing_entries):
+                    lines.append(
+                        f"showing: {len(existing_entries)} of {len(all_other)} other tasks; "
+                        "run `board list` to see all"
+                    )
+                lines.append(
+                    f"help: Run `board claim {task.id}` to start, or if {task.id} duplicates an existing task "
+                    f'close it via `board claim {task.id} && board done {task.id} -m "duplicate of <existing_id>"`'
+                )
+            else:
+                lines.append(f"help: Run `board claim {task.id}` to claim this task")
             return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
         if subcmd == str(BoardAction.CLAIM):
