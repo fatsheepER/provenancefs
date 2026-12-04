@@ -412,8 +412,28 @@ class _ActivityInfo:
     rowid: int
     reads: dict[str, tuple[int, int, Tier]]  # path -> (version_id, version_num, tier)
     writes: dict[str, tuple[int, int, Tier]]  # path -> (version_id, version_num, tier)
+    read_first_ns: dict[str, int | None] = field(default_factory=dict)
+    write_done_ns: dict[str, int | None] = field(default_factory=dict)
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
+
+
+def _causal_reads_for_artifact(act: _ActivityInfo, artifact_path: str) -> list[str]:
+    """Return sorted read paths of `act` that causally precede `artifact_path`.
+
+    When either `first_read_ns` or `write_done_ns` is missing (`None`, e.g. legacy
+    stores or synthetic activities without `pf-trace`), conservatively treat the read
+    as a causal input so zero true lineage dependencies are dropped.
+    """
+    write_ns = act.write_done_ns.get(artifact_path)
+    causal: list[str] = []
+    for in_path in sorted(act.reads):
+        if in_path == artifact_path:
+            continue
+        read_ns = act.read_first_ns.get(in_path)
+        if read_ns is None or write_ns is None or read_ns <= write_ns:
+            causal.append(in_path)
+    return causal
 
 
 def _dedupe_drifts(drifts: Sequence[InputDrift]) -> tuple[InputDrift, ...]:
@@ -840,14 +860,19 @@ def _is_readonly_git(args: Sequence[str]) -> bool:
     return True
 
 
-def _is_explicit_file_mutator_segment(cmd_name: str, args: Sequence[str], seg: ShellSegment) -> bool:
-    if cmd_name in ("mv", "cp", "tee"):
-        return True
+def _is_source_edit_mutator_segment(cmd_name: str, args: Sequence[str], seg: ShellSegment) -> bool:
+    """Return True for explicit shell source-mutation commands (`cat >`, `cat >>`, `sed -i`, `perl -i`)."""
     if cmd_name == "cat" and seg.has_file_output_redirect:
         return True
     if cmd_name == "sed" and _is_sed_inplace(args):
         return True
     return bool(cmd_name == "perl" and _is_perl_inplace(args))
+
+
+def _is_explicit_file_mutator_segment(cmd_name: str, args: Sequence[str], seg: ShellSegment) -> bool:
+    if cmd_name in ("mv", "cp", "tee"):
+        return True
+    return _is_source_edit_mutator_segment(cmd_name, args, seg)
 
 
 def _is_inline_script_segment(cmd_name: str, args: Sequence[str]) -> bool:
@@ -892,41 +917,58 @@ def _is_staleness_eligible_command(
 ) -> bool:
     """Return True if `act` belongs in `STALE COMMANDS` / `FRESH COMMANDS` reporting.
 
-    Underlying `activities` / `pf_activity_reads` / `pf_activity_writes` remain lossless;
-    this predicate filters out one-off edits, inline scripts, and pure inspection/control-plane
-    noise while keeping artifact producers, parsed test runs, and repeatable validations.
+    `STALE ARTIFACTS` and `STALE COMMANDS` are kept strictly orthogonal while
+    underlying `activities` / `pf_activity_reads` / `pf_activity_writes` remain lossless:
+    - One-off source edits, heredoc/here-string scripts, and inline interpreter wrappers
+      are NEVER clean repeatable commands and are excluded from `STALE COMMANDS` even if
+      they also wrote a Tier-2 artifact (those artifacts remain 100% tracked in
+      `STALE ARTIFACTS`).
+    - Clean repeatable Tier-2 artifact producers (e.g. `python make_trajectories.py`,
+      `gcc -o solver.tmp ... && mv solver.tmp solver`, `python sim.py | tee sim.log`)
+      and activities with parsed test cases remain eligible.
     """
-    # Rule 1 (strong keep): live Tier-2 artifact producers or activities with parsed test cases.
-    if act.act_id in producer_act_ids or bool(act.test_cases):
-        return True
-
-    # Rule 2a (exclude in-place Tier-1 source read-modify-write).
+    # Rule 2a (hard exclude): in-place Tier-1 source read-modify-write.
     if any(p in act.reads and tier == Tier.SOURCE for p, (_, _, tier) in act.writes.items()):
         return False
 
     parsed = parse_shell_command(act.cmd)
 
-    # Rule 4a (exclude heredoc / here-string inline scripts).
+    # Rule 4a (hard exclude): heredoc / here-string inline scripts.
     if parsed.has_heredoc:
         return False
+
+    has_test_cases = bool(act.test_cases)
+    is_producer = act.act_id in producer_act_ids
 
     if parsed.parse_error:
         return True
     if not parsed.segments:
-        return False
+        return is_producer or has_test_cases
 
+    has_generic_mutator = False
     all_readonly_or_control_plane = True
     for seg in parsed.segments:
         cmd_name, args = _unwrap_segment_command(seg)
         if cmd_name is not None:
-            # Rule 2b (explicit in-place / file mutator without Tier-2 artifact production).
+            # Rule 2b-edit (hard exclude): explicit in-place/redirect source mutators.
+            if _is_source_edit_mutator_segment(cmd_name, args, seg):
+                return False
+            # Rule 4b (hard exclude): anonymous inline interpreter flags (`python -c`, `bash -c`, ...),
+            # except when a TestParserPlugin explicitly parsed structured test cases.
+            if _is_inline_script_segment(cmd_name, args) and not has_test_cases:
+                return False
             if _is_explicit_file_mutator_segment(cmd_name, args, seg):
-                return False
-            # Rule 4b (interpreter inline-code flags).
-            if _is_inline_script_segment(cmd_name, args):
-                return False
+                has_generic_mutator = True
         if not _is_readonly_or_control_plane_segment(cmd_name, args, seg):
             all_readonly_or_control_plane = False
+
+    # Rule 1 (keep clean repeatable Tier-2 artifact producers and parsed test runs).
+    if is_producer or has_test_cases:
+        return True
+
+    # Rule 2b (exclude `mv` / `cp` / `tee` without Tier-2 artifact production).
+    if has_generic_mutator:
+        return False
 
     # Rule 3 (exclude pure control-plane & read-only inspection commands).
     return not (all_readonly_or_control_plane and not parsed.has_cmd_subst)
@@ -1023,9 +1065,14 @@ class StalenessEngine:
                 )
 
             if activities:
+                read_cols = {
+                    str(r["name"])
+                    for r in self.store.db.execute("PRAGMA table_info(pf_activity_reads)").fetchall()
+                }
+                read_ts_select = "r.first_read_ns" if "first_read_ns" in read_cols else "NULL AS first_read_ns"
                 read_rows = self.store.db.execute(
-                    """
-                    SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier
+                    f"""
+                    SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier, {read_ts_select}
                     FROM pf_activity_reads r
                     JOIN versions v ON v.id = r.version
                     """
@@ -1033,15 +1080,24 @@ class StalenessEngine:
                 for rr in read_rows:
                     info = activities.get(str(rr["act_id"]))
                     if info is not None:
-                        info.reads[str(rr["path"])] = (
+                        rpath = str(rr["path"])
+                        info.reads[rpath] = (
                             int(rr["version_id"]),
                             int(rr["version"]),
                             Tier(int(rr["tier"])),
                         )
+                        info.read_first_ns[rpath] = (
+                            int(rr["first_read_ns"]) if rr["first_read_ns"] is not None else None
+                        )
 
+                write_cols = {
+                    str(r["name"])
+                    for r in self.store.db.execute("PRAGMA table_info(pf_activity_writes)").fetchall()
+                }
+                write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
                 write_rows = self.store.db.execute(
-                    """
-                    SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier
+                    f"""
+                    SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier, {write_ts_select}
                     FROM pf_activity_writes w
                     JOIN versions v ON v.id = w.version
                     """
@@ -1049,10 +1105,14 @@ class StalenessEngine:
                 for wr in write_rows:
                     info = activities.get(str(wr["act_id"]))
                     if info is not None:
-                        info.writes[str(wr["path"])] = (
+                        wpath = str(wr["path"])
+                        info.writes[wpath] = (
                             int(wr["version_id"]),
                             int(wr["version"]),
                             Tier(int(wr["tier"])),
+                        )
+                        info.write_done_ns[wpath] = (
+                            int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
                         )
 
                 try:
@@ -1131,11 +1191,16 @@ class StalenessEngine:
         *,
         exclude_self_path: str | None = None,
         known_paths: set[str] | None = None,
+        max_read_ns: int | None = None,
     ) -> list[InputDrift]:
         drifts: list[InputDrift] = []
         for in_path, (read_vid, read_vnum, _) in sorted(act.reads.items()):
             if exclude_self_path is not None and in_path == exclude_self_path:
                 continue
+            if max_read_ns is not None:
+                read_ns = act.read_first_ns.get(in_path)
+                if read_ns is not None and read_ns > max_read_ns:
+                    continue
             live_node = live.get(in_path)
             # If the activity itself produced the current live version of `in_path` (in-place edit),
             # do not treat its own pre-edit read as staleness.
@@ -1182,7 +1247,7 @@ class StalenessEngine:
         latest_by_cmd: dict[tuple[str, str], _ActivityInfo],
         known_paths: set[str] | None = None,
     ) -> tuple[dict[str, StaleArtifactDetail], list[StaleCommandRecord]]:
-        # Pass 1: Direct artifact staleness.
+        # Pass 1: Direct artifact staleness (OS-level happens-before filtered).
         stale_artifacts: dict[str, StaleArtifactDetail] = {}
         for art_path, prod_act in sorted(producers.items()):
             node = live[art_path]
@@ -1191,6 +1256,7 @@ class StalenessEngine:
                 live,
                 exclude_self_path=art_path,
                 known_paths=known_paths,
+                max_read_ns=prod_act.write_done_ns.get(art_path),
             )
             if direct:
                 deduped = _dedupe_drifts(direct)
@@ -1207,7 +1273,7 @@ class StalenessEngine:
                     root_drifts=deduped,
                 )
 
-        # Pass 2: Transitive artifact staleness propagation (fixed-point).
+        # Pass 2: Transitive artifact staleness propagation (fixed-point, happens-before filtered).
         changed = True
         while changed:
             changed = False
@@ -1217,9 +1283,7 @@ class StalenessEngine:
                 node = live[art_path]
                 via: list[str] = []
                 roots: list[InputDrift] = []
-                for in_path in sorted(prod_act.reads):
-                    if in_path == art_path:
-                        continue
+                for in_path in _causal_reads_for_artifact(prod_act, art_path):
                     upstream_stale = stale_artifacts.get(in_path)
                     if upstream_stale is not None:
                         via.append(in_path)
@@ -1463,7 +1527,9 @@ class StalenessEngine:
         while changed:
             changed = False
             for art_path, prod_act in sorted(producers.items()):
-                matching_inputs = {p for p in prod_act.reads if p != art_path and p in closure_paths}
+                matching_inputs = {
+                    p for p in _causal_reads_for_artifact(prod_act, art_path) if p in closure_paths
+                }
                 if matching_inputs:
                     prev_via = artifact_via.setdefault(art_path, set())
                     if not matching_inputs.issubset(prev_via):

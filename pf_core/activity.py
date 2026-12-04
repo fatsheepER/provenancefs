@@ -249,6 +249,7 @@ class ActivityFileRef:
     version: int
     tier: Tier
     sha256: str | None = None
+    causal_ts_ns: int | None = None
 
     @property
     def handle(self) -> str:
@@ -263,6 +264,7 @@ class ActivityFileRef:
             "tier": int(self.tier),
             "tier_label": self.tier.label,
             "sha256": self.sha256,
+            "causal_ts_ns": self.causal_ts_ns,
         }
 
 
@@ -644,8 +646,10 @@ class ActivityRecorder:
         if scope.boundary_opened and self.boundary is not None:
             freeze_result = self.boundary.end_command(scope.act_id)
 
+        derived_observation = False
         if observation is None and events:
             observation = summarize_trace(events, workspace_root=workspace_root)
+            derived_observation = True
 
         eff_exit_code = exit_code
         if eff_exit_code is None and observation is not None:
@@ -672,6 +676,23 @@ class ActivityRecorder:
         obs_unlinks: set[str] = set()
         obs_rename_srcs: set[str] = set()
         obs_rename_dsts: set[str] = set()
+        read_first_ns_by_path: dict[str, int] = {}
+        write_done_ns_by_path: dict[str, int] = {}
+
+        def _merge_obs_timestamps(src_obs: CommandObservation) -> None:
+            for raw_p, ts in src_obs.read_first_ns:
+                rel = _safe_relpath(raw_p)
+                if rel:
+                    prev = read_first_ns_by_path.get(rel)
+                    if prev is None or ts < prev:
+                        read_first_ns_by_path[rel] = int(ts)
+            for raw_p, ts in src_obs.write_done_ns:
+                rel = _safe_relpath(raw_p)
+                if rel:
+                    prev = write_done_ns_by_path.get(rel)
+                    if prev is None or ts > prev:
+                        write_done_ns_by_path[rel] = int(ts)
+
         if observation is not None:
             for p in observation.read_paths:
                 rel = _safe_relpath(p)
@@ -696,6 +717,10 @@ class ActivityRecorder:
                     obs_rename_srcs.add(src_rel)
                 if dst_rel:
                     obs_rename_dsts.add(dst_rel)
+            _merge_obs_timestamps(observation)
+
+        if events and not derived_observation:
+            _merge_obs_timestamps(summarize_trace(events, workspace_root=workspace_root))
 
         explicit_event_writes, rw_only_paths, event_execs = _extract_event_access_sets(events, workspace_root)
         obs_execs |= event_execs
@@ -762,8 +787,29 @@ class ActivityRecorder:
         # TestParserPlugin read-path resolvers a chance to map them back to managed workspace sources.
         resolved_read_map = self.plugins.resolve_read_paths(obs_reads | obs_execs, set(scope.pre_snapshot))
         resolved_read_targets: set[str] = set()
-        for targets in resolved_read_map.values():
+        for raw_obs_path, targets in resolved_read_map.items():
             resolved_read_targets.update(targets)
+            raw_ts = read_first_ns_by_path.get(raw_obs_path)
+            if raw_ts is not None:
+                for target in targets:
+                    prev = read_first_ns_by_path.get(target)
+                    if prev is None or raw_ts < prev:
+                        read_first_ns_by_path[target] = raw_ts
+
+        # Real `pf-trace` and host FUSE `View` both read Linux CLOCK_REALTIME (`time.time_ns()`).
+        # Incorporate FUSE `versions.mtime_ns` (the actual last `write()` completion time) into
+        # `write_done_ns` only when trace timestamps share the host wall-clock domain (protecting
+        # synthetic unit tests using small logical `ts_ns` and guarding against backdated utimes).
+        all_trace_ts: list[int] = [
+            *read_first_ns_by_path.values(),
+            *write_done_ns_by_path.values(),
+            *(ev.ts_ns for ev in events),
+        ]
+        clock_slack_ns = 60_000_000_000  # 60 s slack
+        trace_uses_wall_clock = bool(all_trace_ts) and (
+            (scope.started_ns - clock_slack_ns) <= min(all_trace_ts)
+            and max(all_trace_ts) <= (ended_ns + clock_slack_ns)
+        )
 
         read_candidates: set[str] = set()
         for rel in obs_reads | obs_execs | resolved_read_targets:
@@ -784,7 +830,7 @@ class ActivityRecorder:
 
         with self.store.transaction():
             # 1. Sticky Tier 2 preservation on rebuilt paths whose previous version was already Tier 2.
-            write_rows: list[tuple[str, int, int, Tier, str | None]] = []
+            write_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
             for rel in sorted(write_candidates):
                 post_node = post_snapshot[rel]
                 vid = int(post_node["version_id"])
@@ -805,10 +851,18 @@ class ActivityRecorder:
                     if rel not in promoted_to_tier2:
                         promoted_to_tier2.append(rel)
 
-                write_rows.append((rel, vid, vnum, tier, sha))
+                w_done_ns = write_done_ns_by_path.get(rel)
+                if trace_uses_wall_clock and (rel in cpr_created or rel in cpr_modified):
+                    post_mtime = post_node.get("mtime_ns")
+                    if post_mtime is not None:
+                        post_mtime_int = int(post_mtime)
+                        if scope.started_ns <= post_mtime_int <= ended_ns:
+                            w_done_ns = post_mtime_int if w_done_ns is None else max(w_done_ns, post_mtime_int)
+
+                write_rows.append((rel, vid, vnum, tier, sha, w_done_ns))
 
             # 2. LogGC Rule 2: Cross-command dynamic promotion & producer->consumer edge completion.
-            read_rows: list[tuple[str, int, int, Tier, str | None]] = []
+            read_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
             backfill_writes: list[tuple[str, str, int]] = []
             for rel in sorted(read_candidates):
                 pre_node = scope.pre_snapshot[rel]
@@ -841,7 +895,7 @@ class ActivityRecorder:
                     if tier == Tier.ARTIFACT and rel not in linked_cross_command:
                         linked_cross_command.append(rel)
 
-                read_rows.append((rel, vid, vnum, tier, sha))
+                read_rows.append((rel, vid, vnum, tier, sha, read_first_ns_by_path.get(rel)))
 
             # 3. Update activities row and insert edges atomically.
             self.store.db.execute(
@@ -859,21 +913,25 @@ class ActivityRecorder:
                 )
             if read_rows:
                 self.store.db.executemany(
-                    "INSERT OR IGNORE INTO pf_activity_reads(act_id, path, version) VALUES(?, ?, ?)",
-                    [(scope.act_id, rel, vid) for rel, vid, _, _, _ in read_rows],
+                    "INSERT OR IGNORE INTO pf_activity_reads(act_id, path, version, first_read_ns) VALUES(?, ?, ?, ?)",
+                    [(scope.act_id, rel, vid, r_ns) for rel, vid, _, _, _, r_ns in read_rows],
                 )
             if write_rows:
                 self.store.db.executemany(
-                    "INSERT OR IGNORE INTO pf_activity_writes(act_id, path, version) VALUES(?, ?, ?)",
-                    [(scope.act_id, rel, vid) for rel, vid, _, _, _ in write_rows],
+                    "INSERT OR IGNORE INTO pf_activity_writes(act_id, path, version, write_done_ns) VALUES(?, ?, ?, ?)",
+                    [(scope.act_id, rel, vid, w_ns) for rel, vid, _, _, _, w_ns in write_rows],
                 )
             if stdout or stderr:
                 self.store.record_activity_output(scope.act_id, stdout, stderr)
 
-            for rel, vid, vnum, tier, sha in read_rows:
-                read_refs.append(ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha))
-            for rel, vid, vnum, tier, sha in write_rows:
-                write_refs.append(ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha))
+            for rel, vid, vnum, tier, sha, r_ns in read_rows:
+                read_refs.append(
+                    ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=r_ns)
+                )
+            for rel, vid, vnum, tier, sha, w_ns in write_rows:
+                write_refs.append(
+                    ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=w_ns)
+                )
 
             # 4. Optional TestParserPlugin refinement (never fails or blocks base activity recording).
             parse_ctx = TestParseContext(
@@ -944,11 +1002,17 @@ class ActivityRecorder:
 
 
 def _load_activity_edges(store: Store, table: str, act_id: str) -> tuple[ActivityFileRef, ...]:
-    if table not in ("pf_activity_reads", "pf_activity_writes"):
+    if table == "pf_activity_reads":
+        ts_col = "first_read_ns"
+    elif table == "pf_activity_writes":
+        ts_col = "write_done_ns"
+    else:
         raise ValueError(f"invalid activity edge table: {table!r}")
+    cols = {str(r["name"]) for r in store.db.execute(f"PRAGMA table_info({table})").fetchall()}
+    ts_select = f"e.{ts_col} AS causal_ts_ns" if ts_col in cols else "NULL AS causal_ts_ns"
     rows = store.db.execute(
         f"""
-        SELECT e.path, v.id AS version_id, v.version, v.tier, v.sha256
+        SELECT e.path, v.id AS version_id, v.version, v.tier, v.sha256, {ts_select}
         FROM {table} e
         JOIN versions v ON v.id = e.version
         WHERE e.act_id = ?
@@ -963,6 +1027,7 @@ def _load_activity_edges(store: Store, table: str, act_id: str) -> tuple[Activit
             version=int(r["version"]),
             tier=Tier(int(r["tier"])),
             sha256=r["sha256"],
+            causal_ts_ns=int(r["causal_ts_ns"]) if r["causal_ts_ns"] is not None else None,
         )
         for r in rows
     )

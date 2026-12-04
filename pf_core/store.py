@@ -175,6 +175,7 @@ CREATE TABLE pf_activity_reads(
     act_id TEXT NOT NULL REFERENCES activities(act_id),
     path TEXT NOT NULL,
     version INTEGER NOT NULL REFERENCES versions(id),
+    first_read_ns INTEGER,
     PRIMARY KEY(act_id, path, version)
 );
 CREATE INDEX pf_activity_reads_path ON pf_activity_reads(path, version);
@@ -183,6 +184,7 @@ CREATE TABLE pf_activity_writes(
     act_id TEXT NOT NULL REFERENCES activities(act_id),
     path TEXT NOT NULL,
     version INTEGER NOT NULL REFERENCES versions(id),
+    write_done_ns INTEGER,
     PRIMARY KEY(act_id, path, version)
 );
 CREATE INDEX pf_activity_writes_path ON pf_activity_writes(path, version);
@@ -564,6 +566,7 @@ class Store:
                     self.db.execute("PRAGMA synchronous=FULL")
                 self.ensure_plugin_tables()
                 self.ensure_collab_tables()
+                self.ensure_lineage_columns()
 
     @property
     def plugins(self) -> PluginRegistry:
@@ -580,6 +583,21 @@ class Store:
         if self._read_only:
             return
         self.db.executescript(COLLAB_SATELLITE_SCHEMA)
+
+    def ensure_lineage_columns(self) -> None:
+        """Idempotently add nullable happens-before timestamp columns on writable v2 stores."""
+        if self._read_only:
+            return
+        for table, column in (
+            ("pf_activity_reads", "first_read_ns"),
+            ("pf_activity_writes", "write_done_ns"),
+        ):
+            cols = {
+                str(row["name"])
+                for row in self.db.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if cols and column not in cols:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
 
     def close(self) -> None:
         if not self._closed:

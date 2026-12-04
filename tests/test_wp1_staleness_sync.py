@@ -77,12 +77,29 @@ def _fake_act(
 # ---------------------------------------------------------------------------
 
 
-def test_rule1_strong_keep_overrides_mutator_inline_and_heredoc() -> None:
-    # Live Tier-2 artifact producer kept even with heredoc / inline / Tier-1 RMW / sed -i.
+def test_rule1_keeps_clean_producers_and_tests_while_excluding_heredoc_inline_and_source_edits() -> None:
+    # Clean repeatable Tier-2 artifact producers stay eligible even with `mv`/`tee`.
+    for cmd in (
+        "python3 submission/solve.py",
+        "gcc -O2 -o solver.tmp solver.c && mv solver.tmp solver",
+        "python3 submission/solve.py 2>&1 | tee run.log",
+    ):
+        clean_prod = _fake_act(
+            cmd,
+            act_id="a9",
+            reads={"submission/solve.py": (1, 1, Tier.SOURCE)},
+            writes={"results/walk.npz": (3, 1, Tier.ARTIFACT)},
+        )
+        assert _is_staleness_eligible_command(clean_prod, {"a9"}) is True
+
+    # Orthogonality with STALE ARTIFACTS: one-off heredoc / inline `-c` / `sed -i` / `cat >>`
+    # / in-place Tier-1 RMW scripts are excluded from STALE COMMANDS even when they produced
+    # a Tier-2 artifact (the artifact itself stays tracked in STALE ARTIFACTS).
     for cmd in (
         "python3 - <<'EOF'\n# don't crash\nbuild()\nEOF",
         "python3 -c 'build_and_patch()'",
         "sed -i 's/1/2/' submission/solve.py && build",
+        "cat >> submission/solve.py <<'PYEOF'\nx = 1\nPYEOF\npython3 sweep.py",
     ):
         act = _fake_act(
             cmd,
@@ -93,9 +110,9 @@ def test_rule1_strong_keep_overrides_mutator_inline_and_heredoc() -> None:
                 "results/walk.npz": (3, 1, Tier.ARTIFACT),
             },
         )
-        assert _is_staleness_eligible_command(act, {"a10"}) is True
+        assert _is_staleness_eligible_command(act, {"a10"}) is False
 
-    # Activity with parsed test cases kept even with inline code or heredoc.
+    # Activity with parsed test cases (without heredoc or Tier-1 RMW) stays eligible.
     tc = [TestCaseOutcome(nodeid="tests/test_a.py::test_one", status=TestCaseStatus.PASS)]
     act_tc = _fake_act("python3 -c 'import pytest; pytest.main()'", act_id="a11", test_cases=tc)
     assert _is_staleness_eligible_command(act_tc, set()) is True

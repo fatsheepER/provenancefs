@@ -88,14 +88,16 @@ def test_tier1_source_files_not_flagged_as_stale_artifacts(tmp_path: Path) -> No
         assert [a.artifact_path for a in imp_fresh.fresh_artifacts] == ["results/walk.npz"]
 
         # Modify upstream gen_walk.py -> ONLY Tier-2 results/walk.npz is stale, NOT Tier-1 biped_core.py.
+        # Inline `python3 -c` producer stays orthogonal: artifact is in STALE ARTIFACTS while the
+        # one-off inline script is excluded from STALE COMMANDS.
         _write_via_view(view, "submission/gen_walk.py", b"STEP = 2\n")
         rep = engine.analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/walk.npz"]
-        assert [c.act_id for c in rep.stale_commands] == ["a1"]
+        assert rep.stale_commands == ()
 
         imp_stale = engine.impact(["submission/gen_walk.py"])
         assert [a.artifact_path for a in imp_stale.stale_artifacts] == ["results/walk.npz"]
-        assert [c.act_id for c in imp_stale.stale_commands] == ["a1"]
+        assert imp_stale.stale_commands == ()
 
         # Pure Tier-1 shell edit chain (a.py -> b.py) produces zero stale artifacts.
         s2 = recorder.begin_activity("cat submission/biped_core.py > submission/copy.py", ".")
@@ -208,24 +210,22 @@ def test_multiline_commands_compacted_in_status_impact_and_check(tmp_path: Path)
             ),
         )
 
-        # Fresh impact text compacts DependentArtifact and DependentCommand displays.
+        # Fresh impact text compacts DependentArtifact display; heredoc producer is excluded
+        # from fresh_commands/stale_commands while its Tier-2 artifact stays tracked.
         imp_fresh = engine.impact(["submission/gen_walk.py"])
         assert len(imp_fresh.fresh_artifacts) == 1
-        assert len(imp_fresh.fresh_commands) == 1
+        assert imp_fresh.fresh_commands == ()
         assert "\n" not in imp_fresh.fresh_artifacts[0].format_compact()
-        assert "\n" not in imp_fresh.fresh_commands[0].format_compact()
         imp_fresh_txt = format_impact_text(imp_fresh)
         assert len(imp_fresh_txt) < 600
         assert "x_149" not in imp_fresh_txt
 
-        # Stale status, impact, and check text compact StaleCommandRecord and recent_activities.
+        # Stale status, impact, and check text keep the Tier-2 artifact stale while excluding
+        # the heredoc wrapper from STALE COMMANDS, and still compact recent_activities.
         _write_via_view(view, "submission/gen_walk.py", b"STEP = 2\n")
         rep = engine.analyze()
-        assert len(rep.stale_commands) == 1
-        compact_sc = rep.stale_commands[0].format_compact()
-        assert "\n" not in compact_sc
-        assert "..." in compact_sc
-        assert "x_149" not in compact_sc
+        assert [a.artifact_path for a in rep.stale_artifacts] == ["results/walk.npz"]
+        assert rep.stale_commands == ()
 
         imp_stale_txt = format_impact_text(engine.impact(["submission/gen_walk.py"]))
         assert len(imp_stale_txt) < 600
