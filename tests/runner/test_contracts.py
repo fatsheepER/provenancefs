@@ -152,8 +152,17 @@ def test_summary_metrics_five_groups_round_trip() -> None:
 
 
 def test_board_enums_and_invalid_run_state() -> None:
-    assert {str(a) for a in BoardAction} == {"list", "post", "claim", "done", "note", "release", "finalize"}
-    assert {str(s) for s in BoardTaskStatus} == {"open", "in_progress", "done"}
+    assert {str(a) for a in BoardAction} == {
+        "list",
+        "post",
+        "claim",
+        "done",
+        "cancel",
+        "note",
+        "release",
+        "finalize",
+    }
+    assert {str(s) for s in BoardTaskStatus} == {"open", "in_progress", "done", "cancelled"}
     with pytest.raises(ValueError):
         RunState(
             run_id="TB4-R1-4.2-PF-001",

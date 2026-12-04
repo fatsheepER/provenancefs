@@ -131,6 +131,7 @@ class BoardAction(StrEnum):
     POST = "post"
     CLAIM = "claim"
     DONE = "done"
+    CANCEL = "cancel"
     NOTE = "note"
     RELEASE = "release"
     FINALIZE = "finalize"
@@ -142,6 +143,7 @@ class BoardTaskStatus(StrEnum):
     OPEN = "open"
     IN_PROGRESS = "in_progress"
     DONE = "done"
+    CANCELLED = "cancelled"
 
 
 # ---------------------------------------------------------------------------

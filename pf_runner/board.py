@@ -69,6 +69,7 @@ class BoardEventAction(StrEnum):
     POST = "post"
     CLAIM = "claim"
     DONE = "done"
+    CANCEL = "cancel"
     REWORK = "rework"
     RELEASE = "release"
     NOTE = "note"
@@ -222,6 +223,8 @@ class BoardSummary:
     board_reworks: int
     integration_unlocks: int
     finalizes: int
+    tasks_cancelled: int = 0
+    board_cancels: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -234,9 +237,11 @@ class BoardSummary:
             "tasks_open": self.tasks_open,
             "tasks_in_progress": self.tasks_in_progress,
             "tasks_done": self.tasks_done,
+            "tasks_cancelled": self.tasks_cancelled,
             "board_posts": self.board_posts,
             "board_claims": self.board_claims,
             "board_dones": self.board_dones,
+            "board_cancels": self.board_cancels,
             "board_releases": self.board_releases,
             "board_notes": self.board_notes,
             "board_reworks": self.board_reworks,
@@ -270,8 +275,8 @@ def build_worker1_kickoff_prompt(*, workers_count: int = 3) -> str:
         raise ValueError(f"workers_count must be >= 1: {workers_count}")
     return (
         f"You are Worker 1 of {workers_count} peer workers sharing a decentralized task board; "
-        'first inspect the workspace and post concrete, independent subtasks using `board post "<title>" --desc "<scope & acceptance>"` so waiting peers wake immediately. '
-        "Then claim one task with `board claim <id>`, complete it with `board done <id> -m \"<summary>\"`, and converge through the automatic `[INTEGRATION]` task and `board finalize`."
+        'first inspect the workspace and post all 2-4 concrete, independent subtasks together in one batch using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers wake with work ready. '
+        'Then claim one task with `board claim <id>`, complete it with `board done <id> -m "<summary>"` (use `board note "<short broadcast>"` for announcements instead of `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
     )
 
 
@@ -290,7 +295,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     seq INTEGER NOT NULL UNIQUE,
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'done')),
+    status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'done', 'cancelled')),
     claimed_by TEXT,
     created_by TEXT NOT NULL DEFAULT 'host',
     result TEXT NOT NULL DEFAULT '',
@@ -409,6 +414,7 @@ class BoardService:
 
             self._begin_immediate()
             try:
+                self._migrate_tasks_status_check()
                 self._ensure_meta("schema_version", BOARD_SCHEMA_VERSION)
                 self._ensure_meta("finalized", "0")
                 self._ensure_meta("finalized_at", "")
@@ -451,6 +457,110 @@ class BoardService:
     # ------------------------------------------------------------------
     # Low-level SQLite transaction & metadata helpers
     # ------------------------------------------------------------------
+
+    def _migrate_tasks_status_check(self) -> None:
+        """Transparently widen legacy `tasks` CHECK constraints to allow `'cancelled'` on `--resume`."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+        ).fetchone()
+        if row is None or not row["sql"]:
+            return
+        ddl = str(row["sql"])
+        if "'cancelled'" in ddl:
+            return
+        self._conn.execute(
+            """
+            CREATE TABLE tasks__migrated (
+                id TEXT PRIMARY KEY,
+                seq INTEGER NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'done', 'cancelled')),
+                claimed_by TEXT,
+                created_by TEXT NOT NULL DEFAULT 'host',
+                result TEXT NOT NULL DEFAULT '',
+                is_integration INTEGER NOT NULL DEFAULT 0 CHECK (is_integration IN (0, 1)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            INSERT INTO tasks__migrated (
+                id, seq, title, description, status, claimed_by,
+                created_by, result, is_integration, created_at, updated_at, completed_at
+            )
+            SELECT
+                id, seq, title, description, status, claimed_by,
+                created_by, result, is_integration, created_at, updated_at, completed_at
+            FROM tasks
+            """
+        )
+        self._conn.execute("DROP TABLE tasks")
+        self._conn.execute("ALTER TABLE tasks__migrated RENAME TO tasks")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_seq ON tasks (status, seq)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_claimed_status ON tasks (claimed_by, status)")
+
+    def _maybe_unlock_integration(
+        self,
+        *,
+        now: str,
+        triggered_by_task_id: str,
+        triggered_by_worker: str,
+    ) -> BoardTask | None:
+        """Auto-unlock `[INTEGRATION]` when all normal tasks are `done`/`cancelled` and >= 1 is `done`."""
+        counts = self._conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN is_integration = 0 AND status = 'done' THEN 1 ELSE 0 END) AS normal_done,
+                SUM(CASE WHEN is_integration = 0 AND status NOT IN ('done', 'cancelled') THEN 1 ELSE 0 END) AS normal_unfinished,
+                SUM(CASE WHEN is_integration = 1 AND status != 'done' THEN 1 ELSE 0 END) AS integ_active
+            FROM tasks
+            """
+        ).fetchone()
+        normal_done = int(counts["normal_done"] or 0) if counts is not None else 0
+        normal_unfinished = int(counts["normal_unfinished"] or 0) if counts is not None else 0
+        integ_active = int(counts["integ_active"] or 0) if counts is not None else 0
+
+        if normal_done >= 1 and normal_unfinished == 0 and integ_active == 0:
+            integ_round = int(self._get_meta("integration_round") or "0") + 1
+            self._set_meta("integration_round", str(integ_round))
+            integ_id, integ_seq = self._allocate_task_id()
+            self._conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, seq, title, description, status, claimed_by,
+                    created_by, result, is_integration, created_at, updated_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'board', '', 1, ?, ?, NULL)
+                """,
+                (
+                    integ_id,
+                    integ_seq,
+                    _DEFAULT_INTEGRATION_TITLE,
+                    _DEFAULT_INTEGRATION_DESC,
+                    str(BoardTaskStatus.OPEN),
+                    now,
+                    now,
+                ),
+            )
+            self._record_event(
+                ts=now,
+                worker_id="board",
+                action=BoardEventAction.INTEGRATION_UNLOCK,
+                task_id=integ_id,
+                detail={
+                    "integration_round": integ_round,
+                    "completed_normal_tasks": normal_done,
+                    "triggered_by_task_id": triggered_by_task_id,
+                    "triggered_by_worker": triggered_by_worker,
+                },
+            )
+            integ_row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (integ_id,)).fetchone()
+            assert integ_row is not None
+            return _row_to_task(integ_row)
+        return None
 
     def _begin_immediate(self) -> None:
         if self._closed:
@@ -707,6 +817,13 @@ class BoardService:
                         code="task_already_done",
                         exit_code=1,
                     )
+                if status == BoardTaskStatus.CANCELLED:
+                    raise BoardError(
+                        f"task '{clean_id}' is cancelled and cannot be claimed",
+                        help_text="Run `board list --status open` to find an available task",
+                        code="task_cancelled",
+                        exit_code=1,
+                    )
                 if status == BoardTaskStatus.IN_PROGRESS:
                     holder = str(target["claimed_by"] or "unknown")
                     raise BoardError(
@@ -812,6 +929,13 @@ class BoardService:
                         code="task_already_done",
                         exit_code=1,
                     )
+                if status == BoardTaskStatus.CANCELLED:
+                    raise BoardError(
+                        f"task '{clean_id}' is cancelled and cannot be marked done",
+                        help_text="Run `board list --status open` to inspect active tasks",
+                        code="task_cancelled",
+                        exit_code=1,
+                    )
                 if status == BoardTaskStatus.OPEN:
                     raise BoardError(
                         f"task '{clean_id}' is still open and not claimed by '{clean_worker}'",
@@ -845,55 +969,11 @@ class BoardService:
                 )
 
                 # Check [INTEGRATION] auto-unlock invariant inside the same transaction.
-                counts = self._conn.execute(
-                    """
-                    SELECT
-                        SUM(CASE WHEN is_integration = 0 THEN 1 ELSE 0 END) AS normal_total,
-                        SUM(CASE WHEN is_integration = 0 AND status != 'done' THEN 1 ELSE 0 END) AS normal_unfinished,
-                        SUM(CASE WHEN is_integration = 1 AND status != 'done' THEN 1 ELSE 0 END) AS integ_active
-                    FROM tasks
-                    """
-                ).fetchone()
-                normal_total = int(counts["normal_total"] or 0) if counts is not None else 0
-                normal_unfinished = int(counts["normal_unfinished"] or 0) if counts is not None else 0
-                integ_active = int(counts["integ_active"] or 0) if counts is not None else 0
-
-                if normal_total >= 1 and normal_unfinished == 0 and integ_active == 0:
-                    integ_round = int(self._get_meta("integration_round") or "0") + 1
-                    self._set_meta("integration_round", str(integ_round))
-                    integ_id, integ_seq = self._allocate_task_id()
-                    self._conn.execute(
-                        """
-                        INSERT INTO tasks (
-                            id, seq, title, description, status, claimed_by,
-                            created_by, result, is_integration, created_at, updated_at, completed_at
-                        ) VALUES (?, ?, ?, ?, ?, NULL, 'board', '', 1, ?, ?, NULL)
-                        """,
-                        (
-                            integ_id,
-                            integ_seq,
-                            _DEFAULT_INTEGRATION_TITLE,
-                            _DEFAULT_INTEGRATION_DESC,
-                            str(BoardTaskStatus.OPEN),
-                            now,
-                            now,
-                        ),
-                    )
-                    self._record_event(
-                        ts=now,
-                        worker_id="board",
-                        action=BoardEventAction.INTEGRATION_UNLOCK,
-                        task_id=integ_id,
-                        detail={
-                            "integration_round": integ_round,
-                            "completed_normal_tasks": normal_total,
-                            "triggered_by_task_id": clean_id,
-                            "triggered_by_worker": clean_worker,
-                        },
-                    )
-                    integ_row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (integ_id,)).fetchone()
-                    assert integ_row is not None
-                    unlocked_integration = _row_to_task(integ_row)
+                unlocked_integration = self._maybe_unlock_integration(
+                    now=now,
+                    triggered_by_task_id=clean_id,
+                    triggered_by_worker=clean_worker,
+                )
 
                 done_row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (clean_id,)).fetchone()
                 self._conn.execute("COMMIT")
@@ -905,6 +985,111 @@ class BoardService:
                 self._cond.notify_all()
             assert done_row is not None
             return _row_to_task(done_row), False, unlocked_integration
+
+    def cancel_task(
+        self,
+        task_id: str,
+        *,
+        worker_id: str,
+        reason: str = "",
+    ) -> tuple[BoardTask, bool, BoardTask | None]:
+        """Withdraw an `open` task (or the caller's own `in_progress` task) as `cancelled`.
+
+        Does NOT require claiming the task first and is NOT blocked by holding another
+        `in_progress` task. Idempotent when the task is already `cancelled`. Also checks
+        whether cancelling this task unlocks `[INTEGRATION]` (requires >= 1 `done` normal task).
+
+        Returns `(task, already_cancelled, newly_unlocked_integration_task)`.
+        """
+        clean_worker = self._validate_worker(worker_id)
+        clean_id = task_id.strip()
+        if not clean_id:
+            raise BoardError(
+                "task_id is required",
+                help_text='Run `board cancel <id> -m "<reason>"`',
+                code="missing_task_id",
+                exit_code=2,
+            )
+        clean_reason = reason.strip()
+
+        unlocked_integration: BoardTask | None = None
+        with self._cond:
+            self._begin_immediate()
+            try:
+                self._ensure_not_finalized()
+                target = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (clean_id,)).fetchone()
+                if target is None:
+                    raise BoardError(
+                        f"task '{clean_id}' not found",
+                        help_text="Run `board list` to inspect current task IDs",
+                        code="task_not_found",
+                        exit_code=1,
+                    )
+
+                if bool(target["is_integration"]):
+                    raise BoardError(
+                        f"task '{clean_id}' is the {INTEGRATION_TASK_TAG} task and cannot be cancelled",
+                        help_text='Post a new normal task with `board post "<title>" --desc "<scope>"` to revert integration if gaps remain',
+                        code="cannot_cancel_integration",
+                        exit_code=1,
+                    )
+
+                status = BoardTaskStatus(target["status"])
+                holder = str(target["claimed_by"]) if target["claimed_by"] is not None else None
+                if status == BoardTaskStatus.CANCELLED:
+                    self._conn.execute("COMMIT")
+                    return _row_to_task(target), True, None
+                if status == BoardTaskStatus.DONE:
+                    raise BoardError(
+                        f"task '{clean_id}' is already done and cannot be cancelled",
+                        help_text="Run `board list` to inspect current tasks",
+                        code="task_already_done",
+                        exit_code=1,
+                    )
+                if status == BoardTaskStatus.IN_PROGRESS and holder != clean_worker:
+                    raise BoardError(
+                        f"task '{clean_id}' is claimed by '{holder}', not '{clean_worker}'",
+                        help_text="Only the active claimer can cancel an in_progress task",
+                        code="not_task_owner",
+                        exit_code=1,
+                    )
+
+                now = utc_now_iso()
+                self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, claimed_by = NULL, result = ?, updated_at = ?, completed_at = NULL
+                    WHERE id = ?
+                    """,
+                    (str(BoardTaskStatus.CANCELLED), clean_reason, now, clean_id),
+                )
+                self._record_event(
+                    ts=now,
+                    worker_id=clean_worker,
+                    action=BoardEventAction.CANCEL,
+                    task_id=clean_id,
+                    detail={
+                        "reason": clean_reason,
+                        "previous_status": str(status),
+                        "previous_claimer": holder,
+                    },
+                )
+
+                unlocked_integration = self._maybe_unlock_integration(
+                    now=now,
+                    triggered_by_task_id=clean_id,
+                    triggered_by_worker=clean_worker,
+                )
+
+                cancelled_row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (clean_id,)).fetchone()
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+            self._cond.notify_all()
+            assert cancelled_row is not None
+            return _row_to_task(cancelled_row), False, unlocked_integration
 
     def post_note(
         self,
@@ -1013,6 +1198,13 @@ class BoardService:
                         f"task '{clean_id}' is already done and cannot be released",
                         help_text="Post a follow-up task with `board post` if more work is needed",
                         code="task_already_done",
+                        exit_code=1,
+                    )
+                if status == BoardTaskStatus.CANCELLED:
+                    raise BoardError(
+                        f"task '{clean_id}' is cancelled and cannot be released",
+                        help_text="Run `board list` to inspect active tasks",
+                        code="task_cancelled",
                         exit_code=1,
                     )
                 if holder != clean_worker:
@@ -1129,10 +1321,17 @@ class BoardService:
                         exit_code=1,
                     )
 
-                unfinished = self._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM tasks WHERE is_integration = 0 AND status != 'done'"
+                normal_counts = self._conn.execute(
+                    """
+                    SELECT
+                        SUM(CASE WHEN is_integration = 0 AND status = 'done' THEN 1 ELSE 0 END) AS normal_done,
+                        SUM(CASE WHEN is_integration = 0 AND status NOT IN ('done', 'cancelled') THEN 1 ELSE 0 END) AS normal_unfinished
+                    FROM tasks
+                    """
                 ).fetchone()
-                if unfinished is not None and int(unfinished["cnt"]) > 0:
+                normal_done = int(normal_counts["normal_done"] or 0) if normal_counts is not None else 0
+                normal_unfinished = int(normal_counts["normal_unfinished"] or 0) if normal_counts is not None else 0
+                if normal_unfinished > 0 or normal_done < 1:
                     raise BoardError(
                         "cannot finalize while normal tasks remain unfinished",
                         help_text="Run `board list` to inspect open or in_progress normal tasks",
@@ -1423,7 +1622,8 @@ class BoardService:
                     COUNT(*) AS total,
                     SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open_cnt,
                     SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_cnt,
-                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_cnt
+                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_cnt,
+                    SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_cnt
                 FROM tasks
                 """
             ).fetchone()
@@ -1431,6 +1631,7 @@ class BoardService:
             open_cnt = int(counts_row["open_cnt"] or 0) if counts_row is not None else 0
             in_prog_cnt = int(counts_row["in_progress_cnt"] or 0) if counts_row is not None else 0
             done_cnt = int(counts_row["done_cnt"] or 0) if counts_row is not None else 0
+            cancelled_cnt = int(counts_row["cancelled_cnt"] or 0) if counts_row is not None else 0
 
             tasks = self.list_tasks(status=status, limit=limit)
             notes = self.list_notes(limit=notes_limit) if notes_limit > 0 else []
@@ -1450,6 +1651,7 @@ class BoardService:
                     "open": open_cnt,
                     "in_progress": in_prog_cnt,
                     "done": done_cnt,
+                    "cancelled": cancelled_cnt,
                 },
                 "tasks": [t.to_dict() for t in tasks],
                 "tasks_shown": len(tasks),
@@ -1472,7 +1674,8 @@ class BoardService:
                     COUNT(*) AS total,
                     SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open_cnt,
                     SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_cnt,
-                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_cnt
+                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_cnt,
+                    SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_cnt
                 FROM tasks
                 """
             ).fetchone()
@@ -1499,6 +1702,8 @@ class BoardService:
                 board_reworks=event_counts.get(str(BoardEventAction.REWORK), 0),
                 integration_unlocks=event_counts.get(str(BoardEventAction.INTEGRATION_UNLOCK), 0),
                 finalizes=event_counts.get(str(BoardEventAction.FINALIZE), 0),
+                tasks_cancelled=int(t_row["cancelled_cnt"] or 0) if t_row is not None else 0,
+                board_cancels=event_counts.get(str(BoardEventAction.CANCEL), 0),
             )
 
     def collaboration_metrics(
@@ -1712,9 +1917,11 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
         integ_line = "integration: pending"
 
     counts = state["counts"]
+    cancelled_cnt = int(counts.get("cancelled", 0))
+    cancelled_suffix = f", {cancelled_cnt} cancelled" if cancelled_cnt > 0 else ""
     summary_line = (
         f"summary: {counts['total']} total "
-        f"({counts['open']} open, {counts['in_progress']} in_progress, {counts['done']} done)"
+        f"({counts['open']} open, {counts['in_progress']} in_progress, {counts['done']} done{cancelled_suffix})"
     )
 
     lines = [integ_line, summary_line]
@@ -1756,10 +1963,15 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
         help_hints.append('Run `board post "<title>" --desc "<scope>"` if a gap is discovered')
     elif counts["total"] == 0:
         help_hints.append('Run `board post "<title>" --desc "<scope & acceptance>"` to post the first task')
+        help_hints.append('Run `board note "<short broadcast>"` for announcements (not `board post`)')
     else:
         if counts["open"] > 0:
             help_hints.append("Run `board claim <id>` to claim an open task")
-        help_hints.append('Run `board post "<title>" --desc "<scope & acceptance>"` to add a task')
+        help_hints.append(
+            'Run `board post "<title>" --desc "<scope & acceptance>"` to add a work task, '
+            'or `board note "<short broadcast>"` for announcements'
+        )
+        help_hints.append('Run `board cancel <id> -m "<reason>"` to withdraw an open or self-claimed duplicate')
 
     if help_hints:
         lines.append(f"help[{len(help_hints)}]:")
@@ -1838,12 +2050,12 @@ def dispatch_board_cli(
                 "list",
                 sub_args,
                 value_flags={"--status": "status", "--limit": "limit", "--notes": "notes"},
-                valid_flags_help="--status <all|open|in_progress|done>, --limit <N>, --notes <N>, --json",
+                valid_flags_help="--status <all|open|in_progress|done|cancelled>, --limit <N>, --notes <N>, --json",
             )
             if pos:
                 raise BoardError(
                     f"unexpected positional argument(s) for `list`: {' '.join(pos)}",
-                    help_text="Run `board list [--status <all|open|in_progress|done>] [--limit <N>] [--json]`",
+                    help_text="Run `board list [--status <all|open|in_progress|done|cancelled>] [--limit <N>] [--json]`",
                     code="unexpected_args",
                     exit_code=2,
                 )
@@ -1858,7 +2070,7 @@ def dispatch_board_cli(
                     except ValueError as exc:
                         raise BoardError(
                             f"invalid --status value '{opts['status']}'",
-                            help_text="Valid statuses: all, open, in_progress, done",
+                            help_text="Valid statuses: all, open, in_progress, done, cancelled",
                             code="invalid_status",
                             exit_code=2,
                         ) from exc
@@ -1950,7 +2162,11 @@ def dispatch_board_cli(
                 )
             actor = _require_worker(effective_worker, "post")
             task, reverted_id = board.post_task(pos[0], desc=opts.get("desc", ""), worker_id=actor)
-            all_other = [t for t in board.list_tasks(limit=1000) if t.id != task.id]
+            all_other = [
+                t
+                for t in board.list_tasks(limit=1000)
+                if t.id != task.id and t.status != BoardTaskStatus.CANCELLED
+            ]
             if len(all_other) > 6:
                 active_other = [t for t in all_other if t.status != BoardTaskStatus.DONE]
                 done_other = [t for t in all_other if t.status == BoardTaskStatus.DONE]
@@ -2003,10 +2219,14 @@ def dispatch_board_cli(
                     )
                 lines.append(
                     f"help: Run `board claim {task.id}` to start, or if {task.id} duplicates an existing task "
-                    f'close it via `board claim {task.id} && board done {task.id} -m "duplicate of <existing_id>"`'
+                    f'withdraw it via `board cancel {task.id} -m "duplicate of <existing_id>"` '
+                    '(use `board note "<short broadcast>"` for announcements, not `board post`)'
                 )
             else:
-                lines.append(f"help: Run `board claim {task.id}` to claim this task")
+                lines.append(
+                    f"help: Run `board claim {task.id}` to claim this task "
+                    '(use `board note "<short broadcast>"` for announcements, not `board post`)'
+                )
             return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
         if subcmd == str(BoardAction.CLAIM):
@@ -2082,6 +2302,45 @@ def dispatch_board_cli(
                 lines.append(f"help: All normal tasks are done; run `board claim {unlocked.id}` to verify integration")
             else:
                 lines.append("help: Run `board list --status open` to claim the next open task")
+            return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
+
+        if subcmd == str(BoardAction.CANCEL):
+            pos, opts = _parse_subcommand_args(
+                "cancel",
+                sub_args,
+                value_flags={"-m": "reason", "--message": "reason", "--note": "reason", "--reason": "reason"},
+                valid_flags_help='-m "<reason>", --reason "<reason>", --json',
+            )
+            if len(pos) != 1:
+                raise BoardError(
+                    "exactly one <task_id> is required for `cancel`",
+                    help_text='Run `board cancel <task_id> [-m "<reason>"]`',
+                    code="missing_task_id",
+                    exit_code=2,
+                )
+            actor = _require_worker(effective_worker, "cancel")
+            task, already_cancelled, unlocked = board.cancel_task(
+                pos[0], worker_id=actor, reason=opts.get("reason", "")
+            )
+            if json_mode:
+                return _format_ok_json(
+                    {
+                        "task": task.to_dict(),
+                        "already_cancelled": already_cancelled,
+                        "integration_task": unlocked.to_dict() if unlocked is not None else None,
+                    }
+                )
+            if already_cancelled:
+                return RpcResponseFrame(exit_code=0, stdout=f"cancel: {task.id} already cancelled (no-op)\n")
+            reason_suffix = f' — "{task.result}"' if task.result else ""
+            lines = [f'cancelled: {task.id} (by {actor}) "{task.title}"{reason_suffix}']
+            if unlocked is not None:
+                lines.append(f'integration_unlocked: {unlocked.id} "{unlocked.title}"')
+                lines.append(
+                    f"help: All remaining normal tasks are done; run `board claim {unlocked.id}` to verify integration"
+                )
+            else:
+                lines.append("help: Run `board list --status open` to inspect remaining open tasks")
             return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
         if subcmd == str(BoardAction.NOTE):
@@ -2179,7 +2438,7 @@ def dispatch_board_cli(
 
         raise BoardError(
             f"unknown subcommand '{subcmd}'",
-            help_text="valid subcommands: list, show, post, claim, done, note, release, finalize",
+            help_text="valid subcommands: list, show, post, claim, done, cancel, note, release, finalize",
             code="unknown_subcommand",
             exit_code=2,
         )
