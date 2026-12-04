@@ -115,6 +115,21 @@ def _rev_parse_ref(cwd: Path, ref: str, *, env: dict[str, str]) -> str | None:
     return val or None
 
 
+def _rev_parse_bare_ref(bare_repo_dir: Path, ref: str, *, env: dict[str, str]) -> str | None:
+    """Resolve a Git ref inside a bare repo via `--git-dir` (returns None when unborn/missing)."""
+    proc = _run_host_git(
+        ["--git-dir", str(bare_repo_dir), "rev-parse", "--verify", ref],
+        cwd=bare_repo_dir,
+        env=env,
+        timeout_sec=15.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return val or None
+
+
 def _git_argv_has_flag(git_argv: Sequence[str], flags: frozenset[str]) -> bool:
     for tok in git_argv:
         if tok == "--":
@@ -287,40 +302,111 @@ def _copy_seed_without_git(src: Path, dst: Path) -> None:
                     os.chmod(dp, stat.S_IMODE(st.st_mode) | 0o600)
 
 
-def _rewrite_push_main_refspec(git_argv: list[str]) -> list[str]:
-    """Translate `git push [opts] origin main` -> `HEAD:main` transparently for worktree branches."""
-    if not git_argv or git_argv[0] != "push":
-        return git_argv
-    # Locate the subcommand arguments after `push`.
-    out = list(git_argv)
-    seen_origin = False
-    for idx in range(1, len(out)):
-        tok = out[idx]
+_GIT_GLOBAL_OPTS_WITH_ARG = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+_GIT_PUSH_OPTS_WITH_ARG = frozenset(
+    {"-o", "--push-option", "--repo", "--receive-pack", "--exec", "--recurse-submodules"}
+)
+_GIT_PUSH_SKIP_REWRITE_FLAGS = frozenset(
+    {"-d", "--delete", "--tags", "--all", "--branches", "--mirror", "-h", "--help"}
+)
+_TRUNK_MAIN_REFS = frozenset({"main", "refs/heads/main"})
+
+
+def _find_git_subcommand(git_argv: Sequence[str]) -> tuple[int, str]:
+    """Return `(index, subcommand)` skipping leading Git global options, or `(-1, "")`."""
+    i = 0
+    n = len(git_argv)
+    while i < n:
+        tok = git_argv[i]
+        if tok in _GIT_GLOBAL_OPTS_WITH_ARG:
+            i += 2
+            continue
         if tok == "--":
             break
         if tok.startswith("-"):
+            i += 1
             continue
-        if not seen_origin:
-            if tok == "origin":
-                seen_origin = True
+        return i, tok
+    return -1, ""
+
+
+def _rewrite_push_main_refspec(git_argv: Sequence[str], *, worker_id: str | None = None) -> list[str]:
+    """Normalize trunk-intended `git push` refspecs to `HEAD:main` for single-trunk worktrees.
+
+    Each worker's private worktree sits on local isolation branch `worker/<id>`, while
+    `bare.git` `refs/heads/main` is the sole shared trunk. Explicit single-ref pushes to
+    `origin` naming `main`, `HEAD`, `@`, or that worker's own `worker/<id>` branch are
+    rewritten to `HEAD:main` (preserving optional leading `+`), while explicit non-main
+    `src:dst` refspecs, `-d`/`--delete`, `--tags`, `--all`/`--branches`/`--mirror`, and
+    non-`origin` remotes are left untouched.
+    """
+    out = list(git_argv)
+    subcmd_idx, subcmd = _find_git_subcommand(out)
+    if subcmd != "push":
+        return out
+
+    positional_indices: list[int] = []
+    after_double_dash = False
+    i = subcmd_idx + 1
+    n = len(out)
+    while i < n:
+        tok = out[i]
+        if not after_double_dash:
+            if tok == "--":
+                after_double_dash = True
+                i += 1
+                continue
+            if tok in _GIT_PUSH_OPTS_WITH_ARG:
+                i += 2
+                continue
+            if tok in _GIT_PUSH_SKIP_REWRITE_FLAGS:
+                return out
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                short_flags = tok[1:]
+                for j, ch in enumerate(short_flags):
+                    if ch in ("d", "h"):
+                        return out
+                    if ch == "o":
+                        # `-o` consumes the rest of this token or the next argv token.
+                        if j == len(short_flags) - 1:
+                            i += 1
+                        break
+                i += 1
+                continue
+        positional_indices.append(i)
+        i += 1
+
+    if len(positional_indices) < 2:
+        return out
+    if out[positional_indices[0]] != "origin":
+        return out
+
+    trunk_sources = {"main", "refs/heads/main", "HEAD", "@"}
+    if worker_id:
+        trunk_sources.add(f"worker/{worker_id}")
+        trunk_sources.add(f"refs/heads/worker/{worker_id}")
+
+    for idx in positional_indices[1:]:
+        spec = out[idx]
+        force_prefix = "+" if spec.startswith("+") else ""
+        bare_spec = spec[1:] if force_prefix else spec
+        if ":" in bare_spec:
+            src, dst = bare_spec.split(":", 1)
+            if src in _TRUNK_MAIN_REFS and dst in _TRUNK_MAIN_REFS:
+                out[idx] = f"{force_prefix}HEAD:{dst}"
             continue
-        if tok == "main":
-            out[idx] = "HEAD:main"
+        if bare_spec in trunk_sources:
+            out[idx] = f"{force_prefix}HEAD:main"
     return out
 
 
 def _detect_git_subcommand(git_argv: Sequence[str]) -> str:
-    i = 0
-    while i < len(git_argv):
-        tok = git_argv[i]
-        if tok in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        return tok
-    return ""
+    return _find_git_subcommand(git_argv)[1]
 
 
 class GitRpcServer:
@@ -332,11 +418,13 @@ class GitRpcServer:
         *,
         container_workdir: str,
         events_log_path: Path,
+        bare_repo_dir: Path | str | None = None,
         socket_mode: int = 0o666,
     ) -> None:
         self.sock_path = Path(sock_path)
         self.container_workdir = posixpath.normpath(container_workdir)
         self.events_log_path = Path(events_log_path)
+        self.bare_repo_dir: Path | None = Path(bare_repo_dir).resolve() if bare_repo_dir is not None else None
         self.socket_mode = socket_mode
 
         self._worktrees: dict[str, Path] = {}
@@ -438,6 +526,30 @@ class GitRpcServer:
                 return candidate
         return worktree_dir
 
+    def _resolve_bare_repo_dir(self, worktree_dir: Path, *, env: dict[str, str]) -> Path | None:
+        """Resolve the authoritative `bare.git` directory for trunk-head telemetry."""
+        if self.bare_repo_dir is not None and self.bare_repo_dir.is_dir():
+            return self.bare_repo_dir
+        sibling_bare = self.events_log_path.parent / "bare.git"
+        if sibling_bare.is_dir():
+            return sibling_bare
+        proc = _run_host_git(
+            ["config", "--get", "remote.origin.url"],
+            cwd=worktree_dir,
+            env=env,
+            timeout_sec=15.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            url = proc.stdout.strip()
+            if url:
+                candidate = Path(url)
+                if not candidate.is_absolute():
+                    candidate = (worktree_dir / candidate).resolve()
+                if candidate.is_dir():
+                    return candidate
+        return None
+
     def _append_event(self, record: dict[str, Any]) -> None:
         line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
         with self._events_lock, self.events_log_path.open("a", encoding="utf-8") as fh:
@@ -456,7 +568,7 @@ class GitRpcServer:
         raw_argv = list(frame.argv)
         if raw_argv and raw_argv[0] == GIT_SHIM_MARKER:
             raw_argv = raw_argv[1:]
-        git_argv = _rewrite_push_main_refspec(raw_argv)
+        git_argv = _rewrite_push_main_refspec(raw_argv, worker_id=worker_id)
         subcmd = _detect_git_subcommand(git_argv)
         host_cwd = self._resolve_host_cwd(worktree_dir, frame.cwd)
 
@@ -477,19 +589,28 @@ class GitRpcServer:
         lock_ctx: Any = self._git_repo_lock if subcmd in _MUTATING_GIT_SUBCOMMANDS else contextlib.nullcontext()
         conflict_detected = False
         track_sync_facts = subcmd in _SYNC_FACT_GIT_SUBCOMMANDS
+        track_push_facts = subcmd == "push"
         is_help_flag = _git_argv_has_flag(git_argv, frozenset({"-h", "--help"}))
         is_abort_flag = _git_argv_has_flag(git_argv, frozenset({"--abort"}))
         head_changed = False
         refs_changed = False
         effective_sync = False
+        trunk_head_changed = False
+        effective_publish = False
         try:
             with lock_ctx:
                 head_before: str | None = None
                 origin_main_before: str | None = None
+                bare_repo: Path | None = None
+                trunk_head_before: str | None = None
                 if track_sync_facts:
                     head_before = _rev_parse_ref(worktree_dir, "HEAD", env=env)
                     if subcmd == "fetch":
                         origin_main_before = _rev_parse_ref(worktree_dir, "refs/remotes/origin/main", env=env)
+                if track_push_facts:
+                    bare_repo = self._resolve_bare_repo_dir(worktree_dir, env=env)
+                    if bare_repo is not None:
+                        trunk_head_before = _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
 
                 proc = _run_host_git(git_argv, cwd=host_cwd, env=env, timeout_sec=120.0, check=False)
 
@@ -521,6 +642,20 @@ class GitRpcServer:
                         and not is_abort_flag
                         and (head_changed or conflict_detected)
                     )
+
+                if track_push_facts:
+                    trunk_head_after = (
+                        _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
+                        if bare_repo is not None
+                        else None
+                    )
+                    trunk_head_changed = trunk_head_before != trunk_head_after
+                    effective_publish = bool(
+                        proc.returncode == 0
+                        and not is_help_flag
+                        and trunk_head_after is not None
+                        and trunk_head_changed
+                    )
         except subprocess.TimeoutExpired:
             dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
             timeout_record: dict[str, Any] = {
@@ -537,6 +672,9 @@ class GitRpcServer:
                 timeout_record["head_changed"] = False
                 timeout_record["refs_changed"] = False
                 timeout_record["effective_sync"] = False
+            if track_push_facts:
+                timeout_record["trunk_head_changed"] = False
+                timeout_record["effective_publish"] = False
             self._append_event(timeout_record)
             return RpcResponseFrame(exit_code=124, stderr="git: command timed out\n")
 
@@ -554,6 +692,9 @@ class GitRpcServer:
             record["head_changed"] = head_changed
             record["refs_changed"] = refs_changed
             record["effective_sync"] = effective_sync
+        if track_push_facts:
+            record["trunk_head_changed"] = trunk_head_changed
+            record["effective_publish"] = effective_publish
         self._append_event(record)
         return RpcResponseFrame(
             exit_code=int(proc.returncode),
@@ -880,6 +1021,7 @@ class GitRuntime:
                     self.git_rpc_sock,
                     container_workdir=self.spec.workdir,
                     events_log_path=self.events_log_path,
+                    bare_repo_dir=self.bare_repo_dir,
                     socket_mode=0o666,
                 ).start()
             for wid in worker_ids:
