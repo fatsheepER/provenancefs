@@ -112,7 +112,10 @@ def test_provider_presets_chat_completions_and_responses() -> None:
     assert oc.effective_compact_threshold_tokens == 64_000
 
     oc_default = Provider.opencode_deepseek_v41_flash(context_window=200_000)
-    assert oc_default.effective_compact_threshold_tokens == 140_000  # 70% default
+    assert oc_default.effective_compact_threshold_tokens == 140_000  # 70% default (< 220K cap)
+
+    oc_1m = Provider.opencode_deepseek_v41_flash(context_window=1_000_000)
+    assert oc_1m.effective_compact_threshold_tokens == 220_000  # capped at DEFAULT_COMPACT_MAX_TOKENS
 
     msgs = [
         {"role": "system", "content": "sys"},

@@ -41,6 +41,7 @@ VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _CHAT_REASONING_EFFORTS = ("none", *VALID_REASONING_EFFORTS)
 
 DEFAULT_COMPACT_FRACTION = 0.70
+DEFAULT_COMPACT_MAX_TOKENS = 220_000
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 30.0
 DEFAULT_IDLE_TIMEOUT_SECONDS = 180.0
 DEFAULT_MAX_REQUEST_SECONDS = 1200.0
@@ -578,10 +579,10 @@ class Provider:
 
     @property
     def effective_compact_threshold_tokens(self) -> int:
-        """Return effective Tier 2 compaction token threshold (explicit override or 70% window)."""
+        """Return effective Tier 2 compaction token threshold (explicit override or min(70% window, 220K))."""
         if self.compact_threshold_tokens is not None:
             return int(self.compact_threshold_tokens)
-        return max(1, int(self.context_window * self.compact_fraction))
+        return max(1, min(int(self.context_window * self.compact_fraction), DEFAULT_COMPACT_MAX_TOKENS))
 
     @property
     def identity(self) -> dict[str, Any]:

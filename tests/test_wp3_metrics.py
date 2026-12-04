@@ -364,7 +364,8 @@ def test_stale_notice_counting_from_pf_status_and_check_receipts(tmp_path: Path)
 
     _write_run_state(run_dir, arm=Arm.PF, run_id="TB4-R1-4.1-PF-012")
     summary = collect_summary_metrics(run_dir)
-    assert summary.artifact_freshness.stale_commands_notices == 2
+    # Truncated `pf status | head -2` omits STALE COMMANDS details, so only the rendered section in L1 is counted.
+    assert summary.artifact_freshness.stale_commands_notices == 1
     assert summary.artifact_freshness.stale_artifacts_notices == 1
 
 

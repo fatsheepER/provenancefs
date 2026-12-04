@@ -611,10 +611,10 @@ def test_orchestrator_guards_non_positive_remaining_wall_before_run_session(
 # ---------------------------------------------------------------------------
 
 
-def test_count_stale_mentions_detects_header_summary_without_double_counting() -> None:
-    # Truncated `pf status` header only -> detected!
+def test_count_stale_mentions_counts_only_rendered_section_headers() -> None:
+    # Truncated `pf status` top summary counters only (no rendered STALE sections) -> (0, 0)!
     header_only = "session: w1 | basis: #2 | head: #3\ndrafts: 1 | stale_artifacts: 2 | stale_commands: 3\n"
-    assert _count_stale_mentions(header_only) == (1, 1)
+    assert _count_stale_mentions(header_only) == (0, 0)
 
     # Clean `pf status` with zeros -> (0, 0).
     clean_status = (
@@ -626,7 +626,7 @@ def test_count_stale_mentions_detects_header_summary_without_double_counting() -
     )
     assert _count_stale_mentions(clean_status) == (0, 0)
 
-    # Full `pf status` with BOTH header summary AND section headers -> NOT double-counted!
+    # Full `pf status` with BOTH header summary AND rendered section headers -> counts rendered sections only!
     full_status = (
         "session: w1 | basis: #2 | head: #3\n"
         "drafts: 1 | stale_artifacts: 2 | stale_commands: 1\n"
@@ -637,7 +637,7 @@ def test_count_stale_mentions_detects_header_summary_without_double_counting() -
     )
     assert _count_stale_mentions(full_status) == (1, 1)
 
-    # Full `pf status` with stale_commands + stale_tests in both header and sections -> (0, 2), no double-count.
+    # Full `pf status` with rendered STALE COMMANDS + STALE TESTS sections -> (0, 2).
     with_tests = (
         "drafts: 0 | stale_artifacts: 0 | stale_commands: 1 | stale_tests: 1\n"
         "STALE ARTIFACTS: none\n"
