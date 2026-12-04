@@ -288,6 +288,108 @@ def _validate_workspace_relpath(raw_path: str, *, workdir: str | None = None) ->
 # ---------------------------------------------------------------------------
 
 
+class ToolCancelled(Exception):
+    """Raised when an in-flight tool invocation is interrupted by team stop or wall timeout."""
+
+
+def _drain_stream(stream: Any, chunks: list[bytes]) -> None:
+    try:
+        while True:
+            data = stream.read(65536)
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def _run_subprocess_cancellable(
+    argv: Sequence[str],
+    *,
+    cwd: str | Path | None = None,
+    stdin_bytes: bytes | None = None,
+    timeout_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, bytes, bytes, bool]:
+    """Run a subprocess in its own process group with 50ms cancel polling and timeout."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ToolCancelled("Tool cancelled before start")
+
+    proc = subprocess.Popen(
+        list(argv),
+        cwd=os.fspath(cwd) if cwd is not None else None,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    if stdin_bytes is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_bytes)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
+    timed_out = False
+    cancelled = False
+
+    def _terminate_pg() -> None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _terminate_pg()
+                break
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                timed_out = True
+                _terminate_pg()
+                break
+            step = 0.05
+            if deadline is not None:
+                step = min(step, max(0.005, deadline - now))
+            try:
+                proc.wait(timeout=step)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            _terminate_pg()
+        raise
+    finally:
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    if cancelled:
+        raise ToolCancelled("Tool cancelled during execution")
+
+    rc = 124 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
+    return rc, b"".join(out_chunks), b"".join(err_chunks), timed_out
+
+
 def _run_fsop_json(
     exec_prefix: Sequence[str],
     fsop_bin: str,
@@ -296,19 +398,21 @@ def _run_fsop_json(
     *,
     cwd: str | Path | None = None,
     timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Invoke static C11 `pf-fsop --json-stdin` locally or inside a Docker container."""
     payload = (json.dumps({"tool": tool_name, "args": args}, ensure_ascii=False) + "\n").encode("utf-8")
     argv = [*exec_prefix, fsop_bin, "--json-stdin"]
-    proc = subprocess.run(
+    rc, stdout_b, stderr_b, timed_out = _run_subprocess_cancellable(
         argv,
-        input=payload,
-        cwd=os.fspath(cwd) if cwd is not None else None,
-        capture_output=True,
-        timeout=timeout_sec,
-        check=False,
+        cwd=cwd,
+        stdin_bytes=payload,
+        timeout_sec=timeout_sec,
+        cancel_event=cancel_event,
     )
-    raw_out = proc.stdout.decode("utf-8", "replace").strip()
+    if timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout_sec, output=stdout_b, stderr=stderr_b)
+    raw_out = stdout_b.decode("utf-8", "replace").strip()
     if raw_out:
         try:
             parsed = json.loads(raw_out)
@@ -316,9 +420,9 @@ def _run_fsop_json(
                 return parsed
         except ValueError:
             pass
-    err_txt = proc.stderr.decode("utf-8", "replace").strip()
-    if proc.returncode != 0:
-        raise RuntimeError(f"pf-fsop failed (rc={proc.returncode}): {err_txt or raw_out[:500]}")
+    err_txt = stderr_b.decode("utf-8", "replace").strip()
+    if rc != 0:
+        raise RuntimeError(f"pf-fsop failed (rc={rc}): {err_txt or raw_out[:500]}")
     raise RuntimeError(f"pf-fsop returned non-JSON output: {raw_out[:500]}")
 
 
@@ -330,28 +434,19 @@ def _run_direct_shell(
     cwd: str | Path | None = None,
     timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
     output_limit: int = DEFAULT_BASH_OUTPUT_LIMIT,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run a shell command directly without `pf-trace` (e.g. Git arm) with bounded timeout."""
     t0 = time.monotonic()
     argv = [*exec_prefix, shell_bin, "-c", command]
-    timed_out = False
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=os.fspath(cwd) if cwd is not None else None,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        rc = int(proc.returncode)
-        combined = proc.stdout + proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        rc = 124
-        out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", "replace")
-        err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", "replace")
-        combined = out_b + err_b
+    rc, stdout_b, stderr_b, timed_out = _run_subprocess_cancellable(
+        argv,
+        cwd=cwd,
+        stdin_bytes=None,
+        timeout_sec=timeout_sec,
+        cancel_event=cancel_event,
+    )
+    combined = stdout_b + stderr_b
 
     duration_ms = max(0, round((time.monotonic() - t0) * 1000.0))
     total_bytes = len(combined)
@@ -383,8 +478,11 @@ def _run_traced_shell(
     output_limit: int = DEFAULT_BASH_OUTPUT_LIMIT,
     activity_recorder: ActivityRecorder | None = None,
     expose_act_id: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run a shell command under static C11 `pf-trace` and optionally persist PF lineage."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ToolCancelled("Traced shell command cancelled before start")
     host_trace_dir.mkdir(parents=True, exist_ok=True)
     scope = activity_recorder.begin_activity(command, ".") if activity_recorder is not None else None
     attempt_id = scope.act_id if scope is not None else f"cmd-{uuid.uuid4().hex[:12]}"
@@ -411,6 +509,7 @@ def _run_traced_shell(
             cmd_label=command,
             cwd=cwd,
             workspace_root=workspace_root,
+            cancel_event=cancel_event,
         )
         stdout_text = observed.stdout.decode("utf-8", "replace")
         stderr_text = observed.stderr.decode("utf-8", "replace")
@@ -437,6 +536,8 @@ def _run_traced_shell(
                 activity_recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
 
     assert observed is not None
+    if observed.cancelled:
+        raise ToolCancelled("Traced shell command cancelled")
     combined = observed.stdout + observed.stderr
     total_bytes = len(combined)
     text = combined.decode("utf-8", "replace")
@@ -473,6 +574,9 @@ class ContainerToolWorkspace:
     Zero container Python runtime is required or invoked.
     """
 
+    _cancel_event: threading.Event | None = None
+    _wall_deadline: float | None = None
+
     def __init__(
         self,
         container: str,
@@ -493,6 +597,8 @@ class ContainerToolWorkspace:
         expose_act_id: bool = False,
         allowed_bind_mounts: Sequence[str] = (),
         strict_bind_check: bool = True,
+        cancel_event: threading.Event | None = None,
+        wall_deadline: float | None = None,
     ) -> None:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container):
             raise ValueError(f"Invalid Docker container name or ID: {container!r}")
@@ -543,6 +649,8 @@ class ContainerToolWorkspace:
         self._boundary = coerce_boundary(boundary)
         self._snapshot_callback = snapshot_callback
         self._expose_act_id = bool(expose_act_id)
+        self._cancel_event: threading.Event | None = cancel_event
+        self._wall_deadline: float | None = float(wall_deadline) if wall_deadline is not None else None
 
         if self._trace_enabled and self._host_trace_dir is None:
             raise ValueError("host_trace_dir is required when trace_enabled=True")
@@ -574,6 +682,22 @@ class ContainerToolWorkspace:
             "trace_enabled": self._trace_enabled,
         }
 
+    def configure_cancellation(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        wall_deadline: float | None = None,
+    ) -> None:
+        """Bind or update cooperative cancellation event and monotonic wall deadline."""
+        self._cancel_event = cancel_event
+        self._wall_deadline = float(wall_deadline) if wall_deadline is not None else None
+
+    def _effective_timeout(self, base_timeout_sec: float) -> float:
+        if self._wall_deadline is None:
+            return base_timeout_sec
+        remaining_wall = self._wall_deadline - time.monotonic()
+        return min(base_timeout_sec, max(1.0, remaining_wall))
+
     def compaction_status(self) -> str:
         if self._snapshot_callback is not None:
             return self._snapshot_callback()
@@ -586,6 +710,8 @@ class ContainerToolWorkspace:
         return str(res.get("output") or "")
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise ToolCancelled("Tool cancelled before start")
         try:
             clean_args = validate_tool_args(name, arguments)
         except ValueError as exc:
@@ -593,6 +719,7 @@ class ContainerToolWorkspace:
 
         if name == "bash":
             command = str(clean_args["command"])
+            eff_timeout = self._effective_timeout(self._bash_timeout_sec)
             if self._trace_enabled:
                 assert self._host_trace_dir is not None
                 return _run_traced_shell(
@@ -603,15 +730,17 @@ class ContainerToolWorkspace:
                     host_trace_dir=self._host_trace_dir,
                     container_trace_dir=self._container_trace_dir,
                     workspace_root=self._workdir,
-                    timeout_sec=self._bash_timeout_sec,
+                    timeout_sec=eff_timeout,
                     activity_recorder=self._activity_recorder,
                     expose_act_id=self._expose_act_id,
+                    cancel_event=self._cancel_event,
                 )
             return _run_direct_shell(
                 self.exec_prefix,
                 self._shell_bin,
                 command,
-                timeout_sec=self._bash_timeout_sec,
+                timeout_sec=eff_timeout,
+                cancel_event=self._cancel_event,
             )
 
         if "path" in clean_args and clean_args["path"]:
@@ -620,6 +749,7 @@ class ContainerToolWorkspace:
             except ValueError as exc:
                 return {"error": str(exc)}
 
+        eff_fsop_timeout = self._effective_timeout(self._fsop_timeout_sec)
         if name in ("write_file", "edit_file") and self._boundary is not None:
             cmd_id = self._boundary.begin_command()
             try:
@@ -628,7 +758,8 @@ class ContainerToolWorkspace:
                     self._fsop_bin,
                     name,
                     clean_args,
-                    timeout_sec=self._fsop_timeout_sec,
+                    timeout_sec=eff_fsop_timeout,
+                    cancel_event=self._cancel_event,
                 )
             finally:
                 self._boundary.end_command(cmd_id)
@@ -638,12 +769,16 @@ class ContainerToolWorkspace:
             self._fsop_bin,
             name,
             clean_args,
-            timeout_sec=self._fsop_timeout_sec,
+            timeout_sec=eff_fsop_timeout,
+            cancel_event=self._cancel_event,
         )
 
 
 class LocalToolWorkspace:
     """Host-local workspace executing the 6 base tools via compiled C11 `pf-fsop` and `pf-trace`."""
+
+    _cancel_event: threading.Event | None = None
+    _wall_deadline: float | None = None
 
     def __init__(
         self,
@@ -659,6 +794,8 @@ class LocalToolWorkspace:
         boundary: CommandBoundary | Any | None = None,
         snapshot_callback: Callable[[], str] | None = None,
         expose_act_id: bool = False,
+        cancel_event: threading.Event | None = None,
+        wall_deadline: float | None = None,
     ) -> None:
         self.workdir = Path(workdir).resolve()
         if not self.workdir.is_dir():
@@ -673,12 +810,29 @@ class LocalToolWorkspace:
         self._boundary = coerce_boundary(boundary)
         self._snapshot_callback = snapshot_callback
         self._expose_act_id = bool(expose_act_id)
+        self._cancel_event: threading.Event | None = cancel_event
+        self._wall_deadline: float | None = float(wall_deadline) if wall_deadline is not None else None
         self._shell_bin = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
         self.identity: dict[str, Any] = {
             "kind": "local_native",
             "workdir": str(self.workdir),
             "trace_enabled": self._trace_enabled,
         }
+
+    def configure_cancellation(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        wall_deadline: float | None = None,
+    ) -> None:
+        self._cancel_event = cancel_event
+        self._wall_deadline = float(wall_deadline) if wall_deadline is not None else None
+
+    def _effective_timeout(self, base_timeout_sec: float) -> float:
+        if self._wall_deadline is None:
+            return base_timeout_sec
+        remaining_wall = self._wall_deadline - time.monotonic()
+        return min(base_timeout_sec, max(1.0, remaining_wall))
 
     def compaction_status(self) -> str:
         if self._snapshot_callback is not None:
@@ -693,6 +847,8 @@ class LocalToolWorkspace:
         return str(res.get("output") or "")
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise ToolCancelled("Tool cancelled before start")
         try:
             clean_args = validate_tool_args(name, arguments)
         except ValueError as exc:
@@ -700,6 +856,7 @@ class LocalToolWorkspace:
 
         if name == "bash":
             command = str(clean_args["command"])
+            eff_timeout = self._effective_timeout(self._bash_timeout_sec)
             if self._trace_enabled:
                 return _run_traced_shell(
                     (),
@@ -710,16 +867,18 @@ class LocalToolWorkspace:
                     container_trace_dir=None,
                     workspace_root=str(self.workdir),
                     cwd=self.workdir,
-                    timeout_sec=self._bash_timeout_sec,
+                    timeout_sec=eff_timeout,
                     activity_recorder=self._activity_recorder,
                     expose_act_id=self._expose_act_id,
+                    cancel_event=self._cancel_event,
                 )
             return _run_direct_shell(
                 (),
                 self._shell_bin,
                 command,
                 cwd=self.workdir,
-                timeout_sec=self._bash_timeout_sec,
+                timeout_sec=eff_timeout,
+                cancel_event=self._cancel_event,
             )
 
         if "path" in clean_args and clean_args["path"]:
@@ -728,6 +887,7 @@ class LocalToolWorkspace:
             except ValueError as exc:
                 return {"error": str(exc)}
 
+        eff_fsop_timeout = self._effective_timeout(self._fsop_timeout_sec)
         if name in ("write_file", "edit_file") and self._boundary is not None:
             cmd_id = self._boundary.begin_command()
             try:
@@ -737,7 +897,8 @@ class LocalToolWorkspace:
                     name,
                     clean_args,
                     cwd=self.workdir,
-                    timeout_sec=self._fsop_timeout_sec,
+                    timeout_sec=eff_fsop_timeout,
+                    cancel_event=self._cancel_event,
                 )
             finally:
                 self._boundary.end_command(cmd_id)
@@ -748,7 +909,8 @@ class LocalToolWorkspace:
             name,
             clean_args,
             cwd=self.workdir,
-            timeout_sec=self._fsop_timeout_sec,
+            timeout_sec=eff_fsop_timeout,
+            cancel_event=self._cancel_event,
         )
 
 
@@ -793,6 +955,7 @@ def _execute_next_tool(
     finish_after_tool: Callable[[dict[str, Any]], bool] | None,
     *,
     tier1_max_tool_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
+    cancellation_pause_reason: Callable[[], str] | None = None,
 ) -> None:
     call = state["queue"][0]
     name = call["function"]["name"]
@@ -813,6 +976,18 @@ def _execute_next_tool(
             result, truncated = truncate_tool_result(result, max_chars=tier1_max_tool_chars)
             if truncated:
                 tier1_truncation_saved = max(0, len(encode(orig_result)) - len(encode(result)))
+    except ToolCancelled:
+        stop_reason = (
+            cancellation_pause_reason()
+            if cancellation_pause_reason is not None
+            else str(PauseReason.OPERATOR_STOP)
+        )
+        state["phase"] = "paused"
+        state["pause"] = stop_reason
+        # Preserve `state["active_tool"]` so `--resume` with `acknowledge_uncertain=True`
+        # resolves the interrupted tool cleanly without `uncertain_tool` or `workspace_error`.
+        checkpoint(db, state, "tool_cancelled", {"call": call, "pause": stop_reason})
+        return
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         state["pause"] = str(PauseReason.WORKSPACE_ERROR)
         checkpoint(db, state, "uncertain_tool", {"call": call, "error": clean(str(error))})
@@ -1400,6 +1575,7 @@ def run_session(
                     clean,
                     finish_after_tool,
                     tier1_max_tool_chars=tier1_max_tool_chars,
+                    cancellation_pause_reason=_cancellation_pause_reason,
                 )
                 if state.get("active_tool"):
                     return state
