@@ -68,6 +68,17 @@ _BUILD_SIM_CMD_RE = re.compile(
 )
 _STALE_ARTIFACTS_HEADER_RE = re.compile(r"STALE\s+ARTIFACTS\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
 _STALE_COMMANDS_HEADER_RE = re.compile(r"STALE\s+(?:COMMANDS|TESTS)\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
+_STALE_ARTIFACTS_SUMMARY_RE = re.compile(r"\bstale_artifacts\s*:\s*(\d+)\b", re.IGNORECASE)
+_STALE_COMMANDS_SUMMARY_RE = re.compile(r"\bstale_(?:commands|tests)\s*:\s*(\d+)\b", re.IGNORECASE)
+_LEADING_CD_PREFIX_RE = re.compile(r"""^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*&&\s*""")
+_LEADING_TIMEOUT_PREFIX_RE = re.compile(
+    r"^(?:/\S*/)?timeout\s+"
+    r"(?:(?:--preserve-status|--foreground|--verbose|-v|"
+    r"--kill-after(?:=|\s+)\S+|-k(?:\s*\S+)|"
+    r"--signal(?:=|\s+)\S+|-s(?:\s*\S+))\s+)*"
+    r"(?:--\s+)?"
+    r"\d+(?:\.\d+)?[smhd]?\s+"
+)
 _BOARD_CLAIM_RE = re.compile(r"\bboard\s+claim\s+([A-Za-z0-9._-]+)")
 _BOARD_FINALIZE_RE = re.compile(r"\bboard\s+finalize\b")
 _BOARD_POST_RE = re.compile(r"\bboard\s+post\b")
@@ -153,38 +164,62 @@ def _load_git_events(run_dir: Path) -> tuple[int, int, int, dict[str, list[dict[
     return trunk_syncs, trunk_publishes, merge_conflicts, conflict_events_by_worker
 
 
+def _canonicalize_build_sim_cmd(cmd: str) -> str:
+    """Normalize trivial leading `cd <dir> &&` and `timeout <N>` prefixes before comparing build/sim commands."""
+    cur = _normalize_cmd(cmd)
+    while cur:
+        nxt = _LEADING_CD_PREFIX_RE.sub("", cur, count=1)
+        if nxt != cur and nxt:
+            cur = nxt.lstrip()
+            continue
+        nxt = _LEADING_TIMEOUT_PREFIX_RE.sub("", cur, count=1)
+        if nxt != cur and nxt:
+            cur = nxt.lstrip()
+            continue
+        break
+    return cur
+
+
 def _is_build_or_sim_cmd(cmd: str) -> bool:
-    norm = _normalize_cmd(cmd)
-    if not norm:
+    canon = _canonicalize_build_sim_cmd(cmd)
+    if not canon:
         return False
     # Exclude pure board / git / non-run pf queries.
-    if re.match(r"^(?:/\S*/)?(?:board|git)\b", norm):
+    if re.match(r"^(?:/\S*/)?(?:board|git)\b", canon):
         return False
-    if re.match(r"^(?:/\S*/)?pf\s+(?!run\b)", norm):
+    if re.match(r"^(?:/\S*/)?pf\s+(?!run\b)", canon):
         return False
-    return bool(_BUILD_SIM_CMD_RE.search(norm))
+    return bool(_BUILD_SIM_CMD_RE.search(canon))
 
 
 def _count_stale_mentions(text: str) -> tuple[int, int]:
     """Return `(stale_artifacts_hits, stale_commands_hits)` from a tool output string."""
     if not text:
         return 0, 0
-    art_hits = 0
-    cmd_hits = 0
+    art_section_hits = 0
+    cmd_section_hits = 0
+    art_summary_hits = 0
+    cmd_summary_hits = 0
     for line in text.splitlines():
         m_art = _STALE_ARTIFACTS_HEADER_RE.search(line)
         if m_art:
             cnt = int(m_art.group(1)) if m_art.group(1) else None
             rest = (m_art.group(2) or "").strip().lower()
             if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
-                art_hits += 1
+                art_section_hits += 1
         m_cmd = _STALE_COMMANDS_HEADER_RE.search(line)
         if m_cmd:
             cnt = int(m_cmd.group(1)) if m_cmd.group(1) else None
             rest = (m_cmd.group(2) or "").strip().lower()
             if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
-                cmd_hits += 1
-    return art_hits, cmd_hits
+                cmd_section_hits += 1
+        for m_art_sum in _STALE_ARTIFACTS_SUMMARY_RE.finditer(line):
+            if int(m_art_sum.group(1)) > 0:
+                art_summary_hits += 1
+        for m_cmd_sum in _STALE_COMMANDS_SUMMARY_RE.finditer(line):
+            if int(m_cmd_sum.group(1)) > 0:
+                cmd_summary_hits += 1
+    return max(art_section_hits, art_summary_hits), max(cmd_section_hits, cmd_summary_hits)
 
 
 def _parse_receipt_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -358,9 +393,9 @@ def _analyze_worker_session(
                             stats["compaction_tier2_count"], int(ckpt.get("compaction_tier2_count") or 0)
                         )
 
-        if stats["compaction_tier1_count"] == 0 and _has_table(conn, "events"):
+        if _has_table(conn, "events"):
             t1_cnt = int(conn.execute("SELECT COUNT(*) FROM events WHERE kind='compaction_tier1'").fetchone()[0])
-            stats["compaction_tier1_count"] = t1_cnt
+            stats["compaction_tier1_count"] = max(stats["compaction_tier1_count"], t1_cnt)
 
         # Determine which logical_ids occurred AFTER at least one Tier 2 compaction attempt.
         post_compaction_logical_ids: set[str] = set()
@@ -422,7 +457,7 @@ def _analyze_worker_session(
                         pre_compaction_cmds.add(cmd)
 
                     if _is_build_or_sim_cmd(cmd):
-                        stats["build_sim_cmds"].append(cmd)
+                        stats["build_sim_cmds"].append(_canonicalize_build_sim_cmd(cmd))
 
                     # Track integration ownership window from board CLI commands.
                     m_claim = _BOARD_CLAIM_RE.search(cmd)
@@ -684,7 +719,7 @@ def collect_summary_metrics(
                             passive_notices_by_kind[k] = int(row["cnt"])
                 if _has_table(store_conn, "activities"):
                     act_cmds = [
-                        _normalize_cmd(str(r["cmd"] or ""))
+                        _canonicalize_build_sim_cmd(str(r["cmd"] or ""))
                         for r in store_conn.execute("SELECT cmd FROM activities ORDER BY rowid ASC")
                     ]
                     pf_build_cmds = [c for c in act_cmds if _is_build_or_sim_cmd(c)]

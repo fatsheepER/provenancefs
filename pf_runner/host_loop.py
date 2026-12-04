@@ -827,10 +827,13 @@ def _record_tool(
     name, raw = call["function"]["name"], call["function"]["arguments"]
     encoded_res = encode(result)
     state["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": encoded_res})
-    if name in ("write_file", "edit_file") and isinstance(result, dict) and "path" in result:
+    # Lightweight per-session record of files written via file tools (`write_file`/`edit_file`).
+    # Authoritative workspace drafts live in Git status or PF `store.sqlite3` (not this list).
+    if name in ("write_file", "edit_file") and isinstance(result, dict) and "path" in result and "error" not in result:
         p = result["path"]
-        if isinstance(p, str) and p not in state["draft_paths"]:
-            state["draft_paths"].append(p)
+        drafts = state.setdefault("draft_paths", [])
+        if isinstance(p, str) and p not in drafts:
+            drafts.append(p)
     state["active_tool"] = None
     state["queue"].pop(0)
     group = state["logical_id"]
@@ -957,12 +960,28 @@ def _apply_tier2_compaction(
         on_progress(int(state.get("turns", 0)), int(state["total_tokens"]))
 
 
+def _resolve_pause_reason(
+    *,
+    wall_deadline: float | None,
+    pause_reason_fn: Callable[[], str | None] | None,
+) -> str:
+    """Resolve the canonical pause reason, giving `wall_deadline` precedence over `pause_reason_fn`."""
+    if wall_deadline is not None and time.monotonic() >= wall_deadline:
+        return str(PauseReason.WALL_TIMEOUT)
+    if pause_reason_fn is not None:
+        resolved = pause_reason_fn()
+        if resolved:
+            return str(resolved)
+    return str(PauseReason.OPERATOR_STOP)
+
+
 def _sleep_interruptible(
     delay: float,
     *,
     wait: Callable[[float], None],
     wall_deadline: float | None,
     pause_requested: Callable[[], bool] | None,
+    pause_reason_fn: Callable[[], str | None] | None = None,
 ) -> str | None:
     """Sleep `delay` seconds while respecting wall timeout and pause_requested."""
     if delay <= 0:
@@ -971,16 +990,16 @@ def _sleep_interruptible(
         if wall_deadline is not None and time.monotonic() >= wall_deadline:
             return str(PauseReason.WALL_TIMEOUT)
         if pause_requested is not None and pause_requested():
-            return str(PauseReason.OPERATOR_STOP)
+            return _resolve_pause_reason(wall_deadline=wall_deadline, pause_reason_fn=pause_reason_fn)
         wait(delay)
         return None
     end = time.monotonic() + delay
     while True:
-        if pause_requested is not None and pause_requested():
-            return str(PauseReason.OPERATOR_STOP)
         now = time.monotonic()
         if wall_deadline is not None and now >= wall_deadline:
             return str(PauseReason.WALL_TIMEOUT)
+        if pause_requested is not None and pause_requested():
+            return _resolve_pause_reason(wall_deadline=wall_deadline, pause_reason_fn=pause_reason_fn)
         rem = end - now
         if rem <= 0:
             return None
@@ -1016,6 +1035,7 @@ def run_session(
     acknowledge_uncertain: bool = False,
     renew_paused_fuse: bool = False,
     pause_requested: Callable[[], bool] | None = None,
+    pause_reason_fn: Callable[[], str | None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     git_commit_short: str | None = None,
     tools: list[dict[str, Any]] = TOOLS,
@@ -1062,14 +1082,15 @@ def run_session(
     wall_deadline = (time.monotonic() + float(wall_timeout_sec)) if wall_timeout_sec is not None else None
 
     def _should_stop() -> bool:
-        if pause_requested is not None and pause_requested():
+        if wall_deadline is not None and time.monotonic() >= wall_deadline:
             return True
-        return wall_deadline is not None and time.monotonic() >= wall_deadline
+        return pause_requested is not None and pause_requested()
 
     def _cancellation_pause_reason() -> str:
-        if wall_deadline is not None and time.monotonic() >= wall_deadline:
-            return str(PauseReason.WALL_TIMEOUT)
-        return str(PauseReason.OPERATOR_STOP)
+        return _resolve_pause_reason(
+            wall_deadline=wall_deadline,
+            pause_reason_fn=pause_reason_fn,
+        )
 
     with archive(directory) as db:
         row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
@@ -1283,13 +1304,17 @@ def run_session(
         incomplete_retries = 0
 
         while state["phase"] != "complete":
-            if pause_requested is not None and pause_requested():
-                state["pause"] = str(PauseReason.OPERATOR_STOP)
-                checkpoint(db, state, "operator_stop", {"phase": state["phase"]})
-                return state
             if wall_deadline is not None and time.monotonic() >= wall_deadline:
                 state["pause"] = str(PauseReason.WALL_TIMEOUT)
-                checkpoint(db, state, "wall_timeout", {"phase": state["phase"]})
+                checkpoint(db, state, str(PauseReason.WALL_TIMEOUT), {"phase": state["phase"]})
+                return state
+            if pause_requested is not None and pause_requested():
+                stop_reason = _resolve_pause_reason(
+                    wall_deadline=wall_deadline,
+                    pause_reason_fn=pause_reason_fn,
+                )
+                state["pause"] = stop_reason
+                checkpoint(db, state, stop_reason, {"phase": state["phase"]})
                 return state
 
             if state["phase"] == "tools":
@@ -1368,9 +1393,9 @@ def run_session(
                 )
                 if t1.folded_count > 0 or t1.truncated_count > 0:
                     state["messages"] = t1.messages
-                    state["compaction_tier1_count"] = (
-                        int(state.get("compaction_tier1_count", 0)) + t1.folded_count + t1.truncated_count
-                    )
+                    # Count 1 per Tier-1 compaction pass/event (aligned with `_execute_next_tool`
+                    # truncation passes, `compaction_tier1` events, and `compaction_tier2_count`).
+                    state["compaction_tier1_count"] = int(state.get("compaction_tier1_count", 0)) + 1
                     # Invalidate exact prompt token cache because earlier messages shrank.
                     state["last_prompt_tokens"] = 0
                     state["last_prompt_msg_count"] = 0
@@ -1390,13 +1415,19 @@ def run_session(
             if _needs_tier2_compaction(state, provider, compact_threshold_tokens=compact_threshold_tokens):
                 if not _run_tier2("tier2_threshold", portable=False):
                     return state
-                if pause_requested is not None and pause_requested():
-                    state["pause"] = str(PauseReason.OPERATOR_STOP)
-                    checkpoint(db, state, "operator_stop", {"phase": state["phase"], "after": "compaction"})
-                    return state
                 if wall_deadline is not None and time.monotonic() >= wall_deadline:
                     state["pause"] = str(PauseReason.WALL_TIMEOUT)
-                    checkpoint(db, state, "wall_timeout", {"phase": state["phase"], "after": "compaction"})
+                    checkpoint(
+                        db, state, str(PauseReason.WALL_TIMEOUT), {"phase": state["phase"], "after": "compaction"}
+                    )
+                    return state
+                if pause_requested is not None and pause_requested():
+                    stop_reason = _resolve_pause_reason(
+                        wall_deadline=wall_deadline,
+                        pause_reason_fn=pause_reason_fn,
+                    )
+                    state["pause"] = stop_reason
+                    checkpoint(db, state, stop_reason, {"phase": state["phase"], "after": "compaction"})
                     return state
 
             # Step C: Check token fuse before dispatching request.
@@ -1535,6 +1566,7 @@ def run_session(
                             wait=wait,
                             wall_deadline=wall_deadline,
                             pause_requested=pause_requested,
+                            pause_reason_fn=pause_reason_fn,
                         )
                     except KeyboardInterrupt:
                         state["pause"] = "interrupted"
@@ -1565,6 +1597,7 @@ def run_session(
                             wait=wait,
                             wall_deadline=wall_deadline,
                             pause_requested=pause_requested,
+                            pause_reason_fn=pause_reason_fn,
                         )
                     except KeyboardInterrupt:
                         state["pause"] = "interrupted"
