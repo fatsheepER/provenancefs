@@ -622,10 +622,15 @@ def test_tier1_batch_gating_preserves_prefix_on_small_prompts_and_batches_large(
     )
     assert st_large["phase"] == "complete"
     with archive(tmp_path / "sess_large") as db:
-        t1_events = db.execute("SELECT detail FROM events WHERE kind='compaction_tier1'").fetchall()
-    # Batch fold should have fired ONCE (folding a multi-message batch >= 8000 chars), NOT every turn!
-    assert len(t1_events) == 1
-    ev_detail = json.loads(t1_events[0]["detail"])
+        t1_events = db.execute("SELECT detail FROM events WHERE kind='compaction_tier1' ORDER BY id").fetchall()
+    # 1 single-tool truncation event (turn 1 `huge`) + 1 batch fold event (multi-message batch >= 8000 chars).
+    details = [json.loads(r["detail"]) for r in t1_events]
+    assert len(details) == st_large["compaction_tier1_count"] == 2
+    batch_events = [d for d in details if d.get("mode") == "batch_fold"]
+    single_events = [d for d in details if d.get("mode") == "single_tool_truncation"]
+    assert len(single_events) == 1
+    assert len(batch_events) == 1
+    ev_detail = batch_events[0]
     assert ev_detail["folded_count"] >= 2
     assert ev_detail["chars_saved"] > 6_000
 
@@ -747,7 +752,7 @@ def test_run_session_should_cancel_forwarding_and_clean_interrupted_cleanup(tmp_
         received_cancel_cb.append(should_cancel)
         assert callable(should_cancel)
         assert should_cancel() is False
-        observed["http_status"] = 200  # Even after HTTP 200 SSE open, charge_for_fuse must be 0!
+        observed["http_status"] = 200  # After HTTP 200 SSE open, estimated input+output tokens are accounted.
         cancel_flag = True
         assert should_cancel() is True
         raise RequestCancelled("operator stop during SSE stream")
@@ -768,10 +773,16 @@ def test_run_session_should_cancel_forwarding_and_clean_interrupted_cleanup(tmp_
     assert st_paused["pause"] == str(PauseReason.OPERATOR_STOP)
 
     with archive(sess_dir) as db:
-        rows = db.execute("SELECT status, charge_for_fuse FROM attempts ORDER BY id").fetchall()
+        rows = db.execute(
+            "SELECT status, usage, usage_estimated, input_tokens, output_tokens, charge_for_fuse FROM attempts ORDER BY id"
+        ).fetchall()
         assert len(rows) == 1
         assert rows[0]["status"] == "interrupted"
-        assert rows[0]["charge_for_fuse"] == 0
+        assert rows[0]["usage"] is None
+        assert rows[0]["usage_estimated"] == 1
+        assert rows[0]["input_tokens"] > 0
+        assert rows[0]["output_tokens"] == 0
+        assert rows[0]["charge_for_fuse"] == rows[0]["input_tokens"] + rows[0]["output_tokens"]
         ev_rows = db.execute("SELECT kind, detail FROM events WHERE kind='request_cancelled'").fetchall()
         assert len(ev_rows) == 1
 
@@ -816,10 +827,16 @@ def test_run_session_should_cancel_forwarding_and_clean_interrupted_cleanup(tmp_
     assert st_wall["phase"] == "paused"
     assert st_wall["pause"] == str(PauseReason.WALL_TIMEOUT)
     with archive(sess_wall) as db:
-        rows = db.execute("SELECT status, charge_for_fuse FROM attempts ORDER BY id").fetchall()
+        rows = db.execute(
+            "SELECT status, usage, usage_estimated, input_tokens, output_tokens, charge_for_fuse FROM attempts ORDER BY id"
+        ).fetchall()
         assert len(rows) == 1
         assert rows[0]["status"] == "interrupted"
-        assert rows[0]["charge_for_fuse"] == 0
+        assert rows[0]["usage"] is None
+        assert rows[0]["usage_estimated"] == 1
+        assert rows[0]["input_tokens"] > 0
+        assert rows[0]["output_tokens"] == 0
+        assert rows[0]["charge_for_fuse"] == rows[0]["input_tokens"] + rows[0]["output_tokens"]
 
 
 # ---------------------------------------------------------------------------
