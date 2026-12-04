@@ -64,10 +64,13 @@ _GIT_TRUNK_REF_TARGETS = frozenset({"main", "refs/heads/main"})
 _GIT_CONFLICT_SUBCMD_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:env\s+\S+=\S+\s+)*(?:/\S*/)?git\b[^;&|]*\b(pull|merge|rebase|cherry-pick)\b"
 )
+_PF_CONFLICT_RECEIPT_RE = re.compile(
+    r"CONFLICT \((?:text|artifact|binary|delete/modify|type|mode|link target|directory/file)\):"
+    r"|^(?:sync|publish): conflict \(",
+    re.MULTILINE,
+)
 _STALE_ARTIFACTS_HEADER_RE = re.compile(r"STALE\s+ARTIFACTS\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
 _STALE_COMMANDS_HEADER_RE = re.compile(r"STALE\s+(?:COMMANDS|TESTS)\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
-_STALE_ARTIFACTS_SUMMARY_RE = re.compile(r"\bstale_artifacts\s*:\s*(\d+)\b", re.IGNORECASE)
-_STALE_COMMANDS_SUMMARY_RE = re.compile(r"\bstale_(?:commands|tests)\s*:\s*(\d+)\b", re.IGNORECASE)
 
 
 def _parse_iso_ts(value: str | None) -> float | None:
@@ -249,13 +252,11 @@ def _load_git_events(run_dir: Path) -> tuple[int, int, int]:
 
 
 def _count_stale_mentions(text: str) -> tuple[int, int]:
-    """Return `(stale_artifacts_hits, stale_commands_hits)` from a tool output string."""
+    """Return `(stale_artifacts_hits, stale_commands_hits)` from rendered stale section headers."""
     if not text:
         return 0, 0
     art_section_hits = 0
     cmd_section_hits = 0
-    art_summary_hits = 0
-    cmd_summary_hits = 0
     for line in text.splitlines():
         m_art = _STALE_ARTIFACTS_HEADER_RE.search(line)
         if m_art:
@@ -269,13 +270,7 @@ def _count_stale_mentions(text: str) -> tuple[int, int]:
             rest = (m_cmd.group(2) or "").strip().lower()
             if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
                 cmd_section_hits += 1
-        for m_art_sum in _STALE_ARTIFACTS_SUMMARY_RE.finditer(line):
-            if int(m_art_sum.group(1)) > 0:
-                art_summary_hits += 1
-        for m_cmd_sum in _STALE_COMMANDS_SUMMARY_RE.finditer(line):
-            if int(m_cmd_sum.group(1)) > 0:
-                cmd_summary_hits += 1
-    return max(art_section_hits, art_summary_hits), max(cmd_section_hits, cmd_summary_hits)
+    return art_section_hits, cmd_section_hits
 
 
 def _is_effective_pf_sync_receipt(cmd: str, out_txt: str, exit_code: int) -> bool:
@@ -513,7 +508,7 @@ def _analyze_worker_session(
                 if arm == Arm.PF:
                     if _is_effective_pf_sync_receipt(cmd, out_txt, exit_code):
                         stats["pf_syncs"] += 1
-                    if "CONFLICT (text):" in out_txt or "CONFLICT (artifact):" in out_txt:
+                    if _PF_CONFLICT_RECEIPT_RE.search(out_txt):
                         stats["pf_conflicts"] += 1
                 elif _GIT_CONFLICT_SUBCMD_RE.search(cmd) and _is_git_conflict_output(out_txt):
                     stats["git_conflicts"] += 1
@@ -619,6 +614,10 @@ def collect_summary_metrics(
     else:
         store_conn = _open_ro_sqlite(root / PF_STATE_DIRNAME / STORE_DB_FILENAME)
         has_sync_events_table = False
+        has_conflict_events_table = False
+        conflict_events_cnt = 0
+        sync_conflict_cnt = 0
+        live_pf_conflicts = 0
         if store_conn is not None:
             try:
                 if _has_table(store_conn, "pf_sync_events"):
@@ -627,6 +626,16 @@ def collect_summary_metrics(
                         store_conn.execute(
                             "SELECT COUNT(*) FROM pf_sync_events WHERE state IN ('synced', 'conflict')"
                         ).fetchone()[0]
+                    )
+                    sync_conflict_cnt = int(
+                        store_conn.execute(
+                            "SELECT COUNT(*) FROM pf_sync_events WHERE state = 'conflict'"
+                        ).fetchone()[0]
+                    )
+                if _has_table(store_conn, "pf_conflict_events"):
+                    has_conflict_events_table = True
+                    conflict_events_cnt = int(
+                        store_conn.execute("SELECT COUNT(*) FROM pf_conflict_events").fetchone()[0]
                     )
                 if _has_table(store_conn, "publications"):
                     trunk_publishes = int(
@@ -644,14 +653,16 @@ def collect_summary_metrics(
                         k = str(row["kind"])
                         if k in passive_notices_by_kind:
                             passive_notices_by_kind[k] = int(row["cnt"])
-                db_conflicts = 0
                 if _has_table(store_conn, "pf_conflicts"):
-                    db_conflicts = int(store_conn.execute("SELECT COUNT(*) FROM pf_conflicts").fetchone()[0])
-                merge_conflicts = max(pf_conflicts_from_receipts, db_conflicts)
+                    live_pf_conflicts = int(store_conn.execute("SELECT COUNT(*) FROM pf_conflicts").fetchone()[0])
             finally:
                 store_conn.close()
         if not has_sync_events_table:
             trunk_syncs = pf_syncs
+        if has_conflict_events_table or has_sync_events_table:
+            merge_conflicts = max(conflict_events_cnt, sync_conflict_cnt, pf_conflicts_from_receipts)
+        else:
+            merge_conflicts = max(pf_conflicts_from_receipts, 1 if live_pf_conflicts > 0 else 0)
 
     # Wall clock ms fallback from run_state timestamps if not passed explicitly.
     effective_wall_ms = wall_clock_ms

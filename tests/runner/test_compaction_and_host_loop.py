@@ -182,25 +182,28 @@ def test_tier2_compaction_template_git_vs_pf_and_16k_tail(tmp_path: Path) -> Non
             transport=mock_transport,
         )
 
-    # 1. Exact rebuilt template: [System] + [5-section summary] + [Objective snapshot] + [~16K raw tail]
+    # 1. Exact rebuilt template: [System] + [5-section summary + Objective snapshot (single user msg)] + [~16K raw tail]
     assert res_git.messages[0] == {"role": "system", "content": "SYSTEM_PROMPT_MARKER"}
+    assert res_git.messages[1]["role"] == "user"
+    assert res_git.messages[1]["content"] == f"{res_git.summary_text}\n\n{res_git.workspace_snapshot}"
     for title in COMPACTION_SECTION_TITLES:
         assert f"## {title}" in res_git.messages[1]["content"]
-    assert "[Host Objective Workspace Snapshot]" in res_git.messages[2]["content"]
+    assert "[Host Objective Workspace Snapshot]" in res_git.messages[1]["content"]
 
-    # 2. Git vs PF snapshot differentiation
-    assert "[Arm: git]" in res_git.messages[2]["content"]
-    assert "git status -s" in res_git.messages[2]["content"]
-    assert "M app.py" in res_git.messages[2]["content"]
-    assert "board list" in res_git.messages[2]["content"]
+    # 2. Git vs PF snapshot differentiation (both inside the single merged user message & `workspace_snapshot`)
+    assert "[Arm: git]" in res_git.messages[1]["content"]
+    assert "git status -s" in res_git.messages[1]["content"]
+    assert "M app.py" in res_git.messages[1]["content"]
+    assert "board list" in res_git.messages[1]["content"]
 
-    assert "[Arm: pf]" in res_pf.messages[2]["content"]
-    assert "pf status" in res_pf.messages[2]["content"]
-    assert "STALE ARTIFACTS" in res_pf.messages[2]["content"]
-    assert "board list" in res_pf.messages[2]["content"]
+    assert res_pf.messages[1]["content"] == f"{res_pf.summary_text}\n\n{res_pf.workspace_snapshot}"
+    assert "[Arm: pf]" in res_pf.messages[1]["content"]
+    assert "pf status" in res_pf.messages[1]["content"]
+    assert "STALE ARTIFACTS" in res_pf.messages[1]["content"]
+    assert "board list" in res_pf.messages[1]["content"]
 
-    # 3. Raw tail stays <= 16K tokens, preserves recent turns intact, and never starts with an orphan `tool` message
-    raw_tail = res_git.messages[3:]
+    # 3. Raw tail stays <= 16K tokens, preserves recent turns intact, and never starts with an orphan `tool` or duplicate `user` message
+    raw_tail = res_git.messages[2:]
     assert len(raw_tail) >= 4  # Multiple recent assistant+tool pairs kept
     assert raw_tail[0]["role"] == "assistant"
     assert res_git.tail_tokens_est <= DEFAULT_COMPACT_TAIL_TOKENS

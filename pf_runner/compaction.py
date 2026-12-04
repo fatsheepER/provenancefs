@@ -17,8 +17,7 @@ Tier 2 (provider-driven structured handoff):
     5. 未决问题与下一步
 - Rebuilds messages strictly per template:
     [System Prompt]
-    + [5-section structured summary]
-    + [Host objective workspace snapshot callback (Git: git status -s + board list; PF: pf status + board list)]
+    + [5-section structured summary + Host objective workspace snapshot (single user message)]
     + [Recent ~16K tokens raw tail] (`DEFAULT_COMPACT_TAIL_TOKENS`)
 """
 
@@ -27,12 +26,13 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import logging
 import re
 import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pf_runner.host_provider as host_provider
@@ -61,7 +61,9 @@ DEFAULT_TIER1_SNIPPET_CHARS = 240
 DEFAULT_TIER1_FOLD_TRIGGER_TOKENS = 40_000
 DEFAULT_TIER1_FOLD_TRIGGER_FRACTION = 0.50
 DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS = 16_000
-DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS = 4_096
+DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS = 16_384
+
+logger = logging.getLogger(__name__)
 
 _COMPACTION_SUMMARY_HEADER = "[Compacted Session Handoff Summary]"
 _WORKSPACE_SNAPSHOT_HEADER = "[Host Objective Workspace Snapshot]"
@@ -538,6 +540,106 @@ def format_five_section_summary(sections: dict[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
+def _extract_prior_compaction_sections(messages: Sequence[dict[str, Any]]) -> dict[str, str] | None:
+    """Return parsed 5 sections from the most recent prior compaction handoff message, if any."""
+    for msg in reversed(messages):
+        if msg.get("role") != "user":
+            continue
+        content = str(msg.get("content") or "")
+        if not content.startswith(_COMPACTION_SUMMARY_HEADER):
+            continue
+        body = content[len(_COMPACTION_SUMMARY_HEADER) :]
+        snap_idx = body.find(_WORKSPACE_SNAPSHOT_HEADER)
+        if snap_idx != -1:
+            body = body[:snap_idx]
+        parsed = parse_five_section_summary(body.strip())
+        if any(v.strip() and v.strip() != "- (无)" for v in parsed.values()):
+            return parsed
+    return None
+
+
+def _build_empty_summary_fallback(messages: Sequence[dict[str, Any]]) -> dict[str, str]:
+    """Construct a deterministic non-empty 5-section summary when the summarizer returns empty content."""
+    prior = _extract_prior_compaction_sections(messages)
+    section_lines: dict[str, list[str]] = {title: [] for title in COMPACTION_SECTION_TITLES}
+    if prior is not None:
+        for title in COMPACTION_SECTION_TITLES:
+            val = (prior.get(title) or "").strip()
+            if val and val != "- (无)":
+                section_lines[title].append(val)
+
+    t_goal, t_changes, t_verif, t_dead, t_next = COMPACTION_SECTION_TITLES
+    if not section_lines[t_goal]:
+        for msg in messages:
+            if msg.get("role") != "user":
+                continue
+            content = str(msg.get("content") or "").strip()
+            if not content or content.startswith((_COMPACTION_SUMMARY_HEADER, _WORKSPACE_SNAPSHOT_HEADER)):
+                continue
+            excerpt = " ".join(line.strip() for line in content.splitlines()[:6] if line.strip()).strip()
+            if len(excerpt) > 500:
+                excerpt = excerpt[:497] + "..."
+            if excerpt:
+                section_lines[t_goal].append(f"- 原始任务摘要: {excerpt}")
+                break
+
+    call_index = _build_tool_call_index(messages)
+    modified_paths: list[str] = []
+    seen_paths: set[str] = set()
+    bash_results: list[str] = []
+    failed_cmds: list[str] = []
+
+    for msg in messages:
+        if msg.get("role") != "tool":
+            continue
+        cid = str(msg.get("tool_call_id") or "")
+        tool_name, tool_args = call_index.get(cid, ("", {}))
+        raw_content = str(msg.get("content") or "")
+        parsed: Any = None
+        try:
+            parsed = json.loads(raw_content)
+        except ValueError:
+            parsed = None
+
+        if tool_name in ("write_file", "edit_file"):
+            has_err = isinstance(parsed, dict) and bool(parsed.get("error"))
+            path = str((parsed.get("path") if isinstance(parsed, dict) else None) or tool_args.get("path") or "").strip()
+            if path and not has_err and path not in seen_paths:
+                seen_paths.add(path)
+                modified_paths.append(path)
+        elif tool_name == "bash":
+            cmd = " ".join(str(tool_args.get("command") or "").split())
+            if not cmd:
+                continue
+            if len(cmd) > 140:
+                cmd = cmd[:137] + "..."
+            exit_code = parsed.get("exit_code") if isinstance(parsed, dict) else None
+            entry = f"- `{cmd}` (exit={exit_code})" if exit_code is not None else f"- `{cmd}`"
+            bash_results.append(entry)
+            if isinstance(exit_code, int) and exit_code != 0:
+                failed_cmds.append(entry)
+
+    if modified_paths:
+        recent_paths = modified_paths[-12:]
+        section_lines[t_changes].append("- 近期写入/编辑文件: " + ", ".join(f"`{p}`" for p in recent_paths))
+
+    if bash_results:
+        section_lines[t_verif].extend(bash_results[-8:])
+
+    if failed_cmds and not section_lines[t_dead]:
+        section_lines[t_dead].extend(failed_cmds[-4:])
+
+    section_lines[t_next].append(
+        "- [Fallback Notice] 本次 Tier 2 压缩模型返回空正文，已自动保留先前压缩摘要与近期工具执行事实；请结合下方实时工作区快照与近期原始对话尾部继续推进。"
+    )
+
+    result: dict[str, str] = {}
+    for title in COMPACTION_SECTION_TITLES:
+        body = "\n".join(line for line in section_lines[title] if line.strip()).strip()
+        result[title] = body if body else "- (无)"
+    return result
+
+
 def _group_atomic_messages(messages: Sequence[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Group non-system messages into atomic turns so assistant(tool_calls) and tool replies never split."""
     groups: list[list[dict[str, Any]]] = []
@@ -721,8 +823,7 @@ def compact_tier2(
 
     Rebuilt message layout:
         [System Prompt]
-        + [5-section structured summary]
-        + [Host objective workspace snapshot]
+        + [5-section structured summary + Host objective workspace snapshot (single user message)]
         + [Recent ~16K tokens raw tail]
     """
     if not messages:
@@ -741,8 +842,9 @@ def compact_tier2(
         },
     ]
 
-    max_out = min(provider.max_output_tokens, DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS)
-    req_body = encode(provider.body(compaction_prompt_messages, tools=None, max_output_tokens=max_out))
+    compaction_provider = replace(provider, reasoning_effort="low")
+    max_out = min(compaction_provider.max_output_tokens, DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS)
+    req_body = encode(compaction_provider.body(compaction_prompt_messages, tools=None, max_output_tokens=max_out))
     logical_id = f"compact-{uuid.uuid4().hex[:12]}"
     observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
 
@@ -754,7 +856,7 @@ def compact_tier2(
                 db,
                 logical_id,
                 req_body,
-                provider.identity,
+                compaction_provider.identity,
                 time.time(),
                 purpose="compaction",
             )
@@ -769,7 +871,7 @@ def compact_tier2(
             retry_kwargs["should_cancel"] = should_stop
         response_msg = clean(
             send_with_retry(
-                provider,
+                compaction_provider,
                 session_id,
                 req_body,
                 observed,
@@ -802,7 +904,23 @@ def compact_tier2(
         raise
 
     raw_summary = str(response_msg.get("content") or "")
-    sections = parse_five_section_summary(raw_summary)
+    used_empty_fallback = False
+    if not raw_summary.strip():
+        used_empty_fallback = True
+        sections = _build_empty_summary_fallback(messages)
+    else:
+        sections = parse_five_section_summary(raw_summary)
+        if all(v.strip() == "- (无)" for v in sections.values()):
+            used_empty_fallback = True
+            sections = _build_empty_summary_fallback(messages)
+    if used_empty_fallback:
+        logger.warning(
+            "Tier 2 compaction returned empty summary content (session_id=%s, attempt_id=%s, reason=%s); "
+            "using deterministic fallback preserving prior summary and recent tool facts.",
+            session_id,
+            attempt_id,
+            reason,
+        )
     summary_text = format_five_section_summary(sections)
 
     if db is not None and attempt_id is not None:
@@ -832,26 +950,28 @@ def compact_tier2(
 
     rebuilt: list[dict[str, Any]] = [
         system_msg,
-        {"role": "user", "content": summary_text},
-        {"role": "user", "content": snapshot_text},
+        {"role": "user", "content": f"{summary_text}\n\n{snapshot_text}"},
         *raw_tail,
     ]
 
     if db is not None:
-        with db:
-            event(
-                db,
-                "compaction_tier2",
-                {
-                    "reason": reason,
-                    "attempt_id": attempt_id,
-                    "replaced_messages": len(messages),
-                    "kept_tail_messages": len(raw_tail),
-                    "tail_tokens_est": tail_tokens_est,
-                    "compaction_usage": compaction_usage.to_dict(),
-                    "sections": list(COMPACTION_SECTION_TITLES),
-                },
+        event_payload: dict[str, Any] = {
+            "reason": reason,
+            "attempt_id": attempt_id,
+            "replaced_messages": len(messages),
+            "kept_tail_messages": len(raw_tail),
+            "tail_tokens_est": tail_tokens_est,
+            "compaction_usage": compaction_usage.to_dict(),
+            "sections": list(COMPACTION_SECTION_TITLES),
+            "empty_summary_fallback": used_empty_fallback,
+        }
+        if used_empty_fallback:
+            event_payload["fallback_note"] = (
+                "provider returned empty compaction summary content; "
+                "preserved prior compaction summary and deterministic recent tool facts"
             )
+        with db:
+            event(db, "compaction_tier2", event_payload)
 
     return Tier2CompactionResult(
         messages=rebuilt,
