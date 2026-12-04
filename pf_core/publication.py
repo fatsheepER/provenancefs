@@ -15,6 +15,7 @@ Design principles (VISION.md):
 
 from __future__ import annotations
 
+import json
 import posixpath
 import sqlite3
 import stat
@@ -349,6 +350,40 @@ def _summarize_reconcile(
     return tuple(pulled), tuple(merged)
 
 
+def _record_conflict_event_in_tx(
+    store: Store,
+    *,
+    session_id: str,
+    op: str,
+    from_basis: int,
+    head_pub: int,
+    conflicts: Sequence[Mapping[str, Any]],
+    created_at: str | None = None,
+) -> None:
+    if not conflicts:
+        return
+    paths = sorted({str(c["path"]) for c in conflicts if c.get("path")})
+    kinds = sorted({str(c["kind"]) for c in conflicts if c.get("kind")})
+    store.db.execute(
+        """
+        INSERT INTO pf_conflict_events(
+            session_id, op, from_basis, head_pub,
+            conflict_count, paths_json, kinds_json, created_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            session_id,
+            op,
+            int(from_basis),
+            int(head_pub),
+            len(conflicts),
+            json.dumps(paths, separators=(",", ":"), ensure_ascii=False),
+            json.dumps(kinds, separators=(",", ":"), ensure_ascii=False),
+            created_at or _utc_now_iso(),
+        ),
+    )
+
+
 def sync(
     store: Store,
     session: str,
@@ -401,6 +436,7 @@ def sync(
                     if conflicts
                     else ("noop" if head == old_basis and not pulled and not merged else "synced")
                 )
+                now_iso = _utc_now_iso()
                 store.db.execute(
                     """
                     INSERT INTO pf_sync_events(
@@ -417,9 +453,19 @@ def sync(
                         len(merged),
                         len(conflicts),
                         event_state,
-                        _utc_now_iso(),
+                        now_iso,
                     ),
                 )
+                if conflicts:
+                    _record_conflict_event_in_tx(
+                        store,
+                        session_id=sid,
+                        op="sync",
+                        from_basis=old_basis,
+                        head_pub=head,
+                        conflicts=conflicts,
+                        created_at=now_iso,
+                    )
                 return SyncResult(
                     state="conflict" if conflicts else "synced",
                     session_id=sid,
@@ -495,6 +541,14 @@ def publish(
                 pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
 
                 if conflicts:
+                    _record_conflict_event_in_tx(
+                        store,
+                        session_id=sid,
+                        op="publish",
+                        from_basis=old_basis,
+                        head_pub=head,
+                        conflicts=conflicts,
+                    )
                     return PublishResult(
                         state="conflict",
                         session_id=sid,

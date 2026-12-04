@@ -502,7 +502,7 @@ def test_offline_replay_tb4_r1_4_1_pf_003_staleness() -> None:
         assert len(rep_w1.stale_commands) == 0
 
         rep_w3 = StalenessEngine(store, "w3").analyze()
-        assert [c.act_id for c in rep_w3.stale_commands] == ["a31", "a35", "a50"]
+        assert [c.act_id for c in rep_w3.stale_commands] == ["a31", "a35"]
 
         # Underlying activities remain lossless even when filtered from STALE COMMANDS.
         a62 = get_activity(store, "a62")

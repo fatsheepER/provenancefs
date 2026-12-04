@@ -281,8 +281,8 @@ def test_pf_workspace_prompt_documents_optional_log_path_and_keeps_symmetry() ->
 # ---------------------------------------------------------------------------
 
 
-def test_in_flight_peers_excludes_tier2_artifacts_and_preserves_source_and_ast_matching(tmp_path: Path) -> None:
-    store, _ = _make_store(tmp_path, {"README.md": "# test\n"})
+def test_in_flight_peers_excludes_tier2_artifacts_and_enforces_same_path_passive_gating(tmp_path: Path) -> None:
+    store, _ = _make_store(tmp_path, {"README.md": "# test\n", "submission/existing.py": "X = 1\n"})
     try:
         store.dispatch("w1", worker_id="w1")
         store.dispatch("w2", worker_id="w2")
@@ -309,9 +309,10 @@ def test_in_flight_peers_excludes_tier2_artifacts_and_preserves_source_and_ast_m
         for name in ("proto_cf.npy", "proto_corr.npy", "proto_q.npy", "walk.npz"):
             assert tiers[f"work/{name}"] == Tier.ARTIFACT
 
-        # Default `in_flight_peers()` excludes Tier-2 artifacts completely.
+        # Default `in_flight_peers()` excludes Tier-2 artifacts completely and classifies trunk dir as Tier A.
         default_peers = q2.in_flight_peers()
         assert [p.path for p in default_peers] == ["submission/biped_core.py"]
+        assert default_peers[0].tier == "A"
         assert "+solve_inputs" in default_peers[0].symbols
 
         # Opt-in `include_artifacts=True` still surfaces Tier-2 drafts if explicitly requested.
@@ -319,12 +320,16 @@ def test_in_flight_peers_excludes_tier2_artifacts_and_preserves_source_and_ast_m
         assert len(all_peers) == 5
         assert "work/proto_cf.npy" in {p.path for p in all_peers}
 
-        # Cross-file AST symbol overlap still fires for Tier-1 source drafts!
+        # Cross-file bare AST symbol overlap MUST NOT fire passive `in_flight` (R5 anti-heuristic);
+        # same-path touch of `submission/biped_core.py` DOES fire passive `in_flight`!
         _write_via_view(v2, "submission/w2_solver.py", "def solve_inputs(q):\n    return q\n")
-        ctx_src = q2.on_file_touch("submission/w2_solver.py", op="write")
-        inf_src = [n for n in ctx_src.notices if n.kind == PassiveNoticeKind.IN_FLIGHT]
-        assert len(inf_src) == 1
-        assert "submission/biped_core.py" in inf_src[0].line
+        ctx_cross = q2.on_file_touch("submission/w2_solver.py", op="write")
+        assert not [n for n in ctx_cross.notices if n.kind == PassiveNoticeKind.IN_FLIGHT]
+
+        ctx_same = q2.on_file_touch("submission/biped_core.py", op="write")
+        inf_same = [n for n in ctx_same.notices if n.kind == PassiveNoticeKind.IN_FLIGHT]
+        assert len(inf_same) == 1
+        assert "submission/biped_core.py" in inf_same[0].line
 
         # Touching the same Tier-2 artifact path produces NO in-flight passive noise.
         _write_via_view(v2, "work/proto_cf.npy", b"\x93NUMPY\x01\x00" + b"\x01" * 64)
@@ -337,7 +342,7 @@ def test_in_flight_peers_excludes_tier2_artifacts_and_preserves_source_and_ast_m
         disp_w2 = PFCliDispatcher(ValidationRunner(store, "w2", ws_w2, boundary=v2))
         st_txt = disp_w2.dispatch(["status"]).stdout
         assert "IN-FLIGHT: w1 creating submission/biped_core.py" in st_txt
-        assert "proto_cf.npy" not in st_txt.split("IN-FLIGHT", 1)[1]
+        assert "proto_cf.npy" not in st_txt.split("IN-FLIGHT", 1)[1].split("DRAFTS", 1)[0]
         assert "walk.npz" not in st_txt
 
         st_json = json.loads(disp_w2.dispatch(["status", "--json"]).stdout)
@@ -346,19 +351,22 @@ def test_in_flight_peers_excludes_tier2_artifacts_and_preserves_source_and_ast_m
         store.close()
 
 
-def test_format_status_text_compact_in_flight_cap(tmp_path: Path) -> None:
-    assert 6 <= DEFAULT_STATUS_IN_FLIGHT_LIMIT <= 8
+def test_format_status_text_compact_in_flight_cap_and_tier_b_collapse(tmp_path: Path) -> None:
+    assert DEFAULT_STATUS_IN_FLIGHT_LIMIT == 5
 
-    store, _ = _make_store(tmp_path, {"README.md": "# compact\n"})
+    store, _ = _make_store(tmp_path, {"README.md": "# compact\n", "submission/base.py": "BASE = 1\n"})
     try:
         store.dispatch("w1", worker_id="w1")
         store.dispatch("w2", worker_id="w2")
         v1 = View(store, "w1")
         v2 = View(store, "w2")
 
-        # w1 drafts 10 Tier-1 source files + 5 Tier-2 artifacts.
-        for idx in range(1, 11):
-            _write_via_view(v1, f"work/src_{idx:02d}.py", f"def fn_{idx}():\n    return {idx}\n")
+        # w1 drafts 7 Tier-A source files (inside existing trunk dir `submission/`),
+        # 4 Tier-B source files (inside new unpublished dir `work/`), and 5 Tier-2 artifacts.
+        for idx in range(1, 8):
+            _write_via_view(v1, f"submission/mod_{idx:02d}.py", f"def fn_{idx}():\n    return {idx}\n")
+        for idx in range(1, 5):
+            _write_via_view(v1, f"work/src_{idx:02d}.py", f"def scratch_{idx}():\n    return {idx}\n")
         for idx in range(1, 6):
             _write_via_view(v1, f"work/bin_{idx:02d}.npy", b"\x93NUMPY\x01\x00" + bytes([idx]) * 32)
 
@@ -367,21 +375,26 @@ def test_format_status_text_compact_in_flight_cap(tmp_path: Path) -> None:
         runner_w2 = ValidationRunner(store, "w2", ws_w2, boundary=v2)
         report = runner_w2.status()
 
-        # Only the 10 Tier-1 source drafts enter `in_flight_peers`.
-        assert len(report.in_flight_peers) == 10
+        # Only the 11 Tier-1 source drafts enter `in_flight_peers` (7 Tier A + 4 Tier B).
+        assert len(report.in_flight_peers) == 11
+        assert sum(1 for p in report.in_flight_peers if p["tier"] == "A") == 7
+        assert sum(1 for p in report.in_flight_peers if p["tier"] == "B") == 4
 
         default_txt = format_status_text(report, show_all=False)
-        assert "IN-FLIGHT (10):" in default_txt
-        overflow = 10 - DEFAULT_STATUS_IN_FLIGHT_LIMIT
-        assert f"... (+{overflow} more; run `pf status --all`)" in default_txt
+        assert "IN-FLIGHT (11):" in default_txt
+        assert "... (+2 more; run `pf status --all`)" in default_txt
+        assert "+4 unpublished peer draft(s) outside trunk dirs (pf status --all)" in default_txt
+        assert "work/src_01.py" not in default_txt
         assert "bin_01.npy" not in default_txt
         assert "STALE ARTIFACTS: none" in default_txt
         assert "STALE COMMANDS: none" in default_txt
         assert len(default_txt.splitlines()) <= 20
 
         all_txt = format_status_text(report, show_all=True)
-        assert "work/src_10.py" in all_txt
+        assert "submission/mod_07.py" in all_txt
+        assert "work/src_04.py" in all_txt
         assert "... (+" not in all_txt
+        assert "outside trunk dirs" not in all_txt
         assert "bin_01.npy" not in all_txt
     finally:
         store.close()
@@ -397,15 +410,22 @@ def test_readonly_pf005_store_w2_status_and_w3_pf_log_dot(tmp_path: Path) -> Non
     shutil.copy2(PF_005_STORE_PATH, copy_db)
 
     with Store(copy_db) as store:
-        # 1. w2 `pf status` no longer lists any `work/proto_*.npy` in IN-FLIGHT and fits in <= 25 lines.
+        # 1. Inspecting PF-005 at its live timestamp separates Tier A (`submission/*`) from Tier B (`work/*`)
+        #    and excludes all Tier-2 `.npy`/`.npz` drafts.
+        max_mtime = int(store.db.execute("SELECT MAX(mtime_ns) FROM versions").fetchone()[0])
+        live_peers = FileQueries(store, "w2").in_flight_peers(now_ns=max_mtime)
+        live_paths = [p.path for p in live_peers]
+        assert live_paths, "expected active Tier-1 source peers at PF-005 live timestamp"
+        assert not any(p.endswith(".npy") or p.endswith(".npz") for p in live_paths)
+        tier_a_paths = [p.path for p in live_peers if p.tier == "A"]
+        tier_b_paths = [p.path for p in live_peers if p.tier == "B"]
+        assert "submission/biped_core.py" in tier_a_paths
+        assert "submission/core3.py" in tier_a_paths
+        assert any(p.startswith("work/") for p in tier_b_paths)
+
+        # 2. Default `pf status` fits compactly in <= 25 lines and omits `.npy` drafts.
         runner_w2 = ValidationRunner(store, "w2", tmp_path)
         rep_w2 = runner_w2.status()
-        in_flight_paths = [p["path"] for p in rep_w2.in_flight_peers]
-        assert in_flight_paths, "expected active Tier-1 source peers in PF-005"
-        assert not any(p.endswith(".npy") or p.endswith(".npz") for p in in_flight_paths)
-        assert "submission/biped_core.py" in in_flight_paths
-        assert "submission/core3.py" in in_flight_paths
-
         txt_w2 = format_status_text(rep_w2, show_all=False)
         assert "proto_cf.npy" not in txt_w2
         assert "proto_corr.npy" not in txt_w2
@@ -416,7 +436,7 @@ def test_readonly_pf005_store_w2_status_and_w3_pf_log_dot(tmp_path: Path) -> Non
         assert "help:" in txt_w2
         assert len(txt_w2.splitlines()) <= 25
 
-        # 2. w3 `pf log .` routes cleanly to trunk_log identically to bare `pf log`.
+        # 3. w3 `pf log .` routes cleanly to trunk_log identically to bare `pf log`.
         disp_w3 = PFCliDispatcher(ValidationRunner(store, "w3", tmp_path))
         r_bare = disp_w3.dispatch(["log"])
         r_dot = disp_w3.dispatch(["log", "."])

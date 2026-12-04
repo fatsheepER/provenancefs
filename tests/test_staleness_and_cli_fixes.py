@@ -343,9 +343,10 @@ def test_status_section_caps_bare_dirs_and_show_all_toggle() -> None:
 
     assert "STALE COMMANDS (12):" in default_txt
     assert f"... (+{12 - DEFAULT_STATUS_STALE_COMMANDS_LIMIT} more; run `pf status --all`)" in default_txt
-    # Most recent stale commands (a12..a5) are preferred over oldest (a1..a4).
+    # Most recent stale commands (a12..a10 under R5 cap=3) are preferred over older (a9..a1).
     assert "  a12: python3 run_12.py" in default_txt
-    assert "  a5: python3 run_05.py" in default_txt
+    assert "  a10: python3 run_10.py" in default_txt
+    assert "  a9: python3 run_09.py" not in default_txt
     assert "  a1: python3 run_01.py" not in default_txt
     assert "  a4: python3 run_04.py" not in default_txt
 

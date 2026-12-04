@@ -49,6 +49,7 @@ from .dead_ends import discard
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC
 from .publication import normalize_workspace_path, publish, sync
 from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries
+from .staleness import StalenessEngine
 
 VALID_COMMANDS = (
     "status",
@@ -477,10 +478,22 @@ class PFCliDispatcher:
             cwd=rel_cwd,
             boundary=self.boundary,
         )
+        stale_artifacts: tuple[Any, ...] = ()
+        if res.state == "published":
+            try:
+                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+            except Exception:
+                stale_artifacts = ()
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
-            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=exit_code, stdout=format_publish_text(res))
+            payload = res.to_dict()
+            if res.state == "published":
+                payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(
+            exit_code=exit_code,
+            stdout=format_publish_text(res, stale_artifacts=stale_artifacts),
+        )
 
     def _handle_sync(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
         resolved: list[str] = []
@@ -514,10 +527,22 @@ class PFCliDispatcher:
             cwd=rel_cwd,
             boundary=self.boundary,
         )
+        stale_artifacts: tuple[Any, ...] = ()
+        if res.state == "synced" and (res.pulled or res.merged):
+            try:
+                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+            except Exception:
+                stale_artifacts = ()
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
-            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=exit_code, stdout=format_sync_text(res))
+            payload = res.to_dict()
+            if res.state == "synced":
+                payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(
+            exit_code=exit_code,
+            stdout=format_sync_text(res, stale_artifacts=stale_artifacts),
+        )
 
     def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
         note = ""

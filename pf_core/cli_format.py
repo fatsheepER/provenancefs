@@ -8,6 +8,7 @@ import stat
 from collections.abc import Sequence
 from typing import Any
 
+from .contracts import Tier
 from .dead_ends import DeadEndDetail, DeadEndSummary, DiscardResult
 from .publication import PublishResult, SyncResult
 from .queries import LogResult, TrunkLogResult
@@ -16,12 +17,15 @@ from .staleness import ImpactReport
 PF_CLI_VERSION = "0.2.0"
 
 DEFAULT_CMD_PREVIEW_CHARS = 120
-DEFAULT_STATUS_DRAFTS_LIMIT = 15
-DEFAULT_STATUS_PEER_UPDATES_LIMIT = 8
-DEFAULT_STATUS_IN_FLIGHT_LIMIT = 6
-DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT = 10
-DEFAULT_STATUS_STALE_COMMANDS_LIMIT = 8
+DEFAULT_STATUS_DRAFTS_LIMIT = 8
+DEFAULT_STATUS_PEER_UPDATES_LIMIT = 5
+DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
+DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT = 5
+DEFAULT_STATUS_STALE_COMMANDS_LIMIT = 3
 DEFAULT_STATUS_STALE_TESTS_LIMIT = 10
+DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
+DEFAULT_STATUS_HELP_LIMIT = 2
+DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT = 3
 
 _TOON_SCALAR_UNSAFE_RE = re.compile(r'[:\"\\\n\r\t]')
 _TOON_CELL_UNSAFE_RE = re.compile(r'[,:\"\\\n\r\t]')
@@ -189,7 +193,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         ),
     ]
 
-    # Pending conflicts first if any.
+    # 1. CONFLICTS (highest urgency).
     conflicts = tuple(getattr(report, "conflicts", ()) or ())
     if conflicts:
         conf_items = []
@@ -201,11 +205,83 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             )
         _append_section_lines(lines, "CONFLICTS", conf_items)
 
-    # Drafts with changed symbol evolution (omitting bare directories).
+    # 2. STALE ARTIFACTS (default max 5).
+    _append_section_lines(
+        lines,
+        "STALE ARTIFACTS",
+        [a.format_compact() for a in report.staleness.stale_artifacts],
+        limit=None if show_all else DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
+    )
+
+    # 3. PEER UPDATES (default max 5; collapse non-overlapping unsynced peer files).
+    peer_updates = tuple(getattr(report, "peer_updates", ()) or ())
+    other_peers = int(getattr(report, "other_peer_updates_count", 0) or 0)
+    if peer_updates or other_peers:
+        peer_items: list[str] = []
+        p_limit = len(peer_updates) if show_all else DEFAULT_STATUS_PEER_UPDATES_LIMIT
+        for p in peer_updates[:p_limit]:
+            syms = p.get("symbols") or []
+            cl = p.get("changed_lines") or "+0/-0"
+            delta_str = f"{', '.join(syms[:4])} ({cl})" if syms else cl
+            note = p.get("note") or p.get("reason") or ""
+            note_part = f' | "{compact_text(note, 100)}"' if note else ""
+            peer_items.append(
+                f"{p.get('peer_handle')} [{p.get('author_label')}, pub #{p.get('publication')}] {delta_str}{note_part}"
+            )
+        if len(peer_updates) > p_limit:
+            peer_items.append(f"... (+{len(peer_updates) - p_limit} more; run `pf status --all`)")
+        if other_peers > 0:
+            peer_items.append(f"+{other_peers} other unsynced peer file(s); run pf log")
+        _append_section_lines(lines, "PEER UPDATES", peer_items)
+
+    # 4. IN-FLIGHT (Tier A max 5 + Tier B summary; zero draft content leak).
+    in_flight = tuple(getattr(report, "in_flight_peers", ()) or ())
+    if in_flight:
+        def _fmt_in_flight(item: dict[str, Any]) -> str:
+            syms = item.get("symbols") or []
+            sym_part = f" ({', '.join(syms[:4])})" if syms else ""
+            return f"{item.get('author_label')} {item.get('action')} {item.get('path')}{sym_part} [unpublished]"
+
+        tier_a = [item for item in in_flight if item.get("tier", "A") != "B"]
+        tier_b = [item for item in in_flight if item.get("tier", "A") == "B"]
+        if show_all:
+            inf_items = [_fmt_in_flight(item) for item in (*tier_a, *tier_b)]
+            _append_section_lines(lines, "IN-FLIGHT", inf_items, limit=None)
+        elif not tier_a and tier_b:
+            lines.append(
+                f"IN-FLIGHT: +{len(tier_b)} unpublished peer draft(s) outside trunk dirs (pf status --all)"
+            )
+        elif len(tier_a) == 1 and not tier_b:
+            lines.append(f"IN-FLIGHT: {_fmt_in_flight(tier_a[0])}")
+        else:
+            lines.append(f"IN-FLIGHT ({len(in_flight)}):")
+            for item in tier_a[:DEFAULT_STATUS_IN_FLIGHT_LIMIT]:
+                lines.append(f"  {_fmt_in_flight(item)}")
+            if len(tier_a) > DEFAULT_STATUS_IN_FLIGHT_LIMIT:
+                lines.append(
+                    f"  ... (+{len(tier_a) - DEFAULT_STATUS_IN_FLIGHT_LIMIT} more; run `pf status --all`)"
+                )
+            if tier_b:
+                lines.append(
+                    f"  +{len(tier_b)} unpublished peer draft(s) outside trunk dirs (pf status --all)"
+                )
+
+    # 5. DRAFTS (default max 8, prioritizing existing trunk paths/dirs & Tier 2 artifacts).
     draft_evo: dict[str, dict[str, Any]] = getattr(report, "draft_evolution", {}) or {}
     if visible_drafts:
+        def _draft_sort_key(d: Any) -> tuple[int, str]:
+            evo = draft_evo.get(d.path) or {}
+            if getattr(d, "base_version", None) is not None:
+                return (0, d.path)
+            if getattr(d, "tier", None) == Tier.ARTIFACT:
+                return (1, d.path)
+            if evo.get("in_trunk_dir"):
+                return (2, d.path)
+            return (3, d.path)
+
+        ordered_drafts = visible_drafts if show_all else sorted(visible_drafts, key=_draft_sort_key)
         draft_items: list[str] = []
-        for d in visible_drafts:
+        for d in ordered_drafts:
             evo = draft_evo.get(d.path)
             evo_parts: list[str] = [d.tier.label]
             if d.deleted:
@@ -230,64 +306,18 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     else:
         lines.append("DRAFTS: none")
 
-    # Peer overlapping updates.
-    peer_updates = tuple(getattr(report, "peer_updates", ()) or ())
-    other_peers = int(getattr(report, "other_peer_updates_count", 0) or 0)
-    if peer_updates or other_peers:
-        peer_items: list[str] = []
-        p_limit = len(peer_updates) if show_all else DEFAULT_STATUS_PEER_UPDATES_LIMIT
-        for p in peer_updates[:p_limit]:
-            syms = p.get("symbols") or []
-            overlap_syms = p.get("overlapping_symbols") or []
-            cl = p.get("changed_lines") or "+0/-0"
-            if p.get("matched_by") == "symbol" and overlap_syms:
-                shown_ov = ", ".join(str(s) for s in overlap_syms[:4])
-                if len(overlap_syms) > 4:
-                    shown_ov += f" (+{len(overlap_syms) - 4})"
-                delta_str = f"overlaps {shown_ov} ({cl})"
-            elif syms:
-                delta_str = f"{', '.join(syms[:4])} ({cl})"
-            else:
-                delta_str = cl
-            note = p.get("note") or p.get("reason") or ""
-            note_part = f' | "{compact_text(note, 100)}"' if note else ""
-            peer_items.append(
-                f"{p.get('peer_handle')} [{p.get('author_label')}, pub #{p.get('publication')}] {delta_str}{note_part}"
-            )
-        if len(peer_updates) > p_limit:
-            peer_items.append(f"... (+{len(peer_updates) - p_limit} more; run `pf status --all`)")
-        if other_peers > 0:
-            peer_items.append(f"+{other_peers} other unsynced peer file(s) outside touched scope")
-        _append_section_lines(lines, "PEER UPDATES", peer_items)
-
-    # Read-only in-flight peer drafts ("施工牌" — pure metadata, zero content!).
-    in_flight = tuple(getattr(report, "in_flight_peers", ()) or ())
-    if in_flight:
-        inf_items = []
-        for item in in_flight:
-            syms = item.get("symbols") or []
-            sym_part = f" ({', '.join(syms[:4])})" if syms else ""
-            inf_items.append(f"{item.get('author_label')} {item.get('action')} {item.get('path')}{sym_part} [unpublished]")
-        _append_section_lines(
-            lines,
-            "IN-FLIGHT",
-            inf_items,
-            limit=None if show_all else DEFAULT_STATUS_IN_FLIGHT_LIMIT,
-        )
-
-    # Universal staleness sections (keep exact headers & compact line format).
-    _append_section_lines(
-        lines,
-        "STALE ARTIFACTS",
-        [a.format_compact() for a in report.staleness.stale_artifacts],
-        limit=None if show_all else DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
-    )
+    # 6. STALE COMMANDS (default max 3, prioritizing commands reading existing trunk paths).
     stale_cmds = report.staleness.stale_commands
-    if not show_all and len(stale_cmds) > DEFAULT_STATUS_STALE_COMMANDS_LIMIT:
-        # Prefer most recent stale commands when capping default status output.
-        ordered_cmds = list(reversed(stale_cmds))
-    else:
+    if show_all:
         ordered_cmds = list(stale_cmds)
+    else:
+        ordered_cmds = [
+            c
+            for _, c in sorted(
+                enumerate(stale_cmds),
+                key=lambda pair: (0 if getattr(pair[1], "reads_trunk_path", False) else 1, -pair[0]),
+            )
+        ]
     _append_section_lines(
         lines,
         "STALE COMMANDS",
@@ -302,7 +332,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
         )
 
-    # Recent dead-ends.
+    # 7. RECENT DEAD-ENDS (max 3).
     recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
     if recent_de:
         de_items = []
@@ -312,9 +342,14 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             note = compact_text(d.get("note") or "(silent discard)", 100)
             silenced_tag = " [silenced]" if d.get("auto_silenced") else ""
             de_items.append(f'{d["dead_end_id"]} [{d["author_label"]}] {paths_str}{rc_str}: "{note}"{silenced_tag}')
-        _append_section_lines(lines, "RECENT DEAD-ENDS", de_items)
+        _append_section_lines(
+            lines,
+            "RECENT DEAD-ENDS",
+            de_items,
+            limit=None if show_all else DEFAULT_STATUS_DEAD_ENDS_LIMIT,
+        )
 
-    # Contextual next-step hints (AXI §9).
+    # 8. Contextual next-step hints (AXI §9, max 2 lines).
     hints: list[str] = []
     if conflicts:
         hints.append("Resolve conflicts above and re-run `pf publish -m \"...\"`")
@@ -325,6 +360,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         hints.append("Run `pf run -- <cmd>` to re-execute and refresh lineage")
     if recent_de:
         hints.append("Run `pf show <dN>` to inspect a dead-end diff and failed output")
+    hints = hints[:DEFAULT_STATUS_HELP_LIMIT]
     if hints:
         lines.append("help:")
         for h in hints:
@@ -471,7 +507,18 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     return lines
 
 
-def format_publish_text(result: PublishResult) -> str:
+def _append_mutation_stale_artifacts(lines: list[str], stale_artifacts: Sequence[Any]) -> None:
+    total = len(stale_artifacts)
+    if total == 0:
+        return
+    lines.append(f"STALE ARTIFACTS ({total}):")
+    for art in stale_artifacts[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]:
+        lines.append(f"  {art.format_compact()}")
+    if total > DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT:
+        lines.append(f"  ... (+{total - DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT} more; run `pf status`)")
+
+
+def format_publish_text(result: PublishResult, *, stale_artifacts: Sequence[Any] = ()) -> str:
     if result.state == "no_changes":
         return f"publish: 0 draft changes to publish (head #{result.head}, no-op)\n"
 
@@ -513,10 +560,11 @@ def format_publish_text(result: PublishResult) -> str:
             "PULLED",
             [f"{p['version']} [{p['peer']}, {p['action']}]" for p in result.pulled],
         )
+    _append_mutation_stale_artifacts(lines, stale_artifacts)
     return "\n".join(lines) + "\n"
 
 
-def format_sync_text(result: SyncResult) -> str:
+def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ()) -> str:
     if result.state == "conflict":
         lines = [
             f"sync: conflict ({len(result.conflicts)} path(s)) | basis #{result.from_basis} -> head #{result.head}"
@@ -555,6 +603,7 @@ def format_sync_text(result: SyncResult) -> str:
             "AUTO-MERGED",
             [f"{m['path']} -> {m['merged']} (draft {m['draft']} + public {m['public']})" for m in result.merged],
         )
+    _append_mutation_stale_artifacts(lines, stale_artifacts)
     return "\n".join(lines) + "\n"
 
 

@@ -284,6 +284,19 @@ CREATE TABLE IF NOT EXISTS pf_sync_events(
 );
 CREATE INDEX IF NOT EXISTS pf_sync_events_session ON pf_sync_events(session_id, id);
 
+CREATE TABLE IF NOT EXISTS pf_conflict_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    op TEXT NOT NULL CHECK(op IN ('sync', 'publish')),
+    from_basis INTEGER NOT NULL,
+    head_pub INTEGER NOT NULL,
+    conflict_count INTEGER NOT NULL DEFAULT 0,
+    paths_json TEXT NOT NULL DEFAULT '[]',
+    kinds_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pf_conflict_events_session ON pf_conflict_events(session_id, id);
+
 PRAGMA user_version = 2;
 """
 
@@ -346,6 +359,19 @@ CREATE TABLE IF NOT EXISTS pf_sync_events(
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pf_sync_events_session ON pf_sync_events(session_id, id);
+
+CREATE TABLE IF NOT EXISTS pf_conflict_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    op TEXT NOT NULL CHECK(op IN ('sync', 'publish')),
+    from_basis INTEGER NOT NULL,
+    head_pub INTEGER NOT NULL,
+    conflict_count INTEGER NOT NULL DEFAULT 0,
+    paths_json TEXT NOT NULL DEFAULT '[]',
+    kinds_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pf_conflict_events_session ON pf_conflict_events(session_id, id);
 """
 
 PLUGIN_SATELLITE_SCHEMA = """
@@ -583,6 +609,36 @@ class Store:
         if self._read_only:
             return
         self.db.executescript(COLLAB_SATELLITE_SCHEMA)
+        if self.db.execute("SELECT 1 FROM pf_conflict_events LIMIT 1").fetchone() is None:
+            sync_conflicts = self.db.execute(
+                """
+                SELECT session_id, from_basis, to_basis, conflict_count, created_at
+                FROM pf_sync_events
+                WHERE state = 'conflict'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            if sync_conflicts:
+                with self.transaction(invalidate_meta=False):
+                    if self.db.execute("SELECT 1 FROM pf_conflict_events LIMIT 1").fetchone() is None:
+                        self.db.executemany(
+                            """
+                            INSERT INTO pf_conflict_events(
+                                session_id, op, from_basis, head_pub,
+                                conflict_count, paths_json, kinds_json, created_at
+                            ) VALUES(?, 'sync', ?, ?, ?, '[]', '[]', ?)
+                            """,
+                            [
+                                (
+                                    str(r["session_id"]),
+                                    int(r["from_basis"]),
+                                    int(r["to_basis"]),
+                                    int(r["conflict_count"]),
+                                    str(r["created_at"]),
+                                )
+                                for r in sync_conflicts
+                            ],
+                        )
 
     def ensure_lineage_columns(self) -> None:
         """Idempotently add nullable happens-before timestamp columns on writable v2 stores."""

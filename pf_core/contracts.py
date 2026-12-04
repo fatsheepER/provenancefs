@@ -71,6 +71,8 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 # swe-milestone-watch backward-compatible):
 # - pf_sync_events(id, session_id, from_basis, to_basis, pulled_count, merged_count,
 #   conflict_count, state, created_at)
+# - pf_conflict_events(id, session_id, op, from_basis, head_pub, conflict_count,
+#   paths_json, kinds_json, created_at)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")

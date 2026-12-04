@@ -269,44 +269,29 @@ def _build_path_diff_and_symbols(
 
 
 def _find_last_failed_activity(store: Store, session: str, target_paths: Sequence[str]) -> tuple[str | None, int | None]:
-    """Find the latest failed (`exit_code != 0`) activity in `session` touching `target_paths` (or session fallback)."""
-    if target_paths:
-        placeholders = ",".join("?" for _ in target_paths)
-        row = store.db.execute(
-            f"""
-            SELECT a.act_id, a.exit_code
-            FROM activities a
-            WHERE a.session_id = ?
-              AND a.ended_ns IS NOT NULL
-              AND a.exit_code IS NOT NULL
-              AND a.exit_code != 0
-              AND (
-                  EXISTS (SELECT 1 FROM pf_activity_reads r WHERE r.act_id = a.act_id AND r.path IN ({placeholders}))
-                  OR EXISTS (SELECT 1 FROM pf_activity_writes w WHERE w.act_id = a.act_id AND w.path IN ({placeholders}))
-              )
-            ORDER BY a.ended_ns DESC, a.rowid DESC
-            LIMIT 1
-            """,
-            (session, *target_paths, *target_paths),
-        ).fetchone()
-        if row is not None:
-            return str(row["act_id"]), int(row["exit_code"])
-
-    fallback = store.db.execute(
-        """
-        SELECT act_id, exit_code
-        FROM activities
-        WHERE session_id = ?
-          AND ended_ns IS NOT NULL
-          AND exit_code IS NOT NULL
-          AND exit_code != 0
-        ORDER BY ended_ns DESC, rowid DESC
+    """Find the latest failed (`exit_code != 0`) activity in `session` overlapping `target_paths`."""
+    if not target_paths:
+        return None, None
+    placeholders = ",".join("?" for _ in target_paths)
+    row = store.db.execute(
+        f"""
+        SELECT a.act_id, a.exit_code
+        FROM activities a
+        WHERE a.session_id = ?
+          AND a.ended_ns IS NOT NULL
+          AND a.exit_code IS NOT NULL
+          AND a.exit_code != 0
+          AND (
+              EXISTS (SELECT 1 FROM pf_activity_reads r WHERE r.act_id = a.act_id AND r.path IN ({placeholders}))
+              OR EXISTS (SELECT 1 FROM pf_activity_writes w WHERE w.act_id = a.act_id AND w.path IN ({placeholders}))
+          )
+        ORDER BY a.ended_ns DESC, a.rowid DESC
         LIMIT 1
         """,
-        (session,),
+        (session, *target_paths, *target_paths),
     ).fetchone()
-    if fallback is not None:
-        return str(fallback["act_id"]), int(fallback["exit_code"])
+    if row is not None:
+        return str(row["act_id"]), int(row["exit_code"])
     return None, None
 
 

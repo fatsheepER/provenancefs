@@ -248,7 +248,7 @@ def test_git_runtime_compaction_snapshot_and_tier2_end_to_end(tmp_path: Path) ->
     assert "### board list" in res.workspace_snapshot
     assert "Implement gait generator" in res.workspace_snapshot
     assert "workspace snapshot callback failed" not in res.workspace_snapshot
-    assert res.messages[2]["content"] == res.workspace_snapshot
+    assert res.workspace_snapshot in res.messages[1]["content"]
     for title in COMPACTION_SECTION_TITLES:
         assert f"## {title}" in res.messages[1]["content"]
 

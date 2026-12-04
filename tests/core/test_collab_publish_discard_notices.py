@@ -538,9 +538,12 @@ def test_unpublished_note_zero_leak_trunk_note_oneshot_and_new_file_discard(tmp_
         assert "+++ experimental.py@v1" in detail.diff_text
         assert "+def exp_solver():" in detail.diff_text
 
-        # Symbol-overlap dead-end trigger even when touching another file with overlapping symbol!
-        c_sym = q2.on_file_touch("solve.py", op="write", touched_symbols=["exp_solver"])
-        assert any(n.kind == PassiveNoticeKind.DEAD_END and "Experimental solver unstable" in n.line for n in c_sym.notices)
+        # Cross-file bare symbol match MUST NOT trigger `experimental.py`'s dead-end on `solve.py`;
+        # touching `experimental.py` directly DOES trigger it!
+        c_other = q2.on_file_touch("solve.py", op="write", touched_symbols=["exp_solver"])
+        assert not [n for n in c_other.notices if n.kind == PassiveNoticeKind.DEAD_END]
+        c_same = q2.on_file_touch("experimental.py", op="write")
+        assert any(n.kind == PassiveNoticeKind.DEAD_END and "Experimental solver unstable" in n.line for n in c_same.notices)
     finally:
         store.close()
 
