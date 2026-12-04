@@ -269,6 +269,19 @@ CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
     PRIMARY KEY(session, kind, target_key)
 );
 
+CREATE TABLE IF NOT EXISTS pf_sync_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    from_basis INTEGER NOT NULL,
+    to_basis INTEGER NOT NULL,
+    pulled_count INTEGER NOT NULL DEFAULT 0,
+    merged_count INTEGER NOT NULL DEFAULT 0,
+    conflict_count INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK(state IN ('synced', 'noop', 'conflict')),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pf_sync_events_session ON pf_sync_events(session_id, id);
+
 PRAGMA user_version = 2;
 """
 
@@ -318,6 +331,19 @@ CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
     delivered_at TEXT NOT NULL,
     PRIMARY KEY(session, kind, target_key)
 );
+
+CREATE TABLE IF NOT EXISTS pf_sync_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    from_basis INTEGER NOT NULL,
+    to_basis INTEGER NOT NULL,
+    pulled_count INTEGER NOT NULL DEFAULT 0,
+    merged_count INTEGER NOT NULL DEFAULT 0,
+    conflict_count INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK(state IN ('synced', 'noop', 'conflict')),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pf_sync_events_session ON pf_sync_events(session_id, id);
 """
 
 PLUGIN_SATELLITE_SCHEMA = """

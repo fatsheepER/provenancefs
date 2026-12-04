@@ -75,6 +75,332 @@ _CONTROL_PLANE_PF_SUBCMDS = frozenset(
     }
 )
 _SHELL_REDIRECT_OPS = frozenset({"<", "<<", "<<<", "<>", ">", ">>", ">|", "&>", "&>>", ">&", "<&"})
+_SHELL_OUTPUT_REDIRECT_OPS = frozenset({">", ">>", ">|", "&>", "&>>"})
+_SHELL_SEGMENT_OPS = frozenset({";", "&&", "||", "&", "|", "|&"})
+_SHELL_PIPE_OPS = frozenset({"|", "|&"})
+
+
+@dataclass(frozen=True, slots=True)
+class ShellSegment:
+    """A single simple-command segment extracted from a POSIX shell command."""
+
+    tokens: tuple[str, ...]
+    cmd_name: str | None
+    args: tuple[str, ...]
+    has_file_output_redirect: bool = False
+    has_non_devnull_redirect: bool = False
+    has_heredoc: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedShellCommand:
+    """POSIX `shlex`-segmented representation of a shell command string."""
+
+    segments: tuple[ShellSegment, ...]
+    has_pipe: bool = False
+    has_cmd_subst: bool = False
+    has_heredoc: bool = False
+    parse_error: bool = False
+
+
+def _preprocess_shell_for_shlex(text: str) -> tuple[str, bool, bool]:
+    """Strip heredoc bodies & comments while tracking quotes; return `(cleaned, has_heredoc, has_cmd_subst)`."""
+    out: list[str] = []
+    pending_heredocs: list[tuple[str, bool]] = []
+    has_heredoc = False
+    has_cmd_subst = False
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        if escaped:
+            out.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = False
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "`" or (ch == "$" and i + 1 < n and text[i + 1] == "("):
+                has_cmd_subst = True
+            out.append(ch)
+            i += 1
+            continue
+
+        # Unquoted context
+        if ch == "\\":
+            escaped = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "`" or (ch == "$" and i + 1 < n and text[i + 1] == "("):
+            has_cmd_subst = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")")):
+            # Shell comment: skip until newline (keep the newline itself).
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        if text[i : i + 3] == "<<<":
+            has_heredoc = True
+            out.append(" <<< ")
+            i += 3
+            continue
+        if text[i : i + 2] == "<<":
+            has_heredoc = True
+            strip_tabs = False
+            j = i + 2
+            if j < n and text[j] == "-":
+                strip_tabs = True
+                j += 1
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            delim_chars: list[str] = []
+            q: str | None = None
+            while j < n:
+                c = text[j]
+                if q is None:
+                    if c in (" ", "\t", "\r", "\n", ";", "&", "|", "<", ">", "(", ")"):
+                        break
+                    if c in ("'", '"'):
+                        q = c
+                        j += 1
+                    elif c == "\\" and j + 1 < n:
+                        delim_chars.append(text[j + 1])
+                        j += 2
+                    else:
+                        delim_chars.append(c)
+                        j += 1
+                else:
+                    if c == q:
+                        q = None
+                        j += 1
+                    elif q == '"' and c == "\\" and j + 1 < n:
+                        delim_chars.append(text[j + 1])
+                        j += 2
+                    else:
+                        delim_chars.append(c)
+                        j += 1
+            delim = "".join(delim_chars)
+            if delim:
+                pending_heredocs.append((delim, strip_tabs))
+            out.append(f" << {delim or 'EOF'} ")
+            i = j
+            continue
+        if ch == "\n":
+            out.append("\n")
+            i += 1
+            while pending_heredocs and i < n:
+                delim, strip_tabs = pending_heredocs.pop(0)
+                while i < n:
+                    nl = text.find("\n", i)
+                    if nl == -1:
+                        line = text[i:]
+                        i = n
+                    else:
+                        line = text[i:nl]
+                        i = nl + 1
+                    candidate = line.rstrip("\r")
+                    if strip_tabs:
+                        candidate = candidate.lstrip("\t")
+                    if candidate == delim:
+                        break
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out), has_heredoc, has_cmd_subst
+
+
+def _extract_segment_command(
+    raw_tokens: Sequence[str],
+    *,
+    command_has_heredoc: bool,
+) -> ShellSegment:
+    cleaned: list[str] = []
+    has_file_output_redirect = False
+    has_non_devnull_redirect = False
+    seg_has_heredoc = False
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if tok in (">&", "<&"):
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            if i + 1 >= len(raw_tokens):
+                has_non_devnull_redirect = True
+                break
+            target = raw_tokens[i + 1]
+            if not (target.isdigit() or target == "-"):
+                has_non_devnull_redirect = True
+            i += 2
+            continue
+        if tok in _SHELL_OUTPUT_REDIRECT_OPS:
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            if i + 1 >= len(raw_tokens):
+                has_file_output_redirect = True
+                has_non_devnull_redirect = True
+                break
+            target = raw_tokens[i + 1]
+            if target != "/dev/null":
+                has_file_output_redirect = True
+                has_non_devnull_redirect = True
+            i += 2
+            continue
+        if tok in ("<<", "<<<") and command_has_heredoc:
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            seg_has_heredoc = True
+            has_non_devnull_redirect = True
+            i += 2 if i + 1 < len(raw_tokens) else 1
+            continue
+        if tok in ("<", "<>"):
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            has_non_devnull_redirect = True
+            i += 2 if i + 1 < len(raw_tokens) else 1
+            continue
+        cleaned.append(tok)
+        i += 1
+
+    idx = 0
+    while idx < len(cleaned) and _ENV_ASSIGN_RE.match(cleaned[idx]):
+        idx += 1
+    if idx < len(cleaned) and PurePosixPath(cleaned[idx]).name == "env":
+        env_idx = idx
+        scan = idx + 1
+        while scan < len(cleaned):
+            t = cleaned[scan]
+            if _ENV_ASSIGN_RE.match(t):
+                scan += 1
+            elif t in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") and scan + 1 < len(cleaned):
+                scan += 2
+            elif t.startswith("-"):
+                scan += 1
+            else:
+                break
+        idx = scan if scan < len(cleaned) else env_idx
+
+    if idx >= len(cleaned):
+        return ShellSegment(
+            tokens=tuple(raw_tokens),
+            cmd_name=None,
+            args=(),
+            has_file_output_redirect=has_file_output_redirect,
+            has_non_devnull_redirect=has_non_devnull_redirect,
+            has_heredoc=seg_has_heredoc,
+        )
+
+    return ShellSegment(
+        tokens=tuple(raw_tokens),
+        cmd_name=PurePosixPath(cleaned[idx]).name,
+        args=tuple(cleaned[idx + 1 :]),
+        has_file_output_redirect=has_file_output_redirect,
+        has_non_devnull_redirect=has_non_devnull_redirect,
+        has_heredoc=seg_has_heredoc,
+    )
+
+
+def parse_shell_command(command: str) -> ParsedShellCommand:
+    """Segment a POSIX shell command line using `shlex`, preserving heredoc/pipe/redirect metadata."""
+    text = (command or "").strip()
+    if not text:
+        return ParsedShellCommand(segments=())
+
+    stripped, has_heredoc, has_cmd_subst = _preprocess_shell_for_shlex(text)
+    try:
+        lexer = shlex.shlex(stripped, posix=True, punctuation_chars=";&|<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return ParsedShellCommand(
+            segments=(),
+            has_pipe=False,
+            has_cmd_subst=has_cmd_subst,
+            has_heredoc=has_heredoc,
+            parse_error=True,
+        )
+
+    if not tokens:
+        return ParsedShellCommand(
+            segments=(),
+            has_pipe=False,
+            has_cmd_subst=has_cmd_subst,
+            has_heredoc=has_heredoc,
+        )
+
+    has_pipe = any(t in _SHELL_PIPE_OPS for t in tokens)
+    raw_segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEGMENT_OPS or (tok and set(tok) <= {"\n"}):
+            if cur:
+                raw_segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        raw_segments.append(cur)
+
+    segments = tuple(
+        _extract_segment_command(seg, command_has_heredoc=has_heredoc)
+        for seg in raw_segments
+    )
+    return ParsedShellCommand(
+        segments=segments,
+        has_pipe=has_pipe,
+        has_cmd_subst=has_cmd_subst,
+        has_heredoc=has_heredoc,
+    )
+
+
+def is_pf_control_plane_subcommand(args: Sequence[str]) -> bool:
+    """Return True if `pf <args...>` invokes a control-plane (non-`run`) subcommand."""
+    subcmd: str | None = None
+    for arg in args:
+        if arg in ("-h", "--help", "--version", "-V"):
+            subcmd = arg
+            break
+        if arg.startswith("-"):
+            continue
+        subcmd = arg
+        break
+    return subcmd is None or subcmd in _CONTROL_PLANE_PF_SUBCMDS
 
 
 def is_pure_control_plane_command(command: str) -> bool:
@@ -88,99 +414,23 @@ def is_pure_control_plane_command(command: str) -> bool:
     text = (command or "").strip()
     if not text:
         return True
-    try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
+    parsed = parse_shell_command(text)
+    if parsed.parse_error or parsed.has_pipe or parsed.has_cmd_subst or parsed.has_heredoc:
         return False
-    if not tokens:
-        return True
-
-    # Fail-safe: any pipe or command substitution is NOT treated as pure control-plane.
-    if any(t in ("|", "|&") or "$(" in t or "`" in t for t in tokens):
-        return False
-
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in (";", "&&", "||", "&") or (tok and set(tok) <= {"\n"}):
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
-    if not segments:
+    if not parsed.segments:
         return True
 
     saw_control_plane = False
-    for seg in segments:
-        # Allow harmless fd/devnull redirections (`2>&1`, `>/dev/null`); reject file/heredoc redirects.
-        cleaned: list[str] = []
-        i = 0
-        while i < len(seg):
-            tok = seg[i]
-            if tok in (">&", "<&"):
-                if cleaned and cleaned[-1].isdigit():
-                    cleaned.pop()
-                if i + 1 >= len(seg):
-                    return False
-                target = seg[i + 1]
-                if not (target.isdigit() or target == "-"):
-                    return False
-                i += 2
-                continue
-            if tok in (">", ">>", ">|", "&>", "&>>"):
-                if cleaned and cleaned[-1].isdigit():
-                    cleaned.pop()
-                if i + 1 >= len(seg) or seg[i + 1] != "/dev/null":
-                    return False
-                i += 2
-                continue
-            if tok in _SHELL_REDIRECT_OPS:
-                return False
-            cleaned.append(tok)
-            i += 1
-
-        idx = 0
-        while idx < len(cleaned) and _ENV_ASSIGN_RE.match(cleaned[idx]):
-            idx += 1
-        if idx < len(cleaned) and PurePosixPath(cleaned[idx]).name == "env":
-            idx += 1
-            while idx < len(cleaned):
-                t = cleaned[idx]
-                if _ENV_ASSIGN_RE.match(t):
-                    idx += 1
-                elif t in ("-u", "--unset") and idx + 1 < len(cleaned):
-                    idx += 2
-                elif t.startswith("-"):
-                    idx += 1
-                else:
-                    break
-        if idx >= len(cleaned):
+    for seg in parsed.segments:
+        if seg.has_non_devnull_redirect or seg.cmd_name is None:
             return False
-
-        cmd_name = PurePosixPath(cleaned[idx]).name
-        args = cleaned[idx + 1 :]
-        if cmd_name == "cd":
+        if seg.cmd_name == "cd":
             continue
-        if cmd_name == "board":
+        if seg.cmd_name == "board":
             saw_control_plane = True
             continue
-        if cmd_name == "pf":
-            subcmd: str | None = None
-            for arg in args:
-                if arg in ("-h", "--help", "--version", "-V"):
-                    subcmd = arg
-                    break
-                if arg.startswith("-"):
-                    continue
-                subcmd = arg
-                break
-            if subcmd is None or subcmd in _CONTROL_PLANE_PF_SUBCMDS:
+        if seg.cmd_name == "pf":
+            if is_pf_control_plane_subcommand(seg.args):
                 saw_control_plane = True
                 continue
             return False
