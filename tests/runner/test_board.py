@@ -575,14 +575,19 @@ def test_acceptance_b_full_integration_rework_reunlock_and_shutdown_via_c11_uds(
         assert p4_data["task"]["id"] == "t4"
         assert p4_data["reverted_integration_task_id"] == "t3"
         assert board.integration_state() == (IntegrationState.PENDING, None)
-        assert board.get_task("t3") is None  # reverted integration task removed from active tasks
+        cancelled_integ = board.get_task("t3")
+        assert cancelled_integ is not None
+        assert cancelled_integ.status == BoardTaskStatus.CANCELLED
+        assert cancelled_integ.claimed_by is None
+        assert cancelled_integ.claimed_at is None
+        assert "t4" in cancelled_integ.result and "w1" in cancelled_integ.result
 
         # W1 is immediately free (zero deadlock!) and can claim & complete t4.
         c4 = _run_c11_board(sock_path, ["claim", "t4", "--json"], worker_id="w1")
         assert c4.returncode == 0
         assert json.loads(c4.stdout)["task"]["claimed_by"] == "w1"
 
-        # Completing t4 cleanly re-unlocks [INTEGRATION] as t5 (no duplicates).
+        # Completing t4 cleanly re-unlocks [INTEGRATION] as t5 (no duplicates among active integration rows).
         d4 = _run_c11_board(sock_path, ["done", "t4", "-m", "Gap fixed", "--json"], worker_id="w1")
         assert d4.returncode == 0
         integ2 = json.loads(d4.stdout)["integration_task"]
@@ -590,9 +595,15 @@ def test_acceptance_b_full_integration_rework_reunlock_and_shutdown_via_c11_uds(
         assert integ2["id"] == "t5"
         assert integ2["is_integration"] is True
         assert integ2["status"] == "open"
-        integ_tasks = [t for t in board.list_tasks() if t.is_integration]
-        assert len(integ_tasks) == 1
-        assert integ_tasks[0].id == "t5"
+        active_integ_tasks = [
+            t for t in board.list_tasks() if t.is_integration and t.status != BoardTaskStatus.CANCELLED
+        ]
+        assert len(active_integ_tasks) == 1
+        assert active_integ_tasks[0].id == "t5"
+        cancelled_integ_tasks = [
+            t for t in board.list_tasks() if t.is_integration and t.status == BoardTaskStatus.CANCELLED
+        ]
+        assert [t.id for t in cancelled_integ_tasks] == ["t3"]
 
         # Park W3 on wait_for_open_task after W2 claims t5 (so 0 open tasks remain).
         assert _run_c11_board(sock_path, ["claim", "t5", "--json"], worker_id="w2").returncode == 0
