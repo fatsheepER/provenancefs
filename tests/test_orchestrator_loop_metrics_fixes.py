@@ -717,10 +717,13 @@ def test_compaction_tier1_count_counts_passes_consistently(tmp_path: Path) -> No
         tier1_fold_min_batch_chars=8_000,
     )
     with archive(w1_dir) as db:
-        t1_events = db.execute("SELECT detail FROM events WHERE kind='compaction_tier1'").fetchall()
-    assert len(t1_events) == 1
-    assert json.loads(t1_events[0]["detail"])["folded_count"] >= 2
-    # 1 truncation pass (turn 1 `huge`) + 1 batch fold pass (1 `compaction_tier1` event) == 2 (NOT 1 + folded_count)!
+        t1_events = db.execute("SELECT detail FROM events WHERE kind='compaction_tier1' ORDER BY id").fetchall()
+    # 1 single-tool truncation event (turn 1 `huge`) + 1 batch fold event == 2 (1:1 with compaction_tier1_count)!
+    assert len(t1_events) == 2
+    ev_details = [json.loads(r["detail"]) for r in t1_events]
+    assert ev_details[0]["mode"] == "single_tool_truncation"
+    assert ev_details[1]["mode"] == "batch_fold"
+    assert ev_details[1]["folded_count"] >= 2
     assert st["compaction_tier1_count"] == 2
 
     # Verify metrics.py reports the exact same pass count (and respects event fallback when checkpoint is lower).
@@ -744,7 +747,7 @@ def test_compaction_tier1_count_counts_passes_consistently(tmp_path: Path) -> No
         event(db, "compaction_tier1", {"folded_count": 3})
         event(db, "compaction_tier1", {"folded_count": 2})
     summary2 = collect_summary_metrics(run_dir, run_state=rs, wall_clock_ms=100)
-    assert summary2.negative_exp_compaction.compaction_tier1_count == 3
+    assert summary2.negative_exp_compaction.compaction_tier1_count == 4
 
 
 def test_repeated_builds_or_sims_normalizes_cd_and_timeout_wrappers(tmp_path: Path) -> None:

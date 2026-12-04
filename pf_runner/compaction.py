@@ -784,6 +784,11 @@ def compact_tier2(
                 if (cancelled or isinstance(exc, KeyboardInterrupt))
                 else getattr(exc, "kind", "interrupted")
             )
+            partial = (
+                clean(exc.partial_response)
+                if isinstance(exc, ProviderError) and exc.partial_response is not None
+                else None
+            )
             with db:
                 finish_attempt(
                     db,
@@ -791,11 +796,9 @@ def compact_tier2(
                     time.monotonic() - start_ts,
                     status,
                     clean(observed),
-                    response=None,
+                    response=partial,
                     error=clean(str(exc)),
                 )
-                if cancelled:
-                    db.execute("UPDATE attempts SET charge_for_fuse = 0 WHERE id = ?", (attempt_id,))
         raise
 
     raw_summary = str(response_msg.get("content") or "")

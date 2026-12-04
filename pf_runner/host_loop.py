@@ -60,6 +60,7 @@ from pf_runner.contracts import (
     PauseReason,
 )
 from pf_runner.host_archive import (
+    _estimate_http200_missing_usage,
     archive,
     check_session_integrity,
     encode,
@@ -798,6 +799,7 @@ def _execute_next_tool(
     raw = call["function"]["arguments"]
     state["active_tool"] = call
     checkpoint(db, state, "tool_start", call)
+    tier1_truncation_saved = 0
     try:
         try:
             args = json.loads(raw)
@@ -807,14 +809,15 @@ def _execute_next_tool(
             result = {"error": f"Unknown tool: {name!r}"} if name not in TOOL_SCHEMAS else workspace.call(name, args)
         result = clean(result)
         if isinstance(result, dict):
+            orig_result = result
             result, truncated = truncate_tool_result(result, max_chars=tier1_max_tool_chars)
             if truncated:
-                state["compaction_tier1_count"] = int(state.get("compaction_tier1_count", 0)) + 1
+                tier1_truncation_saved = max(0, len(encode(orig_result)) - len(encode(result)))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         state["pause"] = str(PauseReason.WORKSPACE_ERROR)
         checkpoint(db, state, "uncertain_tool", {"call": call, "error": clean(str(error))})
         return
-    _record_tool(db, state, result, finish_after_tool)
+    _record_tool(db, state, result, finish_after_tool, tier1_truncation_saved=tier1_truncation_saved)
 
 
 def _record_tool(
@@ -822,6 +825,8 @@ def _record_tool(
     state: dict[str, Any],
     result: dict[str, Any],
     finish_after_tool: Callable[[dict[str, Any]], bool] | None,
+    *,
+    tier1_truncation_saved: int = 0,
 ) -> None:
     call = state["active_tool"]
     name, raw = call["function"]["name"], call["function"]["arguments"]
@@ -854,6 +859,21 @@ def _record_tool(
             db.execute(
                 "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
                 (group, skipped["id"], skipped["function"]["name"], skipped["function"]["arguments"], receipt),
+            )
+        if tier1_truncation_saved > 0:
+            state["compaction_tier1_count"] = int(state.get("compaction_tier1_count", 0)) + 1
+            event(
+                db,
+                "compaction_tier1",
+                {
+                    "mode": "single_tool_truncation",
+                    "call_id": call["id"],
+                    "tool": name,
+                    "folded_count": 0,
+                    "truncated_count": 1,
+                    "chars_saved": tier1_truncation_saved,
+                    "tokens_saved_est": (tier1_truncation_saved + 3) // 4,
+                },
             )
         save(db, state)
 
@@ -1203,18 +1223,71 @@ def run_session(
 
         # Clean up any interrupted in_flight attempts from an unclean crash.
         with db:
-            db.execute(
-                """
-                UPDATE attempts
-                SET status = 'interrupted',
-                    charge_for_fuse = CASE
-                        WHEN observed IS NOT NULL AND json_extract(observed, '$.http_status') = 200
-                        THEN charge_for_fuse
-                        ELSE 0
-                    END
-                WHERE status = 'in_flight'
-                """
-            )
+            in_flight_rows = db.execute(
+                "SELECT id, body_hash, observed, response FROM attempts WHERE status = 'in_flight' ORDER BY id ASC"
+            ).fetchall()
+            for in_flight_row in in_flight_rows:
+                att_id = int(in_flight_row["id"])
+                obs_dict: dict[str, Any] = {}
+                raw_obs = in_flight_row["observed"]
+                if isinstance(raw_obs, str) and raw_obs:
+                    try:
+                        parsed_obs = json.loads(raw_obs)
+                        if isinstance(parsed_obs, dict):
+                            obs_dict = parsed_obs
+                    except ValueError:
+                        obs_dict = {}
+                resp_dict: dict[str, Any] | None = None
+                raw_resp = in_flight_row["response"]
+                if isinstance(raw_resp, str) and raw_resp:
+                    try:
+                        parsed_resp = json.loads(raw_resp)
+                        if isinstance(parsed_resp, dict):
+                            resp_dict = parsed_resp
+                    except ValueError:
+                        resp_dict = None
+                if obs_dict.get("http_status") == 200:
+                    est_in, est_out = _estimate_http200_missing_usage(
+                        db,
+                        str(in_flight_row["body_hash"]) if in_flight_row["body_hash"] else None,
+                        obs_dict,
+                        resp_dict,
+                    )
+                    obs_dict["estimated_usage"] = {
+                        "input_tokens": est_in,
+                        "output_tokens": est_out,
+                        "method": "utf8_bytes_div_4",
+                        "estimated": True,
+                    }
+                    db.execute(
+                        """
+                        UPDATE attempts
+                        SET status = 'interrupted',
+                            observed = ?,
+                            input_tokens = ?,
+                            output_tokens = ?,
+                            usage_estimated = 1,
+                            charge_for_fuse = ?
+                        WHERE id = ?
+                        """,
+                        (encode(obs_dict), est_in, est_out, est_in + est_out, att_id),
+                    )
+                else:
+                    db.execute(
+                        """
+                        UPDATE attempts
+                        SET status = 'interrupted',
+                            input_tokens = NULL,
+                            output_tokens = NULL,
+                            usage_estimated = 0,
+                            charge_for_fuse = 0
+                        WHERE id = ?
+                        """,
+                        (att_id,),
+                    )
+            if in_flight_rows:
+                state["total_tokens"] = summarize_session_usage(db).total_tokens
+                save(db, state)
 
         if renew_paused_fuse and state.get("pause") == str(PauseReason.TOKEN_FUSE):
             charged = int(db.execute("SELECT COALESCE(SUM(charge_for_fuse), 0) FROM attempts").fetchone()[0])
@@ -1269,12 +1342,14 @@ def run_session(
                     state["phase"] = "paused"
                     state["pause"] = stop_reason
                     state["pending_hash"] = None
+                    state["total_tokens"] = summarize_session_usage(db).total_tokens
                     checkpoint(
                         db,
                         state,
                         "request_cancelled",
                         {"during": "compaction", "reason": reason, "pause": stop_reason, "message": clean(str(err))},
                     )
+                    _notify_progress()
                     return False
                 raise
             return True
@@ -1404,6 +1479,7 @@ def run_session(
                         state,
                         "compaction_tier1",
                         {
+                            "mode": "batch_fold",
                             "folded_count": t1.folded_count,
                             "truncated_count": t1.truncated_count,
                             "chars_saved": t1.chars_saved,
@@ -1479,6 +1555,11 @@ def run_session(
             except BaseException as error:
                 if _is_request_cancelled(error, should_stop=_should_stop):
                     stop_reason = _cancellation_pause_reason()
+                    partial = (
+                        clean(error.partial_response)
+                        if isinstance(error, ProviderError) and error.partial_response is not None
+                        else None
+                    )
                     state["phase"] = "paused"
                     state["pause"] = stop_reason
                     state["pending_hash"] = None
@@ -1489,10 +1570,10 @@ def run_session(
                             time.monotonic() - start_ts,
                             "interrupted",
                             clean(observed),
-                            response=None,
+                            response=partial,
                             error=clean(str(error)),
                         )
-                        db.execute("UPDATE attempts SET charge_for_fuse = 0 WHERE id = ?", (number,))
+                        state["total_tokens"] = summarize_session_usage(db).total_tokens
                         event(
                             db,
                             "request_cancelled",
@@ -1503,6 +1584,7 @@ def run_session(
                             },
                         )
                         save(db, state)
+                    _notify_progress()
                     return state
                 if not isinstance(error, (ProviderError, KeyboardInterrupt)):
                     raise

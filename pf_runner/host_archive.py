@@ -127,7 +127,7 @@ def _ensure_body_storage(db: sqlite3.Connection) -> None:
 
 
 def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
-    """Idempotently add v2 accounting columns (`purpose`, token breakdown) on existing DBs."""
+    """Idempotently add v2 accounting columns (`purpose`, token breakdown, `usage_estimated`) on existing DBs."""
     existing = {str(r[1]) for r in db.execute("PRAGMA table_info(attempts)").fetchall()}
     additions = [
         ("purpose", "TEXT NOT NULL DEFAULT 'turn'"),
@@ -135,6 +135,7 @@ def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
         ("output_tokens", "INTEGER"),
         ("cached_tokens", "INTEGER"),
         ("reasoning_tokens", "INTEGER"),
+        ("usage_estimated", "INTEGER NOT NULL DEFAULT 0"),
     ]
     for col, spec in additions:
         if col not in existing:
@@ -248,7 +249,8 @@ def archive(directory: str | Path) -> Iterator[sqlite3.Connection]:
                     input_tokens INTEGER,
                     output_tokens INTEGER,
                     cached_tokens INTEGER,
-                    reasoning_tokens INTEGER
+                    reasoning_tokens INTEGER,
+                    usage_estimated INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS receipts(
                     id INTEGER PRIMARY KEY,
@@ -342,6 +344,65 @@ def start_attempt(
     return int(cur.lastrowid), digest
 
 
+def _estimate_http200_missing_usage(
+    db: sqlite3.Connection,
+    body_hash: str | None,
+    observed: dict[str, Any] | None,
+    response: dict[str, Any] | None,
+) -> tuple[int, int]:
+    """Estimate `(input_tokens, output_tokens)` for an HTTP-200 attempt missing upstream `usage`."""
+    est_in = 0
+    if isinstance(body_hash, str) and body_hash:
+        try:
+            body_row = db.execute("SELECT json FROM bodies WHERE hash = ?", (body_hash,)).fetchone()
+        except sqlite3.Error:
+            body_row = None
+        if body_row is not None and isinstance(body_row[0], str) and body_row[0]:
+            est_in = estimate_body_tokens(body_row[0])
+
+    out_bytes = 0
+    stream_stats = observed.get("stream_stats") if isinstance(observed, dict) else None
+    has_stream_counts = isinstance(stream_stats, dict) and (
+        "partial_content_chars" in stream_stats or "partial_reasoning_chars" in stream_stats
+    )
+    if has_stream_counts:
+        assert isinstance(stream_stats, dict)
+        c_chars = stream_stats.get("partial_content_chars")
+        r_chars = stream_stats.get("partial_reasoning_chars")
+        if _is_valid_int(c_chars) and c_chars > 0:
+            out_bytes += int(c_chars)
+        if _is_valid_int(r_chars) and r_chars > 0:
+            out_bytes += int(r_chars)
+    elif isinstance(response, dict):
+        content = response.get("content")
+        if isinstance(content, str) and content:
+            out_bytes += len(content.encode("utf-8"))
+        reasoning = response.get("reasoning_content")
+        if not isinstance(reasoning, str) or not reasoning:
+            reasoning = response.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            out_bytes += len(reasoning.encode("utf-8"))
+
+    if isinstance(response, dict) and isinstance(response.get("tool_calls"), list):
+        for tc in response["tool_calls"]:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                continue
+            fn_name = fn.get("name")
+            if isinstance(fn_name, str) and fn_name:
+                out_bytes += len(fn_name.encode("utf-8"))
+            fn_args = fn.get("arguments")
+            if isinstance(fn_args, str) and fn_args:
+                out_bytes += len(fn_args.encode("utf-8"))
+            elif isinstance(fn_args, dict):
+                out_bytes += len(encode(fn_args).encode("utf-8"))
+
+    est_out = (out_bytes + 3) // 4 if out_bytes > 0 else 0
+    return est_in, est_out
+
+
 def finish_attempt(
     db: sqlite3.Connection,
     number: int,
@@ -351,20 +412,60 @@ def finish_attempt(
     response: dict[str, Any] | None = None,
     error: str | None = None,
 ) -> ModelUsage:
-    """Finalize a physical LLM attempt row with exact `ModelUsage` and fuse charge."""
-    raw_usage = observed.get("usage") if isinstance(observed, dict) else None
-    usage_obj = ModelUsage.from_usage_dict(raw_usage) if isinstance(raw_usage, dict) else ModelUsage()
-    charge = fuse_charge_from_usage(raw_usage)
-    if charge is None and (
-        status in ("configuration", "quota", "usage_limit", "rejected", "context_length", "incompatible_history")
-        or (
-            status in ("transient", "interrupted")
-            and (not isinstance(observed, dict) or observed.get("http_status") != 200)
-        )
-    ):
-        charge = 0
-
+    """Finalize a physical LLM attempt row with exact or HTTP-200 estimated usage and fuse charge."""
+    observed_to_store: dict[str, Any] = dict(observed) if isinstance(observed, dict) else {}
+    raw_usage = observed_to_store.get("usage")
     has_usage = isinstance(raw_usage, dict)
+
+    usage_obj = ModelUsage()
+    usage_json: str | None = None
+    usage_estimated = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    charge: int | None = None
+
+    if has_usage:
+        assert isinstance(raw_usage, dict)
+        usage_obj = ModelUsage.from_usage_dict(raw_usage)
+        usage_json = encode(raw_usage)
+        usage_estimated = 0
+        input_tokens = usage_obj.input_tokens
+        output_tokens = usage_obj.output_tokens
+        cached_tokens = usage_obj.cached_tokens
+        reasoning_tokens = usage_obj.reasoning_tokens
+        charge = fuse_charge_from_usage(raw_usage)
+        if charge is None and status != "ok":
+            charge = 0
+    elif observed_to_store.get("http_status") == 200 and status in ("transient", "interrupted", "incomplete"):
+        row = db.execute("SELECT body_hash FROM attempts WHERE id = ?", (number,)).fetchone()
+        body_hash = str(row[0]) if row is not None and row[0] else None
+        est_in, est_out = _estimate_http200_missing_usage(db, body_hash, observed_to_store, response)
+        observed_to_store["estimated_usage"] = {
+            "input_tokens": est_in,
+            "output_tokens": est_out,
+            "method": "utf8_bytes_div_4",
+            "estimated": True,
+        }
+        usage_obj = ModelUsage(input_tokens=est_in, output_tokens=est_out, total_tokens=est_in + est_out)
+        usage_json = None
+        usage_estimated = 1
+        input_tokens = est_in
+        output_tokens = est_out
+        cached_tokens = None
+        reasoning_tokens = None
+        charge = est_in + est_out
+    else:
+        usage_obj = ModelUsage()
+        usage_json = None
+        usage_estimated = 0
+        input_tokens = None
+        output_tokens = None
+        cached_tokens = None
+        reasoning_tokens = None
+        charge = 0 if status != "ok" else None
+
     db.execute(
         """
         UPDATE attempts
@@ -379,22 +480,24 @@ def finish_attempt(
             input_tokens = ?,
             output_tokens = ?,
             cached_tokens = ?,
-            reasoning_tokens = ?
+            reasoning_tokens = ?,
+            usage_estimated = ?
         WHERE id = ?
         """,
         (
             float(elapsed),
             status,
-            encode(observed) if observed is not None else encode({}),
-            encode(raw_usage) if has_usage else None,
+            encode(observed_to_store),
+            usage_json,
             usage_obj.cost,
             encode(response) if response is not None else None,
             error,
             charge,
-            usage_obj.input_tokens if has_usage else None,
-            usage_obj.output_tokens if has_usage else None,
-            usage_obj.cached_tokens if has_usage else None,
-            usage_obj.reasoning_tokens if has_usage else None,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            reasoning_tokens,
+            usage_estimated,
             number,
         ),
     )
@@ -553,13 +656,21 @@ class SessionUsageSummary:
 
 
 def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
-    """Aggregate exact token & compaction accounting from `session.sqlite3` `attempts`."""
+    """Aggregate exact and HTTP-200 estimated token & compaction accounting from `attempts`."""
     cols = {str(r[1]) for r in db.execute("PRAGMA table_info(attempts)").fetchall()}
-    has_purpose = "purpose" in cols
+    sel_usage = "usage" if "usage" in cols else "NULL AS usage"
+    sel_latency = "latency_s" if "latency_s" in cols else "NULL AS latency_s"
+    sel_purpose = "purpose" if "purpose" in cols else "'turn' AS purpose"
+    sel_body_hash = "body_hash" if "body_hash" in cols else "NULL AS body_hash"
+    sel_observed = "observed" if "observed" in cols else "NULL AS observed"
+    sel_response = "response" if "response" in cols else "NULL AS response"
+    sel_in = "input_tokens" if "input_tokens" in cols else "NULL AS input_tokens"
+    sel_out = "output_tokens" if "output_tokens" in cols else "NULL AS output_tokens"
+    sel_cached = "cached_tokens" if "cached_tokens" in cols else "NULL AS cached_tokens"
     select_sql = (
-        "SELECT status, usage, latency_s, charge_for_fuse, purpose FROM attempts ORDER BY id ASC"
-        if has_purpose
-        else "SELECT status, usage, latency_s, charge_for_fuse, 'turn' AS purpose FROM attempts ORDER BY id ASC"
+        f"SELECT status, {sel_usage}, {sel_latency}, charge_for_fuse, {sel_purpose}, "
+        f"{sel_body_hash}, {sel_observed}, {sel_response}, {sel_in}, {sel_out}, {sel_cached} "
+        "FROM attempts ORDER BY id ASC"
     )
     rows = db.execute(select_sql).fetchall()
 
@@ -577,15 +688,30 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     failed = 0
 
     for row in rows:
-        status = str(row["status"])
-        purpose = str(row["purpose"] or "turn")
-        charge = int(row["charge_for_fuse"] or 0)
+        (
+            raw_status,
+            raw_usage_str,
+            lat_s,
+            raw_charge,
+            raw_purpose,
+            body_hash,
+            raw_observed,
+            raw_response,
+            col_in,
+            col_out,
+            col_cached,
+        ) = row
+        status = str(raw_status)
+        purpose = str(raw_purpose or "turn")
+        charge = int(raw_charge or 0)
         total_fuse += charge
-        lat_s = row["latency_s"]
         if isinstance(lat_s, (int, float)) and status == "ok":
             llm_ms += max(0, round(float(lat_s) * 1000.0))
 
-        raw_usage_str = row["usage"]
+        # 3-tier token resolution:
+        # (1) Exact provider `usage` JSON;
+        # (2) Persisted `input_tokens` / `output_tokens` columns (covers `usage_estimated = 1`);
+        # (3) Lazy backward-compatible fallback for legacy HTTP-200 non-ok rows missing usage/columns.
         usage_dict: dict[str, Any] | None = None
         if isinstance(raw_usage_str, str) and raw_usage_str:
             try:
@@ -594,26 +720,68 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
                     usage_dict = parsed
             except ValueError:
                 usage_dict = None
-        mu = ModelUsage.from_usage_dict(usage_dict) if usage_dict is not None else ModelUsage()
+
+        if usage_dict is not None:
+            mu = ModelUsage.from_usage_dict(usage_dict)
+            row_in = mu.input_tokens
+            row_out = mu.output_tokens
+            row_cached = mu.cached_tokens
+        elif col_in is not None or col_out is not None:
+            row_in = max(0, int(col_in or 0))
+            row_out = max(0, int(col_out or 0))
+            row_cached = max(0, int(col_cached or 0))
+        elif status != "ok":
+            obs_dict: dict[str, Any] | None = None
+            if isinstance(raw_observed, str) and raw_observed:
+                try:
+                    parsed_obs = json.loads(raw_observed)
+                    if isinstance(parsed_obs, dict):
+                        obs_dict = parsed_obs
+                except ValueError:
+                    obs_dict = None
+            if obs_dict is not None and obs_dict.get("http_status") == 200:
+                resp_dict: dict[str, Any] | None = None
+                if isinstance(raw_response, str) and raw_response:
+                    try:
+                        parsed_resp = json.loads(raw_response)
+                        if isinstance(parsed_resp, dict):
+                            resp_dict = parsed_resp
+                    except ValueError:
+                        resp_dict = None
+                row_in, row_out = _estimate_http200_missing_usage(
+                    db,
+                    body_hash if isinstance(body_hash, str) else None,
+                    obs_dict,
+                    resp_dict,
+                )
+                row_cached = 0
+            else:
+                row_in = 0
+                row_out = 0
+                row_cached = 0
+        else:
+            row_in = 0
+            row_out = 0
+            row_cached = 0
 
         if purpose == "compaction":
             if status == "ok":
                 comp_attempts += 1
-                comp_in += mu.input_tokens
-                comp_out += mu.output_tokens
-                comp_cached += mu.cached_tokens
+                comp_in += row_in
+                comp_out += row_out
+                comp_cached += row_cached
             else:
                 failed += 1
-                waste += mu.input_tokens + mu.output_tokens
+                waste += row_in + row_out
         else:
             if status == "ok":
                 ok_turns += 1
-                retained_in += mu.input_tokens
-                retained_out += mu.output_tokens
-                retained_cached += mu.cached_tokens
+                retained_in += row_in
+                retained_out += row_out
+                retained_cached += row_cached
             else:
                 failed += 1
-                waste += mu.input_tokens + mu.output_tokens
+                waste += row_in + row_out
 
     comp_total = comp_in + comp_out
     grand_total = retained_in + retained_out + comp_total + waste
