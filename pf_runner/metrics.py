@@ -65,6 +65,15 @@ _PF_RUN_HELP_RE = re.compile(
 )
 _PF_PUBLISH_RE = re.compile(r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+publish\b")
 _GIT_LEGACY_SYNC_SUBCMDS = frozenset({"pull", "merge", "rebase", "cherry-pick"})
+_GIT_GLOBAL_OPTS_WITH_ARG = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+_GIT_PUSH_OPTS_WITH_ARG = frozenset({"--repo", "--receive-pack", "--exec", "-o", "--push-option"})
+_GIT_PUSH_DISQUALIFYING_LONG_FLAGS = frozenset(
+    {"--delete", "--tags", "--dry-run", "--all", "--branches", "--mirror", "--help"}
+)
+_GIT_PUSH_DISQUALIFYING_SHORT_FLAGS = frozenset({"d", "n", "h"})
+_GIT_TRUNK_REF_TARGETS = frozenset({"main", "refs/heads/main"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_.-]+))")
 _STALE_FROM_DRIFT_RE = re.compile(r"\bfrom\s+([^\s,;()]+?)@v[0-9]+\b")
@@ -175,8 +184,35 @@ _SHELL_FILE_MUTATOR_CMDS = frozenset(
 _SHELL_REDIRECT_WRITE_OPS = frozenset({">", ">>", ">|", "&>", "&>>"})
 _SHELL_REDIRECT_ALL_OPS = frozenset({"<", "<<", "<<<", "<>", ">", ">>", ">|", "&>", "&>>", ">&", "<&"})
 _CD_DIR_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))""")
+_PF_REACTIVE_PF_SUBCMDS = frozenset(
+    {"sync", "show", "log", "diff", "status", "impact", "check", "discard", "note", "cat"}
+)
+_PF_REACTIVE_BOARD_SUBCMDS = frozenset({"list", "show", "note", "claim", "release", "cancel"})
 _PF_REACTIVE_CMD_RE = re.compile(
-    r"\bpf\s+(?:sync|show|log|diff|status|impact|check|discard|note)\b|\bboard\s+note\b"
+    r"\bpf\s+(?:sync|show|log|diff|status|impact|check|discard|note|cat)\b"
+    r"|\bboard\s+(?:list|show|note|claim|release|cancel)\b"
+)
+_IN_FLIGHT_ACTIONS = frozenset({"creating", "editing", "deleting", "modifying", "updating", "writing", "touching"})
+_PF_CTX_PEER_UPDATE_RE = re.compile(r"^peer\s+update(?:\s*\([^)]*\))?:\s+([^\s@\[,]+)", re.IGNORECASE)
+_PF_CTX_FILE_NOTE_RE = re.compile(r"^(?:file\s+)?note:\s+([^\s@\[,]+)", re.IGNORECASE)
+_PF_CTX_DEAD_END_PREFIX_RE = re.compile(r"^dead-end(?=\s|:|$)", re.IGNORECASE)
+_PF_CTX_IN_FLIGHT_PREFIX_RE = re.compile(r"^in-flight:\s*(.+)$", re.IGNORECASE)
+_DEAD_END_HANDLE_RE = re.compile(r"^d[0-9]+$", re.IGNORECASE)
+_DUPLICATE_WITHDRAWAL_LEAD_RE = re.compile(
+    r"^(?:(?:\[[^\]]+\]\s*|(?:w\d+|worker[-_]?\d+)\s*[:\-]\s*))?"
+    r"(?:"
+    r"(?:duplicate|dup)(?:\s+(?:of|task)\b|\s*[:\-.,;(!]|\s*$)"
+    r"|superseded\s+by\b"
+    r"|(?:withdrawn|cancel(?:led|ed))(?:\s*[:\-.,;(]|\s+as\b|\s*$)"
+    r"|(?:clos(?:e|ed|ing)|mark(?:ed|ing)?|drop(?:ped|ping)?|withdraw(?:n|ing)?)"
+    r"\s+(?:as\s+)?(?:a\s+)?(?:duplicate|dup|cancel(?:led|ed)?|superseded)\b"
+    r")",
+    re.IGNORECASE,
+)
+_DUPLICATE_WITHDRAWAL_REF_RE = re.compile(
+    r"\b(?:(?:duplicate|dup)\s+of|superseded\s+by)\s+(?:task\s+)?(?:t\d+|#\d+)\b"
+    r"|\b(?:clos(?:e|ed|ing)|mark(?:ed|ing)?)\s+as\s+(?:a\s+)?(?:duplicate|dup)\b",
+    re.IGNORECASE,
 )
 _GIT_CMD_RE = re.compile(r"(?:^|[;&|]\s*)(?:env\s+\S+=\S+\s+)*(?:/\S*/)?git\b")
 _GIT_CONFLICT_SUBCMD_RE = re.compile(
@@ -254,6 +290,98 @@ def _is_git_conflict_output(text: str) -> bool:
     return "automatic merge failed" in lower or "unmerged paths" in lower or "merge conflict" in lower
 
 
+def _is_legacy_trunk_push(ev: dict[str, Any]) -> bool:
+    """Fallback for legacy `git push` events lacking `effective_publish`: True iff `argv` targets trunk `main`."""
+    raw_argv = ev.get("argv")
+    if not isinstance(raw_argv, list) or not raw_argv:
+        # Minimal synthetic legacy event without `argv` retains historical push counting.
+        return True
+
+    argv = [str(t) for t in raw_argv]
+    i = 0
+    push_idx: int | None = None
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _GIT_GLOBAL_OPTS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if tok == "push":
+            push_idx = i
+        break
+    if push_idx is None:
+        return False
+
+    push_args = argv[push_idx + 1 :]
+    has_repo_opt = False
+    positionals: list[str] = []
+    end_of_opts = False
+    j = 0
+    while j < len(push_args):
+        tok = push_args[j]
+        if end_of_opts:
+            positionals.append(tok)
+            j += 1
+            continue
+        if tok == "--":
+            end_of_opts = True
+            j += 1
+            continue
+        if tok in _GIT_PUSH_DISQUALIFYING_LONG_FLAGS:
+            return False
+        if tok == "--repo":
+            has_repo_opt = True
+            j += 2
+            continue
+        if tok.startswith("--repo="):
+            has_repo_opt = True
+            j += 1
+            continue
+        if tok in _GIT_PUSH_OPTS_WITH_ARG:
+            j += 2
+            continue
+        if tok.startswith("--"):
+            j += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            if tok.startswith("-o"):
+                # `-o<push-option>` embeds its argument; do not scan its value for short flags.
+                j += 1
+                continue
+            if any(ch in _GIT_PUSH_DISQUALIFYING_SHORT_FLAGS for ch in tok[1:]):
+                return False
+            j += 1
+            continue
+        positionals.append(tok)
+        j += 1
+
+    if has_repo_opt:
+        refspecs = positionals
+    elif len(positionals) <= 1:
+        # Bare `git push` or `git push origin` pushes the worker branch to its tracking upstream (`origin/main`).
+        return True
+    else:
+        refspecs = positionals[1:]
+
+    if not refspecs:
+        return True
+
+    for raw_spec in refspecs:
+        spec = raw_spec[1:] if raw_spec.startswith("+") else raw_spec
+        if not spec or spec.startswith(":"):
+            # Ref deletion (`:main`), never a trunk publish.
+            continue
+        if ":" in spec:
+            src, dst = spec.split(":", 1)
+            if src and dst in _GIT_TRUNK_REF_TARGETS:
+                return True
+        elif spec in _GIT_TRUNK_REF_TARGETS:
+            return True
+    return False
+
+
 def _load_git_events(run_dir: Path) -> tuple[int, int, int, dict[str, list[dict[str, Any]]]]:
     """Parse `git-state/events.jsonl` for trunk syncs/publishes and per-worker conflict events."""
     trunk_syncs = 0
@@ -279,8 +407,15 @@ def _load_git_events(run_dir: Path) -> tuple[int, int, int, dict[str, list[dict[
                 trunk_syncs += 1
         elif subcmd in _GIT_LEGACY_SYNC_SUBCMDS and (rc == 0 or bool(ev.get("conflict_detected"))):
             trunk_syncs += 1
-        if subcmd == "push" and rc == 0:
-            trunk_publishes += 1
+        if "effective_publish" in ev and ev.get("effective_publish") is not None:
+            if bool(ev.get("effective_publish")):
+                trunk_publishes += 1
+        elif subcmd == "push" and rc == 0:
+            if "trunk_head_changed" in ev and ev.get("trunk_head_changed") is not None:
+                if bool(ev.get("trunk_head_changed")):
+                    trunk_publishes += 1
+            elif _is_legacy_trunk_push(ev):
+                trunk_publishes += 1
         if ev.get("conflict_detected"):
             merge_conflicts += 1
             wid = str(ev.get("worker_id") or "")
@@ -999,25 +1134,263 @@ def _compute_outcome_metrics(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(slots=True)
+class _PassiveNoticeContext:
+    """Structured paths and notice kinds parsed from a `pf_context` reminder string."""
+
+    all_paths: set[str] = field(default_factory=set)
+    conflict_paths: set[str] = field(default_factory=set)
+    notice_kinds: set[str] = field(default_factory=set)
+
+
+def _strip_version_handle(raw: str) -> str:
+    return re.sub(r"@v[0-9]+$", "", raw.strip())
+
+
+def _parse_pf_context(pf_ctx: str) -> _PassiveNoticeContext:
+    """Extract mentioned peer paths and notice kinds from a `pf_context` payload."""
+    ctx = _PassiveNoticeContext()
+    for raw_line in pf_ctx.splitlines():
+        body = raw_line.strip().lstrip("!").strip()
+        if not body:
+            continue
+
+        m_inf = _PF_CTX_IN_FLIGHT_PREFIX_RE.match(body)
+        if m_inf:
+            ctx.notice_kinds.add("in_flight")
+            tokens = m_inf.group(1).strip().split()
+            if len(tokens) >= 2:
+                raw_path = (
+                    tokens[2]
+                    if len(tokens) >= 3 and tokens[1].lower() in _IN_FLIGHT_ACTIONS
+                    else tokens[1]
+                )
+                raw_path = raw_path.split("(", 1)[0].split("[", 1)[0]
+                norm = _normalize_stale_path(_strip_version_handle(raw_path))
+                if norm:
+                    ctx.all_paths.add(norm)
+                    ctx.conflict_paths.add(norm)
+            continue
+
+        m_pu = _PF_CTX_PEER_UPDATE_RE.match(body)
+        if m_pu:
+            ctx.notice_kinds.add("peer_update")
+            norm = _normalize_stale_path(_strip_version_handle(m_pu.group(1)))
+            if norm:
+                ctx.all_paths.add(norm)
+            continue
+
+        m_fn = _PF_CTX_FILE_NOTE_RE.match(body)
+        if m_fn:
+            ctx.notice_kinds.add("file_note")
+            norm = _normalize_stale_path(_strip_version_handle(m_fn.group(1)))
+            if norm:
+                ctx.all_paths.add(norm)
+            continue
+
+        if _PF_CTX_DEAD_END_PREFIX_RE.match(body):
+            ctx.notice_kinds.add("dead_end")
+            rest = body[len("dead-end") :].lstrip()
+            if not rest or rest.startswith(":"):
+                continue
+            # Optional handle `dN` (if immediately followed by `:`, no path is present).
+            m_hdl = re.match(r"^(d[0-9]+)(:|\s+|$)", rest, re.IGNORECASE)
+            if m_hdl:
+                if m_hdl.group(2) == ":":
+                    continue
+                rest = rest[m_hdl.end() :].lstrip()
+            # Optional author bracket `[w1]` (allowing spaces inside brackets).
+            if rest.startswith("["):
+                close_idx = rest.find("]")
+                if close_idx != -1:
+                    rest = rest[close_idx + 1 :].lstrip()
+            if not rest or rest.startswith((":", '"', "'")):
+                continue
+            raw_tok = re.split(r"[\s(\[]", rest, maxsplit=1)[0].rstrip(":")
+            if (
+                raw_tok
+                and not _DEAD_END_HANDLE_RE.match(raw_tok)
+                and not raw_tok.lower().startswith("exit=")
+            ):
+                norm = _normalize_stale_path(_strip_version_handle(raw_tok))
+                if norm:
+                    ctx.all_paths.add(norm)
+                    ctx.conflict_paths.add(norm)
+            continue
+
+    return ctx
+
+
+def _has_help_flag(args: Sequence[str]) -> bool:
+    """Return True if CLI args request `-h`/`--help` (ignoring option values after `-m`/`--message` and args after `--`)."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return False
+        if tok in ("-m", "--message", "-d", "--desc", "--description"):
+            i += 2
+            continue
+        if tok in ("-h", "--help"):
+            return True
+        i += 1
+    return False
+
+
+def _is_pf_reactive_bash_cmd(cmd: str) -> bool:
+    """Return True if a shell command invokes a reactive PF provenance or board coordination command."""
+    header, _ = _strip_heredoc_bodies(cmd)
+    segments = _parse_shell_segments(header)
+    if segments is not None:
+        for seg in segments:
+            cmd_name, seg_args, _ = _extract_segment_cmd(seg)
+            if cmd_name == "pf":
+                subcmd, sub_args = _pf_subcommand_and_args(seg_args)
+                if subcmd in _PF_REACTIVE_PF_SUBCMDS and not _has_help_flag(sub_args):
+                    return True
+            elif cmd_name == "board":
+                subcmd, sub_args = _pf_subcommand_and_args(seg_args)
+                if subcmd in _PF_REACTIVE_BOARD_SUBCMDS and not _has_help_flag(sub_args):
+                    return True
+        return False
+    return bool(_PF_REACTIVE_CMD_RE.search(header))
+
+
+def _is_passive_causal_hit(
+    src_path_raw: str,
+    pf_ctx: str,
+    window: Sequence[dict[str, Any]],
+) -> bool:
+    """Return True iff the next receipts show a genuine causal reaction to `pf_ctx`."""
+    if not window:
+        return False
+    notice_ctx = _parse_pf_context(pf_ctx)
+    src_path = _normalize_stale_path(src_path_raw) if src_path_raw else None
+
+    for nxt in window:
+        nxt_name = nxt["name"]
+        nxt_args = nxt["args"]
+        if nxt_name == "bash":
+            nxt_cmd = str(nxt_args.get("command") or "")
+            if nxt_cmd and _is_pf_reactive_bash_cmd(nxt_cmd):
+                return True
+        elif nxt_name in ("read_file", "edit_file", "write_file"):
+            nxt_path = _normalize_stale_path(str(nxt_args.get("path") or ""))
+            if nxt_path and nxt_path in notice_ctx.all_paths and nxt_path != src_path:
+                return True
+
+    # (c) Conflict back-off: ONLY when `src_path` is non-empty and matches an in-flight/dead-end
+    # path in `pf_ctx`, and the worker switches to a different path without continuing to edit `src_path`.
+    if src_path is not None and src_path in notice_ctx.conflict_paths:
+        continued_editing_src = False
+        switched_to_other_path = False
+        for nxt in window:
+            nxt_name = nxt["name"]
+            if nxt_name not in ("read_file", "edit_file", "write_file"):
+                continue
+            nxt_path = _normalize_stale_path(str(nxt["args"].get("path") or ""))
+            if nxt_path is None:
+                continue
+            if nxt_path == src_path and nxt_name in ("edit_file", "write_file"):
+                continued_editing_src = True
+            elif nxt_path != src_path:
+                switched_to_other_path = True
+        if switched_to_other_path and not continued_editing_src:
+            return True
+
+    return False
+
+
+def _extract_done_event_summary(detail: str) -> str:
+    if not detail:
+        return ""
+    try:
+        obj = json.loads(detail)
+    except ValueError:
+        return detail.strip()
+    if isinstance(obj, dict):
+        return str(obj.get("summary") or obj.get("result") or "").strip()
+    return ""
+
+
+def _is_duplicate_withdrawal_summary(summary: str) -> bool:
+    """Detect legacy duplicate-withdrawal task closures while preserving genuine engineering summaries."""
+    text = summary.strip()
+    if not text:
+        return False
+    return bool(_DUPLICATE_WITHDRAWAL_LEAD_RE.search(text) or _DUPLICATE_WITHDRAWAL_REF_RE.search(text))
+
+
+def _count_effective_board_dones(board_conn: sqlite3.Connection | None) -> int:
+    """Count `done` events excluding `cancelled` tasks (Contract B) and legacy duplicate-withdrawal closures."""
+    if board_conn is None or not _has_table(board_conn, "events"):
+        return 0
+    task_status: dict[str, str] = {}
+    task_result: dict[str, str] = {}
+    if _has_table(board_conn, "tasks"):
+        task_cols = {str(r[1]) for r in board_conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        has_result = "result" in task_cols
+        sel = "id, status, result" if has_result else "id, status"
+        for row in board_conn.execute(f"SELECT {sel} FROM tasks"):
+            tid = str(row["id"])
+            task_status[tid] = str(row["status"] or "")
+            if has_result:
+                task_result[tid] = str(row["result"] or "").strip()
+
+    ev_cols = {str(r[1]) for r in board_conn.execute("PRAGMA table_info(events)").fetchall()}
+    has_detail = "detail" in ev_cols
+    sel_ev = "task_id, detail" if has_detail else "task_id"
+    count = 0
+    for row in board_conn.execute(f"SELECT {sel_ev} FROM events WHERE action = 'done'"):
+        tid = str(row["task_id"] or "")
+        if tid and task_status.get(tid) == "cancelled":
+            continue
+        summary = _extract_done_event_summary(str(row["detail"] or "")) if has_detail else ""
+        if not summary and tid:
+            summary = task_result.get(tid, "")
+        if _is_duplicate_withdrawal_summary(summary):
+            continue
+        count += 1
+    return count
+
+
 def _compute_avg_task_duration_ms(board_conn: sqlite3.Connection | None) -> float | None:
     if board_conn is None or not _has_table(board_conn, "tasks"):
         return None
+    task_cols = {str(r[1]) for r in board_conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    has_result = "result" in task_cols
+    select_cols = "id, created_at, completed_at, result" if has_result else "id, created_at, completed_at"
     tasks = board_conn.execute(
-        "SELECT id, created_at, completed_at FROM tasks WHERE is_integration = 0 AND status = 'done' AND completed_at IS NOT NULL"
+        f"SELECT {select_cols} FROM tasks "
+        "WHERE is_integration = 0 AND status = 'done' AND completed_at IS NOT NULL"
     ).fetchall()
     if not tasks:
         return None
 
     claim_ts_by_task: dict[str, list[float]] = {}
+    done_summary_by_task: dict[str, str] = {}
     if _has_table(board_conn, "events"):
+        ev_cols = {str(r[1]) for r in board_conn.execute("PRAGMA table_info(events)").fetchall()}
         for ev in board_conn.execute("SELECT task_id, ts FROM events WHERE action = 'claim' AND task_id IS NOT NULL"):
             ts = _parse_iso_ts(str(ev["ts"]))
             if ts is not None:
                 claim_ts_by_task.setdefault(str(ev["task_id"]), []).append(ts)
+        if "detail" in ev_cols:
+            for ev in board_conn.execute(
+                "SELECT task_id, detail FROM events WHERE action = 'done' AND task_id IS NOT NULL ORDER BY id ASC"
+            ):
+                s = _extract_done_event_summary(str(ev["detail"] or ""))
+                if s:
+                    done_summary_by_task[str(ev["task_id"])] = s
 
     durations_ms: list[float] = []
     for task in tasks:
         tid = str(task["id"])
+        summary = str(task["result"] or "").strip() if has_result else ""
+        if not summary:
+            summary = done_summary_by_task.get(tid, "")
+        if _is_duplicate_withdrawal_summary(summary):
+            continue
         end_ts = _parse_iso_ts(str(task["completed_at"]))
         if end_ts is None:
             continue
@@ -1255,22 +1628,7 @@ def _analyze_worker_session(
             if isinstance(pf_ctx, str) and pf_ctx.strip():
                 stats["passive_delivered_receipts"] += 1
                 src_path = str(args.get("path") or "").strip()
-                causal_hit = False
-                for nxt in receipts[idx + 1 : idx + 4]:
-                    nxt_name = nxt["name"]
-                    nxt_args = nxt["args"]
-                    if nxt_name == "bash":
-                        nxt_cmd = str(nxt_args.get("command") or "")
-                        if _PF_REACTIVE_CMD_RE.search(nxt_cmd):
-                            causal_hit = True
-                            break
-                    elif nxt_name in ("read_file", "edit_file", "write_file"):
-                        nxt_path = str(nxt_args.get("path") or "").strip()
-                        # Switching target file after an in-flight / dead-end notice counts as causal adaptation.
-                        if ("in-flight:" in pf_ctx or "dead-end" in pf_ctx) and nxt_path and nxt_path != src_path:
-                            causal_hit = True
-                            break
-                if causal_hit:
+                if _is_passive_causal_hit(src_path, pf_ctx, receipts[idx + 1 : idx + 4]):
                     stats["passive_causal_hits"] += 1
 
         if in_conflict and conflict_turns > 0:
@@ -1310,6 +1668,7 @@ def collect_summary_metrics(
     # Read board.sqlite3 (read-only).
     board_conn = _open_ro_sqlite(root / BOARD_DB_FILENAME)
     board_counts: dict[str, int] = {}
+    effective_board_dones = 0
     integration_task_ids: set[str] = set()
     avg_task_duration_ms: float | None = None
     if board_conn is not None:
@@ -1320,6 +1679,7 @@ def collect_summary_metrics(
             if _has_table(board_conn, "tasks"):
                 for row in board_conn.execute("SELECT id FROM tasks WHERE is_integration = 1"):
                     integration_task_ids.add(str(row["id"]))
+            effective_board_dones = _count_effective_board_dones(board_conn)
             avg_task_duration_ms = _compute_avg_task_duration_ms(board_conn)
         finally:
             board_conn.close()
@@ -1479,7 +1839,7 @@ def collect_summary_metrics(
     collaboration = CollaborationMetrics(
         board_posts=board_counts.get("post", 0),
         board_claims=board_counts.get("claim", 0),
-        board_dones=board_counts.get("done", 0),
+        board_dones=effective_board_dones,
         board_releases=board_counts.get("release", 0),
         board_notes=board_counts.get("note", 0),
         trunk_syncs=trunk_syncs,
