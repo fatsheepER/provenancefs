@@ -95,7 +95,7 @@ RUN_CONFIG_FILENAME = "run_config.json"
 RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS_ROOT = Path.home() / "codes" / "terminal-bench" / "tasks"
-DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC = 90.0
+DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC = 300.0
 DEFAULT_SHUTDOWN_GRACE_SEC = 20.0
 
 
@@ -268,9 +268,11 @@ def _build_peer_kickoff_prompt(
     if barrier_timed_out:
         return (
             f"You are Worker {worker_index} of {workers_count} peer workers sharing a decentralized task board. "
-            "No open tasks were posted before the cold-start wait elapsed; inspect `board list` and the workspace "
-            "now, then either claim an open task or post and claim an independent non-overlapping subtask with "
+            "No open tasks were posted before the cold-start wait elapsed; you MUST run `board list` immediately "
+            "before posting anything, claim an open subtask if any exist, and ONLY if no open subtask exists post "
+            "and claim a small, independent, non-overlapping subtask with "
             '`board post "<title>" --desc "<scope & acceptance>"` without duplicating Worker 1\'s work. '
+            "Do NOT post a monolithic ticket covering the whole task. "
             'Complete each claimed task with `board done <id> -m "<summary>"` and converge through the automatic '
             "`[INTEGRATION]` task and `board finalize`."
         )
@@ -309,7 +311,9 @@ def _build_worker_initial_prompt(
         f"# Task: {spec.slug}\n\n"
         f"{spec.instruction_text.strip()}\n\n"
         f"## Expected Deliverables\n"
-        f"Artifacts verified from trunk after completion: `{artifacts_block}` (workspace root: `{spec.workdir}`).\n\n"
+        f"Artifacts verified from trunk after completion: `{artifacts_block}` (workspace root: `{spec.workdir}`). "
+        f"Keep persistent source code, helper scripts, and intermediate artifacts inside `{spec.workdir}` (NOT `/tmp`), "
+        f"as ephemeral paths outside `{spec.workdir}` are lost if the container is recreated on resume.\n\n"
         f"## Multi-Worker Coordination\n"
         f"{role_prompt}\n\n"
         f"## {workspace_prompt}\n"
@@ -606,6 +610,11 @@ class MultiWorkerOrchestrator:
     def _current_wall_ms(self) -> int:
         return self._accumulated_wall_ms + max(0, round((time.monotonic() - self._segment_start_mono) * 1000.0))
 
+    def _persisted_wall_timeout_sec(self) -> int:
+        if self.config.resume and self._original_wall_timeout_sec is not None:
+            return self._original_wall_timeout_sec
+        return self.config.wall_timeout_sec
+
     def _snapshot_run_state(
         self,
         *,
@@ -626,7 +635,7 @@ class MultiWorkerOrchestrator:
             model=self.config.provider.model,
             provider=self.config.provider.provider,
             git_commit_short=self.git_commit_short,
-            wall_timeout_sec=self.config.wall_timeout_sec,
+            wall_timeout_sec=self._persisted_wall_timeout_sec(),
             max_total_tokens=self.config.max_total_tokens,
             pause_reason=pause_reason,
             started_at=self._started_at,
@@ -639,11 +648,7 @@ class MultiWorkerOrchestrator:
     def _persist_run_state_snapshot(self, state: RunState) -> RunState:
         raw_state = state.to_json()
         _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
-        persisted_wall_timeout = (
-            self._original_wall_timeout_sec
-            if (self.config.resume and self._original_wall_timeout_sec is not None)
-            else self.config.wall_timeout_sec
-        )
+        persisted_wall_timeout = self._persisted_wall_timeout_sec()
         cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
             "run_id": self.config.run_id,
@@ -863,6 +868,18 @@ class MultiWorkerOrchestrator:
                 or time.monotonic() >= wall_deadline
             )
 
+        def _pause_reason() -> str | None:
+            with self._lock:
+                if self._stop_reason is not None:
+                    return str(self._stop_reason)
+            if time.monotonic() >= wall_deadline:
+                return str(PauseReason.WALL_TIMEOUT)
+            if self._signal_stop_requested:
+                return str(PauseReason.OPERATOR_STOP)
+            if iso_event.is_set():
+                return str(PauseReason.WORKER_ISOLATED)
+            return None
+
         worker_transport = _bind_cancellable_transport(raw_transport, _should_pause)
 
         def _finish_after_tool(_result: dict[str, Any]) -> bool:
@@ -968,8 +985,12 @@ class MultiWorkerOrchestrator:
                         '`board post "<title>" --desc "<scope & acceptance>"` and claim one to start.'
                     )
 
+                remaining_wall = max(0.0, wall_deadline - time.monotonic())
+                if remaining_wall <= 0.0:
+                    self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    break
+
                 self._update_worker_snapshot(worker_id, status=WorkerStatus.RUNNING, clear_pause=True)
-                remaining_wall = max(0.1, wall_deadline - time.monotonic())
 
                 session_kwargs: dict[str, Any] = {
                     "task": task_prompt,
@@ -987,6 +1008,8 @@ class MultiWorkerOrchestrator:
                 }
                 if _callable_accepts_kwarg(run_session, "on_progress"):
                     session_kwargs["on_progress"] = _on_progress
+                if _callable_accepts_kwarg(run_session, "pause_reason_fn"):
+                    session_kwargs["pause_reason_fn"] = _pause_reason
 
                 state = run_session(
                     session_dir,
