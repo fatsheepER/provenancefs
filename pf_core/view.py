@@ -66,6 +66,7 @@ class CommandFreezeResult:
     command_id: str
     created_versions: dict[str, int] = field(default_factory=dict)
     modified_versions: dict[str, int] = field(default_factory=dict)
+    rewritten_versions: dict[str, int] = field(default_factory=dict)
     deleted_versions: dict[str, int] = field(default_factory=dict)
     folded_ops_count: int = 0
     ephemeral_pruned_paths: tuple[str, ...] = ()
@@ -77,6 +78,7 @@ class CommandFreezeResult:
             "command_id": self.command_id,
             "created_versions": dict(self.created_versions),
             "modified_versions": dict(self.modified_versions),
+            "rewritten_versions": dict(self.rewritten_versions),
             "deleted_versions": dict(self.deleted_versions),
             "folded_ops_count": self.folded_ops_count,
             "ephemeral_pruned_paths": list(self.ephemeral_pruned_paths),
@@ -136,6 +138,7 @@ class _CmdEntry:
     staging_fp: BinaryIO | None = None
     clean_source: dict[str, Any] | None = None  # original SQLite version row if bytes untouched
     content_dirty: bool = False
+    write_ts_ns: int | None = None
 
     def close_and_cleanup(self, *, delete_staging: bool = True) -> None:
         if self.staging_fp is not None:
@@ -521,6 +524,7 @@ class View:
         length: int | None = None,
         range_hash: str | None = None,
         detached: bool = False,
+        ts_ns: int | None = None,
     ) -> None:
         if data is not None:
             ev_len: int | None = len(data)
@@ -545,7 +549,7 @@ class View:
                 ev_len,
                 ev_hash,
                 1 if detached else 0,
-                time.time_ns(),
+                time.time_ns() if ts_ns is None else int(ts_ns),
             ),
         )
 
@@ -1060,6 +1064,10 @@ class View:
             entry.staging_fp = stg_fp
             entry.buf = None
             entry.content_dirty = True
+            if truncate_empty:
+                now_ns = time.time_ns()
+                entry.mtime_ns = now_ns
+                entry.write_ts_ns = now_ns
             return
 
         if truncate_empty or entry.size == 0 or entry.clean_source is None:
@@ -1069,6 +1077,10 @@ class View:
             entry.buf = bytearray(self.store.read_version_range(entry.clean_source, 0, int(entry.clean_source["size"])))
             entry.size = len(entry.buf)
         entry.content_dirty = True
+        if truncate_empty:
+            now_ns = time.time_ns()
+            entry.mtime_ns = now_ns
+            entry.write_ts_ns = now_ns
 
     def _cmd_spill_entry(self, entry: _CmdEntry) -> None:
         if entry.staging_fp is not None:
@@ -1101,7 +1113,9 @@ class View:
                 entry.buf.extend(b"\x00" * (offset - len(entry.buf)))
             entry.buf[offset:end] = data
             entry.size = len(entry.buf)
-        entry.mtime_ns = time.time_ns()
+        now_ns = time.time_ns()
+        entry.mtime_ns = now_ns
+        entry.write_ts_ns = now_ns
 
     def _cmd_truncate_entry(self, entry: _CmdEntry, length: int) -> None:
         if entry.staging_fp is None and length > self.SPILL_THRESHOLD:
@@ -1116,7 +1130,9 @@ class View:
             elif length > len(entry.buf):
                 entry.buf.extend(b"\x00" * (length - len(entry.buf)))
             entry.size = length
-        entry.mtime_ns = time.time_ns()
+        now_ns = time.time_ns()
+        entry.mtime_ns = now_ns
+        entry.write_ts_ns = now_ns
 
     def _cmd_read_entry(self, entry: _CmdEntry, offset: int, size: int) -> bytes:
         if size <= 0 or offset >= entry.size:
@@ -1154,6 +1170,7 @@ class View:
 
             created_versions: dict[str, int] = {}
             modified_versions: dict[str, int] = {}
+            rewritten_versions: dict[str, int] = {}
             deleted_versions: dict[str, int] = {}
             ephemeral_pruned: list[str] = []
             cas_methods: dict[str, str] = {}
@@ -1310,7 +1327,15 @@ class View:
                             self.db.execute("DELETE FROM nodes WHERE id=?", (pre_inode,))
                         self._record_change(p, vid)
                         op = "rmdir" if stat.S_ISDIR(int(pre["mode"])) else "unlink"
-                        self._event(op, p, vid, 0, command_id=cmd.command_id)
+                        del_entry = cmd.entries.get(p)
+                        self._event(
+                            op,
+                            p,
+                            vid,
+                            0,
+                            command_id=cmd.command_id,
+                            ts_ns=del_entry.write_ts_ns if del_entry is not None else None,
+                        )
                         deleted_versions[p] = int(
                             self.db.execute("SELECT version FROM versions WHERE id=?", (vid,)).fetchone()[0]
                         )
@@ -1334,6 +1359,24 @@ class View:
                                 self.db.execute("UPDATE versions SET mtime_ns=? WHERE id=?", (mtime_ns, pre["id"]))
                             if entry.inode != int(pre["inode"]):
                                 inode_remap[entry.inode] = int(pre["inode"])
+                            was_rewritten = stat.S_ISREG(mode) and (
+                                entry.content_dirty
+                                or entry.clean_source is None
+                                or int(entry.clean_source["id"]) != int(pre["id"])
+                            )
+                            if was_rewritten:
+                                self._event(
+                                    "rewrite",
+                                    p,
+                                    int(pre["id"]),
+                                    0,
+                                    command_id=cmd.command_id,
+                                    offset=0,
+                                    length=sz,
+                                    range_hash=sha,
+                                    ts_ns=entry.write_ts_ns,
+                                )
+                                rewritten_versions[p] = int(pre["version"])
                             continue
 
                         # Ingest Tier 1 payload bytes into SQLite chunks if needed.
@@ -1413,6 +1456,7 @@ class View:
                             offset=0 if stat.S_ISREG(mode) else None,
                             length=sz if stat.S_ISREG(mode) else None,
                             range_hash=sha if stat.S_ISREG(mode) else None,
+                            ts_ns=entry.write_ts_ns,
                         )
 
                 # Step 4: Remap any still-open FUSE handles pointing to temporary command inodes.
@@ -1435,6 +1479,7 @@ class View:
                 command_id=cmd.command_id,
                 created_versions=created_versions,
                 modified_versions=modified_versions,
+                rewritten_versions=rewritten_versions,
                 deleted_versions=deleted_versions,
                 folded_ops_count=cmd.folded_ops,
                 ephemeral_pruned_paths=tuple(sorted(ephemeral_pruned)),
@@ -1446,6 +1491,7 @@ class View:
 
             merged_created: dict[str, int] = {}
             merged_modified: dict[str, int] = {}
+            merged_rewritten: dict[str, int] = {}
             merged_deleted: dict[str, int] = {}
             merged_folded = 0
             merged_ephemeral: set[str] = set()
@@ -1454,16 +1500,20 @@ class View:
             for part in (*cmd.prior_flushes, current_result):
                 merged_created.update(part.created_versions)
                 merged_modified.update(part.modified_versions)
+                merged_rewritten.update(part.rewritten_versions)
                 merged_deleted.update(part.deleted_versions)
                 merged_folded += part.folded_ops_count
                 merged_ephemeral.update(part.ephemeral_pruned_paths)
                 merged_cas.update(part.cas_methods)
                 if part.gc_result is not None:
                     last_gc = part.gc_result
+            for p in (*merged_created, *merged_modified, *merged_deleted):
+                merged_rewritten.pop(p, None)
             return CommandFreezeResult(
                 command_id=cmd.command_id,
                 created_versions=merged_created,
                 modified_versions=merged_modified,
+                rewritten_versions=merged_rewritten,
                 deleted_versions=merged_deleted,
                 folded_ops_count=merged_folded,
                 ephemeral_pruned_paths=tuple(sorted(merged_ephemeral)),
@@ -1528,6 +1578,7 @@ class View:
                     size=len(data) if not stat.S_ISDIR(mode) else 0,
                     symlink_target=bytes(data) if stat.S_ISLNK(mode) else None,
                     content_dirty=stat.S_ISREG(mode),
+                    write_ts_ns=now_ns,
                 )
                 if stat.S_ISREG(mode):
                     dec = self._policy.classify_path(key, mode=mode)
@@ -1913,7 +1964,14 @@ class View:
                     entry.close_and_cleanup(delete_staging=True)
                     self._cmd.inodes.pop(old_ino, None)
                 # Place tombstone at `key` (preserving `_cmd.pre[key]`).
-                tomb = _CmdEntry(inode=self._cmd_alloc_inode(), path=key, mode=0, mtime_ns=time.time_ns())
+                now_ns = time.time_ns()
+                tomb = _CmdEntry(
+                    inode=self._cmd_alloc_inode(),
+                    path=key,
+                    mode=0,
+                    mtime_ns=now_ns,
+                    write_ts_ns=now_ns,
+                )
                 self._cmd.entries[key] = tomb
                 self._cmd.folded_ops += 1
                 return
@@ -2096,6 +2154,7 @@ class View:
                             victim.close_and_cleanup(delete_staging=True)
                             self._cmd.inodes.pop(v_ino, None)
 
+                rename_ts_ns = time.time_ns()
                 for src_k, dst_k, entry in moved:
                     self._cmd_capture_pre(dst_k)
                     # Mark source tombstoned (preserving `_cmd.pre[src_k]`).
@@ -2103,9 +2162,11 @@ class View:
                         inode=self._cmd_alloc_inode(),
                         path=src_k,
                         mode=0,
-                        mtime_ns=time.time_ns(),
+                        mtime_ns=rename_ts_ns,
+                        write_ts_ns=rename_ts_ns,
                     )
                     entry.path = dst_k
+                    entry.write_ts_ns = rename_ts_ns
                     self._cmd.entries[dst_k] = entry
                     self._cmd.inodes[entry.inode] = entry
 

@@ -1060,6 +1060,23 @@ class ImpactReport:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _InFlightWrite:
+    """A Tier-2 artifact write flushed to SQLite/CAS inside a still-running activity."""
+
+    act_id: str
+    session_id: str
+    cmd: str
+    cwd: str
+    started_ns: int
+    rowid: int
+    path: str
+    version_id: int
+    basis: int
+    ts_ns: int
+    event_id: int
+
+
 @dataclass(slots=True)
 class _ActivityInfo:
     act_id: str
@@ -1987,6 +2004,262 @@ class StalenessEngine:
         self.session = validate_identifier(session, field_name="session")
         self.store.session(self.session)
 
+    def _version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier] | None:
+        row = self.store.db.execute(
+            "SELECT id, version, tier, mode FROM versions WHERE id = ?",
+            (int(version_id),),
+        ).fetchone()
+        if row is None or int(row["mode"]) == 0:
+            return None
+        return (int(row["id"]), int(row["version"]), Tier(int(row["tier"])))
+
+    def _draft_merge_parent_id(self, version_id: int) -> int | None:
+        try:
+            row = self.store.db.execute(
+                "SELECT parent FROM pf_merge_parents WHERE version = ? AND role = 'draft' LIMIT 1",
+                (int(version_id),),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return int(row["parent"]) if row is not None else None
+
+    def _resolve_version_before_in_flight(
+        self,
+        in_path: str,
+        iw: _InFlightWrite,
+        live_node: LiveFileNode | None,
+        post_ev: sqlite3.Row | None,
+        post_pub: sqlite3.Row | None,
+        fallback: tuple[int, int, Tier],
+    ) -> tuple[int, int, Tier]:
+        """Resolve the version of `in_path` that was live in `self.session` when `iw` wrote its artifact."""
+
+        def _from_post_ev() -> tuple[int, int, Tier] | None:
+            if post_ev is None:
+                return None
+            if str(post_ev["op"]) == "discard":
+                prev_ev = self.store.db.execute(
+                    """
+                    SELECT version
+                    FROM events
+                    WHERE session = ? AND path = ?
+                      AND op IN ('create', 'write', 'rename_to', 'discard')
+                      AND version IS NOT NULL
+                      AND (ts_ns < ? OR (ts_ns = ? AND id < ?))
+                    ORDER BY ts_ns DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (self.session, in_path, iw.ts_ns, iw.ts_ns, iw.event_id),
+                ).fetchone()
+                if prev_ev is not None and prev_ev["version"] is not None:
+                    resolved = self._version_tuple_by_id(int(prev_ev["version"]))
+                    if resolved is not None:
+                        return resolved
+                return None
+            if post_ev["version"] is not None:
+                v_row = self.store.db.execute(
+                    "SELECT previous FROM versions WHERE id = ?",
+                    (int(post_ev["version"]),),
+                ).fetchone()
+                if v_row is not None and v_row["previous"] is not None:
+                    resolved = self._version_tuple_by_id(int(v_row["previous"]))
+                    if resolved is not None:
+                        return resolved
+            return None
+
+        def _from_post_pub() -> tuple[int, int, Tier] | None:
+            if post_pub is None:
+                return None
+            if live_node is not None:
+                draft_parent = self._draft_merge_parent_id(live_node.version_id)
+                if draft_parent is not None:
+                    resolved = self._version_tuple_by_id(draft_parent)
+                    if resolved is not None:
+                        return resolved
+            hist_row = self.store.db.execute(
+                """
+                SELECT v.id, v.version, v.tier, v.mode
+                FROM history h
+                JOIN versions v ON v.id = h.version
+                WHERE h.path = ? AND h.publication <= ?
+                ORDER BY h.publication DESC
+                LIMIT 1
+                """,
+                (in_path, iw.basis),
+            ).fetchone()
+            if hist_row is not None and int(hist_row["mode"]) != 0:
+                return (int(hist_row["id"]), int(hist_row["version"]), Tier(int(hist_row["tier"])))
+            return None
+
+        ev_before_pub = post_pub is None or (
+            post_ev is not None and post_ev["basis"] is not None and int(post_ev["basis"]) <= iw.basis
+        )
+        first, second = (_from_post_ev, _from_post_pub) if ev_before_pub else (_from_post_pub, _from_post_ev)
+        resolved = first()
+        if resolved is not None:
+            return resolved
+        resolved = second()
+        if resolved is not None:
+            return resolved
+        return fallback
+
+    def _overlay_in_flight_producers_in_tx(
+        self,
+        *,
+        session_basis: int,
+        live: dict[str, LiveFileNode],
+        producers: dict[str, _ActivityInfo],
+        latest_prior_producer_by_path: dict[str, _ActivityInfo],
+    ) -> None:
+        """Overlay live Tier-2 artifacts flushed during an active in-flight command of `self.session`.
+
+        Inside compound shell commands (e.g. `python solve.py && pf publish && pf status`),
+        `View.freeze_all()` flushes newly generated or byte-identically rewritten artifacts
+        to SQLite/CAS before the outer shell exits and calls `finish_activity()`. Without
+        incorporating those flushed FUSE write events, `StalenessEngine` would evaluate
+        staleness against the superseded prior activity and emit false `STALE ARTIFACTS`.
+
+        At the same time, any causal upstream input modified locally strictly after the
+        artifact's FUSE write timestamp (`ts_ns > iw.ts_ns`) or pulled from a peer
+        publication strictly after its basis (`iw.basis < pub <= session_basis`) still
+        marks the artifact stale accurately.
+        """
+        open_rows = self.store.db.execute(
+            """
+            SELECT rowid, act_id, session_id, cmd, cwd, started_ns
+            FROM activities
+            WHERE session_id = ? AND ended_ns IS NULL
+            ORDER BY started_ns ASC, rowid ASC
+            """,
+            (self.session,),
+        ).fetchall()
+        if not open_rows:
+            return
+
+        open_by_id = {str(r["act_id"]): r for r in open_rows}
+        placeholders = ",".join("?" for _ in open_by_id)
+        ev_rows = self.store.db.execute(
+            f"""
+            SELECT id, command_id, path, version, basis, ts_ns
+            FROM events
+            WHERE session = ?
+              AND command_id IN ({placeholders})
+              AND op IN ('create', 'write', 'rewrite')
+              AND version IS NOT NULL
+            ORDER BY ts_ns ASC, id ASC
+            """,
+            (self.session, *open_by_id.keys()),
+        ).fetchall()
+        if not ev_rows:
+            return
+
+        in_flight_writes: dict[str, _InFlightWrite] = {}
+        draft_parent_cache: dict[int, int | None] = {}
+        for er in ev_rows:
+            path = str(er["path"])
+            live_node = live.get(path)
+            if live_node is None or live_node.tier != Tier.ARTIFACT:
+                continue
+            ev_vid = int(er["version"])
+            if live_node.version_id != ev_vid:
+                if live_node.version_id not in draft_parent_cache:
+                    draft_parent_cache[live_node.version_id] = self._draft_merge_parent_id(live_node.version_id)
+                if draft_parent_cache[live_node.version_id] != ev_vid:
+                    continue
+            aid = str(er["command_id"])
+            arow = open_by_id[aid]
+            in_flight_writes[path] = _InFlightWrite(
+                act_id=aid,
+                session_id=str(arow["session_id"]),
+                cmd=str(arow["cmd"]),
+                cwd=str(arow["cwd"]),
+                started_ns=int(arow["started_ns"]),
+                rowid=int(arow["rowid"]),
+                path=path,
+                version_id=ev_vid,
+                basis=int(er["basis"]) if er["basis"] is not None else session_basis,
+                ts_ns=int(er["ts_ns"]),
+                event_id=int(er["id"]),
+            )
+
+        for art_path, iw in in_flight_writes.items():
+            # Guard against an abandoned/crashed older open activity superseded by a newer completed producer.
+            existing_prod = producers.get(art_path)
+            if existing_prod is not None and (existing_prod.ended_ns or existing_prod.started_ns) > iw.ts_ns:
+                continue
+
+            prior_prod = existing_prod if existing_prod is not None else latest_prior_producer_by_path.get(art_path)
+            in_flight_reads: dict[str, tuple[int, int, Tier]] = {}
+            in_flight_read_ns: dict[str, int | None] = {}
+
+            if prior_prod is not None:
+                for in_path in _causal_reads_for_artifact(prior_prod, art_path):
+                    post_ev = self.store.db.execute(
+                        """
+                        SELECT id, op, version, basis, ts_ns
+                        FROM events
+                        WHERE session = ?
+                          AND path = ?
+                          AND op IN ('create', 'write', 'unlink', 'rmdir', 'rename_from', 'rename_to', 'discard')
+                          AND (
+                              ts_ns > ?
+                              OR (ts_ns = ? AND (command_id IS NULL OR command_id != ?) AND id > ?)
+                          )
+                        ORDER BY ts_ns ASC, id ASC
+                        LIMIT 1
+                        """,
+                        (self.session, in_path, iw.ts_ns, iw.ts_ns, iw.act_id, iw.event_id),
+                    ).fetchone()
+                    post_pub = None
+                    if session_basis > iw.basis:
+                        post_pub = self.store.db.execute(
+                            """
+                            SELECT h.publication, h.version
+                            FROM history h
+                            JOIN publications p ON p.id = h.publication
+                            WHERE h.path = ?
+                              AND h.publication > ?
+                              AND h.publication <= ?
+                              AND (p.session IS NULL OR p.session != ?)
+                            ORDER BY h.publication ASC
+                            LIMIT 1
+                            """,
+                            (in_path, iw.basis, session_basis, self.session),
+                        ).fetchone()
+
+                    in_live = live.get(in_path)
+                    if post_ev is None and post_pub is None:
+                        if in_live is not None:
+                            in_flight_reads[in_path] = (in_live.version_id, in_live.version, in_live.tier)
+                            in_flight_read_ns[in_path] = iw.ts_ns
+                    else:
+                        in_flight_reads[in_path] = self._resolve_version_before_in_flight(
+                            in_path,
+                            iw,
+                            in_live,
+                            post_ev,
+                            post_pub,
+                            prior_prod.reads[in_path],
+                        )
+                        in_flight_read_ns[in_path] = iw.ts_ns
+
+            live_art = live[art_path]
+            producers[art_path] = _ActivityInfo(
+                act_id=iw.act_id,
+                session_id=iw.session_id,
+                cmd=iw.cmd,
+                cwd=iw.cwd,
+                exit_code=None,
+                duration_ms=None,
+                started_ns=iw.started_ns,
+                ended_ns=None,
+                rowid=iw.rowid,
+                reads=in_flight_reads,
+                writes={art_path: (live_art.version_id, live_art.version, live_art.tier)},
+                read_first_ns=in_flight_read_ns,
+                write_done_ns={art_path: iw.ts_ns},
+            )
+
     def _load_graph_state(
         self,
     ) -> tuple[
@@ -2000,7 +2273,8 @@ class StalenessEngine:
         """Load live files, activities, live-artifact producers, latest-per-command map, known paths, and trunk paths."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
-            max_pub = max(int(sess_row["basis"]), int(sess_row["dispatch"]))
+            session_basis = int(sess_row["basis"])
+            max_pub = max(session_basis, int(sess_row["dispatch"]))
 
             # 1. Live non-directory files in this session.
             live: dict[str, LiveFileNode] = {}
@@ -2163,35 +2437,47 @@ class StalenessEngine:
                 except sqlite3.OperationalError:
                     pass
 
-        # Record paths observed in this session's own activities as session-known.
-        for act in activities.values():
-            if act.session_id == self.session:
-                known_paths.update(act.reads)
-                known_paths.update(act.writes)
+            # Record paths observed in this session's own activities as session-known.
+            for act in activities.values():
+                if act.session_id == self.session:
+                    known_paths.update(act.reads)
+                    known_paths.update(act.writes)
 
-        # 3. For each live Tier-2 derived artifact, identify the latest producer activity
-        #    that wrote its current version_id. Prefer activities from this session when
-        #    tied, otherwise latest ended_ns / rowid. Tier-1 source files edited via shell
-        #    commands are human-authored sources, not derived artifacts.
-        producers: dict[str, _ActivityInfo] = {}
-        ordered_acts = sorted(
-            activities.values(),
-            key=lambda a: (
-                1 if a.session_id == self.session else 0,
-                a.ended_ns or a.started_ns,
-                a.rowid,
-            ),
-        )
-        for act in ordered_acts:
-            for wpath, (wvid, _, _) in act.writes.items():
-                node = live.get(wpath)
-                if node is not None and node.tier == Tier.ARTIFACT and node.version_id == wvid:
-                    producers[wpath] = act
+            # 3. For each live Tier-2 derived artifact, identify the latest producer activity
+            #    that wrote its current version_id. Prefer activities from this session when
+            #    tied, otherwise latest ended_ns / rowid. Tier-1 source files edited via shell
+            #    commands are human-authored sources, not derived artifacts.
+            producers: dict[str, _ActivityInfo] = {}
+            latest_prior_producer_by_path: dict[str, _ActivityInfo] = {}
+            ordered_acts = sorted(
+                activities.values(),
+                key=lambda a: (
+                    1 if a.session_id == self.session else 0,
+                    a.ended_ns or a.started_ns,
+                    a.rowid,
+                ),
+            )
+            for act in ordered_acts:
+                for wpath, (wvid, _, _) in act.writes.items():
+                    node = live.get(wpath)
+                    if node is not None and node.tier == Tier.ARTIFACT:
+                        latest_prior_producer_by_path[wpath] = act
+                        if node.version_id == wvid:
+                            producers[wpath] = act
+
+            # 3b. Incorporate live Tier-2 artifact writes flushed inside an active in-flight
+            #     compound command (same atomic read transaction).
+            self._overlay_in_flight_producers_in_tx(
+                session_basis=session_basis,
+                live=live,
+                producers=producers,
+                latest_prior_producer_by_path=latest_prior_producer_by_path,
+            )
 
         # 4. Determine latest run per normalized (cmd, cwd) relevant to this session:
-        #    all activities run in this session + producer activities of currently live artifacts.
+        #    all activities run in this session + completed producer activities of live artifacts.
         relevant_act_ids: set[str] = {a.act_id for a in activities.values() if a.session_id == self.session}
-        relevant_act_ids.update(p.act_id for p in producers.values())
+        relevant_act_ids.update(p.act_id for p in producers.values() if p.act_id in activities)
 
         latest_by_cmd: dict[tuple[str, str], _ActivityInfo] = {}
         for act in sorted(
@@ -2256,10 +2542,13 @@ class StalenessEngine:
                     continue
             live_node = live.get(in_path)
             # If the activity itself produced the current live version of `in_path` (in-place edit),
-            # do not treat its own pre-edit read as staleness.
+            # do not treat its own pre-edit read as staleness unless `in_path` was written strictly
+            # after the artifact whose freshness is being evaluated (`max_read_ns`).
             written = act.writes.get(in_path)
             if written is not None and live_node is not None and live_node.version_id == written[0]:
-                continue
+                in_write_ns = act.write_done_ns.get(in_path)
+                if max_read_ns is None or in_write_ns is None or in_write_ns <= max_read_ns:
+                    continue
             if live_node is None:
                 # Never leak another session's unpublished private draft paths as "now deleted":
                 # only report cross-session deletion if `in_path` existed in this session's
@@ -2409,7 +2698,7 @@ class StalenessEngine:
     ) -> dict[str, tuple[_ActivityInfo, TestCaseOutcome]]:
         """Map each observed `nodeid` to its latest relevant `(activity, case)` execution."""
         relevant_act_ids: set[str] = {a.act_id for a in activities.values() if a.session_id == self.session}
-        relevant_act_ids.update(p.act_id for p in producers.values())
+        relevant_act_ids.update(p.act_id for p in producers.values() if p.act_id in activities)
         latest: dict[str, tuple[_ActivityInfo, TestCaseOutcome]] = {}
         ordered = sorted(
             (activities[aid] for aid in relevant_act_ids if activities[aid].test_cases),
