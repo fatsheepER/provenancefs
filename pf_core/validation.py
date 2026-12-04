@@ -45,6 +45,7 @@ from .dead_ends import list_dead_ends
 from .mount import MountedSession
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC, TimeoutBudget, run_observed_command
 from .plugin_api import PluginRegistry
+from .publication import freeze_boundary_if_possible
 from .queries import FileQueries
 from .rpc import PFRpcServer, PfRpcServer
 from .snapshot_view import MountedSnapshot
@@ -701,6 +702,7 @@ class ValidationRunner:
 
     def status(self, *, recent_limit: int = 5, dead_ends_limit: int = 5) -> StatusReport:
         """Compute compact recovery panel: drafts + symbols, peer updates, in-flight peers, staleness, dead-ends."""
+        freeze_boundary_if_possible(self.boundary)
         info = self.store.session(self.session)
         basis = int(info["basis"])
         head = int(self.store.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
@@ -735,6 +737,7 @@ class ValidationRunner:
 
     def check(self, paths: Sequence[str] = (), *, cwd: str = ".", recent_limit: int = 10) -> CheckReport:
         """Run a non-blocking objective freshness & lineage check across the workspace or paths."""
+        freeze_boundary_if_possible(self.boundary)
         info = self.store.session(self.session)
         basis = int(info["basis"])
         head = int(self.store.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
@@ -764,6 +767,7 @@ class ValidationRunner:
 
     def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
         """Return impacted stale & fresh artifacts and commands for `paths` (or current drafts)."""
+        freeze_boundary_if_possible(self.boundary)
         return self.staleness.impact(paths, cwd=cwd)
 
 

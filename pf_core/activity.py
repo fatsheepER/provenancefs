@@ -668,6 +668,7 @@ class ActivityRecorder:
         # Collect paths reported by CPR freeze and by pf-trace.
         cpr_created = dict(freeze_result.get("created_versions") or {}) if freeze_result else {}
         cpr_modified = dict(freeze_result.get("modified_versions") or {}) if freeze_result else {}
+        cpr_rewritten = dict(freeze_result.get("rewritten_versions") or {}) if freeze_result else {}
         cpr_ephemeral = set(freeze_result.get("ephemeral_pruned_paths") or ()) if freeze_result else set()
 
         obs_reads: set[str] = set()
@@ -734,6 +735,7 @@ class ActivityRecorder:
             | obs_rename_dsts
             | set(cpr_created)
             | set(cpr_modified)
+            | set(cpr_rewritten)
             | cpr_ephemeral
         )
 
@@ -755,7 +757,7 @@ class ActivityRecorder:
 
         # Resolve write set (surviving non-dir, non-Tier-3, non-ephemeral files).
         write_candidates: set[str] = set()
-        for rel in set(cpr_created) | set(cpr_modified):
+        for rel in set(cpr_created) | set(cpr_modified) | set(cpr_rewritten):
             if rel in excluded_scratch or rel in pruned_ephemeral:
                 continue
             post_node = post_snapshot.get(rel)
@@ -852,7 +854,7 @@ class ActivityRecorder:
                         promoted_to_tier2.append(rel)
 
                 w_done_ns = write_done_ns_by_path.get(rel)
-                if trace_uses_wall_clock and (rel in cpr_created or rel in cpr_modified):
+                if trace_uses_wall_clock and (rel in cpr_created or rel in cpr_modified or rel in cpr_rewritten):
                     post_mtime = post_node.get("mtime_ns")
                     if post_mtime is not None:
                         post_mtime_int = int(post_mtime)
