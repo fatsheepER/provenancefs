@@ -26,15 +26,570 @@ from .plugin_api import TestCaseOutcome, TestCaseStatus
 from .queries import ShellSegment, is_pf_control_plane_subcommand, parse_shell_command
 from .store import Store
 
+_LIST_SEP_OPS = frozenset({"&&", "||", ";", "&", "\n"})
+_PIPE_SEP_OPS = frozenset({"|", "|&"})
+_SIMPLE_REDIRECT_OPS = ("&>>", "&>", ">>", ">|", ">&", "<&", "<>", ">", "<")
+_FD_REDIRECT_OPS = (">>", ">|", ">&", "<&", "<>", ">", "<")
+_TAIL_COUNT_FLAG_RE = re.compile(r"^[+-]\d+[bkmKMGTPEZY]?$")
+_HEAD_COUNT_FLAG_RE = re.compile(r"^-\d+[bkmKMGTPEZY]?$")
+_CAT_SHORT_FLAGS = frozenset("AbeEnstTuv")
+_CAT_LONG_FLAGS = frozenset(
+    {
+        "--show-all",
+        "--number-nonblank",
+        "--show-ends",
+        "--number",
+        "--squeeze-blank",
+        "--show-tabs",
+        "--show-nonprinting",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _NormTok:
+    raw: str
+    text: str
+    is_op: bool = False
+    was_quoted: bool = False
+
+
+def _scan_backticks(text: str, start: int) -> int | None:
+    """Scan a backtick command substitution starting at `text[start] == '`'`; return index after closing tick."""
+    n = len(text)
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            i += 2
+            continue
+        if ch == "`":
+            return i + 1
+        i += 1
+    return None
+
+
+def _scan_balanced_parens(text: str, start: int) -> int | None:
+    """Scan balanced `(...)` starting at `text[start] == '('`, respecting shell quotes and escapes."""
+    n = len(text)
+    depth = 1
+    i = start + 1
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                if i + 1 >= n:
+                    return None
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                end = _scan_balanced_parens(text, i + 1)
+                if end is None:
+                    return None
+                i = end
+                continue
+            if ch == "`":
+                end = _scan_backticks(text, i)
+                if end is None:
+                    return None
+                i = end
+                continue
+            i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`":
+            end = _scan_backticks(text, i)
+            if end is None:
+                return None
+            i = end
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            i += 1
+            if depth == 0:
+                return i
+            continue
+        i += 1
+    return None
+
+
+def _tokenize_shell_for_norm(cmd: str) -> list[_NormTok] | None:
+    """Quote-preserving POSIX shell tokenizer for canonical command-key normalization.
+
+    Returns `None` for heredocs (`<<`, `<<-`, `<<<`) or malformed/unclosed shell syntax
+    so callers fall back to lossless whitespace collapsing without mangling content.
+    """
+    n = len(cmd)
+    i = 0
+    tokens: list[_NormTok] = []
+
+    while i < n:
+        ch = cmd[i]
+        # Horizontal whitespace
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        # Line continuation `\<newline>` outside quotes
+        if ch == "\\" and i + 1 < n and cmd[i + 1] == "\n":
+            i += 2
+            continue
+        if ch == "\\" and i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+            i += 3
+            continue
+        # Comment at token start
+        if ch == "#":
+            nl = cmd.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        # Newline separator
+        if ch == "\n":
+            tokens.append(_NormTok(raw="\n", text="\n", is_op=True))
+            i += 1
+            continue
+        # Heredoc / here-string: never mangle or drop bodies
+        if cmd[i : i + 2] == "<<":
+            return None
+        # Process substitution `<(...)` or `>(...)` as a single opaque word token
+        if cmd[i : i + 2] in ("<(", ">("):
+            end = _scan_balanced_parens(cmd, i + 1)
+            if end is None:
+                return None
+            piece = cmd[i:end]
+            tokens.append(_NormTok(raw=piece, text=piece, is_op=False, was_quoted=True))
+            i = end
+            continue
+        # Subshell `(...)` at token start as an opaque word token
+        if ch == "(":
+            end = _scan_balanced_parens(cmd, i)
+            if end is None:
+                return None
+            piece = cmd[i:end]
+            tokens.append(_NormTok(raw=piece, text=piece, is_op=False, was_quoted=True))
+            i = end
+            continue
+        if ch == ")":
+            return None
+        # List & pipe operators
+        if cmd[i : i + 2] in ("&&", "||", "|&"):
+            op = cmd[i : i + 2]
+            tokens.append(_NormTok(raw=op, text=op, is_op=True))
+            i += 2
+            continue
+        # Simple redirect operators
+        matched_redir: str | None = None
+        for op in _SIMPLE_REDIRECT_OPS:
+            if cmd.startswith(op, i):
+                matched_redir = op
+                break
+        if matched_redir is not None:
+            tokens.append(_NormTok(raw=matched_redir, text=matched_redir, is_op=True))
+            i += len(matched_redir)
+            continue
+        if ch in (";", "&", "|"):
+            tokens.append(_NormTok(raw=ch, text=ch, is_op=True))
+            i += 1
+            continue
+
+        # Word token (may mix unquoted segments, single/double quotes, escapes, `$(...)`, backticks)
+        raw_parts: list[str] = []
+        text_parts: list[str] = []
+        was_quoted = False
+        while i < n:
+            c = cmd[i]
+            if c in (" ", "\t", "\r", "\n", ";", "&", "|", "<", ">", "(", ")"):
+                break
+            if c == "'":
+                end = cmd.find("'", i + 1)
+                if end == -1:
+                    return None
+                raw_parts.append(cmd[i : end + 1])
+                text_parts.append(cmd[i + 1 : end])
+                was_quoted = True
+                i = end + 1
+                continue
+            if c == '"':
+                start_q = i
+                i += 1
+                inner: list[str] = []
+                closed = False
+                while i < n:
+                    dc = cmd[i]
+                    if dc == "\\":
+                        if i + 1 >= n:
+                            return None
+                        nxt = cmd[i + 1]
+                        if nxt == "\n":
+                            i += 2
+                            continue
+                        if nxt in ('"', "\\", "$", "`"):
+                            inner.append(nxt)
+                        else:
+                            inner.append("\\" + nxt)
+                        i += 2
+                        continue
+                    if dc == '"':
+                        i += 1
+                        closed = True
+                        break
+                    if dc == "$" and i + 1 < n and cmd[i + 1] == "(":
+                        end = _scan_balanced_parens(cmd, i + 1)
+                        if end is None:
+                            return None
+                        inner.append(cmd[i:end])
+                        i = end
+                        continue
+                    if dc == "`":
+                        end = _scan_backticks(cmd, i)
+                        if end is None:
+                            return None
+                        inner.append(cmd[i:end])
+                        i = end
+                        continue
+                    inner.append(dc)
+                    i += 1
+                if not closed:
+                    return None
+                raw_parts.append(cmd[start_q:i])
+                text_parts.append("".join(inner))
+                was_quoted = True
+                continue
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                if cmd[i + 1] == "\n":
+                    i += 2
+                    continue
+                if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                    i += 3
+                    continue
+                raw_parts.append(cmd[i : i + 2])
+                text_parts.append(cmd[i + 1])
+                was_quoted = True
+                i += 2
+                continue
+            if c == "$" and i + 1 < n and cmd[i + 1] == "(":
+                end = _scan_balanced_parens(cmd, i + 1)
+                if end is None:
+                    return None
+                piece = cmd[i:end]
+                raw_parts.append(piece)
+                text_parts.append(piece)
+                was_quoted = True
+                i = end
+                continue
+            if c == "`":
+                end = _scan_backticks(cmd, i)
+                if end is None:
+                    return None
+                piece = cmd[i:end]
+                raw_parts.append(piece)
+                text_parts.append(piece)
+                was_quoted = True
+                i = end
+                continue
+            raw_parts.append(c)
+            text_parts.append(c)
+            i += 1
+
+        word_raw = "".join(raw_parts)
+        word_text = "".join(text_parts)
+        # POSIX IO_NUMBER: unquoted all-digit token immediately adjacent to `<` or `>`
+        if (
+            not was_quoted
+            and word_text.isdigit()
+            and i < n
+            and cmd[i] in ("<", ">")
+            and cmd[i : i + 2] not in ("<(", ">(")
+        ):
+            if cmd[i : i + 2] == "<<":
+                return None
+            matched_fd_op: str | None = None
+            for op in _FD_REDIRECT_OPS:
+                if cmd.startswith(op, i):
+                    matched_fd_op = op
+                    break
+            if matched_fd_op is not None:
+                combined = word_text + matched_fd_op
+                tokens.append(_NormTok(raw=combined, text=combined, is_op=True))
+                i += len(matched_fd_op)
+                continue
+
+        tokens.append(_NormTok(raw=word_raw, text=word_text, is_op=False, was_quoted=was_quoted))
+
+    return tokens
+
+
+def _split_shell_pipelines(
+    cmd: str,
+) -> list[tuple[str | None, list[tuple[str | None, list[_NormTok]]]]] | None:
+    """Split `cmd` into `[(list_op, [(pipe_op, seg_tokens), ...]), ...]` or `None` on heredoc/syntax anomaly."""
+    tokens = _tokenize_shell_for_norm(cmd)
+    if tokens is None:
+        return None
+    if not tokens:
+        return []
+
+    # Drop newlines that act purely as line-continuations after operators or at boundaries.
+    cleaned: list[_NormTok] = []
+    for tok in tokens:
+        if (
+            tok.is_op
+            and tok.text == "\n"
+            and (
+                not cleaned
+                or (cleaned[-1].is_op and cleaned[-1].text in (_LIST_SEP_OPS | _PIPE_SEP_OPS))
+            )
+        ):
+            continue
+        cleaned.append(tok)
+    while cleaned and cleaned[-1].is_op and cleaned[-1].text == "\n":
+        cleaned.pop()
+    if not cleaned:
+        return []
+
+    list_entries: list[tuple[str | None, list[_NormTok]]] = []
+    pending_list_op: str | None = None
+    cur: list[_NormTok] = []
+    for tok in cleaned:
+        if tok.is_op and tok.text in _LIST_SEP_OPS:
+            if not cur:
+                return None
+            list_entries.append((pending_list_op, cur))
+            cur = []
+            pending_list_op = ";" if tok.text == "\n" else tok.text
+        else:
+            cur.append(tok)
+    if cur:
+        list_entries.append((pending_list_op, cur))
+    elif pending_list_op in ("&&", "||"):
+        return None
+    elif pending_list_op == "&":
+        # Preserve trailing background `&` conservatively by falling back.
+        return None
+
+    result: list[tuple[str | None, list[tuple[str | None, list[_NormTok]]]]] = []
+    for list_op, entry_tokens in list_entries:
+        pipe_segs: list[tuple[str | None, list[_NormTok]]] = []
+        pending_pipe_op: str | None = None
+        seg: list[_NormTok] = []
+        for tok in entry_tokens:
+            if tok.is_op and tok.text in _PIPE_SEP_OPS:
+                if not seg:
+                    return None
+                pipe_segs.append((pending_pipe_op, seg))
+                seg = []
+                pending_pipe_op = tok.text
+            else:
+                seg.append(tok)
+        if not seg:
+            return None
+        pipe_segs.append((pending_pipe_op, seg))
+        result.append((list_op, pipe_segs))
+
+    return result
+
+
+def _strip_stderr_to_stdout(seg_tokens: Sequence[_NormTok]) -> list[_NormTok]:
+    """Strip harmless `2>&1` redirections from a single pipe segment."""
+    out: list[_NormTok] = []
+    i = 0
+    n = len(seg_tokens)
+    while i < n:
+        tok = seg_tokens[i]
+        if (
+            tok.is_op
+            and tok.text == "2>&"
+            and i + 1 < n
+            and not seg_tokens[i + 1].is_op
+            and seg_tokens[i + 1].text == "1"
+        ):
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out if out else list(seg_tokens)
+
+
+def _strip_leading_time(seg_tokens: Sequence[_NormTok]) -> list[_NormTok]:
+    """Strip leading shell `time` timing wrapper (`time`, `time -p`, `time --`) when followed by a command."""
+    toks = list(seg_tokens)
+    while toks:
+        first = toks[0]
+        if first.is_op or first.was_quoted or first.text != "time":
+            break
+        idx = 1
+        while idx < len(toks) and not toks[idx].is_op and not toks[idx].was_quoted and toks[idx].text == "-p":
+            idx += 1
+        if idx < len(toks) and not toks[idx].is_op and not toks[idx].was_quoted and toks[idx].text == "--":
+            idx += 1
+        if idx >= len(toks) or not any(not t.is_op for t in toks[idx:]):
+            break
+        toks = toks[idx:]
+    return toks
+
+
+def _is_pure_head_or_tail_args(args: Sequence[str], *, count_flag_re: re.Pattern[str]) -> bool:
+    i = 0
+    after_double_dash = False
+    while i < len(args):
+        a = args[i]
+        if after_double_dash:
+            if a != "-":
+                return False
+            i += 1
+            continue
+        if a == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if a == "-":
+            i += 1
+            continue
+        if a in ("-n", "-c", "--lines", "--bytes"):
+            if i + 1 >= len(args):
+                return False
+            i += 2
+            continue
+        if a in ("-q", "--quiet", "--silent", "-v", "--verbose", "-z", "--zero-terminated"):
+            i += 1
+            continue
+        if a.startswith(("--lines=", "--bytes=")):
+            i += 1
+            continue
+        if (a.startswith("-n") or a.startswith("-c")) and len(a) > 2:
+            i += 1
+            continue
+        if count_flag_re.fullmatch(a):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _is_pure_cat_args(args: Sequence[str]) -> bool:
+    after_double_dash = False
+    for a in args:
+        if after_double_dash:
+            if a != "-":
+                return False
+            continue
+        if a == "--":
+            after_double_dash = True
+            continue
+        if a == "-":
+            continue
+        if a in _CAT_LONG_FLAGS:
+            continue
+        if a.startswith("-") and len(a) > 1 and not a.startswith("--") and set(a[1:]) <= _CAT_SHORT_FLAGS:
+            continue
+        return False
+    return True
+
+
+def _is_pure_display_pipe_segment(seg_tokens: Sequence[_NormTok]) -> bool:
+    """Return True if `seg_tokens` (after `2>&1` stripping) is a pure stdin-paging `tail`/`head`/`cat` segment."""
+    if not seg_tokens or any(t.is_op for t in seg_tokens):
+        return False
+    cmd_name = PurePosixPath(seg_tokens[0].text).name
+    args = [t.text for t in seg_tokens[1:]]
+    if cmd_name == "tail":
+        return _is_pure_head_or_tail_args(args, count_flag_re=_TAIL_COUNT_FLAG_RE)
+    if cmd_name == "head":
+        return _is_pure_head_or_tail_args(args, count_flag_re=_HEAD_COUNT_FLAG_RE)
+    if cmd_name == "cat":
+        return _is_pure_cat_args(args)
+    return False
+
 
 def normalize_command_key(cmd: str, cwd: str = ".") -> tuple[str, str]:
-    """Return a canonical `(cmd, cwd)` identity for deduplicating repeated runs."""
-    norm_cmd = " ".join(cmd.strip().split())
+    """Return a canonical `(cmd, cwd)` identity for deduplicating repeated runs.
+
+    Strips strictly non-semantic display and timing wrappers (`time`, `2>&1`, trailing
+    pure display-only `| tail`/`| head`/`| cat` without file redirections or file operands,
+    and no-op leading `cd <norm_cwd> &&`) while leaving `activities.cmd` lossless in SQLite
+    and falling back to plain whitespace normalization on heredocs or unparseable syntax.
+    """
     raw_cwd = (cwd or ".").strip()
     norm_cwd = posixpath.normpath(raw_cwd) if raw_cwd else "."
     if not norm_cwd:
         norm_cwd = "."
-    return (norm_cmd, norm_cwd)
+
+    fallback_cmd = " ".join((cmd or "").strip().split())
+    if not fallback_cmd:
+        return ("", norm_cwd)
+
+    pipelines = _split_shell_pipelines(cmd)
+    if not pipelines:
+        return (fallback_cmd, norm_cwd)
+
+    norm_entries: list[tuple[str | None, list[list[_NormTok]]]] = []
+    for list_op, pipe_segs in pipelines:
+        cleaned_segs = [_strip_stderr_to_stdout(seg) for _, seg in pipe_segs]
+        if cleaned_segs:
+            cleaned_segs[0] = _strip_leading_time(cleaned_segs[0])
+        while len(cleaned_segs) > 1 and _is_pure_display_pipe_segment(cleaned_segs[-1]):
+            cleaned_segs.pop()
+        norm_entries.append((list_op, cleaned_segs))
+
+    # Drop a leading no-op `cd <dir> &&` when `<dir>` matches `norm_cwd`.
+    while len(norm_entries) >= 2 and norm_entries[1][0] == "&&":
+        first_segs = norm_entries[0][1]
+        if len(first_segs) == 1 and len(first_segs[0]) == 2:
+            c0, c1 = first_segs[0]
+            if (
+                not c0.is_op
+                and not c0.was_quoted
+                and c0.text == "cd"
+                and not c1.is_op
+                and c1.text
+                and not c1.text.startswith("-")
+                and posixpath.normpath(c1.text) == norm_cwd
+            ):
+                norm_entries = [(None, norm_entries[1][1]), *norm_entries[2:]]
+                continue
+        break
+
+    parts: list[str] = []
+    for idx, (list_op, segs) in enumerate(norm_entries):
+        pipe_str = " | ".join(" ".join(t.raw for t in seg) for seg in segs)
+        if idx > 0 and list_op is not None:
+            parts.append(list_op)
+        parts.append(pipe_str)
+
+    norm_cmd = " ".join(parts).strip()
+    return (norm_cmd or fallback_cmd, norm_cwd)
 
 
 def compact_cmd(cmd: str, max_chars: int = 120) -> str:
@@ -974,6 +1529,89 @@ def _is_staleness_eligible_command(
     return not (all_readonly_or_control_plane and not parsed.has_cmd_subst)
 
 
+_FS_PLUMBING_CMDS = frozenset(
+    {"mkdir", "rmdir", "rm", "mv", "cp", "ln", "touch", "chmod", "chown", "tee"}
+)
+
+
+def _is_pure_artifact_producer_command(act: _ActivityInfo, tier2_writes: Sequence[str]) -> bool:
+    """Return True if `act` ran a single substantive artifact-producing pipeline with no post-write step."""
+    # OS-level happens-before check: any read strictly after the final Tier-2 artifact write
+    # proves the activity performed post-generation work (e.g. running a verifier/checker).
+    write_times = [act.write_done_ns.get(p) for p in tier2_writes]
+    if all(ts is not None for ts in write_times):
+        max_write_ns = max(ts for ts in write_times if ts is not None)
+        for in_path in act.reads:
+            read_ns = act.read_first_ns.get(in_path)
+            if read_ns is not None and read_ns > max_write_ns:
+                return False
+
+    # Shell-structure check: a compound command with >1 substantive pipeline (e.g. `gen && verify`)
+    # is NOT a pure producer even when causal timestamps are unavailable (legacy/synthetic stores).
+    pipelines = _split_shell_pipelines(act.cmd)
+    if not pipelines:
+        return False
+
+    substantive_pipelines = 0
+    for _, pipe_segs in pipelines:
+        pipe_str = " | ".join(" ".join(t.raw for t in seg) for _, seg in pipe_segs)
+        parsed_pipe = parse_shell_command(pipe_str)
+        if parsed_pipe.parse_error or parsed_pipe.has_heredoc:
+            return False
+        pipe_is_substantive = False
+        for seg in parsed_pipe.segments:
+            cmd_name, args = _unwrap_segment_command(seg)
+            if not _is_readonly_or_control_plane_segment(cmd_name, args, seg) and (
+                cmd_name not in _FS_PLUMBING_CMDS
+            ):
+                pipe_is_substantive = True
+                break
+        if pipe_is_substantive:
+            substantive_pipelines += 1
+            if substantive_pipelines > 1:
+                return False
+
+    return substantive_pipelines == 1
+
+
+def _is_superseded_artifact_producer(
+    act: _ActivityInfo,
+    live: dict[str, LiveFileNode],
+    producers: dict[str, _ActivityInfo],
+    stale_artifacts: dict[str, StaleArtifactDetail],
+) -> bool:
+    """Return True if `act` is an obsolete pure Tier-2 artifact producer whose outputs are freshly rebuilt."""
+    if act.test_cases:
+        return False
+
+    tier2_writes = [p for p, (_, _, w_tier) in act.writes.items() if w_tier == Tier.ARTIFACT]
+    if not tier2_writes:
+        return False
+
+    # If `act` also wrote a non-Tier-2 output (e.g. a report file) that is still live at `act`'s version,
+    # its outputs are not fully superseded.
+    for wpath, (wvid, _, w_tier) in act.writes.items():
+        if w_tier != Tier.ARTIFACT:
+            node = live.get(wpath)
+            if node is not None and node.version_id == wvid:
+                return False
+
+    act_order = (act.ended_ns or act.started_ns, act.rowid)
+    for art_path in tier2_writes:
+        if art_path not in live:
+            return False
+        prod = producers.get(art_path)
+        if prod is None or prod.act_id == act.act_id:
+            return False
+        prod_order = (prod.ended_ns or prod.started_ns, prod.rowid)
+        if prod_order <= act_order:
+            return False
+        if art_path in stale_artifacts:
+            return False
+
+    return _is_pure_artifact_producer_command(act, tier2_writes)
+
+
 class StalenessEngine:
     """Computes `STALE ARTIFACTS`, `STALE COMMANDS`, and reverse impact graphs."""
 
@@ -1311,6 +1949,8 @@ class StalenessEngine:
                 continue
             if not _is_staleness_eligible_command(act, producer_act_ids):
                 continue
+            if _is_superseded_artifact_producer(act, live, producers, stale_artifacts):
+                continue
             direct = self._direct_drifts_for_activity(act, live, known_paths=known_paths)
             via: list[str] = []
             roots: list[InputDrift] = list(direct)
@@ -1571,6 +2211,8 @@ class StalenessEngine:
 
         for _, act in sorted(latest_by_cmd.items(), key=lambda kv: (kv[1].started_ns, kv[1].act_id)):
             if not _is_staleness_eligible_command(act, producer_act_ids):
+                continue
+            if _is_superseded_artifact_producer(act, live, producers, stale_artifacts_map):
                 continue
             matched_reads = sorted(p for p in act.reads if p in closure_paths)
             if not matched_reads:
