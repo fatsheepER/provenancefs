@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sqlite3
 import stat
 from collections.abc import Iterable, Mapping, Sequence
@@ -52,6 +53,140 @@ DEFAULT_MAX_CONTEXT_CHARS = 800
 _DEAD_END_HANDLE_RE = re.compile(r"^d[1-9][0-9]*$")
 _ACT_HANDLE_RE = re.compile(r"^a[1-9][0-9]*$")
 _VER_NUM_RE = re.compile(r"^[1-9][0-9]*$")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_CONTROL_PLANE_PF_SUBCMDS = frozenset(
+    {
+        "status",
+        "sync",
+        "publish",
+        "discard",
+        "note",
+        "log",
+        "show",
+        "diff",
+        "cat",
+        "impact",
+        "check",
+        "help",
+        "-h",
+        "--help",
+        "--version",
+        "-V",
+    }
+)
+_SHELL_REDIRECT_OPS = frozenset({"<", "<<", "<<<", "<>", ">", ">>", ">|", "&>", "&>>", ">&", "<&"})
+
+
+def is_pure_control_plane_command(command: str) -> bool:
+    """Return True if `command` consists solely of `pf` (non-`run`) / `board` control-plane calls.
+
+    Avoids noisy self-triggering of passive `pf_context` notices on pure `pf status` /
+    `pf sync` / `pf publish` / `board ...` shell calls while still delivering notices on
+    any command that reads, writes, or executes workspace files (including compound
+    commands like `pf sync && cat submission/biped_core.py`).
+    """
+    text = (command or "").strip()
+    if not text:
+        return True
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens:
+        return True
+
+    # Fail-safe: any pipe or command substitution is NOT treated as pure control-plane.
+    if any(t in ("|", "|&") or "$(" in t or "`" in t for t in tokens):
+        return False
+
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in (";", "&&", "||", "&") or (tok and set(tok) <= {"\n"}):
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    if not segments:
+        return True
+
+    saw_control_plane = False
+    for seg in segments:
+        # Allow harmless fd/devnull redirections (`2>&1`, `>/dev/null`); reject file/heredoc redirects.
+        cleaned: list[str] = []
+        i = 0
+        while i < len(seg):
+            tok = seg[i]
+            if tok in (">&", "<&"):
+                if cleaned and cleaned[-1].isdigit():
+                    cleaned.pop()
+                if i + 1 >= len(seg):
+                    return False
+                target = seg[i + 1]
+                if not (target.isdigit() or target == "-"):
+                    return False
+                i += 2
+                continue
+            if tok in (">", ">>", ">|", "&>", "&>>"):
+                if cleaned and cleaned[-1].isdigit():
+                    cleaned.pop()
+                if i + 1 >= len(seg) or seg[i + 1] != "/dev/null":
+                    return False
+                i += 2
+                continue
+            if tok in _SHELL_REDIRECT_OPS:
+                return False
+            cleaned.append(tok)
+            i += 1
+
+        idx = 0
+        while idx < len(cleaned) and _ENV_ASSIGN_RE.match(cleaned[idx]):
+            idx += 1
+        if idx < len(cleaned) and PurePosixPath(cleaned[idx]).name == "env":
+            idx += 1
+            while idx < len(cleaned):
+                t = cleaned[idx]
+                if _ENV_ASSIGN_RE.match(t):
+                    idx += 1
+                elif t in ("-u", "--unset") and idx + 1 < len(cleaned):
+                    idx += 2
+                elif t.startswith("-"):
+                    idx += 1
+                else:
+                    break
+        if idx >= len(cleaned):
+            return False
+
+        cmd_name = PurePosixPath(cleaned[idx]).name
+        args = cleaned[idx + 1 :]
+        if cmd_name == "cd":
+            continue
+        if cmd_name == "board":
+            saw_control_plane = True
+            continue
+        if cmd_name == "pf":
+            subcmd: str | None = None
+            for arg in args:
+                if arg in ("-h", "--help", "--version", "-V"):
+                    subcmd = arg
+                    break
+                if arg.startswith("-"):
+                    continue
+                subcmd = arg
+                break
+            if subcmd is None or subcmd in _CONTROL_PLANE_PF_SUBCMDS:
+                saw_control_plane = True
+                continue
+            return False
+        return False
+
+    return saw_control_plane
 
 
 def parse_file_ref(ref: str, *, cwd: str = ".") -> tuple[str, int | None]:
@@ -799,7 +934,13 @@ class FileQueries:
         dispatch = int(sess["dispatch"])
 
         local_row = self.db.execute(
-            "SELECT v.* FROM nodes n JOIN versions v ON v.id = n.version WHERE n.session = ? AND n.path = ?",
+            """
+            SELECT v.*, c.base AS local_base_id
+            FROM nodes n
+            JOIN versions v ON v.id = n.version
+            LEFT JOIN changes c ON c.session = n.session AND c.path = n.path
+            WHERE n.session = ? AND n.path = ?
+            """,
             (self.session, path),
         ).fetchone()
         if record_touch and local_row is not None:
@@ -921,17 +1062,22 @@ class FileQueries:
                         )
                     )
 
-        # Also check explicit peer `file_note` attached to current trunk version even if trunk version was seed.
+        # Also check explicit peer `file_note` attached to current trunk/baseline version even if trunk version was seed
+        # (and even if this session's first touch was a write that already advanced `nodes.version` to a local draft).
         if local_row is not None:
+            candidate_vids = [int(local_row["id"])]
+            if local_row["local_base_id"] is not None and int(local_row["local_base_id"]) not in candidate_vids:
+                candidate_vids.append(int(local_row["local_base_id"]))
+            placeholders = ",".join("?" for _ in candidate_vids)
             fn_rows = self.db.execute(
-                """
+                f"""
                 SELECT fn.version, fn.session, fn.note, s.worker_id, v.version AS ver_num
                 FROM file_notes fn
                 JOIN versions v ON v.id = fn.version
                 LEFT JOIN sessions s ON s.id = fn.session
-                WHERE fn.version = ? AND fn.session != ?
+                WHERE fn.version IN ({placeholders}) AND fn.session != ?
                 """,
-                (int(local_row["id"]), self.session),
+                (*candidate_vids, self.session),
             ).fetchall()
             for fnr in fn_rows:
                 note_text = str(fnr["note"] or "").strip()
@@ -1088,6 +1234,72 @@ class FileQueries:
         text = _cap_pf_context([n.line for n in all_notices], max_lines=max_lines, max_chars=max_chars)
         return PassiveContextResult(notices=tuple(all_notices), text=text)
 
+    def passive_context_for_activity(
+        self,
+        act_id: str,
+        *,
+        record_touch: bool = True,
+        max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
+        max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+        skip_control_plane: bool = True,
+    ) -> PassiveContextResult:
+        """Evaluate gated passive notices across non-Tier-3 paths touched by activity `act_id`.
+
+        Reads persisted `pf_activity_writes` and `pf_activity_reads` for `act_id` (scoped to
+        `self.session`, prioritizing written paths before read paths) and delegates to
+        `passive_context_for_paths()` to preserve all once-per-target `pf_notice_deliveries`
+        gating (`peer_update`, `file_note`, `dead_end`, `in_flight`).
+        """
+        clean_id = (act_id or "").strip()
+        if not clean_id:
+            return PassiveContextResult(notices=(), text="")
+        act_row = self.db.execute(
+            "SELECT cmd FROM activities WHERE act_id = ? AND session_id = ?",
+            (clean_id, self.session),
+        ).fetchone()
+        if act_row is None:
+            return PassiveContextResult(notices=(), text="")
+        if skip_control_plane and is_pure_control_plane_command(str(act_row["cmd"] or "")):
+            return PassiveContextResult(notices=(), text="")
+
+        write_rows = self.db.execute(
+            """
+            SELECT DISTINCT w.path
+            FROM pf_activity_writes w
+            JOIN versions v ON v.id = w.version
+            WHERE w.act_id = ? AND v.tier != ?
+            ORDER BY w.path ASC
+            """,
+            (clean_id, int(Tier.SCRATCH)),
+        ).fetchall()
+        read_rows = self.db.execute(
+            """
+            SELECT DISTINCT r.path
+            FROM pf_activity_reads r
+            JOIN versions v ON v.id = r.version
+            WHERE r.act_id = ? AND v.tier != ?
+            ORDER BY r.path ASC
+            """,
+            (clean_id, int(Tier.SCRATCH)),
+        ).fetchall()
+
+        paths: list[str] = []
+        seen: set[str] = set()
+        for row in (*write_rows, *read_rows):
+            rel = str(row["path"])
+            if rel and rel != "/" and rel not in seen:
+                seen.add(rel)
+                paths.append(rel)
+
+        if not paths:
+            return PassiveContextResult(notices=(), text="")
+        return self.passive_context_for_paths(
+            paths,
+            record_touch=record_touch,
+            max_lines=max_lines,
+            max_chars=max_chars,
+        )
+
     # ------------------------------------------------------------------
     # Host tool hooks (`before_tool` / `after_tool`) for `pf_runner`
     # ------------------------------------------------------------------
@@ -1098,6 +1310,11 @@ class FileQueries:
         arguments: Mapping[str, Any],
         root: str | None = None,
     ) -> tuple[str, str, sqlite3.Row | None] | None:
+        if name == "bash":
+            raw_cmd = arguments.get("command")
+            if not isinstance(raw_cmd, str) or is_pure_control_plane_command(raw_cmd):
+                return None
+            return ("bash", raw_cmd, None)
         if name not in {"read_file", "edit_file", "write_file", "search_files"}:
             return None
         raw_path = arguments.get("path")
@@ -1125,9 +1342,19 @@ class FileQueries:
         touch: tuple[str, str, sqlite3.Row | None] | None,
         receipt: dict[str, Any],
     ) -> dict[str, Any]:
-        if touch is None or "error" in receipt or receipt.get("timeout") or receipt.get("exit_code", 0):
+        if touch is None or "error" in receipt or receipt.get("timeout"):
             return receipt
         name, rel, _ = touch
+        if name == "bash":
+            act_id = receipt.get("act_id")
+            if not isinstance(act_id, str) or not act_id.strip():
+                return receipt
+            ctx = self.passive_context_for_activity(act_id)
+            if ctx.text:
+                return {"pf_context": ctx.text, **receipt}
+            return receipt
+        if receipt.get("exit_code", 0):
+            return receipt
         op = "write" if name in {"edit_file", "write_file"} else "read"
         ctx = self.on_file_touch(rel, op=op)
         if ctx.text:
