@@ -458,6 +458,14 @@ def _build_midrun_idle_wake_prompt(board_snapshot: str = "") -> str:
     )
 
 
+class _SignalSafeEvent(threading.Event):
+    """`threading.Event` backed by an `RLock` so `.set()` is reentrant from main-thread signal handlers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cond = threading.Condition(threading.RLock())
+
+
 class _LivenessGuardedWorkspace:
     """Wrap a worker tool workspace to detect killed containers and deliver board notices."""
 
@@ -497,6 +505,8 @@ class _LivenessGuardedWorkspace:
                 if self._stopping():
                     raise ToolCancelled(f"Worker container stopped during {name}") from exc
                 raise _WorkerContainerDeadError(f"Worker container died during {name}: {exc}") from exc
+            if self._stopping() and isinstance(exc, (OSError, RuntimeError, subprocess.SubprocessError)):
+                raise ToolCancelled(f"Tool {name} interrupted during shutdown: {exc}") from exc
             raise
         if not self._is_alive():
             if self._stopping():
@@ -582,14 +592,16 @@ class MultiWorkerOrchestrator:
         self.git_commit_short = config.git_commit_short or current_git_commit_short()
 
         self._lock = threading.RLock()
-        self._stop_event = threading.Event()
+        self._stop_event: threading.Event = _SignalSafeEvent()
         self._teardown_started = threading.Event()
         self._signal_stop_requested = False
         self._stop_reason: PauseReason | None = None
         self._warnings: list[IntegrityWarning] = []
         self._worker_snapshots: dict[str, WorkerStateSnapshot] = {}
         self._worker_isolated_events: dict[str, threading.Event] = {wid: threading.Event() for wid in self.worker_ids}
-        self._worker_cancel_events: dict[str, threading.Event] = {wid: threading.Event() for wid in self.worker_ids}
+        self._worker_cancel_events: dict[str, threading.Event] = {
+            wid: _SignalSafeEvent() for wid in self.worker_ids
+        }
         self._worker_last_progress_mono: dict[str, float] = {}
         self._worker_completed_sessions: set[str] = set()
         self._idle_parked_workers: set[str] = set()
@@ -1774,8 +1786,12 @@ class MultiWorkerOrchestrator:
             else:
                 self._isolate_worker(worker_id, reason_detail=str(exc))
         except Exception as exc:
-            logger.exception("Unhandled exception in worker %s", worker_id)
-            self._isolate_worker(worker_id, reason_detail=f"exception:{type(exc).__name__}:{exc}")
+            if self._is_stopping():
+                logger.warning("Ignoring worker %s error during shutdown: %s", worker_id, exc)
+                self._finalize_worker_exit_snapshot(worker_id, iso_event)
+            else:
+                logger.exception("Unhandled exception in worker %s", worker_id)
+                self._isolate_worker(worker_id, reason_detail=f"exception:{type(exc).__name__}:{exc}")
         finally:
             self._clear_idle_parked(worker_id)
 
@@ -1831,6 +1847,11 @@ class MultiWorkerOrchestrator:
 
         def _on_signal(_signum: int, _frame: Any) -> None:
             self._signal_stop_requested = True
+            if self._stop_reason is None:
+                self._stop_reason = PauseReason.OPERATOR_STOP
+            self._stop_event.set()
+            for ev in self._worker_cancel_events.values():
+                ev.set()
 
         if in_main:
             signal.signal(signal.SIGINT, _on_signal)
@@ -1917,12 +1938,14 @@ class MultiWorkerOrchestrator:
             shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
             coop_grace_sec = min(4.0, max(0.25, shutdown_grace_sec * 0.25))
             stop_triggered_at: float | None = None
+            signal_stop_propagated = False
             containers_stopped_for_teardown = False
             last_state_flush = time.monotonic()
 
             while any(t.is_alive() for t in worker_threads.values()):
                 now = time.monotonic()
-                if self._signal_stop_requested and not self._stop_event.is_set():
+                if self._signal_stop_requested and not signal_stop_propagated:
+                    signal_stop_propagated = True
                     self._trigger_team_stop(PauseReason.OPERATOR_STOP, summary="Received termination signal")
                 if now >= wall_deadline and not self._stop_event.is_set():
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")

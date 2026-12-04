@@ -383,7 +383,7 @@ def _run_subprocess_cancellable(
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 
-    if cancelled:
+    if cancelled or (cancel_event is not None and cancel_event.is_set()):
         raise ToolCancelled("Tool cancelled during execution")
 
     rc = 124 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
@@ -484,7 +484,19 @@ def _run_traced_shell(
     if cancel_event is not None and cancel_event.is_set():
         raise ToolCancelled("Traced shell command cancelled before start")
     host_trace_dir.mkdir(parents=True, exist_ok=True)
-    scope = activity_recorder.begin_activity(command, ".") if activity_recorder is not None else None
+    scope = None
+    if activity_recorder is not None:
+        try:
+            scope = activity_recorder.begin_activity(command, ".")
+        except (OSError, RuntimeError) as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.warning(
+                    "Degrading begin_activity(%s) failure during cancellation: %s",
+                    command[:80],
+                    exc,
+                )
+                raise ToolCancelled(f"Traced shell command cancelled during begin_activity: {exc}") from exc
+            raise
     attempt_id = scope.act_id if scope is not None else f"cmd-{uuid.uuid4().hex[:12]}"
     trace_filename = f"{attempt_id}-{uuid.uuid4().hex[:8]}.jsonl"
     host_trace_path = host_trace_dir / trace_filename
@@ -513,30 +525,49 @@ def _run_traced_shell(
         )
         stdout_text = observed.stdout.decode("utf-8", "replace")
         stderr_text = observed.stderr.decode("utf-8", "replace")
+    except (OSError, RuntimeError) as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            logger.warning("Degrading traced shell error during cancellation: %s", exc)
+            raise ToolCancelled(f"Traced shell command cancelled: {exc}") from exc
+        raise
     finally:
         wall_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+        is_cancelled = bool(
+            (observed is not None and observed.cancelled)
+            or (cancel_event is not None and cancel_event.is_set())
+        )
         if scope is not None and not scope.finished and activity_recorder is not None:
-            if observed is not None:
-                dur = (
-                    observed.observation.duration_ms
-                    if observed.observation.duration_ms is not None
-                    else wall_ms
-                )
-                activity_recorder.finish_activity(
-                    scope,
-                    observation=observed.observation,
-                    events=observed.events,
-                    exit_code=observed.returncode,
-                    duration_ms=dur,
-                    workspace_root=workspace_root,
-                    stdout=stdout_text,
-                    stderr=stderr_text,
-                )
-            else:
-                activity_recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
+            try:
+                if observed is not None:
+                    dur = (
+                        observed.observation.duration_ms
+                        if observed.observation.duration_ms is not None
+                        else wall_ms
+                    )
+                    activity_recorder.finish_activity(
+                        scope,
+                        observation=observed.observation,
+                        events=observed.events,
+                        exit_code=observed.returncode,
+                        duration_ms=dur,
+                        workspace_root=workspace_root,
+                        stdout=stdout_text,
+                        stderr=stderr_text,
+                    )
+                else:
+                    activity_recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
+            except (OSError, RuntimeError) as exc:
+                if is_cancelled:
+                    logger.warning(
+                        "Degrading finish_activity(%s) failure during cancellation: %s",
+                        scope.act_id,
+                        exc,
+                    )
+                else:
+                    raise
 
     assert observed is not None
-    if observed.cancelled:
+    if observed.cancelled or (cancel_event is not None and cancel_event.is_set()):
         raise ToolCancelled("Traced shell command cancelled")
     combined = observed.stdout + observed.stderr
     total_bytes = len(combined)
@@ -751,7 +782,14 @@ class ContainerToolWorkspace:
 
         eff_fsop_timeout = self._effective_timeout(self._fsop_timeout_sec)
         if name in ("write_file", "edit_file") and self._boundary is not None:
-            cmd_id = self._boundary.begin_command()
+            try:
+                cmd_id = self._boundary.begin_command()
+            except (OSError, RuntimeError) as exc:
+                if self._cancel_event is not None and self._cancel_event.is_set():
+                    logger.warning("Degrading begin_command(%s) failure during cancellation: %s", name, exc)
+                    raise ToolCancelled(f"Tool {name} cancelled during begin_command: {exc}") from exc
+                raise
+            cancelled_in_tool = False
             try:
                 return _run_fsop_json(
                     self.exec_prefix,
@@ -761,8 +799,20 @@ class ContainerToolWorkspace:
                     timeout_sec=eff_fsop_timeout,
                     cancel_event=self._cancel_event,
                 )
+            except ToolCancelled:
+                cancelled_in_tool = True
+                raise
             finally:
-                self._boundary.end_command(cmd_id)
+                try:
+                    self._boundary.end_command(cmd_id)
+                except (OSError, RuntimeError) as exc:
+                    if cancelled_in_tool:
+                        logger.warning("Degrading end_command(%s) failure during cancellation: %s", name, exc)
+                    elif self._cancel_event is not None and self._cancel_event.is_set():
+                        logger.warning("Degrading end_command(%s) failure during cancellation: %s", name, exc)
+                        raise ToolCancelled(f"Tool {name} cancelled during end_command: {exc}") from exc
+                    else:
+                        raise
 
         return _run_fsop_json(
             self.exec_prefix,
@@ -889,7 +939,14 @@ class LocalToolWorkspace:
 
         eff_fsop_timeout = self._effective_timeout(self._fsop_timeout_sec)
         if name in ("write_file", "edit_file") and self._boundary is not None:
-            cmd_id = self._boundary.begin_command()
+            try:
+                cmd_id = self._boundary.begin_command()
+            except (OSError, RuntimeError) as exc:
+                if self._cancel_event is not None and self._cancel_event.is_set():
+                    logger.warning("Degrading begin_command(%s) failure during cancellation: %s", name, exc)
+                    raise ToolCancelled(f"Tool {name} cancelled during begin_command: {exc}") from exc
+                raise
+            cancelled_in_tool = False
             try:
                 return _run_fsop_json(
                     (),
@@ -900,8 +957,20 @@ class LocalToolWorkspace:
                     timeout_sec=eff_fsop_timeout,
                     cancel_event=self._cancel_event,
                 )
+            except ToolCancelled:
+                cancelled_in_tool = True
+                raise
             finally:
-                self._boundary.end_command(cmd_id)
+                try:
+                    self._boundary.end_command(cmd_id)
+                except (OSError, RuntimeError) as exc:
+                    if cancelled_in_tool:
+                        logger.warning("Degrading end_command(%s) failure during cancellation: %s", name, exc)
+                    elif self._cancel_event is not None and self._cancel_event.is_set():
+                        logger.warning("Degrading end_command(%s) failure during cancellation: %s", name, exc)
+                        raise ToolCancelled(f"Tool {name} cancelled during end_command: {exc}") from exc
+                    else:
+                        raise
 
         return _run_fsop_json(
             (),
@@ -955,6 +1024,7 @@ def _execute_next_tool(
     finish_after_tool: Callable[[dict[str, Any]], bool] | None,
     *,
     tier1_max_tool_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
+    should_stop: Callable[[], bool] | None = None,
     cancellation_pause_reason: Callable[[], str] | None = None,
 ) -> None:
     call = state["queue"][0]
@@ -989,6 +1059,22 @@ def _execute_next_tool(
         checkpoint(db, state, "tool_cancelled", {"call": call, "pause": stop_reason})
         return
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        if should_stop is not None and should_stop():
+            stop_reason = (
+                cancellation_pause_reason()
+                if cancellation_pause_reason is not None
+                else str(PauseReason.OPERATOR_STOP)
+            )
+            logger.warning(
+                "Tool %s failed during stop (%s); recording clean tool_cancelled: %s",
+                name,
+                stop_reason,
+                error,
+            )
+            state["phase"] = "paused"
+            state["pause"] = stop_reason
+            checkpoint(db, state, "tool_cancelled", {"call": call, "pause": stop_reason, "error": clean(str(error))})
+            return
         state["pause"] = str(PauseReason.WORKSPACE_ERROR)
         checkpoint(db, state, "uncertain_tool", {"call": call, "error": clean(str(error))})
         return
@@ -1512,7 +1598,9 @@ def run_session(
                 checkpoint(db, state, "usage_limit", {"during": "compaction", "reason": reason, "message": clean(str(err))})
                 return False
             except BaseException as err:
-                if _is_request_cancelled(err, should_stop=_should_stop):
+                if _is_request_cancelled(err, should_stop=_should_stop) or (
+                    isinstance(err, (OSError, RuntimeError, ToolCancelled)) and _should_stop()
+                ):
                     stop_reason = _cancellation_pause_reason()
                     state["phase"] = "paused"
                     state["pause"] = stop_reason
@@ -1575,6 +1663,7 @@ def run_session(
                     clean,
                     finish_after_tool,
                     tier1_max_tool_chars=tier1_max_tool_chars,
+                    should_stop=_should_stop,
                     cancellation_pause_reason=_cancellation_pause_reason,
                 )
                 if state.get("active_tool"):

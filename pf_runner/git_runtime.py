@@ -145,6 +145,8 @@ def inspect_image_default_path(image: str, *, docker_bin: str = "docker") -> str
         [docker_bin, "image", "inspect", image],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15.0,
         check=False,
     )
@@ -170,6 +172,8 @@ def is_container_running(container_ref: str | None, *, docker_bin: str = "docker
         [docker_bin, "inspect", "-f", "{{.State.Running}}", container_ref],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=10.0,
         check=False,
     )
@@ -234,15 +238,20 @@ def _run_host_git(
         "GIT_EDITOR": "true",
         **(env or {}),
     }
-    proc = subprocess.run(
+    raw_proc = subprocess.run(
         ["git", *argv],
         cwd=str(cwd),
         env=merged_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
         timeout=timeout_sec,
         check=False,
+    )
+    proc = subprocess.CompletedProcess(
+        args=raw_proc.args,
+        returncode=raw_proc.returncode,
+        stdout=(raw_proc.stdout or b"").decode("utf-8", errors="replace"),
+        stderr=(raw_proc.stderr or b"").decode("utf-8", errors="replace"),
     )
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -724,9 +733,21 @@ class GitRpcServer:
                     resp = RpcResponseFrame(exit_code=130, cancelled=True)
                 else:
                     assert isinstance(frame, RpcRequestFrame)
-                    resp = self._execute_git(frame)
+                    try:
+                        resp = self._execute_git(frame)
+                    except Exception as exc:
+                        logger.exception("Unhandled error in git-rpc execution for argv=%r", frame.argv)
+                        resp = RpcResponseFrame(exit_code=1, stderr=f"git-rpc: internal error: {exc}\n")
+                try:
+                    payload = resp.to_jsonl()
+                except Exception as exc:
+                    logger.exception("Failed to serialize git-rpc response")
+                    payload = RpcResponseFrame(
+                        exit_code=1,
+                        stderr=f"git-rpc: response serialization error: {exc}\n",
+                    ).to_jsonl()
                 with contextlib.suppress(OSError):
-                    conn.sendall(resp.to_jsonl())
+                    conn.sendall(payload)
         finally:
             with self._conn_lock:
                 self._conn_threads.discard(cur)

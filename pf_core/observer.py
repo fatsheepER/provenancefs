@@ -718,7 +718,8 @@ def run_observed_command(
                 try:
                     proc.wait(timeout=term_grace_s)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
                     proc.wait()
                 break
             if deadline is not None and now >= deadline:
@@ -730,7 +731,8 @@ def run_observed_command(
                 try:
                     proc.wait(timeout=term_grace_s)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
                     proc.wait()
                 break
             wait_step = 0.05
@@ -742,7 +744,8 @@ def run_observed_command(
                 continue
     except BaseException:
         if proc.poll() is None:
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
             proc.wait()
         raise
     finally:
@@ -750,8 +753,19 @@ def run_observed_command(
         err_thread.join(timeout=2.0)
 
     returncode = proc.returncode if proc.returncode is not None else -1
+    cancelled = cancel_sent or (cancel_event is not None and cancel_event.is_set())
     if host_path.exists():
-        parsed = parse_trace_file(host_path)
+        try:
+            parsed = parse_trace_file(host_path)
+        except OSError as exc:
+            if cancelled:
+                parsed = TraceParseResult(
+                    events=(),
+                    malformed_lines=0,
+                    warnings=(f"trace read error during cancel: {exc}",),
+                )
+            else:
+                raise
     else:
         parsed = TraceParseResult(events=(), malformed_lines=0, warnings=("trace file missing",))
     obs = summarize_trace(parsed, workspace_root=workspace_root)
@@ -763,5 +777,5 @@ def run_observed_command(
         observation=obs,
         events=parsed.events,
         host_timed_out=host_timed_out,
-        cancelled=cancel_sent,
+        cancelled=cancelled,
     )
