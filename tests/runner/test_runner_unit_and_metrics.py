@@ -228,6 +228,15 @@ def test_metrics_aggregates_all_five_groups_for_pf_arm(tmp_path: Path) -> None:
             "INSERT INTO pf_notice_deliveries(session, kind, target_key, delivered_at) VALUES('w2', ?, 'k2', '2026-12-03T00:00:06Z')",
             (str(PassiveNoticeKind.IN_FLIGHT),),
         )
+        if store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pf_sync_events'"
+        ).fetchone():
+            store.db.execute(
+                """
+                INSERT INTO pf_sync_events(session_id, from_basis, to_basis, pulled_count, merged_count, conflict_count, state, created_at)
+                VALUES('w1', 1, 2, 1, 0, 0, 'synced', '2026-12-03T00:00:07Z')
+                """
+            )
     store.close()
 
     # 3. Worker w1 session.sqlite3: attempts (turn + compaction + failed waste), receipts (conflict, stale, pf_context, post-compaction reread/repeat).
@@ -277,7 +286,14 @@ def test_metrics_aggregates_all_five_groups_for_pf_arm(tmp_path: Path) -> None:
         # Post-compaction reread of `solve.py`, repeated `python3 solve.py`, plus [INTEGRATION] stale detection & rerun!
         _insert_receipt(db, "L2", "c6", "read_file", {"path": "solve.py"}, {"content": "x"})
         _insert_receipt(db, "L2", "c7", "bash", {"command": f"board claim {integ_id}"}, {"exit_code": 0, "output": "claimed"})
-        _insert_receipt(db, "L2", "c8", "bash", {"command": "pf status"}, {"exit_code": 0, "output": "STALE ARTIFACTS (1):\n  results/walk.npz@v1"})
+        _insert_receipt(
+            db,
+            "L2",
+            "c8",
+            "bash",
+            {"command": "pf status"},
+            {"exit_code": 0, "output": "STALE ARTIFACTS (1):\n  results/walk.npz@v1 (from solve.py@v1, now @v2)"},
+        )
         _insert_receipt(db, "L2", "c9", "bash", {"command": "python3 solve.py"}, {"exit_code": 0, "output": "ok"})
         _insert_receipt(db, "L2", "c10", "bash", {"command": "pf sync"}, {"exit_code": 0, "output": "synced"})
         _insert_receipt(db, "L2", "c11", "bash", {"command": "board finalize -m 'done'"}, {"exit_code": 0, "output": "finalized"})
@@ -352,7 +368,8 @@ def test_metrics_aggregates_all_five_groups_for_pf_arm(tmp_path: Path) -> None:
     assert loaded.negative_exp_compaction.compaction_tier2_count == 1
     assert loaded.negative_exp_compaction.post_compaction_rereads == 1
     assert loaded.negative_exp_compaction.post_compaction_repeats == 1
-    assert len(loaded.integrity_warnings) == 1
+    assert len(loaded.integrity_warnings) == 2
+    assert {w.code for w in loaded.integrity_warnings} == {"git_commit_drift", "compaction_tier1_count_drift"}
 
 
 def test_metrics_aggregates_git_arm_events(tmp_path: Path) -> None:

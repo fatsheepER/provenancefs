@@ -18,15 +18,19 @@ from __future__ import annotations
 
 import contextlib
 import json
+import posixpath
 import re
+import shlex
 import sqlite3
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind
+from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind, Tier
+from pf_core.staleness import normalize_command_key
 from pf_plugins.harbor.results import VerificationResult, parse_verifier_logs
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
@@ -52,7 +56,125 @@ from pf_runner.git_runtime import GIT_EVENTS_FILENAME, GIT_STATE_DIRNAME
 from pf_runner.host_archive import summarize_session_usage
 
 _PF_SYNC_RE = re.compile(r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+sync\b")
+_PF_SYNC_HELP_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+sync(?:\s+[^;&|\n]*?)?(?:\s+(?:--help|-h)(?:\s|$|[;&|\n]))"
+)
+_PF_RUN_RE = re.compile(r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+run\b")
+_PF_RUN_HELP_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+run(?:\s+[^;&|\n]*?)?(?:\s+(?:--help|-h)(?:\s|$|[;&|\n]))"
+)
 _PF_PUBLISH_RE = re.compile(r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+publish\b")
+_GIT_LEGACY_SYNC_SUBCMDS = frozenset({"pull", "merge", "rebase", "cherry-pick"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_.-]+))")
+_STALE_FROM_DRIFT_RE = re.compile(r"\bfrom\s+([^\s,;()]+?)@v[0-9]+\b")
+_STALE_VIA_RE = re.compile(r"\bvia\s+([^;)]+)")
+_STALE_ACT_LINE_RE = re.compile(r"^(a[1-9][0-9]*)\s*:\s*(.+)$")
+_STALE_ARTIFACT_LINE_RE = re.compile(r"^([^\s()@]+?)(?:@v[0-9]+)?(?:\s*\(.*)?$")
+_STALE_TEST_LINE_RE = re.compile(r"^([^\s\[]+?)\s+\[[^,\]]+,\s*(a[1-9][0-9]*)\]")
+_STALE_CMD_SUFFIX_RE = re.compile(r"\s+\((?:exit=-?[0-9]+|running)(?:;[^)]*)?\)\s*$")
+_LIKELY_PATH_EXT_RE = re.compile(
+    r"\.(?:py|sh|bash|c|cc|cpp|cxx|h|hpp|rs|go|js|ts|mjs|cjs|rb|pl|java|kt|"
+    r"json|toml|ya?ml|xml|urdf|sdf|npz|npy|csv|txt|sql|db|sqlite3?|so|a|o|out|bin|exe|cfg|ini|md)$",
+    re.IGNORECASE,
+)
+_SYSTEM_ABS_PREFIXES = (
+    "/tmp/",
+    "/dev/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/etc/",
+    "/proc/",
+    "/sys/",
+    "/var/",
+    "/lib/",
+    "/lib64/",
+    "/opt/",
+    "/root/",
+)
+_CONTROL_PLANE_PF_SUBCMDS = frozenset(
+    {
+        "status",
+        "sync",
+        "publish",
+        "discard",
+        "note",
+        "log",
+        "show",
+        "diff",
+        "cat",
+        "impact",
+        "check",
+        "help",
+        "-h",
+        "--help",
+        "--version",
+        "-V",
+    }
+)
+_READONLY_INSPECTION_CMDS = frozenset(
+    {
+        "cd",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "find",
+        "wc",
+        "stat",
+        "file",
+        "pwd",
+        "echo",
+        "printf",
+        "which",
+        "type",
+        "command",
+        "env",
+        "printenv",
+        "nproc",
+        "free",
+        "uname",
+        "id",
+        "whoami",
+        "true",
+        "false",
+        "test",
+        "[",
+        "df",
+        "du",
+        "realpath",
+        "readlink",
+        "dirname",
+        "basename",
+        "date",
+        "less",
+        "more",
+        "nl",
+        "cut",
+        "sort",
+        "uniq",
+        "tr",
+        "diff",
+        "cmp",
+        "md5sum",
+        "sha256sum",
+        "tree",
+        "ps",
+        "awk",
+        "sed",
+    }
+)
+_SHELL_FILE_MUTATOR_CMDS = frozenset(
+    {"mv", "cp", "rm", "mkdir", "rmdir", "touch", "chmod", "chown", "ln", "tee"}
+)
+_SHELL_REDIRECT_WRITE_OPS = frozenset({">", ">>", ">|", "&>", "&>>"})
+_SHELL_REDIRECT_ALL_OPS = frozenset({"<", "<<", "<<<", "<>", ">", ">>", ">|", "&>", "&>>", ">&", "<&"})
+_CD_DIR_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))""")
 _PF_REACTIVE_CMD_RE = re.compile(
     r"\bpf\s+(?:sync|show|log|diff|status|impact|check|discard|note)\b|\bboard\s+note\b"
 )
@@ -152,9 +274,12 @@ def _load_git_events(run_dir: Path) -> tuple[int, int, int, dict[str, list[dict[
             continue
         subcmd = str(ev.get("subcommand") or "")
         rc = int(ev.get("exit_code", 1))
-        if subcmd in ("pull", "fetch", "merge"):
+        if "effective_sync" in ev:
+            if bool(ev.get("effective_sync")):
+                trunk_syncs += 1
+        elif subcmd in _GIT_LEGACY_SYNC_SUBCMDS and (rc == 0 or bool(ev.get("conflict_detected"))):
             trunk_syncs += 1
-        elif subcmd == "push" and rc == 0:
+        if subcmd == "push" and rc == 0:
             trunk_publishes += 1
         if ev.get("conflict_detected"):
             merge_conflicts += 1
@@ -220,6 +345,585 @@ def _count_stale_mentions(text: str) -> tuple[int, int]:
             if int(m_cmd_sum.group(1)) > 0:
                 cmd_summary_hits += 1
     return max(art_section_hits, art_summary_hits), max(cmd_section_hits, cmd_summary_hits)
+
+
+def _strip_heredoc_bodies(cmd: str) -> tuple[str, bool]:
+    """Remove heredoc body lines so `shlex` parses only shell headers; report heredoc/here-string presence."""
+    if not cmd:
+        return "", False
+    has_heredoc = "<<<" in cmd
+    header_lines: list[str] = []
+    pending_delims: list[tuple[str, bool]] = []
+    for line in cmd.splitlines():
+        if pending_delims:
+            delim, strip_tabs = pending_delims[0]
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate.strip() == delim:
+                pending_delims.pop(0)
+            continue
+        header_lines.append(line)
+        for m in _HEREDOC_START_RE.finditer(line):
+            # Avoid matching `<<<` as `<<` followed by `<`.
+            if line[m.start() : m.start() + 3] == "<<<":
+                has_heredoc = True
+                continue
+            delim = m.group(1) or m.group(2) or m.group(3)
+            if delim:
+                has_heredoc = True
+                pending_delims.append((delim, line[m.start() : m.start() + 3] == "<<-"))
+    return "\n".join(header_lines), has_heredoc
+
+
+def _parse_shell_segments(header_text: str) -> list[list[str]] | None:
+    """Split shell header text into pipeline/list command segments via POSIX `shlex`."""
+    text = header_text.strip()
+    if not text:
+        return []
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in (";", "&&", "||", "&", "|", "|&") or (tok and set(tok) <= {"\n"}):
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _extract_segment_cmd(seg: list[str]) -> tuple[str, list[str], bool]:
+    """Return `(cmd_name, args, has_file_write_redirect)` for a single parsed shell segment."""
+    cleaned: list[str] = []
+    has_file_write = False
+    i = 0
+    while i < len(seg):
+        tok = seg[i]
+        if tok in (">&", "<&"):
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            i += 2
+            continue
+        if tok in _SHELL_REDIRECT_WRITE_OPS:
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            target = seg[i + 1] if i + 1 < len(seg) else ""
+            if target != "/dev/null":
+                has_file_write = True
+            i += 2
+            continue
+        if tok in _SHELL_REDIRECT_ALL_OPS:
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            i += 2
+            continue
+        cleaned.append(tok)
+        i += 1
+
+    idx = 0
+    while idx < len(cleaned):
+        if _ENV_ASSIGN_RE.match(cleaned[idx]):
+            idx += 1
+            continue
+        name = PurePosixPath(cleaned[idx]).name
+        if name == "env":
+            idx += 1
+            while idx < len(cleaned):
+                t = cleaned[idx]
+                if _ENV_ASSIGN_RE.match(t):
+                    idx += 1
+                elif t in ("-u", "--unset") and idx + 1 < len(cleaned):
+                    idx += 2
+                elif t.startswith("-"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if name == "timeout":
+            idx += 1
+            while idx < len(cleaned):
+                t = cleaned[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-k", "--kill-after", "-s", "--signal") and idx + 1 < len(cleaned):
+                    idx += 2
+                elif t.startswith("-"):
+                    idx += 1
+                else:
+                    break
+            # Skip duration token (e.g. `60`, `120s`).
+            if idx < len(cleaned) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", cleaned[idx]):
+                idx += 1
+            continue
+        break
+
+    if idx >= len(cleaned):
+        return "", [], has_file_write
+    return PurePosixPath(cleaned[idx]).name, cleaned[idx + 1 :], has_file_write
+
+
+def _pf_subcommand_and_args(args: Sequence[str]) -> tuple[str | None, list[str]]:
+    """Extract `(subcommand, remaining_args)` for a `pf` CLI invocation."""
+    for idx, tok in enumerate(args):
+        if tok in ("-h", "--help", "--version", "-V"):
+            return tok, list(args[idx + 1 :])
+        if tok.startswith("-"):
+            continue
+        return tok, list(args[idx + 1 :])
+    return None, []
+
+
+def _is_effective_pf_sync_receipt(cmd: str, out_txt: str, exit_code: int) -> bool:
+    """Legacy fallback for PF `trunk_syncs` when `pf_sync_events` table is absent."""
+    if not _PF_SYNC_RE.search(cmd):
+        return False
+    header, _ = _strip_heredoc_bodies(cmd)
+    segments = _parse_shell_segments(header)
+    if segments is not None:
+        saw_non_help_sync = False
+        for seg in segments:
+            cmd_name, seg_args, _ = _extract_segment_cmd(seg)
+            if cmd_name == "pf":
+                subcmd, sub_args = _pf_subcommand_and_args(seg_args)
+                if subcmd == "sync" and not any(t in ("-h", "--help") for t in sub_args):
+                    saw_non_help_sync = True
+                    break
+        if not saw_non_help_sync:
+            return False
+    elif _PF_SYNC_HELP_RE.search(cmd):
+        return False
+
+    lower_out = out_txt.lower()
+    if "(no-op)" in lower_out or "already up to date" in lower_out:
+        return False
+    return exit_code == 0 or "CONFLICT" in out_txt
+
+
+def _is_explicit_pf_run(cmd: str) -> bool:
+    """Return True if `cmd` invokes `pf run` (excluding `pf run --help`/`-h`)."""
+    header, _ = _strip_heredoc_bodies(cmd)
+    segments = _parse_shell_segments(header)
+    if segments is not None:
+        for seg in segments:
+            cmd_name, seg_args, _ = _extract_segment_cmd(seg)
+            if cmd_name != "pf":
+                continue
+            subcmd, sub_args = _pf_subcommand_and_args(seg_args)
+            if subcmd != "run":
+                continue
+            # Check help flags before `--`.
+            pre_sep = sub_args[: sub_args.index("--")] if "--" in sub_args else sub_args
+            if any(t in ("-h", "--help") for t in pre_sep):
+                continue
+            return True
+        return False
+    return bool(_PF_RUN_RE.search(cmd)) and not bool(_PF_RUN_HELP_RE.search(cmd))
+
+
+def _is_non_rerun_segment(cmd_name: str, seg_args: Sequence[str], has_file_write: bool) -> bool:
+    """Return True if one parsed shell segment is pure control-plane, read-only inspection, or shell file mutation."""
+    if not cmd_name:
+        return True
+    if cmd_name in ("board", "git"):
+        return True
+    if cmd_name == "pf":
+        subcmd, _ = _pf_subcommand_and_args(seg_args)
+        return subcmd is None or subcmd in _CONTROL_PLANE_PF_SUBCMDS
+    if cmd_name in _SHELL_FILE_MUTATOR_CMDS:
+        return True
+    if cmd_name == "perl" and any(
+        tok == "-i" or tok.startswith("-i") or tok == "--in-place" for tok in seg_args
+    ):
+        return True
+    if cmd_name == "sed":
+        if any(tok == "-i" or tok.startswith("-i") or tok.startswith("--in-place") for tok in seg_args):
+            return True
+        return not has_file_write
+    if cmd_name == "cat":
+        # Both read-only `cat file` and file-writing `cat > file` are non-rerun commands.
+        return True
+    if cmd_name in _READONLY_INSPECTION_CMDS:
+        return not has_file_write
+    return False
+
+
+def _is_non_rerun_shell_cmd(cmd: str) -> bool:
+    """Return True if `cmd` consists solely of control-plane, read-only inspection, or shell file-mutator segments."""
+    header, has_heredoc = _strip_heredoc_bodies(cmd)
+    if has_heredoc:
+        return False
+    segments = _parse_shell_segments(header)
+    if not segments:
+        return False
+    return all(_is_non_rerun_segment(*_extract_segment_cmd(seg)) for seg in segments)
+
+
+def _is_inline_script_segment(cmd_name: str, seg_args: Sequence[str]) -> bool:
+    if cmd_name == "python" or cmd_name.startswith("python3"):
+        for tok in seg_args:
+            if tok == "--":
+                break
+            if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                return True
+            if tok == "-":
+                return True
+            if not tok.startswith("-"):
+                return False
+        return False
+    if cmd_name in ("sh", "bash", "dash", "zsh"):
+        return any(tok == "-c" for tok in seg_args)
+    if cmd_name == "node":
+        return any(tok in ("-e", "--eval") for tok in seg_args)
+    if cmd_name in ("perl", "ruby"):
+        return any(tok in ("-e", "-E") for tok in seg_args)
+    return False
+
+
+def _is_anonymous_inline_probe(cmd: str) -> bool:
+    """Return True if `cmd` is an anonymous one-off heredoc / `-c` / `-e` probe (no non-inline real script)."""
+    header, has_heredoc = _strip_heredoc_bodies(cmd)
+    segments = _parse_shell_segments(header)
+    if segments is None:
+        return has_heredoc or bool(
+            re.search(r"\b(?:python3?(?:\.\d+)?\s+-(?:\S*c\S*|\s)|(?:ba|da|z)?sh\s+-c|(?:node|perl|ruby)\s+-e)\b", cmd)
+        )
+    if not segments:
+        return has_heredoc
+    saw_inline = has_heredoc
+    for seg in segments:
+        cmd_name, seg_args, has_file_write = _extract_segment_cmd(seg)
+        if _is_non_rerun_segment(cmd_name, seg_args, has_file_write):
+            continue
+        if _is_inline_script_segment(cmd_name, seg_args):
+            saw_inline = True
+            continue
+        # At least one concrete non-inline executable segment exists.
+        return False
+    return saw_inline
+
+
+def _normalize_stale_path(raw: str) -> str | None:
+    cleaned = raw.strip().strip("'\"`(),;:")
+    if not cleaned or cleaned.endswith("...") or "*" in cleaned or "?" in cleaned:
+        return None
+    if cleaned.startswith(_SYSTEM_ABS_PREFIXES):
+        return None
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    elif cleaned.startswith("/"):
+        parts = [p for p in cleaned.split("/") if p]
+        if len(parts) < 2:
+            return None
+        # Strip leading container workdir mount component (e.g. `/app/tools/check.py` -> `tools/check.py`).
+        cleaned = "/".join(parts[1:])
+    norm = posixpath.normpath(cleaned)
+    if not norm or norm in (".", "..", "/") or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _extract_paths_from_cmd_preview(cmd_preview: str) -> set[str]:
+    paths: set[str] = set()
+    # Strip shell quoting/punctuation loosely without failing on truncated previews.
+    for raw_tok in re.split(r"[\s;&|()<>]+", cmd_preview):
+        tok = raw_tok.strip("'\"`,:")
+        if not tok or tok.startswith("-") or tok.endswith("...") or "=" in tok:
+            continue
+        if tok.startswith(_SYSTEM_ABS_PREFIXES) or tok in ("/app", "/workspace"):
+            continue
+        if "/" in tok or _LIKELY_PATH_EXT_RE.search(tok):
+            norm = _normalize_stale_path(tok)
+            if norm and ("/" in norm or _LIKELY_PATH_EXT_RE.search(norm)):
+                paths.add(norm)
+    return paths
+
+
+@dataclass(slots=True)
+class _StaleNoticeContext:
+    stale_act_ids: set[str] = field(default_factory=set)
+    stale_artifact_paths: set[str] = field(default_factory=set)
+    stale_drift_paths: set[str] = field(default_factory=set)
+    stale_paths: set[str] = field(default_factory=set)
+    stale_cmd_keys: set[tuple[str, bool]] = field(default_factory=set)
+    stale_norm_cmd_keys: set[tuple[str, str]] = field(default_factory=set)
+
+
+def _extract_stale_context(out_txt: str, store_conn: sqlite3.Connection | None) -> _StaleNoticeContext:
+    """Extract stale activity IDs, artifact/drift/script paths, and command keys from a stale notice."""
+    ctx = _StaleNoticeContext()
+    section: str | None = None
+
+    def _consume_entry(entry: str, sec: str) -> None:
+        text = entry.strip()
+        if not text or text.lower() in ("none", "(none)", "0", "[]") or text.startswith("(+"):
+            return
+        for m_from in _STALE_FROM_DRIFT_RE.finditer(text):
+            p = _normalize_stale_path(m_from.group(1))
+            if p:
+                ctx.stale_drift_paths.add(p)
+                ctx.stale_paths.add(p)
+        for m_via in _STALE_VIA_RE.finditer(text):
+            for part in m_via.group(1).split(","):
+                p = _normalize_stale_path(part)
+                if p:
+                    ctx.stale_artifact_paths.add(p)
+                    ctx.stale_paths.add(p)
+
+        if sec == "artifacts":
+            m_art = _STALE_ARTIFACT_LINE_RE.match(text)
+            if m_art:
+                p = _normalize_stale_path(m_art.group(1))
+                if p:
+                    ctx.stale_artifact_paths.add(p)
+                    ctx.stale_paths.add(p)
+        elif sec == "commands":
+            m_act = _STALE_ACT_LINE_RE.match(text)
+            if m_act:
+                ctx.stale_act_ids.add(m_act.group(1))
+                raw_cmd = _STALE_CMD_SUFFIX_RE.sub("", m_act.group(2)).strip()
+                is_trunc = raw_cmd.endswith("...")
+                clean_preview = raw_cmd[:-3].rstrip() if is_trunc else raw_cmd
+                canon = _canonicalize_build_sim_cmd(clean_preview)
+                if canon:
+                    ctx.stale_cmd_keys.add((canon, is_trunc))
+                ctx.stale_paths.update(_extract_paths_from_cmd_preview(clean_preview))
+        elif sec == "tests":
+            m_test = _STALE_TEST_LINE_RE.match(text)
+            if m_test:
+                nodeid = m_test.group(1)
+                ctx.stale_act_ids.add(m_test.group(2))
+                file_part = nodeid.split("::", 1)[0]
+                p = _normalize_stale_path(file_part)
+                if p:
+                    ctx.stale_paths.add(p)
+
+    for line in out_txt.splitlines():
+        m_art_hdr = _STALE_ARTIFACTS_HEADER_RE.search(line)
+        if m_art_hdr:
+            section = "artifacts"
+            rest = (m_art_hdr.group(2) or "").strip()
+            if rest:
+                _consume_entry(rest, section)
+            continue
+        m_cmd_hdr = _STALE_COMMANDS_HEADER_RE.search(line)
+        if m_cmd_hdr:
+            section = "tests" if "TESTS" in m_cmd_hdr.group(0).upper() else "commands"
+            rest = (m_cmd_hdr.group(2) or "").strip()
+            if rest:
+                _consume_entry(rest, section)
+            continue
+        if section is not None:
+            if line.startswith((" ", "\t")):
+                _consume_entry(line, section)
+            elif line.strip():
+                section = None
+
+    # Enrich stale command keys and Tier-2 artifact paths from PF store when available.
+    if store_conn is not None:
+        if ctx.stale_act_ids and _has_table(store_conn, "activities"):
+            placeholders = ",".join("?" for _ in ctx.stale_act_ids)
+            act_ids_sorted = sorted(ctx.stale_act_ids)
+            for row in store_conn.execute(
+                f"SELECT act_id, cmd, cwd FROM activities WHERE act_id IN ({placeholders})",
+                act_ids_sorted,
+            ):
+                act_cmd = str(row["cmd"] or "")
+                act_cwd = str(row["cwd"] or ".")
+                ctx.stale_norm_cmd_keys.add(normalize_command_key(act_cmd, act_cwd))
+                canon = _canonicalize_build_sim_cmd(act_cmd)
+                if canon:
+                    ctx.stale_cmd_keys.add((canon, False))
+            if _has_table(store_conn, "pf_activity_writes") and _has_table(store_conn, "versions"):
+                for row in store_conn.execute(
+                    f"""
+                    SELECT w.path, v.tier
+                    FROM pf_activity_writes w
+                    JOIN versions v ON v.id = w.version
+                    WHERE w.act_id IN ({placeholders}) AND v.tier = ?
+                    """,
+                    [*act_ids_sorted, int(Tier.ARTIFACT)],
+                ):
+                    p = _normalize_stale_path(str(row["path"] or ""))
+                    if p:
+                        ctx.stale_artifact_paths.add(p)
+                        ctx.stale_paths.add(p)
+
+        if (
+            ctx.stale_artifact_paths
+            and _has_table(store_conn, "pf_activity_writes")
+            and _has_table(store_conn, "activities")
+            and _has_table(store_conn, "versions")
+        ):
+            placeholders = ",".join("?" for _ in ctx.stale_artifact_paths)
+            art_paths_sorted = sorted(ctx.stale_artifact_paths)
+            for row in store_conn.execute(
+                f"""
+                SELECT a.cmd, a.cwd
+                FROM pf_activity_writes w
+                JOIN versions v ON v.id = w.version
+                JOIN activities a ON a.act_id = w.act_id
+                WHERE w.path IN ({placeholders}) AND v.tier = ?
+                """,
+                [*art_paths_sorted, int(Tier.ARTIFACT)],
+            ):
+                act_cmd = str(row["cmd"] or "")
+                act_cwd = str(row["cwd"] or ".")
+                ctx.stale_norm_cmd_keys.add(normalize_command_key(act_cmd, act_cwd))
+                canon = _canonicalize_build_sim_cmd(act_cmd)
+                if canon:
+                    ctx.stale_cmd_keys.add((canon, False))
+
+    return ctx
+
+
+def _cmd_references_any_path(cmd: str, paths: set[str]) -> bool:
+    if not cmd or not paths:
+        return False
+    cd_dirs: list[str] = []
+    for m in _CD_DIR_RE.finditer(cmd):
+        d = (m.group(1) or m.group(2) or m.group(3) or "").rstrip("/")
+        if d:
+            cd_dirs.append(d)
+
+    for p in paths:
+        if not p:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(p)}(?![A-Za-z0-9_.-])", cmd):
+            return True
+        if "/" in p and cd_dirs:
+            parent, base = p.rsplit("/", 1)
+            if any(d == parent or d.endswith("/" + parent) for d in cd_dirs) and re.search(
+                rf"(?<![A-Za-z0-9_.-]){re.escape(base)}(?![A-Za-z0-9_.-])", cmd
+            ):
+                return True
+    return False
+
+
+def _cmd_matches_stale_cmd_keys(cmd: str, stale_cmd_keys: set[tuple[str, bool]]) -> bool:
+    if not cmd or not stale_cmd_keys:
+        return False
+    canon = _canonicalize_build_sim_cmd(cmd)
+    if not canon:
+        return False
+    for key, is_trunc in stale_cmd_keys:
+        if not key:
+            continue
+        if is_trunc:
+            if len(key) >= 12 and canon.startswith(key):
+                return True
+        elif canon == key:
+            return True
+    return False
+
+
+def _is_causal_stale_rerun(
+    nxt: dict[str, Any],
+    stale_ctx: _StaleNoticeContext,
+    store_conn: sqlite3.Connection | None,
+) -> bool:
+    """Return True iff `nxt` receipt is a causally linked rerun triggered by a stale notice."""
+    if nxt["name"] != "bash":
+        return False
+    nxt_cmd = str(nxt["args"].get("command") or "").strip()
+    if not nxt_cmd:
+        return False
+
+    # (b) Explicit `pf run` rerun always counts.
+    if _is_explicit_pf_run(nxt_cmd):
+        return True
+
+    # Skip pure control-plane (`pf` non-`run`, `board`, `git`), read-only inspection, & shell file mutators.
+    if _is_non_rerun_shell_cmd(nxt_cmd):
+        return False
+
+    # Skip anonymous one-off heredoc / `-c` / `-e` probes that do not reference any stale path.
+    if _is_anonymous_inline_probe(nxt_cmd) and not _cmd_references_any_path(nxt_cmd, stale_ctx.stale_paths):
+        return False
+
+    # (a) PF graph causal match (preferred when store_conn is open and nxt has act_id).
+    nxt_act_id = str(nxt["result"].get("act_id") or "").strip()
+    if (
+        store_conn is not None
+        and nxt_act_id
+        and _has_table(store_conn, "activities")
+        and _has_table(store_conn, "pf_activity_reads")
+        and _has_table(store_conn, "pf_activity_writes")
+        and _has_table(store_conn, "versions")
+    ):
+        act_row = store_conn.execute(
+            "SELECT cmd, cwd FROM activities WHERE act_id = ?",
+            (nxt_act_id,),
+        ).fetchone()
+        if act_row is not None:
+            act_cmd = str(act_row["cmd"] or "")
+            act_cwd = str(act_row["cwd"] or ".")
+            nxt_reads: dict[str, Tier] = {}
+            for rr in store_conn.execute(
+                """
+                SELECT r.path, v.tier
+                FROM pf_activity_reads r
+                JOIN versions v ON v.id = r.version
+                WHERE r.act_id = ?
+                """,
+                (nxt_act_id,),
+            ):
+                nxt_reads[str(rr["path"])] = Tier(int(rr["tier"]))
+
+            nxt_writes: dict[str, Tier] = {}
+            for wr in store_conn.execute(
+                """
+                SELECT w.path, v.tier
+                FROM pf_activity_writes w
+                JOIN versions v ON v.id = w.version
+                WHERE w.act_id = ?
+                """,
+                (nxt_act_id,),
+            ):
+                nxt_writes[str(wr["path"])] = Tier(int(wr["tier"]))
+
+            has_test_cases = False
+            if _has_table(store_conn, "pf_activity_test_cases"):
+                has_test_cases = (
+                    int(
+                        store_conn.execute(
+                            "SELECT COUNT(*) FROM pf_activity_test_cases WHERE act_id = ?",
+                            (nxt_act_id,),
+                        ).fetchone()[0]
+                    )
+                    > 0
+                )
+
+            produced_tier2 = any(tier == Tier.ARTIFACT for tier in nxt_writes.values())
+            is_inplace_tier1_edit = any(
+                p in nxt_reads and tier == Tier.SOURCE for p, tier in nxt_writes.items()
+            )
+            if is_inplace_tier1_edit and not produced_tier2 and not has_test_cases:
+                return False
+
+            target_read_paths = stale_ctx.stale_drift_paths | stale_ctx.stale_paths
+            if set(nxt_reads) & target_read_paths:
+                return True
+            if set(nxt_writes) & stale_ctx.stale_artifact_paths:
+                return True
+            if normalize_command_key(act_cmd, act_cwd) in stale_ctx.stale_norm_cmd_keys:
+                return True
+            return _cmd_matches_stale_cmd_keys(act_cmd, stale_ctx.stale_cmd_keys)
+
+    # (c) Controlled text fallback when no store_conn / act_id is available.
+    if not _is_build_or_sim_cmd(nxt_cmd):
+        return False
+    return _cmd_references_any_path(nxt_cmd, stale_ctx.stale_paths) or _cmd_matches_stale_cmd_keys(
+        nxt_cmd, stale_ctx.stale_cmd_keys
+    )
 
 
 def _parse_receipt_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -338,6 +1042,8 @@ def _analyze_worker_session(
     arm: Arm,
     integration_task_ids: set[str],
     git_conflict_events: Sequence[dict[str, Any]] = (),
+    worker_id: str = "",
+    store_conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {
         "retained_input_tokens": 0,
@@ -362,6 +1068,7 @@ def _analyze_worker_session(
         "compaction_tier2_count": 0,
         "post_compaction_rereads": 0,
         "post_compaction_repeats": 0,
+        "integrity_warnings": [],
     }
     conn = _open_ro_sqlite(db_path)
     if conn is None:
@@ -380,22 +1087,39 @@ def _analyze_worker_session(
             stats["compaction_tier2_count"] = usage.compaction_attempts
 
         # Read checkpoint counters for Tier 1 / Tier 2 compaction.
+        ckpt_t1: int | None = None
         if _has_table(conn, "checkpoint"):
             row = conn.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
             if row is not None and row["state"]:
                 with contextlib.suppress(ValueError):
                     ckpt = json.loads(str(row["state"]))
                     if isinstance(ckpt, dict):
-                        stats["compaction_tier1_count"] = max(
-                            stats["compaction_tier1_count"], int(ckpt.get("compaction_tier1_count") or 0)
-                        )
+                        if "compaction_tier1_count" in ckpt and ckpt["compaction_tier1_count"] is not None:
+                            ckpt_t1 = int(ckpt["compaction_tier1_count"])
+                            stats["compaction_tier1_count"] = max(stats["compaction_tier1_count"], ckpt_t1)
                         stats["compaction_tier2_count"] = max(
                             stats["compaction_tier2_count"], int(ckpt.get("compaction_tier2_count") or 0)
                         )
 
+        ev_t1: int | None = None
         if _has_table(conn, "events"):
-            t1_cnt = int(conn.execute("SELECT COUNT(*) FROM events WHERE kind='compaction_tier1'").fetchone()[0])
-            stats["compaction_tier1_count"] = max(stats["compaction_tier1_count"], t1_cnt)
+            ev_t1 = int(conn.execute("SELECT COUNT(*) FROM events WHERE kind='compaction_tier1'").fetchone()[0])
+            stats["compaction_tier1_count"] = max(stats["compaction_tier1_count"], ev_t1)
+
+        if ckpt_t1 is not None and ev_t1 is not None and ckpt_t1 != ev_t1:
+            wid_label = worker_id or db_path.parent.name
+            stats["integrity_warnings"].append(
+                IntegrityWarning(
+                    code="compaction_tier1_count_drift",
+                    message=(
+                        f"worker {wid_label}: checkpoint.compaction_tier1_count ({ckpt_t1}) "
+                        f"differs from events(kind='compaction_tier1') count ({ev_t1}); "
+                        f"using max()={max(ckpt_t1, ev_t1)}"
+                    ),
+                    expected=str(ev_t1),
+                    actual=str(ckpt_t1),
+                )
+            )
 
         # Determine which logical_ids occurred AFTER at least one Tier 2 compaction attempt.
         post_compaction_logical_ids: set[str] = set()
@@ -473,7 +1197,7 @@ def _analyze_worker_session(
 
                     # Arm-specific sync & conflict detection.
                     if arm == Arm.PF:
-                        if _PF_SYNC_RE.search(cmd):
+                        if _is_effective_pf_sync_receipt(cmd, out_txt, exit_code):
                             stats["pf_syncs"] += 1
                         if "CONFLICT (text):" in out_txt or "CONFLICT (artifact):" in out_txt:
                             stats["pf_conflicts"] += 1
@@ -510,16 +1234,17 @@ def _analyze_worker_session(
                                 in_conflict = False
                                 conflict_turns = 0
 
-                    # Stale artifact / command detections & reruns within 3 turns.
+                    # Stale artifact / command detections & causal reruns within 3 turns.
                     art_hits, cmd_hits = _count_stale_mentions(out_txt)
                     if art_hits > 0 or cmd_hits > 0:
                         stats["stale_artifacts_notices"] += art_hits
                         stats["stale_commands_notices"] += cmd_hits
                         if holding_integration:
                             stats["integration_stale_detections"] += art_hits + cmd_hits
-                        # Check next 3 receipts for a rerun command.
+                        stale_ctx = _extract_stale_context(out_txt, store_conn)
+                        # Check next 3 receipts for a causally linked rerun command.
                         for nxt in receipts[idx + 1 : idx + 4]:
-                            if nxt["name"] == "bash" and _is_build_or_sim_cmd(str(nxt["args"].get("command") or "")):
+                            if _is_causal_stale_rerun(nxt, stale_ctx, store_conn):
                                 stats["stale_triggered_reruns"] += 1
                                 break
             elif in_conflict:
@@ -612,6 +1337,11 @@ def collect_summary_metrics(
             git_conflict_events_by_worker,
         ) = _load_git_events(root)
 
+    # Open PF store (read-only) before worker session analysis so causal stale rerun matching can query graph edges.
+    store_conn: sqlite3.Connection | None = (
+        _open_ro_sqlite(root / PF_STATE_DIRNAME / STORE_DB_FILENAME) if state.arm == Arm.PF else None
+    )
+
     # Aggregate across all worker session archives.
     retained_in = 0
     retained_out = 0
@@ -635,57 +1365,8 @@ def collect_summary_metrics(
     comp_t2 = 0
     post_rereads = 0
     post_repeats = 0
+    worker_warnings: list[IntegrityWarning] = []
 
-    for wid, db_path in _collect_worker_session_dirs(root):
-        ws = _analyze_worker_session(
-            db_path,
-            arm=state.arm,
-            integration_task_ids=integration_task_ids,
-            git_conflict_events=git_conflict_events_by_worker.get(wid, ()),
-        )
-        retained_in += ws["retained_input_tokens"]
-        retained_out += ws["retained_output_tokens"]
-        retained_cached += ws["retained_cached_tokens"]
-        comp_tokens += ws["compaction_tokens"]
-        waste_tokens += ws["waste_tokens"]
-        total_tokens += ws["total_tokens"]
-        logical_llm_ms += ws["logical_llm_ms"]
-        pf_syncs += ws["pf_syncs"]
-        pf_conflicts_from_receipts += ws["pf_conflicts"]
-        git_conflicts_from_receipts += ws["git_conflicts"]
-        conflict_resolution_turns += ws["conflict_resolution_turns"]
-        all_build_sim_cmds.extend(ws["build_sim_cmds"])
-        stale_artifacts_notices += ws["stale_artifacts_notices"]
-        stale_commands_notices += ws["stale_commands_notices"]
-        stale_triggered_reruns += ws["stale_triggered_reruns"]
-        integration_stale_detections += ws["integration_stale_detections"]
-        passive_delivered_receipts += ws["passive_delivered_receipts"]
-        passive_causal_hits += ws["passive_causal_hits"]
-        comp_t1 += ws["compaction_tier1_count"]
-        comp_t2 += ws["compaction_tier2_count"]
-        post_rereads += ws["post_compaction_rereads"]
-        post_repeats += ws["post_compaction_repeats"]
-
-    # Wall clock ms fallback from run_state timestamps if not passed explicitly.
-    effective_wall_ms = wall_clock_ms
-    if effective_wall_ms is None:
-        s_ts = _parse_iso_ts(state.started_at)
-        e_ts = _parse_iso_ts(state.ended_at or state.updated_at)
-        effective_wall_ms = max(0, round((e_ts - s_ts) * 1000.0)) if (s_ts is not None and e_ts is not None) else 0
-
-    cost_timing = CostTimingMetrics(
-        retained_input_tokens=retained_in,
-        retained_output_tokens=retained_out,
-        retained_cached_tokens=retained_cached,
-        compaction_tokens=comp_tokens,
-        waste_tokens=waste_tokens,
-        total_tokens=total_tokens,
-        logical_llm_ms=logical_llm_ms,
-        wall_clock_ms=int(effective_wall_ms),
-        avg_task_duration_ms=avg_task_duration_ms,
-    )
-
-    # Arm-specific collaboration, artifact freshness, and negative experience stats.
     trunk_syncs = 0
     trunk_publishes = 0
     merge_conflicts = 0
@@ -693,14 +1374,55 @@ def collect_summary_metrics(
     discard_with_note = 0
     passive_notices_by_kind: dict[str, int] = {str(k): 0 for k in PassiveNoticeKind}
 
-    if state.arm == Arm.GIT:
-        trunk_syncs = git_events_syncs
-        trunk_publishes = git_events_publishes
-        merge_conflicts = max(git_events_conflicts, git_conflicts_from_receipts)
-    else:
-        store_conn = _open_ro_sqlite(root / PF_STATE_DIRNAME / STORE_DB_FILENAME)
-        if store_conn is not None:
-            try:
+    try:
+        for wid, db_path in _collect_worker_session_dirs(root):
+            ws = _analyze_worker_session(
+                db_path,
+                arm=state.arm,
+                integration_task_ids=integration_task_ids,
+                git_conflict_events=git_conflict_events_by_worker.get(wid, ()),
+                worker_id=wid,
+                store_conn=store_conn,
+            )
+            retained_in += ws["retained_input_tokens"]
+            retained_out += ws["retained_output_tokens"]
+            retained_cached += ws["retained_cached_tokens"]
+            comp_tokens += ws["compaction_tokens"]
+            waste_tokens += ws["waste_tokens"]
+            total_tokens += ws["total_tokens"]
+            logical_llm_ms += ws["logical_llm_ms"]
+            pf_syncs += ws["pf_syncs"]
+            pf_conflicts_from_receipts += ws["pf_conflicts"]
+            git_conflicts_from_receipts += ws["git_conflicts"]
+            conflict_resolution_turns += ws["conflict_resolution_turns"]
+            all_build_sim_cmds.extend(ws["build_sim_cmds"])
+            stale_artifacts_notices += ws["stale_artifacts_notices"]
+            stale_commands_notices += ws["stale_commands_notices"]
+            stale_triggered_reruns += ws["stale_triggered_reruns"]
+            integration_stale_detections += ws["integration_stale_detections"]
+            passive_delivered_receipts += ws["passive_delivered_receipts"]
+            passive_causal_hits += ws["passive_causal_hits"]
+            comp_t1 += ws["compaction_tier1_count"]
+            comp_t2 += ws["compaction_tier2_count"]
+            post_rereads += ws["post_compaction_rereads"]
+            post_repeats += ws["post_compaction_repeats"]
+            worker_warnings.extend(ws["integrity_warnings"])
+
+        # Arm-specific collaboration, artifact freshness, and negative experience stats.
+        if state.arm == Arm.GIT:
+            trunk_syncs = git_events_syncs
+            trunk_publishes = git_events_publishes
+            merge_conflicts = max(git_events_conflicts, git_conflicts_from_receipts)
+        else:
+            has_sync_events_table = False
+            if store_conn is not None:
+                if _has_table(store_conn, "pf_sync_events"):
+                    has_sync_events_table = True
+                    trunk_syncs = int(
+                        store_conn.execute(
+                            "SELECT COUNT(*) FROM pf_sync_events WHERE state IN ('synced', 'conflict')"
+                        ).fetchone()[0]
+                    )
                 if _has_table(store_conn, "publications"):
                     trunk_publishes = int(
                         store_conn.execute("SELECT COUNT(*) FROM publications WHERE id > 1").fetchone()[0]
@@ -729,9 +1451,30 @@ def collect_summary_metrics(
                 if _has_table(store_conn, "pf_conflicts"):
                     db_conflicts = int(store_conn.execute("SELECT COUNT(*) FROM pf_conflicts").fetchone()[0])
                 merge_conflicts = max(pf_conflicts_from_receipts, db_conflicts)
-            finally:
-                store_conn.close()
-        trunk_syncs = pf_syncs
+            if not has_sync_events_table:
+                trunk_syncs = pf_syncs
+    finally:
+        if store_conn is not None:
+            store_conn.close()
+
+    # Wall clock ms fallback from run_state timestamps if not passed explicitly.
+    effective_wall_ms = wall_clock_ms
+    if effective_wall_ms is None:
+        s_ts = _parse_iso_ts(state.started_at)
+        e_ts = _parse_iso_ts(state.ended_at or state.updated_at)
+        effective_wall_ms = max(0, round((e_ts - s_ts) * 1000.0)) if (s_ts is not None and e_ts is not None) else 0
+
+    cost_timing = CostTimingMetrics(
+        retained_input_tokens=retained_in,
+        retained_output_tokens=retained_out,
+        retained_cached_tokens=retained_cached,
+        compaction_tokens=comp_tokens,
+        waste_tokens=waste_tokens,
+        total_tokens=total_tokens,
+        logical_llm_ms=logical_llm_ms,
+        wall_clock_ms=int(effective_wall_ms),
+        avg_task_duration_ms=avg_task_duration_ms,
+    )
 
     collaboration = CollaborationMetrics(
         board_posts=board_counts.get("post", 0),
@@ -780,7 +1523,7 @@ def collect_summary_metrics(
 
     merged_warnings: list[IntegrityWarning] = list(state.warnings)
     seen_warning_keys = {(w.code, w.message, w.expected, w.actual) for w in merged_warnings}
-    for w in extra_warnings:
+    for w in (*worker_warnings, *extra_warnings):
         k = (w.code, w.message, w.expected, w.actual)
         if k not in seen_warning_keys:
             merged_warnings.append(w)

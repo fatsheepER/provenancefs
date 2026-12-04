@@ -97,6 +97,31 @@ _WORKTREE_RECLAIM_GIT_SUBCOMMANDS = frozenset(
     }
 )
 _CONFLICT_GIT_SUBCOMMANDS = frozenset({"pull", "merge", "rebase", "cherry-pick"})
+_SYNC_FACT_GIT_SUBCOMMANDS = frozenset({"pull", "merge", "rebase", "cherry-pick", "fetch"})
+
+
+def _rev_parse_ref(cwd: Path, ref: str, *, env: dict[str, str]) -> str | None:
+    """Resolve a Git ref via `git rev-parse --verify` (returns None when unborn/missing)."""
+    proc = _run_host_git(
+        ["rev-parse", "--verify", ref],
+        cwd=cwd,
+        env=env,
+        timeout_sec=15.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return val or None
+
+
+def _git_argv_has_flag(git_argv: Sequence[str], flags: frozenset[str]) -> bool:
+    for tok in git_argv:
+        if tok == "--":
+            break
+        if tok in flags:
+            return True
+    return False
 
 
 def inspect_image_default_path(image: str, *, docker_bin: str = "docker") -> str:
@@ -451,10 +476,24 @@ class GitRpcServer:
         env = _worker_git_env(worker_id)
         lock_ctx: Any = self._git_repo_lock if subcmd in _MUTATING_GIT_SUBCOMMANDS else contextlib.nullcontext()
         conflict_detected = False
+        track_sync_facts = subcmd in _SYNC_FACT_GIT_SUBCOMMANDS
+        is_help_flag = _git_argv_has_flag(git_argv, frozenset({"-h", "--help"}))
+        is_abort_flag = _git_argv_has_flag(git_argv, frozenset({"--abort"}))
+        head_changed = False
+        refs_changed = False
+        effective_sync = False
         try:
             with lock_ctx:
+                head_before: str | None = None
+                origin_main_before: str | None = None
+                if track_sync_facts:
+                    head_before = _rev_parse_ref(worktree_dir, "HEAD", env=env)
+                    if subcmd == "fetch":
+                        origin_main_before = _rev_parse_ref(worktree_dir, "refs/remotes/origin/main", env=env)
+
                 proc = _run_host_git(git_argv, cwd=host_cwd, env=env, timeout_sec=120.0, check=False)
-                if subcmd in _CONFLICT_GIT_SUBCOMMANDS:
+
+                if subcmd in _CONFLICT_GIT_SUBCOMMANDS and not is_help_flag:
                     combined = proc.stdout + "\n" + proc.stderr
                     if "CONFLICT" in combined or "Automatic merge failed" in combined:
                         conflict_detected = True
@@ -467,34 +506,55 @@ class GitRpcServer:
                             check=False,
                         )
                         conflict_detected = bool(unmerged.stdout.strip())
+
+                if track_sync_facts:
+                    head_after = _rev_parse_ref(worktree_dir, "HEAD", env=env)
+                    head_changed = head_before != head_after
+                    if subcmd == "fetch":
+                        origin_main_after = _rev_parse_ref(worktree_dir, "refs/remotes/origin/main", env=env)
+                        refs_changed = head_changed or (origin_main_before != origin_main_after)
+                    else:
+                        refs_changed = head_changed
+                    effective_sync = bool(
+                        subcmd in _CONFLICT_GIT_SUBCOMMANDS
+                        and not is_help_flag
+                        and not is_abort_flag
+                        and (head_changed or conflict_detected)
+                    )
         except subprocess.TimeoutExpired:
             dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
-            self._append_event(
-                {
-                    "ts": utc_now_iso(),
-                    "worker_id": worker_id,
-                    "subcommand": subcmd,
-                    "argv": git_argv,
-                    "exit_code": 124,
-                    "conflict_detected": False,
-                    "duration_ms": dur_ms,
-                    "timed_out": True,
-                }
-            )
-            return RpcResponseFrame(exit_code=124, stderr="git: command timed out\n")
-
-        dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
-        self._append_event(
-            {
+            timeout_record: dict[str, Any] = {
                 "ts": utc_now_iso(),
                 "worker_id": worker_id,
                 "subcommand": subcmd,
                 "argv": git_argv,
-                "exit_code": int(proc.returncode),
-                "conflict_detected": conflict_detected,
+                "exit_code": 124,
+                "conflict_detected": False,
                 "duration_ms": dur_ms,
+                "timed_out": True,
             }
-        )
+            if track_sync_facts:
+                timeout_record["head_changed"] = False
+                timeout_record["refs_changed"] = False
+                timeout_record["effective_sync"] = False
+            self._append_event(timeout_record)
+            return RpcResponseFrame(exit_code=124, stderr="git: command timed out\n")
+
+        dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+        record: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "worker_id": worker_id,
+            "subcommand": subcmd,
+            "argv": git_argv,
+            "exit_code": int(proc.returncode),
+            "conflict_detected": conflict_detected,
+            "duration_ms": dur_ms,
+        }
+        if track_sync_facts:
+            record["head_changed"] = head_changed
+            record["refs_changed"] = refs_changed
+            record["effective_sync"] = effective_sync
+        self._append_event(record)
         return RpcResponseFrame(
             exit_code=int(proc.returncode),
             stdout=proc.stdout,
