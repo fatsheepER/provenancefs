@@ -10,7 +10,7 @@ from typing import Any
 
 from .dead_ends import DeadEndDetail, DeadEndSummary, DiscardResult
 from .publication import PublishResult, SyncResult
-from .queries import LogResult
+from .queries import LogResult, TrunkLogResult
 from .staleness import ImpactReport
 
 PF_CLI_VERSION = "0.2.0"
@@ -238,8 +238,17 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         p_limit = len(peer_updates) if show_all else DEFAULT_STATUS_PEER_UPDATES_LIMIT
         for p in peer_updates[:p_limit]:
             syms = p.get("symbols") or []
+            overlap_syms = p.get("overlapping_symbols") or []
             cl = p.get("changed_lines") or "+0/-0"
-            delta_str = f"{', '.join(syms[:4])} ({cl})" if syms else cl
+            if p.get("matched_by") == "symbol" and overlap_syms:
+                shown_ov = ", ".join(str(s) for s in overlap_syms[:4])
+                if len(overlap_syms) > 4:
+                    shown_ov += f" (+{len(overlap_syms) - 4})"
+                delta_str = f"overlaps {shown_ov} ({cl})"
+            elif syms:
+                delta_str = f"{', '.join(syms[:4])} ({cl})"
+            else:
+                delta_str = cl
             note = p.get("note") or p.get("reason") or ""
             note_part = f' | "{compact_text(note, 100)}"' if note else ""
             peer_items.append(
@@ -584,6 +593,91 @@ def _format_dead_end_row(item: DeadEndSummary) -> str:
     note = f'"{compact_text(rec.note, 140)}"' if rec.note else "(silent discard)"
     silenced = " [auto-silenced]" if item.auto_silenced else ""
     return f"{rec.dead_end_id} [{item.author_label}, base #{rec.base_pub}]{syms}{rc}{cmd}: {note}{silenced}"
+
+
+def _format_compact_timestamp(iso_ts: Any) -> str:
+    raw = str(iso_ts or "").strip()
+    if not raw:
+        return "unknown"
+    if "." in raw:
+        head, tail = raw.split(".", 1)
+        if tail.endswith("Z"):
+            return f"{head}Z"
+        for sep in ("+", "-"):
+            if sep in tail:
+                tz = sep + tail.split(sep, 1)[1]
+                return f"{head}{tz}"
+        return head
+    return raw
+
+
+def format_trunk_log_text(result: TrunkLogResult) -> str:
+    if result.total == 0:
+        seed_id = result.seed_publication["publication"] if result.seed_publication else result.trunk_head
+        lines: list[str] = [
+            f"log: 0 worker publications on trunk (head #{seed_id}, seed only; basis #{result.basis})"
+        ]
+        if result.include_dead_ends:
+            _append_section_lines(
+                lines,
+                "DEAD-ENDS",
+                [_format_dead_end_row(d) for d in result.dead_ends],
+                empty="0 discarded attempts",
+            )
+        elif result.dead_end_count > 0:
+            lines.append(f"{result.dead_end_count} discarded attempts (run `pf log --dead-ends`)")
+        lines.extend(
+            [
+                "help:",
+                '  Run `pf publish -m "<msg>"` to publish verified drafts to trunk',
+                "  Run `pf log <path>[@vN]` to inspect single-file version history",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    behind = f", {result.trunk_head - result.basis} unsynced" if result.trunk_head > result.basis else ""
+    lines = [
+        f"log: trunk publications ({result.shown} of {result.total}, head #{result.trunk_head}, basis #{result.basis}{behind})"
+    ]
+    for entry in result.entries:
+        pub = entry["publication"]
+        ts = _format_compact_timestamp(entry.get("created_at"))
+        n_files = int(entry.get("file_count") or 0)
+        files_label = "1 file" if n_files == 1 else f"{n_files} files"
+        unsynced_tag = ", unsynced" if (not entry.get("synced") and not entry.get("is_self")) else ""
+        paths = entry.get("paths") or []
+        if paths:
+            preview = ", ".join(str(p) for p in paths[:3])
+            if len(paths) > 3:
+                preview += f" (+{len(paths) - 3})"
+        else:
+            preview = "(no files)"
+        reason = str(entry.get("reason") or "").strip()
+        msg_str = f' | "{compact_text(reason, 140)}"' if reason else ""
+        lines.append(f"  #{pub} [{entry['author_label']}, {ts}, {files_label}{unsynced_tag}] {preview}{msg_str}")
+
+    if result.truncated:
+        lines.append(f"  (+{result.total - result.shown} earlier; run `pf log --all`)")
+
+    if result.include_dead_ends:
+        _append_section_lines(
+            lines,
+            "DEAD-ENDS",
+            [_format_dead_end_row(d) for d in result.dead_ends],
+            empty="0 discarded attempts",
+        )
+    elif result.dead_end_count > 0:
+        lines.append(f"{result.dead_end_count} discarded attempts (run `pf log --dead-ends`)")
+
+    hints: list[str] = []
+    if result.trunk_head > result.basis:
+        hints.append("Run `pf sync` to merge unsynced trunk publications")
+    hints.append("Run `pf log <path>[@vN]` to inspect single-file version history")
+    hints.append("Run `pf show <path@vN|dN|aN>` to inspect a version, dead-end, or activity")
+    lines.append("help:")
+    for h in hints:
+        lines.append(f"  {h}")
+    return "\n".join(lines) + "\n"
 
 
 def format_log_text(result: LogResult) -> str:

@@ -46,9 +46,38 @@ from .reconcile import lineage, short_session_label
 from .store import Store, _utc_now_iso
 
 LOG_DEFAULT_LIMIT = 5
+TRUNK_LOG_DEFAULT_LIMIT = 10
 FILE_NOTE_SHORT_LIMIT = 240
 DEFAULT_MAX_CONTEXT_LINES = 8
 DEFAULT_MAX_CONTEXT_CHARS = 800
+MAX_CROSS_FILE_PEER_UPDATES_PER_TOUCH = 3
+
+_MIN_CROSS_FILE_SYMBOL_LEN = 3
+_GENERIC_CROSS_FILE_SYMBOLS = frozenset(
+    {
+        "main",
+        "init",
+        "__init__",
+        "__new__",
+        "__repr__",
+        "__str__",
+        "__eq__",
+        "__hash__",
+        "__len__",
+        "__iter__",
+        "__next__",
+        "__enter__",
+        "__exit__",
+        "__call__",
+        "__getattr__",
+        "__getitem__",
+        "__setitem__",
+        "setup",
+        "teardown",
+        "setUp",
+        "tearDown",
+    }
+)
 
 _DEAD_END_HANDLE_RE = re.compile(r"^d[1-9][0-9]*$")
 _ACT_HANDLE_RE = re.compile(r"^a[1-9][0-9]*$")
@@ -473,6 +502,35 @@ def compact_symbol_summary(delta: Any, fallback_delta: str | None = None, *, lim
     return lines_str or "+0/-0"
 
 
+def _is_cross_file_semantic_symbol(symbol: str) -> bool:
+    """Return True if `symbol` is specific enough for cross-file semantic overlap matching."""
+    clean = symbol.strip()
+    if len(clean) < _MIN_CROSS_FILE_SYMBOL_LEN:
+        return False
+    return clean not in _GENERIC_CROSS_FILE_SYMBOLS
+
+
+def _semantic_overlap_symbols(peer_syms: Iterable[str], local_syms: Iterable[str]) -> tuple[str, ...]:
+    """Return ordered, high-SNR overlapping symbols between peer and local symbol sets."""
+    local_set = {s for s in local_syms if s and _is_cross_file_semantic_symbol(s)}
+    if not local_set:
+        return ()
+    seen: set[str] = set()
+    matched: list[str] = []
+    for sym in peer_syms:
+        if sym in local_set and sym not in seen:
+            seen.add(sym)
+            matched.append(sym)
+    return tuple(matched)
+
+
+def _format_overlap_list(symbols: Sequence[str], *, limit: int = 3) -> str:
+    shown = ", ".join(symbols[:limit])
+    if len(symbols) > limit:
+        shown += f" (+{len(symbols) - limit})"
+    return shown
+
+
 def _compact_note(text: str, limit: int = FILE_NOTE_SHORT_LIMIT) -> str:
     cleaned = " ".join(str(text or "").split())
     if len(cleaned) <= limit:
@@ -587,7 +645,7 @@ class InFlightPeer:
 
 @dataclass(frozen=True, slots=True)
 class PeerUpdateSummary:
-    """Unsynced peer trunk publication overlapping a path."""
+    """Unsynced peer trunk publication overlapping a session's touched path or semantic symbols."""
 
     path: str
     peer_handle: str
@@ -598,13 +656,16 @@ class PeerUpdateSummary:
     symbols: tuple[str, ...] = ()
     reason: str = ""
     note: str | None = None
+    matched_by: str = "path"  # "path" | "symbol"
+    overlapping_symbols: tuple[str, ...] = ()
 
     def format_compact(self) -> str:
-        delta = (
-            f"{', '.join(self.symbols[:4])} ({self.changed_lines})"
-            if self.symbols
-            else self.changed_lines
-        )
+        if self.matched_by == "symbol" and self.overlapping_symbols:
+            delta = f"overlaps {_format_overlap_list(self.overlapping_symbols, limit=4)} ({self.changed_lines})"
+        elif self.symbols:
+            delta = f"{', '.join(self.symbols[:4])} ({self.changed_lines})"
+        else:
+            delta = self.changed_lines
         msg = self.note or self.reason
         note_part = f' | "{_compact_note(msg, 120)}"' if msg else ""
         return f"{self.peer_handle} [{self.author_label}, pub #{self.publication}] {delta}{note_part}"
@@ -620,6 +681,8 @@ class PeerUpdateSummary:
             "symbols": list(self.symbols),
             "reason": self.reason,
             "note": self.note,
+            "matched_by": self.matched_by,
+            "overlapping_symbols": list(self.overlapping_symbols),
         }
 
 
@@ -643,6 +706,39 @@ class LogResult:
             "shown": self.shown,
             "truncated": self.truncated,
             "entries": list(self.entries),
+            "dead_end_count": self.dead_end_count,
+            "dead_ends": [d.to_dict() for d in self.dead_ends],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TrunkLogResult:
+    """Structured result for zero-arg `pf log [--limit N] [--all] [--dead-ends]`."""
+
+    session_id: str
+    basis: int
+    trunk_head: int
+    total: int
+    shown: int
+    truncated: bool
+    entries: tuple[dict[str, Any], ...]
+    seed_publication: dict[str, Any] | None = None
+    dead_end_count: int = 0
+    dead_ends: tuple[DeadEndSummary, ...] = ()
+    include_dead_ends: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": "trunk",
+            "session_id": self.session_id,
+            "basis": self.basis,
+            "trunk_head": self.trunk_head,
+            "behind_trunk": self.trunk_head > self.basis,
+            "total": self.total,
+            "shown": self.shown,
+            "truncated": self.truncated,
+            "entries": list(self.entries),
+            "seed_publication": dict(self.seed_publication) if self.seed_publication is not None else None,
             "dead_end_count": self.dead_end_count,
             "dead_ends": [d.to_dict() for d in self.dead_ends],
         }
@@ -952,6 +1048,123 @@ class FileQueries:
             include_dead_ends=dead_ends,
         )
 
+    def trunk_log(
+        self,
+        *,
+        dead_ends: bool = False,
+        show_all: bool = False,
+        limit: int | None = TRUNK_LOG_DEFAULT_LIMIT,
+    ) -> TrunkLogResult:
+        """Return recent trunk publications (excluding seed #1 from entries, distinguished in metadata)."""
+        with self.store.read_transaction():
+            sess = self.store.session(self.session)
+            basis = int(sess["basis"])
+            head_row = self.db.execute("SELECT MAX(id) AS head FROM publications").fetchone()
+            trunk_head = int(head_row["head"]) if head_row is not None and head_row["head"] is not None else basis
+
+            seed_row = self.db.execute(
+                """
+                SELECT id, reason, origin, created_at
+                FROM publications
+                WHERE session IS NULL
+                ORDER BY id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            seed_pub = (
+                {
+                    "publication": int(seed_row["id"]),
+                    "reason": str(seed_row["reason"] or ""),
+                    "origin": str(seed_row["origin"]) if seed_row["origin"] is not None else None,
+                    "created_at": str(seed_row["created_at"]),
+                }
+                if seed_row is not None
+                else None
+            )
+
+            pub_rows = self.db.execute(
+                """
+                SELECT p.id, p.session, p.reason, p.parent_pub, p.created_at, s.worker_id
+                FROM publications p
+                LEFT JOIN sessions s ON s.id = p.session
+                WHERE p.session IS NOT NULL
+                ORDER BY p.id DESC
+                """
+            ).fetchall()
+
+            total = len(pub_rows)
+            eff_limit = total if show_all or limit is None else max(1, int(limit))
+            visible_pubs = pub_rows[:eff_limit]
+
+            entries: list[dict[str, Any]] = []
+            if visible_pubs:
+                pub_ids = [int(r["id"]) for r in visible_pubs]
+                placeholders = ",".join("?" for _ in pub_ids)
+                hist_rows = self.db.execute(
+                    f"""
+                    SELECT h.publication, h.path, v.version, v.mode, v.tier
+                    FROM history h
+                    JOIN versions v ON v.id = h.version
+                    WHERE h.publication IN ({placeholders}) AND h.path != '/'
+                    ORDER BY h.publication DESC, h.path ASC
+                    """,
+                    pub_ids,
+                ).fetchall()
+
+                non_dir_by_pub: dict[int, list[tuple[str, str]]] = {pid: [] for pid in pub_ids}
+                all_by_pub: dict[int, list[tuple[str, str]]] = {pid: [] for pid in pub_ids}
+                for hr in hist_rows:
+                    pid = int(hr["publication"])
+                    rel = str(hr["path"])
+                    handle = f"{rel}@v{int(hr['version'])}"
+                    all_by_pub[pid].append((rel, handle))
+                    mode = int(hr["mode"])
+                    if not (mode and stat.S_ISDIR(mode)):
+                        non_dir_by_pub[pid].append((rel, handle))
+
+                for pr in visible_pubs:
+                    pid = int(pr["id"])
+                    author = str(pr["session"])
+                    author_label = short_session_label(author, pr["worker_id"])
+                    if author == self.session:
+                        author_label = f"self ({author_label})" if author_label != "self" else "self"
+                    items = non_dir_by_pub[pid] or all_by_pub[pid]
+                    entries.append(
+                        {
+                            "publication": pid,
+                            "author": author,
+                            "author_label": author_label,
+                            "is_self": author == self.session,
+                            "created_at": str(pr["created_at"]),
+                            "file_count": len(items),
+                            "paths": [p for p, _ in items],
+                            "handles": [h for _, h in items],
+                            "reason": str(pr["reason"] or ""),
+                            "synced": pid <= basis,
+                        }
+                    )
+
+        de_list = list_dead_ends(self.store, include_silent=True) if dead_ends else []
+        if dead_ends:
+            de_count = len(de_list)
+        else:
+            row_de = self.db.execute("SELECT COUNT(*) FROM pf_dead_ends").fetchone()
+            de_count = int(row_de[0]) if row_de is not None else 0
+
+        return TrunkLogResult(
+            session_id=self.session,
+            basis=basis,
+            trunk_head=trunk_head,
+            total=total,
+            shown=len(entries),
+            truncated=len(entries) < total,
+            entries=tuple(entries),
+            seed_publication=seed_pub,
+            dead_end_count=de_count,
+            dead_ends=tuple(de_list),
+            include_dead_ends=dead_ends,
+        )
+
     def show(self, handle: str, *, cwd: str = ".") -> tuple[str, Any]:
         """Inspect `dN` (dead-end diff + failed command output), `aN` (activity), or `path@vN`."""
         clean = handle.strip()
@@ -987,6 +1200,85 @@ class FileQueries:
     # ------------------------------------------------------------------
     # Read-only In-Flight Awareness ("施工牌") & Peer Overlapping Updates
     # ------------------------------------------------------------------
+
+    def _extract_local_symbols_for_row(
+        self,
+        path: str,
+        local_row: sqlite3.Row | None,
+        *,
+        local_base_id: int | None = None,
+    ) -> tuple[str, ...]:
+        """Extract ordered AST symbols for a local file row (draft or read trunk/seed file)."""
+        if local_row is None or int(local_row["tier"]) != int(Tier.SOURCE):
+            return ()
+        mode = int(local_row["mode"])
+        if not mode or not stat.S_ISREG(mode):
+            return ()
+
+        vid = int(local_row["id"])
+        local_sem = self.store.get_version_semantics([vid]).get(vid)
+
+        if local_row["author"] == self.session:
+            if local_base_id is None:
+                # Newly created file in this session: all currently defined symbols belong to this draft,
+                # even after multiple incremental edits whose last delta only touched a subset.
+                if local_sem is not None:
+                    seen: set[str] = set()
+                    out: list[str] = []
+                    for sym in (*local_sem.touched_symbols, *local_sem.symbol_ranges.keys()):
+                        if sym and sym not in seen:
+                            seen.add(sym)
+                            out.append(sym)
+                    if out:
+                        return tuple(out)
+                sem = self.store.plugins.extract_semantics_bytes(path, None, self._row_bytes(local_row))
+                return sem.touched_symbols if sem is not None else ()
+
+            if local_sem is not None and local_row["previous"] == local_base_id:
+                return local_sem.touched_symbols
+
+            base_row = self.db.execute("SELECT * FROM versions WHERE id=?", (int(local_base_id),)).fetchone()
+            sem = self.store.plugins.extract_semantics_bytes(path, self._row_bytes(base_row), self._row_bytes(local_row))
+            if sem is not None:
+                return sem.touched_symbols
+            return local_sem.touched_symbols if local_sem is not None else ()
+
+        # Non-draft file (seed or trunk version being read): use all defined symbols in the file.
+        if local_sem is not None and local_sem.symbol_ranges:
+            return tuple(local_sem.symbol_ranges.keys())
+        sem = self.store.plugins.extract_semantics_bytes(path, None, self._row_bytes(local_row))
+        if sem is not None:
+            if sem.symbol_ranges:
+                return tuple(sem.symbol_ranges.keys())
+            return sem.touched_symbols
+        return ()
+
+    def _session_touched_symbols(self, touched_paths: Iterable[str]) -> set[str]:
+        """Collect high-SNR AST symbols across `touched_paths` in this session's current view."""
+        paths = sorted({p for p in touched_paths if p and p != "/"})
+        if not paths:
+            return set()
+        symbols: set[str] = set()
+        for i in range(0, len(paths), 400):
+            chunk = paths[i : i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.db.execute(
+                f"""
+                SELECT v.*, c.base AS local_base_id
+                FROM nodes n
+                JOIN versions v ON v.id = n.version
+                LEFT JOIN changes c ON c.session = n.session AND c.path = n.path
+                WHERE n.session = ? AND n.path IN ({placeholders})
+                  AND v.tier = ? AND v.mode != 0
+                """,
+                (self.session, *chunk, int(Tier.SOURCE)),
+            ).fetchall()
+            for r in rows:
+                base_id = int(r["local_base_id"]) if r["local_base_id"] is not None else None
+                for sym in self._extract_local_symbols_for_row(str(r["path"]), r, local_base_id=base_id):
+                    if _is_cross_file_semantic_symbol(sym):
+                        symbols.add(sym)
+        return symbols
 
     def in_flight_peers(
         self,
@@ -1025,7 +1317,12 @@ class FileQueries:
             rel = str(r["path"])
             sem = sem_map.get(int(r["version_id"]))
             sym_tokens = format_symbol_tokens(sem)
-            raw_syms = set(sem.touched_symbols) if sem is not None else set()
+            if sem is None:
+                raw_syms: tuple[str, ...] = ()
+            elif r["base"] is None and sem.symbol_ranges:
+                raw_syms = tuple(dict.fromkeys((*sem.touched_symbols, *sem.symbol_ranges.keys())))
+            else:
+                raw_syms = sem.touched_symbols
 
             matched = False
             if path_filter is None and not sym_filter:
@@ -1033,7 +1330,7 @@ class FileQueries:
             else:
                 if path_filter is not None and rel in path_filter:
                     matched = True
-                if sym_filter and raw_syms and (sym_filter & raw_syms):
+                if not matched and sym_filter and raw_syms and _semantic_overlap_symbols(raw_syms, sym_filter):
                     matched = True
             if not matched:
                 continue
@@ -1083,7 +1380,7 @@ class FileQueries:
         self,
         touched_paths: Iterable[str] | None = None,
     ) -> tuple[list[PeerUpdateSummary], int]:
-        """Return unsynced peer trunk updates overlapping session's touched/draft paths + other count."""
+        """Return unsynced peer trunk updates overlapping session's touched paths or AST symbols + other count."""
         sess = self.store.session(self.session)
         basis = int(sess["basis"])
         touched = set(touched_paths) if touched_paths is not None else self._session_touched_paths()
@@ -1119,17 +1416,34 @@ class FileQueries:
         ).fetchall()
 
         non_dir_rows = [r for r in rows if not (int(r["mode"]) and stat.S_ISDIR(int(r["mode"])))]
-        sem_map = self.store.get_version_semantics([int(r["id"]) for r in non_dir_rows])
+        if not non_dir_rows:
+            return [], 0
 
-        overlapping: list[PeerUpdateSummary] = []
+        sem_map = self.store.get_version_semantics([int(r["id"]) for r in non_dir_rows])
+        has_non_path_candidates = any(str(r["path"]) not in touched for r in non_dir_rows)
+        session_syms = self._session_touched_symbols(touched) if (has_non_path_candidates and touched) else set()
+
+        path_matches: list[PeerUpdateSummary] = []
+        sym_matches: list[PeerUpdateSummary] = []
         other_count = 0
         for r in non_dir_rows:
             rel = str(r["path"])
-            if rel not in touched:
-                other_count += 1
-                continue
             vid = int(r["id"])
             sem = sem_map.get(vid)
+            path_match = rel in touched
+            overlap_syms: tuple[str, ...] = ()
+            if not path_match:
+                if (
+                    session_syms
+                    and int(r["tier"]) == int(Tier.SOURCE)
+                    and int(r["mode"]) != 0
+                    and sem is not None
+                ):
+                    overlap_syms = _semantic_overlap_symbols(sem.touched_symbols, session_syms)
+                if not overlap_syms:
+                    other_count += 1
+                    continue
+
             if sem is not None:
                 changed_lines = sem.changed_lines
                 syms = format_symbol_tokens(sem)
@@ -1142,20 +1456,26 @@ class FileQueries:
                 _, changed_lines = self.delta(prev_row, r)
                 syms = ()
             notes = list(dict.fromkeys(v for v in (r["file_note"], r["public_note"]) if v))
-            overlapping.append(
-                PeerUpdateSummary(
-                    path=rel,
-                    peer_handle=f"{rel}@v{r['version']}",
-                    local_handle=f"{rel}@v{r['local_version']}" if r["local_version"] is not None else None,
-                    author_label=short_session_label(str(r["pub_session"]), r["worker_id"]),
-                    publication=int(r["publication"]),
-                    changed_lines=changed_lines,
-                    symbols=syms,
-                    reason=str(r["reason"] or ""),
-                    note=" | ".join(notes) if notes else None,
-                )
+            summary = PeerUpdateSummary(
+                path=rel,
+                peer_handle=f"{rel}@v{r['version']}",
+                local_handle=f"{rel}@v{r['local_version']}" if r["local_version"] is not None else None,
+                author_label=short_session_label(str(r["pub_session"]), r["worker_id"]),
+                publication=int(r["publication"]),
+                changed_lines=changed_lines,
+                symbols=syms,
+                reason=str(r["reason"] or ""),
+                note=" | ".join(notes) if notes else None,
+                matched_by="path" if path_match else "symbol",
+                overlapping_symbols=overlap_syms,
             )
-        return overlapping, other_count
+            if path_match:
+                path_matches.append(summary)
+            else:
+                sym_matches.append(summary)
+
+        sym_matches.sort(key=lambda s: (-len(s.overlapping_symbols), -s.publication, s.path))
+        return [*path_matches, *sym_matches], other_count
 
     # ------------------------------------------------------------------
     # High-SNR Passive Reminder Gatekeeper (`pf_context`)
@@ -1199,12 +1519,11 @@ class FileQueries:
                 (self.session, path, int(local_row["id"])),
             )
 
-        # Infer touched symbols from local draft semantics if caller didn't pass explicit symbols.
+        # Infer touched symbols from local file semantics if caller didn't pass explicit symbols.
         eff_syms: set[str] = {s for s in touched_symbols if s}
-        if not eff_syms and local_row is not None and local_row["author"] == self.session:
-            local_sem = self.store.get_version_semantics([int(local_row["id"])]).get(int(local_row["id"]))
-            if local_sem is not None:
-                eff_syms.update(local_sem.touched_symbols)
+        if not eff_syms and local_row is not None:
+            local_base_id = int(local_row["local_base_id"]) if local_row["local_base_id"] is not None else None
+            eff_syms.update(self._extract_local_symbols_for_row(path, local_row, local_base_id=local_base_id))
 
         # ------------------------------------------------------------------
         # Channel 1: Peer published updates + explicit file_note (first read/write)
@@ -1353,6 +1672,103 @@ class FileQueries:
                     )
 
         # ------------------------------------------------------------------
+        # Channel 1b: Cross-file semantic `peer_update` (high-SNR AST overlap)
+        # ------------------------------------------------------------------
+        qual_eff_syms = [s for s in eff_syms if _is_cross_file_semantic_symbol(s)]
+        if qual_eff_syms:
+            pub_threshold = min(basis, dispatch)
+            cross_rows = self.db.execute(
+                """
+                WITH latest AS (
+                    SELECT path, MAX(publication) AS pub
+                    FROM history
+                    WHERE publication > ? AND path != ?
+                    GROUP BY path
+                )
+                SELECT v.*, l.pub AS publication, h.note AS public_note, p.session AS pub_session,
+                       p.reason, s.worker_id, fn.note AS file_note
+                FROM latest l
+                JOIN history h ON h.path = l.path AND h.publication = l.pub
+                JOIN publications p ON p.id = l.pub
+                JOIN versions v ON v.id = h.version
+                LEFT JOIN sessions s ON s.id = p.session
+                LEFT JOIN file_notes fn ON fn.version = v.id AND fn.session = p.session
+                WHERE p.session IS NOT NULL AND p.session != ? AND h.path != '/'
+                  AND v.tier = ? AND v.mode != 0
+                ORDER BY l.pub DESC, h.path ASC
+                """,
+                (pub_threshold, path, self.session, int(Tier.SOURCE)),
+            ).fetchall()
+            non_dir_cross = [r for r in cross_rows if not stat.S_ISDIR(int(r["mode"]))]
+            if non_dir_cross:
+                cross_sem_map = self.store.get_version_semantics([int(r["id"]) for r in non_dir_cross])
+                matched_cross: list[tuple[tuple[str, ...], sqlite3.Row, Any]] = []
+                for cr in non_dir_cross:
+                    cvid = int(cr["id"])
+                    csem = cross_sem_map.get(cvid)
+                    if csem is None:
+                        continue
+                    overlap = _semantic_overlap_symbols(csem.touched_symbols, qual_eff_syms)
+                    if overlap:
+                        matched_cross.append((overlap, cr, csem))
+                matched_cross.sort(key=lambda item: (-len(item[0]), -int(item[1]["publication"]), str(item[1]["path"])))
+
+                emitted_cross = 0
+                for overlap, cr, csem in matched_cross:
+                    if emitted_cross >= MAX_CROSS_FILE_PEER_UPDATES_PER_TOUCH:
+                        break
+                    peer_path = str(cr["path"])
+                    peer_vid = int(cr["id"])
+                    if not self._claim_notice_delivery_in_tx(
+                        PassiveNoticeKind.PEER_UPDATE, f"{peer_path}:{peer_vid}"
+                    ):
+                        continue
+                    peer_pub_id = int(cr["publication"])
+                    peer_handle = f"{peer_path}@v{cr['version']}"
+                    author_label = short_session_label(str(cr["pub_session"]), cr["worker_id"])
+                    explicit_notes = list(dict.fromkeys(v for v in (cr["file_note"], cr["public_note"]) if v))
+                    reason_text = str(cr["reason"] or "").strip()
+                    note_msg = " | ".join(explicit_notes) if explicit_notes else reason_text
+                    note_suffix = f' | "{_compact_note(note_msg, 140)}"' if note_msg else ""
+                    if explicit_notes:
+                        combined_inline = " | ".join(explicit_notes)
+                        inline_digest = hashlib.sha256(combined_inline.encode("utf-8")).hexdigest()[:12]
+                        self._claim_notice_delivery_in_tx(
+                            PassiveNoticeKind.FILE_NOTE, f"{peer_path}:{peer_vid}:{inline_digest}"
+                        )
+                        for single_note in explicit_notes:
+                            single_digest = hashlib.sha256(single_note.encode("utf-8")).hexdigest()[:12]
+                            self._claim_notice_delivery_in_tx(
+                                PassiveNoticeKind.FILE_NOTE, f"{peer_path}:{peer_vid}:{single_digest}"
+                            )
+                    ov_str = _format_overlap_list(overlap, limit=3)
+                    lines_delta = csem.changed_lines or "+0/-0"
+                    action_hint = f"pf sync; pf show {peer_handle}" if peer_pub_id > basis else f"pf show {peer_handle}"
+                    line = (
+                        f"! peer update: {peer_handle} [{author_label}, pub #{peer_pub_id}] "
+                        f"overlaps {ov_str} ({lines_delta}){note_suffix} ({action_hint})"
+                    )
+                    notices.append(
+                        PassiveNotice(
+                            kind=PassiveNoticeKind.PEER_UPDATE,
+                            path=peer_path,
+                            line=line,
+                            metadata={
+                                "peer_handle": peer_handle,
+                                "author": str(cr["pub_session"]),
+                                "author_label": author_label,
+                                "publication": peer_pub_id,
+                                "symbols": list(format_symbol_tokens(csem)),
+                                "overlapping_symbols": list(overlap),
+                                "matched_by": "symbol",
+                                "trigger_path": path,
+                                "note": note_msg or None,
+                            },
+                        )
+                    )
+                    emitted_cross += 1
+
+        # ------------------------------------------------------------------
         # Channel 2: Dead-Ends (explicit `-m` only, auto-silenced > 2 trunk advances)
         # ------------------------------------------------------------------
         de_rows = self.db.execute(
@@ -1369,7 +1785,7 @@ class FileQueries:
             t_paths = tuple(str(p) for p in (json.loads(row["target_paths"]) if row["target_paths"] else ()))
             t_syms = tuple(str(s) for s in (json.loads(row["touched_symbols"]) if row["touched_symbols"] else ()))
             path_match = path in t_paths
-            sym_match = bool(eff_syms and t_syms and (eff_syms & set(t_syms)))
+            sym_match = bool(eff_syms and t_syms and _semantic_overlap_symbols(t_syms, eff_syms))
             if not path_match and not sym_match:
                 continue
 
