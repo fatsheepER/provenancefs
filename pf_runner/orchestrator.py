@@ -250,6 +250,37 @@ def _check_sqlite_required_tables(
     return warnings
 
 
+def _read_saved_session_phase(session_db: Path) -> str | None:
+    """Read-only lookup of a worker's saved `session.sqlite3` checkpoint `phase`.
+
+    Returns the checkpoint `phase` string when present and readable, or `None`
+    when the DB, table, checkpoint row, or JSON payload is missing/unreadable
+    (so callers conservatively treat the session as unfinished without blocking
+    operator `--resume`).
+    """
+    if not session_db.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"{session_db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        row = conn.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
+        if not row or not row[0]:
+            return None
+        state = json.loads(str(row[0]))
+        if not isinstance(state, dict):
+            return None
+        phase = state.get("phase")
+        if isinstance(phase, str) and phase:
+            return phase
+        return None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    finally:
+        conn.close()
+
+
 def _emit_warnings(warnings: list[IntegrityWarning]) -> None:
     for w in warnings:
         logger.warning("[%s] %s (expected=%s actual=%s)", w.code, w.message, w.expected, w.actual)
@@ -1119,6 +1150,8 @@ class MultiWorkerOrchestrator:
         guarded_ws = _LivenessGuardedWorkspace(handle.workspace, handle.is_container_alive)
 
         has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
+        saved_session_phase = _read_saved_session_phase(session_db) if has_saved_session else None
+        has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
         prompt_sent = has_saved_session
         idle_completions = 0
         barrier_start = self._run_start_mono if self._run_start_mono is not None else time.monotonic()
@@ -1238,6 +1271,7 @@ class MultiWorkerOrchestrator:
 
                 must_wait_idle = (
                     prompt_sent
+                    and (not has_unfinished_saved_session)
                     and active_task is None
                     and len(open_tasks) == 0
                     and ((not is_kickoff_leader) or len(non_cancelled_tasks) > 0)
@@ -1274,10 +1308,18 @@ class MultiWorkerOrchestrator:
                         barrier_timed_out=barrier_timed_out,
                     )
                     prompt_sent = True
-                elif has_saved_session:
-                    # First pass of a resumed worker continues directly from saved checkpoint without injecting a duplicate prompt.
+                elif has_unfinished_saved_session:
+                    # First pass of a resumed unfinished worker continues directly from saved checkpoint
+                    # without injecting a duplicate prompt.
+                    logger.info(
+                        "Resuming unfinished saved session for %s (phase=%s, active_task=%s, open_tasks=%d)",
+                        worker_id,
+                        saved_session_phase or "unknown",
+                        active_task.id if active_task is not None else None,
+                        len(open_tasks),
+                    )
                     task_prompt = None
-                    has_saved_session = False
+                    has_unfinished_saved_session = False
                 elif active_task is not None:
                     if active_task.is_integration:
                         task_prompt = (
