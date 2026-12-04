@@ -429,7 +429,7 @@ def test_board_list_cancelled_filter_and_post_echo_hint(tmp_path: Path) -> None:
         lst = dispatch_board_cli(board, ["list"])
         assert lst.exit_code == 0
         assert "summary: 2 total (1 open, 0 in_progress, 0 done, 1 cancelled)" in lst.stdout
-        assert "t2,cancelled,-,Build walk copy" in lst.stdout
+        assert "t2,cancelled,-,-,Build walk copy" in lst.stdout
         assert 'board note "<short broadcast>"' in lst.stdout
         assert 'board cancel <id> -m "<reason>"' in lst.stdout
 
@@ -859,7 +859,7 @@ def test_symmetric_kickoff_prompts_cover_batch_post_global_note_and_cancel(tmp_p
     k1 = build_worker1_kickoff_prompt(workers_count=3)
     sentences = [s.strip() for s in k1.split(".") if s.strip()]
     assert len(sentences) == 2
-    assert "2-4" in k1
+    assert "3-6" in k1
     assert "one batch" in k1
     assert 'board note "<short broadcast>"' in k1
     assert 'board cancel <id> -m "<reason>"' in k1

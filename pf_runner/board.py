@@ -28,6 +28,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,7 @@ from pf_runner.contracts import (
 # ---------------------------------------------------------------------------
 
 _ATTACHMENT_FLAGS = frozenset({"--file", "--attach", "--attachment", "-f", "-a"})
+DEFAULT_HOLD_REMINDER_MIN_AGE_SEC = 15 * 60.0
 _DEFAULT_INTEGRATION_TITLE = f"{INTEGRATION_TASK_TAG} Final integration verification & sign-off"
 _DEFAULT_INTEGRATION_DESC = (
     "Verify end-to-end integration across all completed tasks. "
@@ -103,6 +105,7 @@ class BoardTask:
     created_at: str
     updated_at: str
     completed_at: str | None = None
+    claimed_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +115,7 @@ class BoardTask:
             "description": self.description,
             "status": str(self.status),
             "claimed_by": self.claimed_by,
+            "claimed_at": self.claimed_at,
             "created_by": self.created_by,
             "result": self.result,
             "is_integration": self.is_integration,
@@ -276,7 +280,7 @@ def build_worker1_kickoff_prompt(*, workers_count: int = 3) -> str:
         raise ValueError(f"workers_count must be >= 1: {workers_count}")
     return (
         f"You are Worker 1 of {workers_count} peer workers sharing a decentralized task board; "
-        'first do a brief structural inspection (task statement, config, entrypoints), quickly post all 2-4 concrete, independent subtasks together in one batch/turn using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers can start immediately, and save deep mathematical derivation, prototyping, or coding for AFTER posting and claiming your own subtask. '
+        'first do a brief structural inspection (task statement, config, entrypoints), quickly post all 3-6 concrete, independent subtasks (including independent verification / edge-case testing where helpful) together in one batch/turn using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers can start immediately, and save deep mathematical derivation, prototyping, or coding for AFTER posting and claiming your own subtask. '
         'Then claim ONE task with `board claim <id>` (each worker may hold at most 1 `in_progress` task at a time—never chain multiple `board claim` commands or claim/announce ownership of tasks you have not successfully claimed; if broadcasting a note after claiming, chain with `&&`, not `;`, and only announce the task actually claimed), finish with `board done <id> -m "<summary>"` or release with `board release <id>` before claiming another (use `board note "<short broadcast>"` for announcements instead of `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
     )
 
@@ -298,6 +302,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'done', 'cancelled')),
     claimed_by TEXT,
+    claimed_at TEXT,
     created_by TEXT NOT NULL DEFAULT 'host',
     result TEXT NOT NULL DEFAULT '',
     is_integration INTEGER NOT NULL DEFAULT 0 CHECK (is_integration IN (0, 1)),
@@ -330,10 +335,77 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_action ON events (action, id);
 CREATE INDEX IF NOT EXISTS idx_events_task_id ON events (task_id, id);
+
+CREATE TABLE IF NOT EXISTS worker_notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    worker_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_notices_worker_undelivered
+    ON worker_notices (worker_id, delivered_at, id);
 """
 
 
+def _parse_iso_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _hold_age_seconds(
+    claimed_at: str | None,
+    updated_at: str | None,
+    *,
+    now_dt: datetime | None = None,
+) -> float | None:
+    ref = _parse_iso_utc(claimed_at) or _parse_iso_utc(updated_at)
+    if ref is None:
+        return None
+    current = now_dt if now_dt is not None else datetime.now(UTC)
+    return max(0.0, (current - ref).total_seconds())
+
+
+def _format_compact_age(age_sec: float | None) -> str:
+    if age_sec is None:
+        return "-"
+    secs = max(0, int(age_sec))
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m"
+    hours = mins // 60
+    rem_mins = mins % 60
+    if rem_mins == 0:
+        return f"{hours}h"
+    return f"{hours}h{rem_mins}m"
+
+
+def _short_title(title: str, max_chars: int = 60) -> str:
+    cleaned = " ".join(title.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
 def _row_to_task(row: sqlite3.Row) -> BoardTask:
+    keys = row.keys()
+    raw_claimed_at = row["claimed_at"] if "claimed_at" in keys else None
     return BoardTask(
         id=str(row["id"]),
         seq=int(row["seq"]),
@@ -347,6 +419,7 @@ def _row_to_task(row: sqlite3.Row) -> BoardTask:
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
         completed_at=str(row["completed_at"]) if row["completed_at"] is not None else None,
+        claimed_at=str(raw_claimed_at) if raw_claimed_at is not None else None,
     )
 
 
@@ -416,6 +489,7 @@ class BoardService:
             self._begin_immediate()
             try:
                 self._migrate_tasks_status_check()
+                self._migrate_tasks_claimed_at()
                 self._ensure_meta("schema_version", BOARD_SCHEMA_VERSION)
                 self._ensure_meta("finalized", "0")
                 self._ensure_meta("finalized_at", "")
@@ -469,6 +543,8 @@ class BoardService:
         ddl = str(row["sql"])
         if "'cancelled'" in ddl:
             return
+        cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        claimed_at_expr = "claimed_at" if "claimed_at" in cols else "NULL"
         self._conn.execute(
             """
             CREATE TABLE tasks__migrated (
@@ -478,6 +554,7 @@ class BoardService:
                 description TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'done', 'cancelled')),
                 claimed_by TEXT,
+                claimed_at TEXT,
                 created_by TEXT NOT NULL DEFAULT 'host',
                 result TEXT NOT NULL DEFAULT '',
                 is_integration INTEGER NOT NULL DEFAULT 0 CHECK (is_integration IN (0, 1)),
@@ -488,13 +565,13 @@ class BoardService:
             """
         )
         self._conn.execute(
-            """
+            f"""
             INSERT INTO tasks__migrated (
-                id, seq, title, description, status, claimed_by,
+                id, seq, title, description, status, claimed_by, claimed_at,
                 created_by, result, is_integration, created_at, updated_at, completed_at
             )
             SELECT
-                id, seq, title, description, status, claimed_by,
+                id, seq, title, description, status, claimed_by, {claimed_at_expr},
                 created_by, result, is_integration, created_at, updated_at, completed_at
             FROM tasks
             """
@@ -503,6 +580,13 @@ class BoardService:
         self._conn.execute("ALTER TABLE tasks__migrated RENAME TO tasks")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_seq ON tasks (status, seq)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_claimed_status ON tasks (claimed_by, status)")
+
+    def _migrate_tasks_claimed_at(self) -> None:
+        """Transparently add nullable `claimed_at` column to existing `tasks` tables on open."""
+        cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if not cols or "claimed_at" in cols:
+            return
+        self._conn.execute("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
 
     def _maybe_unlock_integration(
         self,
@@ -517,7 +601,7 @@ class BoardService:
             SELECT
                 SUM(CASE WHEN is_integration = 0 AND status = 'done' THEN 1 ELSE 0 END) AS normal_done,
                 SUM(CASE WHEN is_integration = 0 AND status NOT IN ('done', 'cancelled') THEN 1 ELSE 0 END) AS normal_unfinished,
-                SUM(CASE WHEN is_integration = 1 AND status != 'done' THEN 1 ELSE 0 END) AS integ_active
+                SUM(CASE WHEN is_integration = 1 AND status NOT IN ('done', 'cancelled') THEN 1 ELSE 0 END) AS integ_active
             FROM tasks
             """
         ).fetchone()
@@ -623,14 +707,100 @@ class BoardService:
 
     def _find_latest_integration_task_id(self) -> str | None:
         row = self._conn.execute(
-            "SELECT id FROM tasks WHERE is_integration = 1 ORDER BY seq DESC LIMIT 1"
+            "SELECT id FROM tasks WHERE is_integration = 1 AND status = 'done' ORDER BY seq DESC LIMIT 1"
         ).fetchone()
+        if row is None:
+            row = self._conn.execute(
+                "SELECT id FROM tasks WHERE is_integration = 1 ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
         return str(row["id"]) if row is not None else None
 
     def _get_active_integration_row(self) -> sqlite3.Row | None:
         return self._conn.execute(
-            "SELECT * FROM tasks WHERE is_integration = 1 AND status != 'done' ORDER BY seq DESC LIMIT 1"
+            "SELECT * FROM tasks WHERE is_integration = 1 AND status NOT IN ('done', 'cancelled') ORDER BY seq DESC LIMIT 1"
         ).fetchone()
+
+    def _insert_worker_notice_in_tx(
+        self,
+        *,
+        worker_id: str,
+        kind: str,
+        message: str,
+        created_at: str,
+    ) -> int:
+        cur = self._conn.execute(
+            """
+            INSERT INTO worker_notices (worker_id, kind, message, created_at, delivered_at)
+            VALUES (?, ?, ?, ?, NULL)
+            """,
+            (worker_id, kind, message, created_at),
+        )
+        return int(cur.lastrowid or 0)
+
+    def enqueue_worker_notice(self, worker_id: str, kind: str, message: str) -> int:
+        """Atomically enqueue an undelivered board notice for `worker_id`."""
+        clean_worker = self._validate_worker(worker_id)
+        clean_kind = kind.strip()
+        clean_message = message.strip()
+        if not clean_kind:
+            raise ValueError("notice kind cannot be empty")
+        if not clean_message:
+            raise ValueError("notice message cannot be empty")
+        with self._lock:
+            self._begin_immediate()
+            try:
+                notice_id = self._insert_worker_notice_in_tx(
+                    worker_id=clean_worker,
+                    kind=clean_kind,
+                    message=clean_message,
+                    created_at=utc_now_iso(),
+                )
+                self._conn.execute("COMMIT")
+                return notice_id
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+    def consume_worker_notices(self, worker_id: str) -> list[dict[str, Any]]:
+        """Atomically fetch undelivered notices for `worker_id` in id order and mark delivered."""
+        clean_worker = self._validate_worker(worker_id)
+        with self._lock:
+            self._begin_immediate()
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, worker_id, kind, message, created_at
+                    FROM worker_notices
+                    WHERE worker_id = ? AND delivered_at IS NULL
+                    ORDER BY id ASC
+                    """,
+                    (clean_worker,),
+                ).fetchall()
+                if not rows:
+                    self._conn.execute("COMMIT")
+                    return []
+                now = utc_now_iso()
+                ids = [int(r["id"]) for r in rows]
+                placeholders = ",".join("?" for _ in ids)
+                self._conn.execute(
+                    f"UPDATE worker_notices SET delivered_at = ? WHERE id IN ({placeholders})",
+                    (now, *ids),
+                )
+                self._conn.execute("COMMIT")
+                return [
+                    {
+                        "id": int(r["id"]),
+                        "worker_id": str(r["worker_id"]),
+                        "kind": str(r["kind"]),
+                        "message": str(r["message"]),
+                        "created_at": str(r["created_at"]),
+                        "delivered_at": now,
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                self._rollback_quietly()
+                raise
 
     def _ensure_not_finalized(self) -> None:
         if self._get_meta("finalized") == "1":
@@ -707,24 +877,32 @@ class BoardService:
             try:
                 self._ensure_not_finalized()
                 now = utc_now_iso()
+                task_id, seq = self._allocate_task_id()
                 reverted_id: str | None = None
                 active_integ = self._get_active_integration_row()
                 if active_integ is not None:
                     reverted_id = str(active_integ["id"])
                     prev_claimer = str(active_integ["claimed_by"]) if active_integ["claimed_by"] is not None else None
                     prev_status = str(active_integ["status"])
-                    self._conn.execute("DELETE FROM tasks WHERE id = ?", (reverted_id,))
+                    rework_result = f"cancelled for rework: {clean_worker} posted {task_id} ({clean_title})"
+                    self._conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = ?, claimed_by = NULL, claimed_at = NULL, result = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (str(BoardTaskStatus.CANCELLED), rework_result, now, reverted_id),
+                    )
                 else:
                     prev_claimer = None
                     prev_status = None
 
-                task_id, seq = self._allocate_task_id()
                 self._conn.execute(
                     """
                     INSERT INTO tasks (
-                        id, seq, title, description, status, claimed_by,
+                        id, seq, title, description, status, claimed_by, claimed_at,
                         created_by, result, is_integration, created_at, updated_at, completed_at
-                    ) VALUES (?, ?, ?, ?, ?, NULL, ?, '', 0, ?, ?, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, '', 0, ?, ?, NULL)
                     """,
                     (
                         task_id,
@@ -757,6 +935,16 @@ class BoardService:
                             "triggered_by_task_id": task_id,
                         },
                     )
+                    if prev_claimer and prev_claimer != clean_worker:
+                        self._insert_worker_notice_in_tx(
+                            worker_id=prev_claimer,
+                            kind="rework",
+                            message=(
+                                f"Integration task {reverted_id} was cancelled because {clean_worker} posted "
+                                f'{task_id} ("{clean_title}"); stop integration work and check `board list`.'
+                            ),
+                            created_at=now,
+                        )
                 row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
@@ -828,24 +1016,57 @@ class BoardService:
                     )
                 if status == BoardTaskStatus.IN_PROGRESS:
                     holder = str(target["claimed_by"] or "unknown")
+                    total_open_row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'open'"
+                    ).fetchone()
+                    total_open = int(total_open_row["cnt"] or 0) if total_open_row is not None else 0
+                    open_rows = self._conn.execute(
+                        "SELECT id, title FROM tasks WHERE status = 'open' ORDER BY seq ASC LIMIT 5"
+                    ).fetchall()
+                    remaining_open = [
+                        {"id": str(r["id"]), "title": _short_title(str(r["title"]))}
+                        for r in open_rows
+                    ]
+                    if remaining_open:
+                        items_str = ", ".join(f'{item["id"]} ("{item["title"]}")' for item in remaining_open)
+                        more_suffix = (
+                            f" (+{total_open - len(remaining_open)} more)"
+                            if total_open > len(remaining_open)
+                            else ""
+                        )
+                        help_text = (
+                            f"Remaining open tasks: {items_str}{more_suffix}; "
+                            f"run `board claim --next` or `board claim {remaining_open[0]['id']}`"
+                        )
+                    else:
+                        help_text = (
+                            "No open tasks remain; run `board list` to inspect active tasks "
+                            "or `board post` if additional work is needed"
+                        )
                     raise BoardError(
                         f"task '{clean_id}' is already claimed by '{holder}'",
-                        help_text="Run `board list --status open` to claim a different open task",
+                        help_text=help_text,
                         code="task_already_claimed",
                         exit_code=1,
-                        extra={"claimed_by": holder, "task_id": clean_id},
+                        extra={
+                            "claimed_by": holder,
+                            "task_id": clean_id,
+                            "open_tasks": remaining_open,
+                            "open_tasks_total": total_open,
+                        },
                     )
 
                 now = utc_now_iso()
                 cur = self._conn.execute(
                     """
                     UPDATE tasks
-                    SET status = ?, claimed_by = ?, updated_at = ?
+                    SET status = ?, claimed_by = ?, claimed_at = ?, updated_at = ?
                     WHERE id = ? AND status = ?
                     """,
                     (
                         str(BoardTaskStatus.IN_PROGRESS),
                         clean_worker,
+                        now,
                         now,
                         clean_id,
                         str(BoardTaskStatus.OPEN),
@@ -854,7 +1075,7 @@ class BoardService:
                 if cur.rowcount != 1:
                     raise BoardError(
                         f"task '{clean_id}' could not be claimed concurrently",
-                        help_text="Run `board list --status open` to retry on an open task",
+                        help_text="Run `board claim --next` or `board list --status open` to retry on an open task",
                         code="claim_conflict",
                         exit_code=1,
                     )
@@ -865,6 +1086,85 @@ class BoardService:
                     action=BoardEventAction.CLAIM,
                     task_id=clean_id,
                     detail={"is_integration": bool(target["is_integration"])},
+                )
+                row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (clean_id,)).fetchone()
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+            assert row is not None
+            return _row_to_task(row)
+
+    def claim_next_task(self, worker_id: str) -> BoardTask:
+        """Atomically claim the lowest-seq `open` task, enforcing 1 `in_progress` task per worker."""
+        clean_worker = self._validate_worker(worker_id)
+
+        with self._cond:
+            self._begin_immediate()
+            try:
+                self._ensure_not_finalized()
+                held = self._conn.execute(
+                    "SELECT id, title FROM tasks WHERE status = 'in_progress' AND claimed_by = ? ORDER BY seq ASC LIMIT 1",
+                    (clean_worker,),
+                ).fetchone()
+                if held is not None:
+                    held_id = str(held["id"])
+                    raise BoardError(
+                        f"worker '{clean_worker}' already holds active task '{held_id}' "
+                        "(cannot claim next task: max 1 in_progress task per worker)",
+                        help_text=(
+                            f'Finish it with `board done {held_id} -m "<summary>"` '
+                            f"or release it with `board release {held_id}` before claiming another task; "
+                            "do NOT announce ownership of any unclaimed task"
+                        ),
+                        code="worker_already_has_active_task",
+                        exit_code=1,
+                        extra={"active_task_id": held_id},
+                    )
+
+                target = self._conn.execute(
+                    "SELECT * FROM tasks WHERE status = 'open' ORDER BY seq ASC LIMIT 1"
+                ).fetchone()
+                if target is None:
+                    raise BoardError(
+                        "no open tasks available to claim",
+                        help_text="Run `board list` to inspect active tasks or wait for peers to finish",
+                        code="no_open_tasks",
+                        exit_code=1,
+                    )
+
+                clean_id = str(target["id"])
+                now = utc_now_iso()
+                cur = self._conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, claimed_by = ?, claimed_at = ?, updated_at = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        str(BoardTaskStatus.IN_PROGRESS),
+                        clean_worker,
+                        now,
+                        now,
+                        clean_id,
+                        str(BoardTaskStatus.OPEN),
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise BoardError(
+                        f"task '{clean_id}' could not be claimed concurrently",
+                        help_text="Retry `board claim --next` or run `board list --status open`",
+                        code="claim_conflict",
+                        exit_code=1,
+                    )
+
+                self._record_event(
+                    ts=now,
+                    worker_id=clean_worker,
+                    action=BoardEventAction.CLAIM,
+                    task_id=clean_id,
+                    detail={"is_integration": bool(target["is_integration"]), "via_next": True},
                 )
                 row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (clean_id,)).fetchone()
                 self._conn.execute("COMMIT")
@@ -1060,7 +1360,7 @@ class BoardService:
                 self._conn.execute(
                     """
                     UPDATE tasks
-                    SET status = ?, claimed_by = NULL, result = ?, updated_at = ?, completed_at = NULL
+                    SET status = ?, claimed_by = NULL, claimed_at = NULL, result = ?, updated_at = ?, completed_at = NULL
                     WHERE id = ?
                     """,
                     (str(BoardTaskStatus.CANCELLED), clean_reason, now, clean_id),
@@ -1219,7 +1519,7 @@ class BoardService:
 
                 now = utc_now_iso()
                 self._conn.execute(
-                    "UPDATE tasks SET status = ?, claimed_by = NULL, updated_at = ? WHERE id = ?",
+                    "UPDATE tasks SET status = ?, claimed_by = NULL, claimed_at = NULL, updated_at = ? WHERE id = ?",
                     (str(BoardTaskStatus.OPEN), now, clean_id),
                 )
                 self._record_event(
@@ -1263,7 +1563,7 @@ class BoardService:
                 for row in rows:
                     tid = str(row["id"])
                     self._conn.execute(
-                        "UPDATE tasks SET status = ?, claimed_by = NULL, updated_at = ? WHERE id = ?",
+                        "UPDATE tasks SET status = ?, claimed_by = NULL, claimed_at = NULL, updated_at = ? WHERE id = ?",
                         (str(BoardTaskStatus.OPEN), now, tid),
                     )
                     self._record_event(
@@ -1593,7 +1893,7 @@ class BoardService:
         with self._lock:
             if self._get_meta("finalized") == "1":
                 row = self._conn.execute(
-                    "SELECT * FROM tasks WHERE is_integration = 1 ORDER BY seq DESC LIMIT 1"
+                    "SELECT * FROM tasks WHERE is_integration = 1 AND status = 'done' ORDER BY seq DESC LIMIT 1"
                 ).fetchone()
                 return IntegrationState.FINALIZED, (_row_to_task(row) if row is not None else None)
             active = self._get_active_integration_row()
@@ -1603,6 +1903,89 @@ class BoardService:
             if task.status == BoardTaskStatus.IN_PROGRESS:
                 return IntegrationState.IN_PROGRESS, task
             return IntegrationState.UNLOCKED, task
+
+    def list_long_held_normal_tasks(self, min_age_sec: float) -> list[dict[str, Any]]:
+        """Return normal `in_progress` tasks held for at least `min_age_sec` seconds."""
+        now_dt = datetime.now(UTC)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, title, claimed_by, claimed_at, updated_at
+                FROM tasks
+                WHERE is_integration = 0 AND status = 'in_progress'
+                ORDER BY seq ASC
+                """
+            ).fetchall()
+            results: list[dict[str, Any]] = []
+            for row in rows:
+                raw_claimed_at = row["claimed_at"]
+                raw_updated_at = row["updated_at"]
+                effective_claimed_at = (
+                    str(raw_claimed_at)
+                    if raw_claimed_at is not None
+                    else (str(raw_updated_at) if raw_updated_at is not None else None)
+                )
+                age_sec = _hold_age_seconds(
+                    str(raw_claimed_at) if raw_claimed_at is not None else None,
+                    str(raw_updated_at) if raw_updated_at is not None else None,
+                    now_dt=now_dt,
+                )
+                if age_sec is None or age_sec < min_age_sec:
+                    continue
+                results.append(
+                    {
+                        "task_id": str(row["id"]),
+                        "title": str(row["title"]),
+                        "claimed_by": str(row["claimed_by"]) if row["claimed_by"] is not None else None,
+                        "age_sec": round(age_sec, 3),
+                        "claimed_at": effective_claimed_at,
+                    }
+                )
+            return results
+
+    def build_hold_age_reminder(
+        self,
+        worker_id: str,
+        *,
+        min_age_sec: float = DEFAULT_HOLD_REMINDER_MIN_AGE_SEC,
+    ) -> str | None:
+        """Return 1-line objective reminder when `worker_id` holds a normal task >= `min_age_sec` with 0 open tasks."""
+        clean_worker = self._validate_worker(worker_id)
+        now_dt = datetime.now(UTC)
+        with self._lock:
+            if self._get_meta("finalized") == "1":
+                return None
+            open_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tasks WHERE status = 'open'"
+            ).fetchone()
+            open_cnt = int(open_row["cnt"] or 0) if open_row is not None else 0
+            if open_cnt != 0:
+                return None
+            held = self._conn.execute(
+                """
+                SELECT id, claimed_at, updated_at
+                FROM tasks
+                WHERE is_integration = 0 AND status = 'in_progress' AND claimed_by = ?
+                ORDER BY seq ASC LIMIT 1
+                """,
+                (clean_worker,),
+            ).fetchone()
+            if held is None:
+                return None
+            age_sec = _hold_age_seconds(
+                str(held["claimed_at"]) if held["claimed_at"] is not None else None,
+                str(held["updated_at"]) if held["updated_at"] is not None else None,
+                now_dt=now_dt,
+            )
+            if age_sec is None or age_sec < min_age_sec:
+                return None
+            tid = str(held["id"])
+            age_str = _format_compact_age(age_sec)
+            return (
+                f'notice: you have held {tid} for {age_str} (0 open tasks); '
+                f'run `board done {tid} -m "..."` if finished, `board post` to split remaining polish, '
+                f"or `board release {tid}` to hand off."
+            )
 
     def list_state(
         self,
@@ -1864,11 +2247,13 @@ def _format_help_text(subcmd: str | None = None, *, max_note_chars: int = DEFAUL
     if subcmd == "claim":
         return (
             "usage: board claim <task_id> [--json]\n"
+            "       board claim --next [--json]\n"
             "rules: Each worker may hold at most 1 in_progress task at a time.\n"
             "  Finish with `board done <id>` or release with `board release <id>` before claiming another.\n"
             "  Never pass multiple task IDs, chain multiple `board claim` commands, or announce unclaimed tasks.\n"
             "  If broadcasting a note after claiming, chain with `&&` (not `;`) and only announce the claimed task.\n"
             "examples:\n"
+            "  board claim --next\n"
             "  board claim t1\n"
             "  board claim t2 --json\n"
         )
@@ -1939,6 +2324,7 @@ def _parse_subcommand_args(
     *,
     value_flags: dict[str, str],
     valid_flags_help: str,
+    bool_flags: dict[str, str] | None = None,
     forbid_attachments: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Strict AXI flag parser: rejects unknown flags and forbidden attachment flags."""
@@ -1965,6 +2351,17 @@ def _parse_subcommand_args(
                     code="attachments_forbidden",
                     exit_code=2,
                 )
+            if bool_flags and flag_name in bool_flags:
+                if eq_sep:
+                    raise BoardError(
+                        f"flag {flag_name} does not accept a value",
+                        help_text=f"valid flags for `{subcmd}`: {valid_flags_help}",
+                        code="unexpected_flag_value",
+                        exit_code=2,
+                    )
+                values[bool_flags[flag_name]] = "1"
+                i += 1
+                continue
             canonical = value_flags.get(flag_name)
             if canonical is None:
                 raise BoardError(
@@ -2032,11 +2429,18 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
         else:
             lines.append("tasks: 0 tasks on the board")
     else:
-        lines.append(f"tasks[{len(tasks)}]{{id,status,claimed_by,title}}:")
+        now_dt = datetime.now(UTC)
+        lines.append(f"tasks[{len(tasks)}]{{id,status,claimed_by,age,title}}:")
         for t in tasks:
+            if t["status"] == str(BoardTaskStatus.IN_PROGRESS):
+                age_cell = _format_compact_age(
+                    _hold_age_seconds(t.get("claimed_at"), t.get("updated_at"), now_dt=now_dt)
+                )
+            else:
+                age_cell = "-"
             lines.append(
                 f"  {_toon_cell(t['id'])},{_toon_cell(t['status'])},"
-                f"{_toon_cell(t['claimed_by'])},{_toon_cell(t['title'])}"
+                f"{_toon_cell(t['claimed_by'])},{_toon_cell(age_cell)},{_toon_cell(t['title'])}"
             )
         if status_filter is None and len(tasks) < counts["total"]:
             lines.append(f"showing: {len(tasks)} of {counts['total']} total tasks")
@@ -2067,7 +2471,7 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
     else:
         if counts["open"] > 0:
             help_hints.append(
-                "Run `board claim <id>` to claim ONE open task "
+                "Run `board claim --next` (or `board claim <id>`) to claim ONE open task "
                 "(max 1 in_progress task per worker; finish with `board done` or `board release` first, "
                 "never chain multiple claims or announce unclaimed tasks—chain notes with `&&`, not `;`)"
             )
@@ -2097,6 +2501,8 @@ def _format_show_text(detail: dict[str, Any]) -> str:
         f"  created_at: {task['created_at']}",
         f"  updated_at: {task['updated_at']}",
     ]
+    if task.get("claimed_at"):
+        lines.append(f"  claimed_at: {task['claimed_at']}")
     if task.get("completed_at"):
         lines.append(f"  completed_at: {task['completed_at']}")
     if task.get("result"):
@@ -2128,6 +2534,41 @@ def _format_show_text(detail: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _consume_notices_for_cli(board: BoardService, worker_id: str | None) -> list[dict[str, Any]]:
+    if not worker_id or not worker_id.strip():
+        return []
+    try:
+        return board.consume_worker_notices(worker_id)
+    except BoardError:
+        return []
+
+
+def _apply_worker_notices(
+    resp: RpcResponseFrame,
+    notices: list[dict[str, Any]],
+    *,
+    json_mode: bool,
+) -> RpcResponseFrame:
+    if not notices:
+        return resp
+    if json_mode:
+        payload = json.loads(resp.stdout)
+        payload["board_notices"] = notices
+        return RpcResponseFrame(
+            exit_code=resp.exit_code,
+            stdout=json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n",
+            stderr=resp.stderr,
+            cancelled=resp.cancelled,
+        )
+    prefix = "".join(f"[BOARD NOTICE] {item['message']}\n" for item in notices)
+    return RpcResponseFrame(
+        exit_code=resp.exit_code,
+        stdout=prefix + resp.stdout,
+        stderr=resp.stderr,
+        cancelled=resp.cancelled,
+    )
+
+
 def dispatch_board_cli(
     board: BoardService,
     argv: Sequence[str],
@@ -2138,6 +2579,7 @@ def dispatch_board_cli(
     """Execute a `board` CLI invocation against `board` and return an `RpcResponseFrame`."""
     _ = session_id  # Reserved for future trace correlation; worker identity comes from worker_id.
     json_mode = "--json" in argv
+    effective_worker: str | None = worker_id
     try:
         tokens, json_mode, worker_override, help_requested = _extract_global_flags(argv)
         effective_worker = worker_override if worker_override is not None else worker_id
@@ -2155,6 +2597,8 @@ def dispatch_board_cli(
         else:
             subcmd = tokens[0]
             sub_args = tokens[1:]
+
+        resp: RpcResponseFrame | None = None
 
         if subcmd == str(BoardAction.LIST):
             pos, opts = _parse_subcommand_args(
@@ -2213,11 +2657,21 @@ def dispatch_board_cli(
                     ) from exc
 
             state = board.list_state(status=status_filter, limit=limit, notes_limit=notes_limit)
+            hold_notice: str | None = None
+            if effective_worker and effective_worker.strip():
+                with contextlib.suppress(BoardError):
+                    hold_notice = board.build_hold_age_reminder(effective_worker)
             if json_mode:
-                return _format_ok_json(state)
-            return RpcResponseFrame(exit_code=0, stdout=_format_list_text(state, status_filter=status_filter))
+                if hold_notice:
+                    state["hold_notice"] = hold_notice
+                resp = _format_ok_json(state)
+            else:
+                text = _format_list_text(state, status_filter=status_filter)
+                if hold_notice:
+                    text += f"{hold_notice}\n"
+                resp = RpcResponseFrame(exit_code=0, stdout=text)
 
-        if subcmd == "show":
+        elif subcmd == "show":
             pos, opts = _parse_subcommand_args(
                 "show",
                 sub_args,
@@ -2246,10 +2700,11 @@ def dispatch_board_cli(
                     ) from exc
             detail = board.show_task(pos[0], notes_limit=notes_limit)
             if json_mode:
-                return _format_ok_json(detail)
-            return RpcResponseFrame(exit_code=0, stdout=_format_show_text(detail))
+                resp = _format_ok_json(detail)
+            else:
+                resp = RpcResponseFrame(exit_code=0, stdout=_format_show_text(detail))
 
-        if subcmd == str(BoardAction.POST):
+        elif subcmd == str(BoardAction.POST):
             pos, opts = _parse_subcommand_args(
                 "post",
                 sub_args,
@@ -2309,48 +2764,58 @@ def dispatch_board_cli(
                 }
                 if existing_entries:
                     payload["existing_tasks"] = existing_entries
-                return _format_ok_json(payload)
-            lines = [f'posted: {task.id} ({task.status}) "{task.title}"']
-            if reverted_id is not None:
-                lines.append(
-                    f"rework: reverted {INTEGRATION_TASK_TAG} task {reverted_id}; "
-                    "integration will re-unlock once all normal tasks are done"
-                )
-            if existing_entries:
-                lines.append(f"existing_tasks[{len(existing_entries)}]{{id,status,claimed_by,title}}:")
-                for item in existing_entries:
-                    lines.append(
-                        f"  {_toon_cell(item['id'])},{_toon_cell(item['status'])},"
-                        f"{_toon_cell(item['claimed_by'])},{_toon_cell(item['title'])}"
-                    )
-                if len(all_other) > len(existing_entries):
-                    lines.append(
-                        f"showing: {len(existing_entries)} of {len(all_other)} other tasks; "
-                        "run `board list` to see all"
-                    )
-                lines.append(
-                    f"help: Run `board claim {task.id}` to start, or if {task.id} duplicates an existing task "
-                    f'withdraw it via `board cancel {task.id} -m "duplicate of <existing_id>"` '
-                    '(use `board note "<short broadcast>"` for announcements, not `board post`)'
-                )
+                resp = _format_ok_json(payload)
             else:
-                lines.append(
-                    f"help: Run `board claim {task.id}` to claim this task "
-                    '(use `board note "<short broadcast>"` for announcements, not `board post`)'
-                )
-            return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
+                lines = [f'posted: {task.id} ({task.status}) "{task.title}"']
+                if reverted_id is not None:
+                    lines.append(
+                        f"rework: reverted {INTEGRATION_TASK_TAG} task {reverted_id}; "
+                        "integration will re-unlock once all normal tasks are done"
+                    )
+                if existing_entries:
+                    lines.append(f"existing_tasks[{len(existing_entries)}]{{id,status,claimed_by,title}}:")
+                    for item in existing_entries:
+                        lines.append(
+                            f"  {_toon_cell(item['id'])},{_toon_cell(item['status'])},"
+                            f"{_toon_cell(item['claimed_by'])},{_toon_cell(item['title'])}"
+                        )
+                    if len(all_other) > len(existing_entries):
+                        lines.append(
+                            f"showing: {len(existing_entries)} of {len(all_other)} other tasks; "
+                            "run `board list` to see all"
+                        )
+                    lines.append(
+                        f"help: Run `board claim {task.id}` to start, or if {task.id} duplicates an existing task "
+                        f'withdraw it via `board cancel {task.id} -m "duplicate of <existing_id>"` '
+                        '(use `board note "<short broadcast>"` for announcements, not `board post`)'
+                    )
+                else:
+                    lines.append(
+                        f"help: Run `board claim {task.id}` to claim this task "
+                        '(use `board note "<short broadcast>"` for announcements, not `board post`)'
+                    )
+                resp = RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
-        if subcmd == str(BoardAction.CLAIM):
-            pos, _opts = _parse_subcommand_args(
+        elif subcmd == str(BoardAction.CLAIM):
+            pos, opts = _parse_subcommand_args(
                 "claim",
                 sub_args,
                 value_flags={},
-                valid_flags_help="--json",
+                bool_flags={"--next": "next"},
+                valid_flags_help="--next, --json",
             )
-            if len(pos) == 0:
+            use_next = "next" in opts
+            if use_next and pos:
                 raise BoardError(
-                    "exactly one <task_id> is required for `claim`",
-                    help_text="Run `board claim <task_id>` (max 1 in_progress task per worker)",
+                    "cannot combine --next with explicit task ID(s)",
+                    help_text="Run either `board claim --next` or `board claim <task_id>`",
+                    code="conflicting_args",
+                    exit_code=2,
+                )
+            if not use_next and len(pos) == 0:
+                raise BoardError(
+                    "<task_id> or --next is required for `claim`",
+                    help_text="Run `board claim --next` or `board claim <task_id>` (max 1 in_progress task per worker)",
                     code="missing_task_id",
                     exit_code=2,
                 )
@@ -2371,32 +2836,33 @@ def dispatch_board_cli(
                     extra={"requested_task_ids": list(pos)},
                 )
             actor = _require_worker(effective_worker, "claim")
-            task = board.claim_task(pos[0], worker_id=actor)
+            task = board.claim_next_task(actor) if use_next else board.claim_task(pos[0], worker_id=actor)
             if json_mode:
-                return _format_ok_json({"task": task.to_dict()})
-            lines = [f'claimed: {task.id} ({task.status} by {task.claimed_by}) "{task.title}"']
-            if task.description:
-                desc_preview = task.description
-                if len(desc_preview) > 500:
-                    desc_preview = (
-                        f"{desc_preview[:500]}... (truncated, {len(task.description)} chars total; "
-                        f"run `board show {task.id}` for full description)"
-                    )
-                lines.append(f"desc: {desc_preview}")
-            if task.is_integration:
-                lines.append(
-                    'help: Run `board finalize -m "<summary>"` when integration passes, '
-                    'or `board post "<title>" --desc "<scope>"` if a gap is found'
-                )
+                resp = _format_ok_json({"task": task.to_dict()})
             else:
-                lines.append(
-                    f'help: Run `board done {task.id} -m "<summary>"` when finished, '
-                    f"or `board release {task.id}` to release before claiming another task "
-                    "(max 1 in_progress task per worker)"
-                )
-            return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
+                lines = [f'claimed: {task.id} ({task.status} by {task.claimed_by}) "{task.title}"']
+                if task.description:
+                    desc_preview = task.description
+                    if len(desc_preview) > 500:
+                        desc_preview = (
+                            f"{desc_preview[:500]}... (truncated, {len(task.description)} chars total; "
+                            f"run `board show {task.id}` for full description)"
+                        )
+                    lines.append(f"desc: {desc_preview}")
+                if task.is_integration:
+                    lines.append(
+                        'help: Run `board finalize -m "<summary>"` when integration passes, '
+                        'or `board post "<title>" --desc "<scope>"` if a gap is found'
+                    )
+                else:
+                    lines.append(
+                        f'help: Run `board done {task.id} -m "<summary>"` when finished, '
+                        f"or `board release {task.id}` to release before claiming another task "
+                        "(max 1 in_progress task per worker)"
+                    )
+                resp = RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
-        if subcmd == str(BoardAction.DONE):
+        elif subcmd == str(BoardAction.DONE):
             pos, opts = _parse_subcommand_args(
                 "done",
                 sub_args,
@@ -2415,24 +2881,25 @@ def dispatch_board_cli(
                 pos[0], worker_id=actor, summary=opts.get("summary", "")
             )
             if json_mode:
-                return _format_ok_json(
+                resp = _format_ok_json(
                     {
                         "task": task.to_dict(),
                         "already_done": already_done,
                         "integration_task": unlocked.to_dict() if unlocked is not None else None,
                     }
                 )
-            if already_done:
-                return RpcResponseFrame(exit_code=0, stdout=f"done: {task.id} already done (no-op)\n")
-            lines = [f'done: {task.id} (by {actor}) "{task.title}"']
-            if unlocked is not None:
-                lines.append(f'integration_unlocked: {unlocked.id} "{unlocked.title}"')
-                lines.append(f"help: All normal tasks are done; run `board claim {unlocked.id}` to verify integration")
+            elif already_done:
+                resp = RpcResponseFrame(exit_code=0, stdout=f"done: {task.id} already done (no-op)\n")
             else:
-                lines.append("help: Run `board list --status open` to claim the next open task")
-            return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
+                lines = [f'done: {task.id} (by {actor}) "{task.title}"']
+                if unlocked is not None:
+                    lines.append(f'integration_unlocked: {unlocked.id} "{unlocked.title}"')
+                    lines.append(f"help: All normal tasks are done; run `board claim {unlocked.id}` to verify integration")
+                else:
+                    lines.append("help: Run `board claim --next` or `board list --status open` to claim the next open task")
+                resp = RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
-        if subcmd == str(BoardAction.CANCEL):
+        elif subcmd == str(BoardAction.CANCEL):
             pos, opts = _parse_subcommand_args(
                 "cancel",
                 sub_args,
@@ -2451,27 +2918,28 @@ def dispatch_board_cli(
                 pos[0], worker_id=actor, reason=opts.get("reason", "")
             )
             if json_mode:
-                return _format_ok_json(
+                resp = _format_ok_json(
                     {
                         "task": task.to_dict(),
                         "already_cancelled": already_cancelled,
                         "integration_task": unlocked.to_dict() if unlocked is not None else None,
                     }
                 )
-            if already_cancelled:
-                return RpcResponseFrame(exit_code=0, stdout=f"cancel: {task.id} already cancelled (no-op)\n")
-            reason_suffix = f' — "{task.result}"' if task.result else ""
-            lines = [f'cancelled: {task.id} (by {actor}) "{task.title}"{reason_suffix}']
-            if unlocked is not None:
-                lines.append(f'integration_unlocked: {unlocked.id} "{unlocked.title}"')
-                lines.append(
-                    f"help: All remaining normal tasks are done; run `board claim {unlocked.id}` to verify integration"
-                )
+            elif already_cancelled:
+                resp = RpcResponseFrame(exit_code=0, stdout=f"cancel: {task.id} already cancelled (no-op)\n")
             else:
-                lines.append("help: Run `board list --status open` to inspect remaining open tasks")
-            return RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
+                reason_suffix = f' — "{task.result}"' if task.result else ""
+                lines = [f'cancelled: {task.id} (by {actor}) "{task.title}"{reason_suffix}']
+                if unlocked is not None:
+                    lines.append(f'integration_unlocked: {unlocked.id} "{unlocked.title}"')
+                    lines.append(
+                        f"help: All remaining normal tasks are done; run `board claim {unlocked.id}` to verify integration"
+                    )
+                else:
+                    lines.append("help: Run `board list --status open` to inspect remaining open tasks")
+                resp = RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
-        if subcmd == str(BoardAction.NOTE):
+        elif subcmd == str(BoardAction.NOTE):
             pos, opts = _parse_subcommand_args(
                 "note",
                 sub_args,
@@ -2501,12 +2969,20 @@ def dispatch_board_cli(
                 )
             actor = _require_worker(effective_worker, "note")
             note = board.post_note(note_body, worker_id=actor, task_id=note_task_id)
+            hold_notice = board.build_hold_age_reminder(actor)
             if json_mode:
-                return _format_ok_json({"note": note.to_dict()})
-            scope = f", task {note.task_id}" if note.task_id else ""
-            return RpcResponseFrame(exit_code=0, stdout=f'note: #{note.id} (by {note.worker_id}{scope}) "{note.body}"\n')
+                note_payload: dict[str, Any] = {"note": note.to_dict()}
+                if hold_notice:
+                    note_payload["hold_notice"] = hold_notice
+                resp = _format_ok_json(note_payload)
+            else:
+                scope = f", task {note.task_id}" if note.task_id else ""
+                text = f'note: #{note.id} (by {note.worker_id}{scope}) "{note.body}"\n'
+                if hold_notice:
+                    text += f"{hold_notice}\n"
+                resp = RpcResponseFrame(exit_code=0, stdout=text)
 
-        if subcmd == str(BoardAction.RELEASE):
+        elif subcmd == str(BoardAction.RELEASE):
             pos, opts = _parse_subcommand_args(
                 "release",
                 sub_args,
@@ -2523,12 +2999,13 @@ def dispatch_board_cli(
             actor = _require_worker(effective_worker, "release")
             task, already_open = board.release_task(pos[0], worker_id=actor, reason=opts.get("reason", ""))
             if json_mode:
-                return _format_ok_json({"task": task.to_dict(), "already_open": already_open})
-            if already_open:
-                return RpcResponseFrame(exit_code=0, stdout=f"release: {task.id} already open (no-op)\n")
-            return RpcResponseFrame(exit_code=0, stdout=f'released: {task.id} (open) "{task.title}"\n')
+                resp = _format_ok_json({"task": task.to_dict(), "already_open": already_open})
+            elif already_open:
+                resp = RpcResponseFrame(exit_code=0, stdout=f"release: {task.id} already open (no-op)\n")
+            else:
+                resp = RpcResponseFrame(exit_code=0, stdout=f'released: {task.id} (open) "{task.title}"\n')
 
-        if subcmd == str(BoardAction.FINALIZE):
+        elif subcmd == str(BoardAction.FINALIZE):
             pos, opts = _parse_subcommand_args(
                 "finalize",
                 sub_args,
@@ -2545,7 +3022,7 @@ def dispatch_board_cli(
             actor = _require_worker(effective_worker, "finalize")
             task, signal = board.finalize(worker_id=actor, summary=opts.get("summary", ""))
             if json_mode:
-                return _format_ok_json(
+                resp = _format_ok_json(
                     {
                         "finalized": True,
                         "task": task.to_dict(),
@@ -2555,23 +3032,32 @@ def dispatch_board_cli(
                         "shutdown_broadcast": True,
                     }
                 )
-            summary_suffix = f' — "{signal.summary}"' if signal.summary else ""
-            return RpcResponseFrame(
-                exit_code=0,
-                stdout=(
-                    f"finalized: {task.id} (by {signal.triggered_by}){summary_suffix}\n"
-                    "broadcast: graceful team shutdown signaled\n"
-                ),
+            else:
+                summary_suffix = f' — "{signal.summary}"' if signal.summary else ""
+                resp = RpcResponseFrame(
+                    exit_code=0,
+                    stdout=(
+                        f"finalized: {task.id} (by {signal.triggered_by}){summary_suffix}\n"
+                        "broadcast: graceful team shutdown signaled\n"
+                    ),
+                )
+
+        if resp is None:
+            raise BoardError(
+                f"unknown subcommand '{subcmd}'",
+                help_text="valid subcommands: list, show, post, claim, done, cancel, note, release, finalize",
+                code="unknown_subcommand",
+                exit_code=2,
             )
 
-        raise BoardError(
-            f"unknown subcommand '{subcmd}'",
-            help_text="valid subcommands: list, show, post, claim, done, cancel, note, release, finalize",
-            code="unknown_subcommand",
-            exit_code=2,
-        )
+        notices = _consume_notices_for_cli(board, effective_worker)
+        return _apply_worker_notices(resp, notices, json_mode=json_mode)
     except BoardError as err:
-        return _format_error_response(err, json_mode=json_mode)
+        resp = _format_error_response(err, json_mode=json_mode)
+        if err.exit_code == 1:
+            notices = _consume_notices_for_cli(board, effective_worker)
+            resp = _apply_worker_notices(resp, notices, json_mode=json_mode)
+        return resp
     except Exception as exc:  # pragma: no cover - defensive guard
         err = BoardError(
             f"internal board error: {exc}",

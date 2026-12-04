@@ -176,7 +176,7 @@ def test_worker1_kickoff_prompt_fast_kickoff_single_task_and_dual_arm_symmetry(t
     # Fast structural kickoff + defer deep solving guidance
     assert "brief structural inspection" in k1
     assert "task statement, config, entrypoints" in k1
-    assert "2-4" in k1
+    assert "3-6" in k1
     assert "one batch" in k1
     assert "save deep mathematical derivation" in k1
     assert "AFTER posting and claiming" in k1
