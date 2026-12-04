@@ -30,7 +30,11 @@ from pf_runner.contracts import (
 )
 from pf_runner.fork_protocol import resume_fork, run_silent_prefix
 from pf_runner.host_loop import DEFAULT_HOST_NATIVE_BIN_DIR
-from pf_runner.host_provider import VALID_REASONING_EFFORTS, Provider
+from pf_runner.host_provider import (
+    DEFAULT_MAX_REQUEST_SECONDS,
+    VALID_REASONING_EFFORTS,
+    Provider,
+)
 from pf_runner.orchestrator import (
     DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC,
     DEFAULT_TASKS_ROOT,
@@ -51,6 +55,7 @@ def resolve_provider(
     reasoning_effort: str | None = None,
     compact_threshold_tokens: int | None = None,
     compact_tail_tokens: int | None = None,
+    max_request_seconds: float | None = None,
 ) -> Provider:
     """Resolve a `Provider` from YAML `--config` or built-in TB4 model presets."""
     if config_path is not None:
@@ -72,6 +77,8 @@ def resolve_provider(
         updates["compact_threshold_tokens"] = int(compact_threshold_tokens)
     if compact_tail_tokens is not None:
         updates["compact_tail_tokens"] = int(compact_tail_tokens)
+    if max_request_seconds is not None:
+        updates["max_request_seconds"] = float(max_request_seconds)
     if updates:
         prov = replace(prov, **updates)
     return prov
@@ -103,6 +110,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_REASONING_EFFORTS,
         default=None,
         help="Override reasoning effort (default: high)",
+    )
+    parser.add_argument(
+        "--max-request-seconds",
+        type=float,
+        default=None,
+        help=(
+            "Override maximum total seconds allowed for a single streaming LLM request "
+            f"(default: {DEFAULT_MAX_REQUEST_SECONDS:g})"
+        ),
     )
     parser.add_argument(
         "--wall-timeout-sec",
@@ -217,6 +233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reasoning_effort=args.reasoning_effort,
             compact_threshold_tokens=args.compact_threshold_tokens,
             compact_tail_tokens=args.compact_tail_tokens,
+            max_request_seconds=args.max_request_seconds,
         )
         res = run_silent_prefix(
             source_dir=args.source_dir,
@@ -286,6 +303,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.compact_threshold_tokens is not None
             else saved_cfg.get("compact_threshold_tokens")
         )
+        raw_saved_max_req = saved_cfg.get("max_request_seconds")
+        saved_max_req = (
+            float(raw_saved_max_req)
+            if isinstance(raw_saved_max_req, (int, float))
+            and not isinstance(raw_saved_max_req, bool)
+            and raw_saved_max_req > 0
+            else None
+        )
+        max_request_seconds = (
+            args.max_request_seconds
+            if args.max_request_seconds is not None
+            else saved_max_req
+        )
     else:
         if not args.task:
             parser.error("--task is required unless --resume is specified")
@@ -303,6 +333,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         wall_timeout_sec = args.wall_timeout_sec if args.wall_timeout_sec is not None else DEFAULT_WALL_TIMEOUT_SEC
         max_total_tokens = args.max_total_tokens if args.max_total_tokens is not None else DEFAULT_MAX_TOTAL_TOKENS
         compact_threshold = args.compact_threshold_tokens
+        max_request_seconds = args.max_request_seconds
 
     provider = resolve_provider(
         config_path=args.config,
@@ -310,6 +341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reasoning_effort=args.reasoning_effort,
         compact_threshold_tokens=compact_threshold,
         compact_tail_tokens=args.compact_tail_tokens,
+        max_request_seconds=max_request_seconds,
     )
 
     cfg = RunConfig(
