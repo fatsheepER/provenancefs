@@ -2,15 +2,17 @@
 
 Implements the four bounded, high-SNR passive reminder channels (`PassiveNoticeKind`):
 1. `peer_update` + `file_note`: delivered once at a session's FIRST read or write of
-   a file updated on trunk by a peer (with compact symbol summary and author note).
+   a file updated on trunk by a peer (same-path exact facts + Tier 2 artifact causal
+   upstream lineage via `pf_activity_reads`/`pf_activity_writes`, plus conflict rescue
+   for live `pf_conflicts` entries).
 2. `dead_end`: ONLY explicit `-m` notes enter passive reminders (silent discards stay
-   query-only); injects a 1-line signpost once when another worker touches the same
-   file or an overlapping symbol; auto-silences after the target file advances > 2
-   trunk versions via successful `pf publish`.
-3. `in_flight` ("施工牌"): read-only pure metadata awareness when reading/writing a
-   file or symbol overlapping an active peer's unpublished draft — NEVER leaks
-   uncommitted draft bytes, diffs, or draft notes; delivered at most once per
-   `(peer, file)` per session.
+   query-only); injects a 1-line signpost once when another worker touches a file in
+   `target_paths`; auto-silences after the target file advances > 2 trunk versions via
+   successful `pf publish`.
+3. `in_flight` ("施工牌"): read-only pure metadata awareness when reading/writing the
+   same file as an active peer's recent unpublished draft — NEVER leaks uncommitted
+   draft bytes, diffs, or draft notes; delivered at most once per `(peer, file)` per
+   session.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import re
 import shlex
 import sqlite3
 import stat
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -43,41 +46,14 @@ from .dead_ends import (
 )
 from .publication import normalize_workspace_path
 from .reconcile import lineage, short_session_label
-from .store import Store, _utc_now_iso
+from .store import Store, _utc_now_iso, parent_path
 
 LOG_DEFAULT_LIMIT = 5
 TRUNK_LOG_DEFAULT_LIMIT = 10
 FILE_NOTE_SHORT_LIMIT = 240
 DEFAULT_MAX_CONTEXT_LINES = 8
 DEFAULT_MAX_CONTEXT_CHARS = 800
-MAX_CROSS_FILE_PEER_UPDATES_PER_TOUCH = 3
-
-_MIN_CROSS_FILE_SYMBOL_LEN = 3
-_GENERIC_CROSS_FILE_SYMBOLS = frozenset(
-    {
-        "main",
-        "init",
-        "__init__",
-        "__new__",
-        "__repr__",
-        "__str__",
-        "__eq__",
-        "__hash__",
-        "__len__",
-        "__iter__",
-        "__next__",
-        "__enter__",
-        "__exit__",
-        "__call__",
-        "__getattr__",
-        "__getitem__",
-        "__setitem__",
-        "setup",
-        "teardown",
-        "setUp",
-        "tearDown",
-    }
-)
+DEFAULT_IN_FLIGHT_MAX_IDLE_SEC = 1800
 
 _DEAD_END_HANDLE_RE = re.compile(r"^d[1-9][0-9]*$")
 _ACT_HANDLE_RE = re.compile(r"^a[1-9][0-9]*$")
@@ -502,33 +478,61 @@ def compact_symbol_summary(delta: Any, fallback_delta: str | None = None, *, lim
     return lines_str or "+0/-0"
 
 
-def _is_cross_file_semantic_symbol(symbol: str) -> bool:
-    """Return True if `symbol` is specific enough for cross-file semantic overlap matching."""
-    clean = symbol.strip()
-    if len(clean) < _MIN_CROSS_FILE_SYMBOL_LEN:
+def _format_compact_size(size: int) -> str:
+    if size < 1024:
+        return f"{size}B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f}KiB"
+    return f"{size / (1024 * 1024):.1f}MiB"
+
+
+def _extract_path_diff_block(diff_text: str, path: str) -> str:
+    """Extract the unified diff section belonging to `path` from a multi-file diff blob."""
+    if not diff_text:
+        return ""
+    lines = diff_text.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    prefix = f"{path}@v"
+    while i < n:
+        ln = lines[i]
+        if ln.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+            from_hdr = ln[4:].strip()
+            to_hdr = lines[i + 1][4:].strip()
+            matches = (
+                from_hdr.startswith(prefix)
+                or to_hdr.startswith(prefix)
+                or from_hdr == path
+                or to_hdr == path
+            )
+            j = i + 2
+            while j < n and not (lines[j].startswith("--- ") and j + 1 < n and lines[j + 1].startswith("+++ ")):
+                j += 1
+            if matches:
+                out.extend(lines[i:j])
+            i = j
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _symbol_defined_in_diff(symbol: str, diff_block: str) -> bool:
+    if not diff_block or not symbol:
         return False
-    return clean not in _GENERIC_CROSS_FILE_SYMBOLS
-
-
-def _semantic_overlap_symbols(peer_syms: Iterable[str], local_syms: Iterable[str]) -> tuple[str, ...]:
-    """Return ordered, high-SNR overlapping symbols between peer and local symbol sets."""
-    local_set = {s for s in local_syms if s and _is_cross_file_semantic_symbol(s)}
-    if not local_set:
-        return ()
-    seen: set[str] = set()
-    matched: list[str] = []
-    for sym in peer_syms:
-        if sym in local_set and sym not in seen:
-            seen.add(sym)
-            matched.append(sym)
-    return tuple(matched)
-
-
-def _format_overlap_list(symbols: Sequence[str], *, limit: int = 3) -> str:
-    shown = ", ".join(symbols[:limit])
-    if len(symbols) > limit:
-        shown += f" (+{len(symbols) - limit})"
-    return shown
+    leaf = symbol.rsplit(".", 1)[-1]
+    if not leaf:
+        return False
+    def_re = re.compile(
+        rf"^[+-]\s*(?:async\s+)?(?:def|class|function|fn|func|struct|enum|interface|type)\s+{re.escape(leaf)}\b",
+        re.MULTILINE,
+    )
+    if not def_re.search(diff_block):
+        return False
+    if "." in symbol:
+        owner = symbol.split(".", 1)[0]
+        return bool(re.search(rf"\b{re.escape(owner)}\b", diff_block))
+    return True
 
 
 def _compact_note(text: str, limit: int = FILE_NOTE_SHORT_LIMIT) -> str:
@@ -538,18 +542,21 @@ def _compact_note(text: str, limit: int = FILE_NOTE_SHORT_LIMIT) -> str:
     return cleaned[: max(0, limit - 3)] + "..."
 
 
-def _cap_pf_context(
+def _cap_pf_context_indices(
     lines: Sequence[str],
     *,
     max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
     max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
-) -> str:
-    cleaned = [ln.rstrip() for ln in lines if ln and ln.strip()]
+) -> tuple[list[int], str]:
+    cleaned: list[tuple[int, str]] = [
+        (i, ln.rstrip()) for i, ln in enumerate(lines) if ln and ln.strip()
+    ]
     if not cleaned:
-        return ""
+        return [], ""
+    kept_indices: list[int] = []
     kept: list[str] = []
     used = 0
-    for idx, ln in enumerate(cleaned):
+    for idx, (orig_idx, ln) in enumerate(cleaned):
         remaining = len(cleaned) - (idx + 1)
         footer = f"(+{remaining} more PF notice(s); run `pf status`)" if remaining > 0 else ""
         sep = 1 if kept else 0
@@ -561,17 +568,38 @@ def _cap_pf_context(
             need_lines = len(kept) + 1
             need_chars = cand_chars
         if need_lines <= max_lines and need_chars <= max_chars:
+            kept_indices.append(orig_idx)
             kept.append(ln)
             used = cand_chars
         else:
             if not kept:
                 clipped = ln[: max_chars - 3] + "..." if len(ln) > max_chars >= 4 else ln[:max_chars]
+                kept_indices.append(orig_idx)
                 kept.append(clipped)
             elif remaining >= 0:
                 omitted = len(cleaned) - len(kept)
                 kept.append(f"(+{omitted} more PF notice(s); run `pf status`)")
             break
-    return "\n".join(kept)
+    return kept_indices, "\n".join(kept)
+
+
+def _cap_pf_context(
+    lines: Sequence[str],
+    *,
+    max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
+    max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+) -> str:
+    _, text = _cap_pf_context_indices(lines, max_lines=max_lines, max_chars=max_chars)
+    return text
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingNotice:
+    priority: int  # 1..6 (lower = higher priority)
+    order: int
+    notice: PassiveNotice
+    delivery_key: tuple[PassiveNoticeKind, str]
+    extra_claim_keys: tuple[tuple[PassiveNoticeKind, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +653,7 @@ class InFlightPeer:
     symbols: tuple[str, ...] = ()
     changed_lines: str | None = None
     mtime_ns: int = 0
+    tier: str = "A"  # "A" (overlap / existing trunk / trunk dir) | "B" (new unpublished private dir)
 
     def format_one_line(self) -> str:
         sym_part = f" ({', '.join(self.symbols[:4])})" if self.symbols else ""
@@ -640,12 +669,13 @@ class InFlightPeer:
             "symbols": list(self.symbols),
             "changed_lines": self.changed_lines,
             "mtime_ns": self.mtime_ns,
+            "tier": self.tier,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class PeerUpdateSummary:
-    """Unsynced peer trunk publication overlapping a session's touched path or semantic symbols."""
+    """Unsynced peer trunk publication overlapping a session's touched paths or artifact upstream reads."""
 
     path: str
     peer_handle: str
@@ -656,16 +686,11 @@ class PeerUpdateSummary:
     symbols: tuple[str, ...] = ()
     reason: str = ""
     note: str | None = None
-    matched_by: str = "path"  # "path" | "symbol"
+    matched_by: str = "path"  # "path" | "artifact_upstream"
     overlapping_symbols: tuple[str, ...] = ()
 
     def format_compact(self) -> str:
-        if self.matched_by == "symbol" and self.overlapping_symbols:
-            delta = f"overlaps {_format_overlap_list(self.overlapping_symbols, limit=4)} ({self.changed_lines})"
-        elif self.symbols:
-            delta = f"{', '.join(self.symbols[:4])} ({self.changed_lines})"
-        else:
-            delta = self.changed_lines
+        delta = f"{', '.join(self.symbols[:4])} ({self.changed_lines})" if self.symbols else self.changed_lines
         msg = self.note or self.reason
         note_part = f' | "{_compact_note(msg, 120)}"' if msg else ""
         return f"{self.peer_handle} [{self.author_label}, pub #{self.publication}] {delta}{note_part}"
@@ -1255,47 +1280,114 @@ class FileQueries:
             return sem.touched_symbols
         return ()
 
-    def _session_touched_symbols(self, touched_paths: Iterable[str]) -> set[str]:
-        """Collect high-SNR AST symbols across `touched_paths` in this session's current view."""
-        paths = sorted({p for p in touched_paths if p and p != "/"})
-        if not paths:
-            return set()
-        symbols: set[str] = set()
-        for i in range(0, len(paths), 400):
-            chunk = paths[i : i + 400]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = self.db.execute(
-                f"""
-                SELECT v.*, c.base AS local_base_id
-                FROM nodes n
-                JOIN versions v ON v.id = n.version
-                LEFT JOIN changes c ON c.session = n.session AND c.path = n.path
-                WHERE n.session = ? AND n.path IN ({placeholders})
-                  AND v.tier = ? AND v.mode != 0
-                """,
-                (self.session, *chunk, int(Tier.SOURCE)),
-            ).fetchall()
-            for r in rows:
-                base_id = int(r["local_base_id"]) if r["local_base_id"] is not None else None
-                for sym in self._extract_local_symbols_for_row(str(r["path"]), r, local_base_id=base_id):
-                    if _is_cross_file_semantic_symbol(sym):
-                        symbols.add(sym)
-        return symbols
+    def _trunk_dirs_in_tx(self) -> set[str]:
+        """Return directory paths currently present in trunk `history` (zero directory hardcoding)."""
+        trunk_dirs: set[str] = {"/"}
+        rows = self.db.execute(
+            """
+            WITH latest_h AS (
+                SELECT path, MAX(publication) AS pub
+                FROM history
+                GROUP BY path
+            )
+            SELECT h.path, v.mode
+            FROM latest_h lh
+            JOIN history h ON h.path = lh.path AND h.publication = lh.pub
+            JOIN versions v ON v.id = h.version
+            WHERE v.mode != 0
+            """
+        ).fetchall()
+        for r in rows:
+            rel = str(r["path"])
+            mode = int(r["mode"])
+            if stat.S_ISDIR(mode):
+                trunk_dirs.add(rel)
+            anc = parent_path(rel)
+            while anc and anc != "/":
+                trunk_dirs.add(anc)
+                anc = parent_path(anc)
+        return trunk_dirs
+
+    def _is_artifact_or_binary_row(self, row: sqlite3.Row) -> bool:
+        if int(row["tier"]) == int(Tier.ARTIFACT):
+            return True
+        mode = int(row["mode"])
+        if not mode or not stat.S_ISREG(mode) or int(row["size"]) == 0:
+            return False
+        raw = self._row_bytes(row)
+        if raw is None:
+            return False
+        if b"\x00" in raw:
+            return True
+        try:
+            raw.decode("utf-8")
+            return False
+        except UnicodeDecodeError:
+            return True
+
+    def _dead_end_symbols_for_path(
+        self,
+        rec: Any,
+        path: str,
+        local_row: sqlite3.Row | None,
+    ) -> tuple[str, ...]:
+        """Return symbols from `rec.touched_symbols` that belong to `path` (never graft cross-file symbols)."""
+        if not rec.touched_symbols:
+            return ()
+        if len(rec.target_paths) <= 1:
+            return tuple(rec.touched_symbols)
+
+        local_syms: set[str] = set()
+        if local_row is not None and int(local_row["tier"]) == int(Tier.SOURCE):
+            local_base_id = int(local_row["local_base_id"]) if local_row["local_base_id"] is not None else None
+            local_syms.update(self._extract_local_symbols_for_row(path, local_row, local_base_id=local_base_id))
+            # Also include all currently defined symbols on `path` even when `local_row` is a local draft.
+            if local_row["author"] == self.session and stat.S_ISREG(int(local_row["mode"])):
+                sem = self.store.plugins.extract_semantics_bytes(path, None, self._row_bytes(local_row))
+                if sem is not None:
+                    local_syms.update(sem.symbol_ranges.keys())
+                    local_syms.update(sem.touched_symbols)
+
+        path_diff = ""
+        if rec.diff_blob_sha256:
+            try:
+                full_diff = self.store.read_tier1_bytes(rec.diff_blob_sha256).decode("utf-8", errors="replace")
+                path_diff = _extract_path_diff_block(full_diff, path)
+            except (FileNotFoundError, ValueError, OSError):
+                path_diff = ""
+
+        matched: list[str] = []
+        for sym in rec.touched_symbols:
+            leaf = sym.rsplit(".", 1)[-1]
+            in_local_and_diff = sym in local_syms and (
+                not path_diff or bool(re.search(rf"\b{re.escape(leaf)}\b", path_diff))
+            )
+            if in_local_and_diff or (path_diff and _symbol_defined_in_diff(sym, path_diff)):
+                matched.append(sym)
+        return tuple(matched)
 
     def in_flight_peers(
         self,
         paths: Iterable[str] | None = None,
         *,
-        touched_symbols: Iterable[str] | None = None,
         include_artifacts: bool = False,
+        max_idle_sec: float | None = DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+        now_ns: int | None = None,
     ) -> list[InFlightPeer]:
-        """Return read-only metadata for active peers with unpublished drafts (ZERO draft content leak).
+        """Return read-only metadata for active peers with recent unpublished drafts (ZERO draft content leak).
 
-        Filters to Tier 1 (`Tier.SOURCE`) drafts by default so unpublished Tier 2 binary artifacts
-        never flood `IN-FLIGHT` awareness ("施工牌") or `pf_context` notices.
+        Filters to Tier 1 (`Tier.SOURCE`) drafts by default and enforces a 30-minute active window
+        (`max_idle_sec = 1800`). Classifies peers with zero directory hardcoding into:
+        - Tier A: (a) overlaps this session's drafts/touched paths, (b) editing/deleting an existing
+          trunk file (`base IS NOT NULL`), or (c) creating a file whose parent directory exists in trunk `history`.
+        - Tier B: creating a file in a new unpublished private directory outside trunk dirs.
+        Sorted by `(tier, -mtime_ns)`.
         """
         path_filter = set(paths) if paths is not None else None
-        sym_filter = {s for s in (touched_symbols or ()) if s}
+        cutoff_ns: int | None = None
+        if max_idle_sec is not None:
+            ref_ns = int(now_ns) if now_ns is not None else time.time_ns()
+            cutoff_ns = ref_ns - int(float(max_idle_sec) * 1_000_000_000)
 
         if include_artifacts:
             rows = self.db.execute(
@@ -1306,7 +1398,7 @@ class FileQueries:
                 JOIN sessions s ON s.id = c.session
                 JOIN versions v ON v.id = c.version
                 WHERE s.status = 'active' AND c.session != ? AND c.path != '/'
-                ORDER BY c.session ASC, c.path ASC
+                ORDER BY v.mtime_ns DESC, c.session ASC, c.path ASC
                 """,
                 (self.session,),
             ).fetchall()
@@ -1320,7 +1412,7 @@ class FileQueries:
                 JOIN versions v ON v.id = c.version
                 WHERE s.status = 'active' AND c.session != ? AND c.path != '/'
                   AND v.tier = ?
-                ORDER BY c.session ASC, c.path ASC
+                ORDER BY v.mtime_ns DESC, c.session ASC, c.path ASC
                 """,
                 (self.session, int(Tier.SOURCE)),
             ).fetchall()
@@ -1328,36 +1420,41 @@ class FileQueries:
         if not rows:
             return []
 
-        vids = [int(r["version_id"]) for r in rows]
-        sem_map = self.store.get_version_semantics(vids)
-        peers: list[InFlightPeer] = []
-
+        filtered_rows: list[sqlite3.Row] = []
         for r in rows:
             mode = int(r["mode"])
             if mode and stat.S_ISDIR(mode):
                 continue
+            if cutoff_ns is not None and int(r["mtime_ns"]) < cutoff_ns:
+                continue
+            rel = str(r["path"])
+            if path_filter is not None and rel not in path_filter:
+                continue
+            filtered_rows.append(r)
+
+        if not filtered_rows:
+            return []
+
+        session_touched = self._session_touched_paths() if path_filter is None else path_filter
+        trunk_dirs = self._trunk_dirs_in_tx() if path_filter is None else set()
+
+        vids = [int(r["version_id"]) for r in filtered_rows]
+        sem_map = self.store.get_version_semantics(vids)
+        peers: list[InFlightPeer] = []
+
+        for r in filtered_rows:
+            mode = int(r["mode"])
             rel = str(r["path"])
             sem = sem_map.get(int(r["version_id"]))
             sym_tokens = format_symbol_tokens(sem)
-            if sem is None:
-                raw_syms: tuple[str, ...] = ()
-            elif r["base"] is None and sem.symbol_ranges:
-                raw_syms = tuple(dict.fromkeys((*sem.touched_symbols, *sem.symbol_ranges.keys())))
-            else:
-                raw_syms = sem.touched_symbols
-
-            matched = False
-            if path_filter is None and not sym_filter:
-                matched = True
-            else:
-                if path_filter is not None and rel in path_filter:
-                    matched = True
-                if not matched and sym_filter and raw_syms and _semantic_overlap_symbols(raw_syms, sym_filter):
-                    matched = True
-            if not matched:
-                continue
-
             action = "deleting" if mode == 0 else ("creating" if r["base"] is None else "editing")
+            is_tier_a = (
+                path_filter is not None
+                or rel in session_touched
+                or r["base"] is not None
+                or parent_path(rel) in trunk_dirs
+            )
+            peer_tier = "A" if is_tier_a else "B"
             peers.append(
                 InFlightPeer(
                     session_id=str(r["session"]),
@@ -1368,8 +1465,10 @@ class FileQueries:
                     symbols=sym_tokens,
                     changed_lines=sem.changed_lines if sem is not None else None,
                     mtime_ns=int(r["mtime_ns"]),
+                    tier=peer_tier,
                 )
             )
+        peers.sort(key=lambda p: (0 if p.tier == "A" else 1, -p.mtime_ns, p.path, p.session_id))
         return peers
 
     def _session_touched_paths(self, extra_paths: Iterable[str] = ()) -> set[str]:
@@ -1402,7 +1501,7 @@ class FileQueries:
         self,
         touched_paths: Iterable[str] | None = None,
     ) -> tuple[list[PeerUpdateSummary], int]:
-        """Return unsynced peer trunk updates overlapping session's touched paths or AST symbols + other count."""
+        """Return unsynced peer trunk updates matching touched paths or live artifact upstream reads + other count."""
         sess = self.store.session(self.session)
         basis = int(sess["basis"])
         touched = set(touched_paths) if touched_paths is not None else self._session_touched_paths()
@@ -1441,30 +1540,27 @@ class FileQueries:
         if not non_dir_rows:
             return [], 0
 
+        from .staleness import StalenessEngine
+
+        upstream_by_art = StalenessEngine(self.store, self.session).live_artifact_upstream_reads()
+        artifact_upstream_paths: set[str] = set()
+        for ups in upstream_by_art.values():
+            artifact_upstream_paths.update(ups)
+
         sem_map = self.store.get_version_semantics([int(r["id"]) for r in non_dir_rows])
-        has_non_path_candidates = any(str(r["path"]) not in touched for r in non_dir_rows)
-        session_syms = self._session_touched_symbols(touched) if (has_non_path_candidates and touched) else set()
 
         path_matches: list[PeerUpdateSummary] = []
-        sym_matches: list[PeerUpdateSummary] = []
+        upstream_matches: list[PeerUpdateSummary] = []
         other_count = 0
         for r in non_dir_rows:
             rel = str(r["path"])
             vid = int(r["id"])
             sem = sem_map.get(vid)
             path_match = rel in touched
-            overlap_syms: tuple[str, ...] = ()
-            if not path_match:
-                if (
-                    session_syms
-                    and int(r["tier"]) == int(Tier.SOURCE)
-                    and int(r["mode"]) != 0
-                    and sem is not None
-                ):
-                    overlap_syms = _semantic_overlap_symbols(sem.touched_symbols, session_syms)
-                if not overlap_syms:
-                    other_count += 1
-                    continue
+            upstream_match = (not path_match) and (rel in artifact_upstream_paths)
+            if not path_match and not upstream_match:
+                other_count += 1
+                continue
 
             if sem is not None:
                 changed_lines = sem.changed_lines
@@ -1488,20 +1584,31 @@ class FileQueries:
                 symbols=syms,
                 reason=str(r["reason"] or ""),
                 note=" | ".join(notes) if notes else None,
-                matched_by="path" if path_match else "symbol",
-                overlapping_symbols=overlap_syms,
+                matched_by="path" if path_match else "artifact_upstream",
+                overlapping_symbols=(),
             )
             if path_match:
                 path_matches.append(summary)
             else:
-                sym_matches.append(summary)
+                upstream_matches.append(summary)
 
-        sym_matches.sort(key=lambda s: (-len(s.overlapping_symbols), -s.publication, s.path))
-        return [*path_matches, *sym_matches], other_count
+        upstream_matches.sort(key=lambda s: (-s.publication, s.path))
+        return [*path_matches, *upstream_matches], other_count
 
     # ------------------------------------------------------------------
     # High-SNR Passive Reminder Gatekeeper (`pf_context`)
     # ------------------------------------------------------------------
+
+    def _is_notice_delivered_in_tx(self, kind: PassiveNoticeKind, target_key: str) -> bool:
+        row = self.db.execute(
+            """
+            SELECT 1 FROM pf_notice_deliveries
+            WHERE session = ? AND kind = ? AND target_key = ?
+            LIMIT 1
+            """,
+            (self.session, str(kind), target_key),
+        ).fetchone()
+        return row is not None
 
     def _claim_notice_delivery_in_tx(self, kind: PassiveNoticeKind, target_key: str) -> bool:
         cur = self.db.execute(
@@ -1513,17 +1620,66 @@ class FileQueries:
         )
         return bool(cur.rowcount)
 
-    def _evaluate_touch_in_tx(
+    def _query_latest_trunk_pub_in_tx(self, path: str) -> sqlite3.Row | None:
+        """Query the global latest trunk publication for `path` (regardless of author session)."""
+        return self.db.execute(
+            """
+            SELECT v.*, h.publication, h.note AS public_note, p.session AS pub_session,
+                   p.reason, s.worker_id, fn.note AS file_note,
+                   (
+                       SELECT version FROM history
+                       WHERE path = h.path AND publication < h.publication
+                       ORDER BY publication DESC LIMIT 1
+                   ) AS prev_vid
+            FROM history h
+            JOIN publications p ON p.id = h.publication
+            JOIN versions v ON v.id = h.version
+            LEFT JOIN sessions s ON s.id = p.session
+            LEFT JOIN file_notes fn ON fn.version = v.id AND fn.session = p.session
+            WHERE h.path = ?
+            ORDER BY h.publication DESC
+            LIMIT 1
+            """,
+            (path,),
+        ).fetchone()
+
+    @staticmethod
+    def _inline_file_note_claim_keys(
+        path: str,
+        vid: int,
+        explicit_notes: Sequence[str],
+    ) -> tuple[tuple[PassiveNoticeKind, str], ...]:
+        if not explicit_notes:
+            return ()
+        keys: list[tuple[PassiveNoticeKind, str]] = []
+        seen: set[str] = set()
+        combined = " | ".join(explicit_notes)
+        for text in (combined, *explicit_notes):
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+            k = f"{path}:{vid}:{digest}"
+            if k not in seen:
+                seen.add(k)
+                keys.append((PassiveNoticeKind.FILE_NOTE, k))
+        return tuple(keys)
+
+    def _collect_touch_candidates_in_tx(
         self,
         path: str,
         *,
-        touched_symbols: Sequence[str] = (),
         record_touch: bool = True,
-    ) -> list[PassiveNotice]:
-        notices: list[PassiveNotice] = []
+        order_counter: list[int],
+        artifact_upstream_cache: dict[str, tuple[str, ...]] | None = None,
+    ) -> list[_PendingNotice]:
+        """Collect all eligible passive-notice candidates for `path` WITHOUT claiming deliveries."""
+        candidates: list[_PendingNotice] = []
+
+        def _next_order() -> int:
+            val = order_counter[0]
+            order_counter[0] += 1
+            return val
+
         sess = self.store.session(self.session)
         basis = int(sess["basis"])
-        dispatch = int(sess["dispatch"])
 
         local_row = self.db.execute(
             """
@@ -1541,120 +1697,188 @@ class FileQueries:
                 (self.session, path, int(local_row["id"])),
             )
 
-        # Infer touched symbols from local file semantics if caller didn't pass explicit symbols.
-        eff_syms: set[str] = {s for s in touched_symbols if s}
-        if not eff_syms and local_row is not None:
-            local_base_id = int(local_row["local_base_id"]) if local_row["local_base_id"] is not None else None
-            eff_syms.update(self._extract_local_symbols_for_row(path, local_row, local_base_id=local_base_id))
-
         # ------------------------------------------------------------------
-        # Channel 1: Peer published updates + explicit file_note (first read/write)
+        # Priority 1 — Channel 1 Branch A: Conflict rescue (live `pf_conflicts`)
         # ------------------------------------------------------------------
-        peer_pub = self.db.execute(
-            """
-            SELECT v.*, h.publication, h.note AS public_note, p.session AS pub_session,
-                   p.reason, s.worker_id, fn.note AS file_note,
-                   (
-                       SELECT version FROM history
-                       WHERE path = h.path AND publication < h.publication
-                       ORDER BY publication DESC LIMIT 1
-                   ) AS prev_vid
-            FROM history h
-            JOIN publications p ON p.id = h.publication
-            JOIN versions v ON v.id = h.version
-            LEFT JOIN sessions s ON s.id = p.session
-            LEFT JOIN file_notes fn ON fn.version = v.id AND fn.session = p.session
-            WHERE h.path = ? AND p.session IS NOT NULL AND p.session != ?
-            ORDER BY h.publication DESC
-            LIMIT 1
-            """,
-            (path, self.session),
-        ).fetchone()
+        try:
+            conflict_row = self.db.execute(
+                "SELECT path, work, peer, detail FROM pf_conflicts WHERE session = ? AND path = ?",
+                (self.session, path),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            conflict_row = None
 
-        if peer_pub is not None:
-            peer_vid = int(peer_pub["id"])
-            peer_pub_id = int(peer_pub["publication"])
-            peer_handle = f"{path}@v{peer_pub['version']}"
-            author_label = short_session_label(str(peer_pub["pub_session"]), peer_pub["worker_id"])
-            explicit_notes = list(dict.fromkeys(v for v in (peer_pub["file_note"], peer_pub["public_note"]) if v))
-            reason_text = str(peer_pub["reason"] or "").strip()
-
-            is_peer_update = peer_pub_id > basis or peer_pub_id > dispatch
-            emitted_inline_notes: set[str] = set()
-
-            if is_peer_update and self._claim_notice_delivery_in_tx(
-                PassiveNoticeKind.PEER_UPDATE, f"{path}:{peer_vid}"
-            ):
-                sem = self.store.get_version_semantics([peer_vid]).get(peer_vid)
-                if sem is None and int(peer_pub["tier"]) == int(Tier.SOURCE):
-                    prev_row = (
-                        self.db.execute("SELECT * FROM versions WHERE id=?", (int(peer_pub["prev_vid"]),)).fetchone()
-                        if peer_pub["prev_vid"] is not None
-                        else None
-                    )
-                    sem = self.store.plugins.extract_semantics_bytes(
-                        path, self._row_bytes(prev_row), self._row_bytes(peer_pub)
-                    )
-                summary = compact_symbol_summary(sem, "tier2" if int(peer_pub["tier"]) == int(Tier.ARTIFACT) else None)
-                note_msg = " | ".join(explicit_notes) if explicit_notes else reason_text
-                note_suffix = f' | "{_compact_note(note_msg, 160)}"' if note_msg else ""
-                if explicit_notes:
-                    emitted_inline_notes.update(explicit_notes)
-                    combined_inline = " | ".join(explicit_notes)
-                    inline_digest = hashlib.sha256(combined_inline.encode("utf-8")).hexdigest()[:12]
-                    self._claim_notice_delivery_in_tx(
-                        PassiveNoticeKind.FILE_NOTE, f"{path}:{peer_vid}:{inline_digest}"
-                    )
-                    for single_note in explicit_notes:
-                        single_digest = hashlib.sha256(single_note.encode("utf-8")).hexdigest()[:12]
-                        self._claim_notice_delivery_in_tx(
-                            PassiveNoticeKind.FILE_NOTE, f"{path}:{peer_vid}:{single_digest}"
-                        )
-                diff_hint = ""
-                if local_row is not None and int(local_row["id"]) != peer_vid:
-                    diff_hint = f" (pf diff {path}@v{local_row['version']} {peer_handle})"
-                line = f"! peer update: {peer_handle} [{author_label}, pub #{peer_pub_id}] {summary}{note_suffix}{diff_hint}"
-                notices.append(
-                    PassiveNotice(
-                        kind=PassiveNoticeKind.PEER_UPDATE,
-                        path=path,
-                        line=line,
-                        metadata={
-                            "peer_handle": peer_handle,
-                            "author": str(peer_pub["pub_session"]),
-                            "author_label": author_label,
-                            "publication": peer_pub_id,
-                            "symbols": list(format_symbol_tokens(sem)),
-                            "note": note_msg or None,
-                        },
+        if conflict_row is not None:
+            detail = json.loads(conflict_row["detail"]) if conflict_row["detail"] else {}
+            kind = str(detail.get("kind") or "conflict")
+            draft_h = detail.get("draft") or "absent"
+            public_h = detail.get("public") or "absent"
+            peer_info = detail.get("peer") or {}
+            author_label = peer_info.get("author_label") or "peer"
+            peer_vid = conflict_row["peer"]
+            dedupe_key = f"conflict:{path}:{peer_vid if peer_vid is not None else 'none'}"
+            if not self._is_notice_delivered_in_tx(PassiveNoticeKind.PEER_UPDATE, dedupe_key):
+                line = (
+                    f"! conflict: {path} [{kind}] draft={draft_h} vs public={public_h} "
+                    f"[{author_label}] (pf status / pf discard / pf publish --ours)"
+                )
+                candidates.append(
+                    _PendingNotice(
+                        priority=1,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.PEER_UPDATE,
+                            path=path,
+                            line=line,
+                            metadata={
+                                "is_conflict": True,
+                                "conflict_kind": kind,
+                                "draft": detail.get("draft"),
+                                "public": detail.get("public"),
+                                "author": peer_info.get("author"),
+                                "author_label": author_label,
+                                "publication": peer_info.get("publication"),
+                                "peer_version_id": peer_vid,
+                            },
+                        ),
+                        delivery_key=(PassiveNoticeKind.PEER_UPDATE, dedupe_key),
                     )
                 )
 
-            # Deliver explicit `file_note` if not already emitted inline (including notes on baseline versions).
-            unseen_notes = [n for n in explicit_notes if n not in emitted_inline_notes]
-            if unseen_notes:
-                combined_note = " | ".join(unseen_notes)
-                note_digest = hashlib.sha256(combined_note.encode("utf-8")).hexdigest()[:12]
-                if self._claim_notice_delivery_in_tx(
-                    PassiveNoticeKind.FILE_NOTE, f"{path}:{peer_vid}:{note_digest}"
-                ):
-                    line = f'note: {peer_handle} [{author_label}] "{_compact_note(combined_note, 200)}"'
-                    notices.append(
-                        PassiveNotice(
-                            kind=PassiveNoticeKind.FILE_NOTE,
+        # ------------------------------------------------------------------
+        # Priority 2 — Channel 3: Same-path `in_flight` (30m active window, ZERO draft leak)
+        # ------------------------------------------------------------------
+        active_peers = self.in_flight_peers(
+            paths=[path],
+            max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+        )
+        for peer in active_peers:
+            inf_key = f"{peer.session_id}:{peer.path}"
+            if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, inf_key):
+                continue
+            candidates.append(
+                _PendingNotice(
+                    priority=2,
+                    order=_next_order(),
+                    notice=PassiveNotice(
+                        kind=PassiveNoticeKind.IN_FLIGHT,
+                        path=peer.path,
+                        line=peer.format_one_line(),
+                        metadata=peer.to_dict(),
+                    ),
+                    delivery_key=(PassiveNoticeKind.IN_FLIGHT, inf_key),
+                )
+            )
+
+        # ------------------------------------------------------------------
+        # Priority 3 & 4 — Channel 1 Branch B: Same-path unsynced `peer_update` + explicit `file_note`
+        # Query global latest trunk publication for `path` first (no `p.session != ?` filter).
+        # ------------------------------------------------------------------
+        latest_pub = self._query_latest_trunk_pub_in_tx(path)
+        inline_note_keys_in_touch: set[tuple[PassiveNoticeKind, str]] = set()
+        if (
+            latest_pub is not None
+            and latest_pub["pub_session"] is not None
+            and str(latest_pub["pub_session"]) != self.session
+        ):
+            peer_vid = int(latest_pub["id"])
+            peer_pub_id = int(latest_pub["publication"])
+            peer_handle = f"{path}@v{latest_pub['version']}"
+            author_label = short_session_label(str(latest_pub["pub_session"]), latest_pub["worker_id"])
+            explicit_notes = list(dict.fromkeys(v for v in (latest_pub["file_note"], latest_pub["public_note"]) if v))
+            reason_text = str(latest_pub["reason"] or "").strip()
+
+            peer_update_key = f"{path}:{peer_vid}"
+            peer_update_queued = False
+            if (
+                conflict_row is None
+                and peer_pub_id > basis
+                and not self._is_notice_delivered_in_tx(PassiveNoticeKind.PEER_UPDATE, peer_update_key)
+            ):
+                inline_claim_keys = self._inline_file_note_claim_keys(path, peer_vid, explicit_notes)
+                inline_note_keys_in_touch.update(inline_claim_keys)
+                note_msg = " | ".join(explicit_notes) if explicit_notes else reason_text
+                note_suffix = f' | "{_compact_note(note_msg, 160)}"' if note_msg else ""
+
+                is_binary_or_artifact = self._is_artifact_or_binary_row(latest_pub)
+                if is_binary_or_artifact:
+                    sem = None
+                    size_label = _format_compact_size(int(latest_pub["size"]))
+                    line = (
+                        f"! peer update: {peer_handle} [{author_label}, pub #{peer_pub_id}] "
+                        f"[artifact {size_label}, by {author_label}]{note_suffix} (pf show {peer_handle})"
+                    )
+                else:
+                    sem = self.store.get_version_semantics([peer_vid]).get(peer_vid)
+                    if sem is None and int(latest_pub["tier"]) == int(Tier.SOURCE):
+                        prev_row = (
+                            self.db.execute("SELECT * FROM versions WHERE id=?", (int(latest_pub["prev_vid"]),)).fetchone()
+                            if latest_pub["prev_vid"] is not None
+                            else None
+                        )
+                        sem = self.store.plugins.extract_semantics_bytes(
+                            path, self._row_bytes(prev_row), self._row_bytes(latest_pub)
+                        )
+                    summary = compact_symbol_summary(sem, None)
+                    diff_hint = ""
+                    if local_row is not None and int(local_row["id"]) != peer_vid:
+                        diff_hint = f" (pf diff {path}@v{local_row['version']} {peer_handle})"
+                    line = (
+                        f"! peer update: {peer_handle} [{author_label}, pub #{peer_pub_id}] "
+                        f"{summary}{note_suffix}{diff_hint}"
+                    )
+
+                candidates.append(
+                    _PendingNotice(
+                        priority=3,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.PEER_UPDATE,
                             path=path,
                             line=line,
                             metadata={
                                 "peer_handle": peer_handle,
-                                "author": str(peer_pub["pub_session"]),
+                                "author": str(latest_pub["pub_session"]),
                                 "author_label": author_label,
-                                "note": combined_note,
+                                "publication": peer_pub_id,
+                                "symbols": list(format_symbol_tokens(sem)),
+                                "note": note_msg or None,
+                                "is_artifact": is_binary_or_artifact,
                             },
+                        ),
+                        delivery_key=(PassiveNoticeKind.PEER_UPDATE, peer_update_key),
+                        extra_claim_keys=inline_claim_keys,
+                    )
+                )
+                peer_update_queued = True
+
+            # Deliver explicit `file_note` on first read of synced/baseline versions (or if peer_update was already delivered).
+            if explicit_notes and not peer_update_queued:
+                combined_note = " | ".join(explicit_notes)
+                note_digest = hashlib.sha256(combined_note.encode("utf-8")).hexdigest()[:12]
+                fn_key = f"{path}:{peer_vid}:{note_digest}"
+                if not self._is_notice_delivered_in_tx(PassiveNoticeKind.FILE_NOTE, fn_key):
+                    line = f'note: {peer_handle} [{author_label}] "{_compact_note(combined_note, 200)}"'
+                    candidates.append(
+                        _PendingNotice(
+                            priority=4,
+                            order=_next_order(),
+                            notice=PassiveNotice(
+                                kind=PassiveNoticeKind.FILE_NOTE,
+                                path=path,
+                                line=line,
+                                metadata={
+                                    "peer_handle": peer_handle,
+                                    "author": str(latest_pub["pub_session"]),
+                                    "author_label": author_label,
+                                    "note": combined_note,
+                                },
+                            ),
+                            delivery_key=(PassiveNoticeKind.FILE_NOTE, fn_key),
                         )
                     )
 
-        # Also check explicit peer `file_note` attached to current trunk/baseline version even if trunk version was seed
-        # (and even if this session's first touch was a write that already advanced `nodes.version` to a local draft).
+        # Also check explicit peer `file_note` attached to current trunk/baseline version (including seed versions).
         if local_row is not None:
             candidate_vids = [int(local_row["id"])]
             if local_row["local_base_id"] is not None and int(local_row["local_base_id"]) not in candidate_vids:
@@ -1676,11 +1900,17 @@ class FileQueries:
                     continue
                 note_digest = hashlib.sha256(note_text.encode("utf-8")).hexdigest()[:12]
                 target_k = f"{path}:{int(fnr['version'])}:{note_digest}"
-                if self._claim_notice_delivery_in_tx(PassiveNoticeKind.FILE_NOTE, target_k):
-                    author_label = short_session_label(str(fnr["session"]), fnr["worker_id"])
-                    handle = f"{path}@v{fnr['ver_num']}"
-                    notices.append(
-                        PassiveNotice(
+                if (PassiveNoticeKind.FILE_NOTE, target_k) in inline_note_keys_in_touch:
+                    continue
+                if self._is_notice_delivered_in_tx(PassiveNoticeKind.FILE_NOTE, target_k):
+                    continue
+                author_label = short_session_label(str(fnr["session"]), fnr["worker_id"])
+                handle = f"{path}@v{fnr['ver_num']}"
+                candidates.append(
+                    _PendingNotice(
+                        priority=4,
+                        order=_next_order(),
+                        notice=PassiveNotice(
                             kind=PassiveNoticeKind.FILE_NOTE,
                             path=path,
                             line=f'note: {handle} [{author_label}] "{_compact_note(note_text, 200)}"',
@@ -1690,108 +1920,13 @@ class FileQueries:
                                 "author_label": author_label,
                                 "note": note_text,
                             },
-                        )
+                        ),
+                        delivery_key=(PassiveNoticeKind.FILE_NOTE, target_k),
                     )
-
-        # ------------------------------------------------------------------
-        # Channel 1b: Cross-file semantic `peer_update` (high-SNR AST overlap)
-        # ------------------------------------------------------------------
-        qual_eff_syms = [s for s in eff_syms if _is_cross_file_semantic_symbol(s)]
-        if qual_eff_syms:
-            pub_threshold = min(basis, dispatch)
-            cross_rows = self.db.execute(
-                """
-                WITH latest AS (
-                    SELECT path, MAX(publication) AS pub
-                    FROM history
-                    WHERE publication > ? AND path != ?
-                    GROUP BY path
                 )
-                SELECT v.*, l.pub AS publication, h.note AS public_note, p.session AS pub_session,
-                       p.reason, s.worker_id, fn.note AS file_note
-                FROM latest l
-                JOIN history h ON h.path = l.path AND h.publication = l.pub
-                JOIN publications p ON p.id = l.pub
-                JOIN versions v ON v.id = h.version
-                LEFT JOIN sessions s ON s.id = p.session
-                LEFT JOIN file_notes fn ON fn.version = v.id AND fn.session = p.session
-                WHERE p.session IS NOT NULL AND p.session != ? AND h.path != '/'
-                  AND v.tier = ? AND v.mode != 0
-                ORDER BY l.pub DESC, h.path ASC
-                """,
-                (pub_threshold, path, self.session, int(Tier.SOURCE)),
-            ).fetchall()
-            non_dir_cross = [r for r in cross_rows if not stat.S_ISDIR(int(r["mode"]))]
-            if non_dir_cross:
-                cross_sem_map = self.store.get_version_semantics([int(r["id"]) for r in non_dir_cross])
-                matched_cross: list[tuple[tuple[str, ...], sqlite3.Row, Any]] = []
-                for cr in non_dir_cross:
-                    cvid = int(cr["id"])
-                    csem = cross_sem_map.get(cvid)
-                    if csem is None:
-                        continue
-                    overlap = _semantic_overlap_symbols(csem.touched_symbols, qual_eff_syms)
-                    if overlap:
-                        matched_cross.append((overlap, cr, csem))
-                matched_cross.sort(key=lambda item: (-len(item[0]), -int(item[1]["publication"]), str(item[1]["path"])))
-
-                emitted_cross = 0
-                for overlap, cr, csem in matched_cross:
-                    if emitted_cross >= MAX_CROSS_FILE_PEER_UPDATES_PER_TOUCH:
-                        break
-                    peer_path = str(cr["path"])
-                    peer_vid = int(cr["id"])
-                    if not self._claim_notice_delivery_in_tx(
-                        PassiveNoticeKind.PEER_UPDATE, f"{peer_path}:{peer_vid}"
-                    ):
-                        continue
-                    peer_pub_id = int(cr["publication"])
-                    peer_handle = f"{peer_path}@v{cr['version']}"
-                    author_label = short_session_label(str(cr["pub_session"]), cr["worker_id"])
-                    explicit_notes = list(dict.fromkeys(v for v in (cr["file_note"], cr["public_note"]) if v))
-                    reason_text = str(cr["reason"] or "").strip()
-                    note_msg = " | ".join(explicit_notes) if explicit_notes else reason_text
-                    note_suffix = f' | "{_compact_note(note_msg, 140)}"' if note_msg else ""
-                    if explicit_notes:
-                        combined_inline = " | ".join(explicit_notes)
-                        inline_digest = hashlib.sha256(combined_inline.encode("utf-8")).hexdigest()[:12]
-                        self._claim_notice_delivery_in_tx(
-                            PassiveNoticeKind.FILE_NOTE, f"{peer_path}:{peer_vid}:{inline_digest}"
-                        )
-                        for single_note in explicit_notes:
-                            single_digest = hashlib.sha256(single_note.encode("utf-8")).hexdigest()[:12]
-                            self._claim_notice_delivery_in_tx(
-                                PassiveNoticeKind.FILE_NOTE, f"{peer_path}:{peer_vid}:{single_digest}"
-                            )
-                    ov_str = _format_overlap_list(overlap, limit=3)
-                    lines_delta = csem.changed_lines or "+0/-0"
-                    action_hint = f"pf sync; pf show {peer_handle}" if peer_pub_id > basis else f"pf show {peer_handle}"
-                    line = (
-                        f"! peer update: {peer_handle} [{author_label}, pub #{peer_pub_id}] "
-                        f"overlaps {ov_str} ({lines_delta}){note_suffix} ({action_hint})"
-                    )
-                    notices.append(
-                        PassiveNotice(
-                            kind=PassiveNoticeKind.PEER_UPDATE,
-                            path=peer_path,
-                            line=line,
-                            metadata={
-                                "peer_handle": peer_handle,
-                                "author": str(cr["pub_session"]),
-                                "author_label": author_label,
-                                "publication": peer_pub_id,
-                                "symbols": list(format_symbol_tokens(csem)),
-                                "overlapping_symbols": list(overlap),
-                                "matched_by": "symbol",
-                                "trigger_path": path,
-                                "note": note_msg or None,
-                            },
-                        )
-                    )
-                    emitted_cross += 1
 
         # ------------------------------------------------------------------
-        # Channel 2: Dead-Ends (explicit `-m` only, auto-silenced > 2 trunk advances)
+        # Priority 5 — Channel 2: Same-path `dead_end` (explicit `-m` only, auto-silenced > 2 trunk advances)
         # ------------------------------------------------------------------
         de_rows = self.db.execute(
             """
@@ -1805,10 +1940,7 @@ class FileQueries:
         ).fetchall()
         for row in de_rows:
             t_paths = tuple(str(p) for p in (json.loads(row["target_paths"]) if row["target_paths"] else ()))
-            t_syms = tuple(str(s) for s in (json.loads(row["touched_symbols"]) if row["touched_symbols"] else ()))
-            path_match = path in t_paths
-            sym_match = bool(eff_syms and t_syms and _semantic_overlap_symbols(t_syms, eff_syms))
-            if not path_match and not sym_match:
+            if path not in t_paths:
                 continue
 
             from .dead_ends import _row_to_record
@@ -1816,54 +1948,161 @@ class FileQueries:
             rec = _row_to_record(row)
             if not rec.eligible_for_passive_notice:
                 continue
-            if is_dead_end_silenced_for_path(self.store, rec, path if path_match else None):
+            if is_dead_end_silenced_for_path(self.store, rec, path):
                 continue
-            if not self._claim_notice_delivery_in_tx(PassiveNoticeKind.DEAD_END, rec.dead_end_id):
+            if self._is_notice_delivered_in_tx(PassiveNoticeKind.DEAD_END, rec.dead_end_id):
                 continue
 
             author_label = short_session_label(rec.session_id, row["worker_id"])
-            sym_str = f" ({', '.join(rec.touched_symbols[:3])})" if rec.touched_symbols else ""
+            path_syms = self._dead_end_symbols_for_path(rec, path, local_row)
+            path_label = path if len(rec.target_paths) <= 1 else f"{path} (+{len(rec.target_paths) - 1} files)"
+            sym_str = f" ({', '.join(path_syms[:3])})" if path_syms else ""
             rc_str = f" exit={rec.last_exit_code}" if rec.last_exit_code is not None else ""
             line = (
-                f'! dead-end {rec.dead_end_id} [{author_label}] {path}{sym_str}{rc_str}: '
+                f'! dead-end {rec.dead_end_id} [{author_label}] {path_label}{sym_str}{rc_str}: '
                 f'"{_compact_note(rec.note, 140)}" (pf show {rec.dead_end_id})'
             )
-            notices.append(
-                PassiveNotice(
-                    kind=PassiveNoticeKind.DEAD_END,
-                    path=path,
-                    line=line,
-                    metadata={
-                        "dead_end_id": rec.dead_end_id,
-                        "author": rec.session_id,
-                        "author_label": author_label,
-                        "touched_symbols": list(rec.touched_symbols),
-                        "last_exit_code": rec.last_exit_code,
-                        "note": rec.note,
-                    },
+            candidates.append(
+                _PendingNotice(
+                    priority=5,
+                    order=_next_order(),
+                    notice=PassiveNotice(
+                        kind=PassiveNoticeKind.DEAD_END,
+                        path=path,
+                        line=line,
+                        metadata={
+                            "dead_end_id": rec.dead_end_id,
+                            "author": rec.session_id,
+                            "author_label": author_label,
+                            "target_paths": list(rec.target_paths),
+                            "touched_symbols": list(path_syms),
+                            "last_exit_code": rec.last_exit_code,
+                            "note": rec.note,
+                        },
+                    ),
+                    delivery_key=(PassiveNoticeKind.DEAD_END, rec.dead_end_id),
                 )
             )
 
         # ------------------------------------------------------------------
-        # Channel 3: Read-Only In-Flight Awareness ("施工牌") — ZERO draft content leak!
+        # Priority 6 — Tier 2 artifact causal upstream update (OS-level `pf_activity_reads`)
         # ------------------------------------------------------------------
-        active_peers = self.in_flight_peers(paths=[path], touched_symbols=eff_syms)
-        for peer in active_peers:
-            # Strictly at most once per (peer, file) per session.
-            if not self._claim_notice_delivery_in_tx(
-                PassiveNoticeKind.IN_FLIGHT, f"{peer.session_id}:{peer.path}"
-            ):
+        if local_row is not None and int(local_row["tier"]) == int(Tier.ARTIFACT):
+            if artifact_upstream_cache is None:
+                from .staleness import StalenessEngine
+
+                upstream_paths = StalenessEngine(self.store, self.session).live_artifact_upstream_reads([path]).get(
+                    path, ()
+                )
+            else:
+                upstream_paths = artifact_upstream_cache.get(path, ())
+
+            for up_path in upstream_paths:
+                up_pub = self._query_latest_trunk_pub_in_tx(up_path)
+                if (
+                    up_pub is None
+                    or up_pub["pub_session"] is None
+                    or str(up_pub["pub_session"]) == self.session
+                ):
+                    continue
+                up_pub_id = int(up_pub["publication"])
+                if up_pub_id <= basis:
+                    continue
+                up_vid = int(up_pub["id"])
+                up_key = f"{up_path}:{up_vid}"
+                if self._is_notice_delivered_in_tx(PassiveNoticeKind.PEER_UPDATE, up_key):
+                    continue
+                up_handle = f"{up_path}@v{up_pub['version']}"
+                up_author = short_session_label(str(up_pub["pub_session"]), up_pub["worker_id"])
+                up_notes = list(dict.fromkeys(v for v in (up_pub["file_note"], up_pub["public_note"]) if v))
+                up_reason = str(up_pub["reason"] or "").strip()
+                up_msg = " | ".join(up_notes) if up_notes else up_reason
+                note_suffix = f' | "{_compact_note(up_msg, 120)}"' if up_msg else ""
+                up_inline_keys = self._inline_file_note_claim_keys(up_path, up_vid, up_notes)
+                line = (
+                    f"! peer update: {up_handle} [{up_author}, pub #{up_pub_id}] "
+                    f"upstream of {path}{note_suffix} (pf sync; pf show {up_handle})"
+                )
+                candidates.append(
+                    _PendingNotice(
+                        priority=6,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.PEER_UPDATE,
+                            path=up_path,
+                            line=line,
+                            metadata={
+                                "peer_handle": up_handle,
+                                "author": str(up_pub["pub_session"]),
+                                "author_label": up_author,
+                                "publication": up_pub_id,
+                                "matched_by": "artifact_upstream",
+                                "trigger_path": path,
+                                "artifact_path": path,
+                                "note": up_msg or None,
+                            },
+                        ),
+                        delivery_key=(PassiveNoticeKind.PEER_UPDATE, up_key),
+                        extra_claim_keys=up_inline_keys,
+                    )
+                )
+
+        return candidates
+
+    def _finalize_candidates_in_tx(
+        self,
+        candidates: Sequence[_PendingNotice],
+        *,
+        max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
+        max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+    ) -> PassiveContextResult:
+        """Sort by strict 6-level priority, deduplicate, cap, and claim ONLY rendered deliveries."""
+        if not candidates:
+            return PassiveContextResult(notices=(), text="")
+
+        ordered = sorted(candidates, key=lambda c: (c.priority, c.order))
+        deduped: list[_PendingNotice] = []
+        seen_keys: set[tuple[PassiveNoticeKind, str]] = set()
+        covered_inline_keys: set[tuple[PassiveNoticeKind, str]] = set()
+        for cand in ordered:
+            if cand.delivery_key in seen_keys or cand.delivery_key in covered_inline_keys:
                 continue
-            notices.append(
-                PassiveNotice(
-                    kind=PassiveNoticeKind.IN_FLIGHT,
-                    path=peer.path,
-                    line=peer.format_one_line(),
-                    metadata=peer.to_dict(),
-                )
-            )
+            seen_keys.add(cand.delivery_key)
+            covered_inline_keys.update(cand.extra_claim_keys)
+            deduped.append(cand)
 
-        return notices
+        kept_indices, text = _cap_pf_context_indices(
+            [c.notice.line for c in deduped],
+            max_lines=max_lines,
+            max_chars=max_chars,
+        )
+        rendered: list[PassiveNotice] = []
+        for idx in kept_indices:
+            cand = deduped[idx]
+            self._claim_notice_delivery_in_tx(cand.delivery_key[0], cand.delivery_key[1])
+            for extra_kind, extra_key in cand.extra_claim_keys:
+                self._claim_notice_delivery_in_tx(extra_kind, extra_key)
+            rendered.append(cand.notice)
+
+        return PassiveContextResult(notices=tuple(rendered), text=text)
+
+    def _evaluate_touch_in_tx(
+        self,
+        path: str,
+        *,
+        touched_symbols: Sequence[str] = (),
+        record_touch: bool = True,
+        max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
+        max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+    ) -> list[PassiveNotice]:
+        _ = touched_symbols
+        candidates = self._collect_touch_candidates_in_tx(
+            path,
+            record_touch=record_touch,
+            order_counter=[0],
+        )
+        res = self._finalize_candidates_in_tx(candidates, max_lines=max_lines, max_chars=max_chars)
+        return list(res.notices)
 
     def on_file_touch(
         self,
@@ -1877,16 +2116,17 @@ class FileQueries:
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     ) -> PassiveContextResult:
         """Evaluate all high-SNR passive reminder channels when `session` reads or writes `path`."""
-        _ = op
+        _ = (op, touched_symbols)
         rel = normalize_workspace_path(path, cwd=cwd)
         with self.store.transaction(invalidate_meta=False):
-            notices = self._evaluate_touch_in_tx(
+            candidates = self._collect_touch_candidates_in_tx(
                 rel,
-                touched_symbols=touched_symbols,
                 record_touch=record_touch,
+                order_counter=[0],
             )
-        text = _cap_pf_context([n.line for n in notices], max_lines=max_lines, max_chars=max_chars)
-        return PassiveContextResult(notices=tuple(notices), text=text)
+            return self._finalize_candidates_in_tx(candidates, max_lines=max_lines, max_chars=max_chars)
+
+    passive_context_for_path = on_file_touch
 
     def passive_context_for_paths(
         self,
@@ -1899,8 +2139,8 @@ class FileQueries:
         max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     ) -> PassiveContextResult:
-        """Batch-evaluate gated passive notices across multiple touched paths."""
-        _ = op
+        """Batch-evaluate gated passive notices across multiple touched paths (capture-after-cap)."""
+        _ = (op, touched_symbols_by_path)
         norm_paths: list[str] = []
         seen: set[str] = set()
         for p in paths:
@@ -1912,15 +2152,48 @@ class FileQueries:
                 seen.add(rel)
                 norm_paths.append(rel)
 
-        all_notices: list[PassiveNotice] = []
+        if not norm_paths:
+            return PassiveContextResult(notices=(), text="")
+
         with self.store.transaction(invalidate_meta=False):
+            # Pre-check if any touched path is a live Tier 2 artifact so StalenessEngine runs at most once per batch.
+            artifact_paths: list[str] = []
+            for i in range(0, len(norm_paths), 400):
+                chunk = norm_paths[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for r in self.db.execute(
+                    f"""
+                    SELECT n.path
+                    FROM nodes n
+                    JOIN versions v ON v.id = n.version
+                    WHERE n.session = ? AND n.path IN ({placeholders}) AND v.tier = ?
+                    """,
+                    (self.session, *chunk, int(Tier.ARTIFACT)),
+                ).fetchall():
+                    artifact_paths.append(str(r["path"]))
+
+            upstream_cache: dict[str, tuple[str, ...]] = {}
+            if artifact_paths:
+                from .staleness import StalenessEngine
+
+                upstream_cache = StalenessEngine(self.store, self.session).live_artifact_upstream_reads(artifact_paths)
+
+            order_counter = [0]
+            all_candidates: list[_PendingNotice] = []
             for rel in norm_paths:
-                syms = (touched_symbols_by_path or {}).get(rel, ())
-                all_notices.extend(
-                    self._evaluate_touch_in_tx(rel, touched_symbols=syms, record_touch=record_touch)
+                all_candidates.extend(
+                    self._collect_touch_candidates_in_tx(
+                        rel,
+                        record_touch=record_touch,
+                        order_counter=order_counter,
+                        artifact_upstream_cache=upstream_cache,
+                    )
                 )
-        text = _cap_pf_context([n.line for n in all_notices], max_lines=max_lines, max_chars=max_chars)
-        return PassiveContextResult(notices=tuple(all_notices), text=text)
+            return self._finalize_candidates_in_tx(
+                all_candidates,
+                max_lines=max_lines,
+                max_chars=max_chars,
+            )
 
     def passive_context_for_activity(
         self,
@@ -2068,18 +2341,21 @@ class FileQueries:
         return out
 
     def draft_symbol_evolution(self) -> dict[str, dict[str, Any]]:
-        """Compute symbol evolution (base -> draft) for each Tier 1 draft in this session."""
+        """Compute symbol evolution (base -> draft) and trunk-dir membership for each draft."""
         evolution: dict[str, dict[str, Any]] = {}
+        trunk_dirs = self._trunk_dirs_in_tx()
         for d in self.store.drafts(self.session):
             path = str(d["path"])
             if path == "/":
                 continue
             vid = int(d["version_id"])
             base_vid = int(d["base_version_id"]) if d["base_version_id"] is not None else None
+            in_trunk_dir = (base_vid is not None) or (parent_path(path) in trunk_dirs)
             if int(d["tier"]) != int(Tier.SOURCE):
                 evolution[path] = {
                     "changed_lines": f"tier2 ({d['size']}B)",
                     "symbols": [],
+                    "in_trunk_dir": in_trunk_dir,
                 }
                 continue
             draft_row = self.db.execute("SELECT * FROM versions WHERE id=?", (vid,)).fetchone()
@@ -2096,5 +2372,6 @@ class FileQueries:
             evolution[path] = {
                 "changed_lines": sem.changed_lines if sem is not None else "+0/-0",
                 "symbols": list(format_symbol_tokens(sem)),
+                "in_trunk_dir": in_trunk_dir,
             }
         return evolution

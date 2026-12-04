@@ -442,6 +442,11 @@ def _strip_stderr_to_stdout(seg_tokens: Sequence[_NormTok]) -> list[_NormTok]:
     return out if out else list(seg_tokens)
 
 
+_TIMEOUT_VALUE_FLAGS = frozenset({"-k", "-s", "--kill-after", "--signal"})
+_TIMEOUT_BOOL_FLAGS = frozenset({"-v", "--verbose", "--preserve-status", "--foreground"})
+_TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+
+
 def _strip_leading_time(seg_tokens: Sequence[_NormTok]) -> list[_NormTok]:
     """Strip leading shell `time` timing wrapper (`time`, `time -p`, `time --`) when followed by a command."""
     toks = list(seg_tokens)
@@ -458,6 +463,89 @@ def _strip_leading_time(seg_tokens: Sequence[_NormTok]) -> list[_NormTok]:
             break
         toks = toks[idx:]
     return toks
+
+
+def _strip_leading_timeout(seg_tokens: Sequence[_NormTok]) -> list[_NormTok]:
+    """Strip leading `timeout [flags] <dur>` wrapper when followed by a command."""
+    toks = list(seg_tokens)
+    while toks:
+        first = toks[0]
+        if first.is_op or first.was_quoted or PurePosixPath(first.text).name != "timeout":
+            break
+        idx = 1
+        valid = True
+        while idx < len(toks):
+            t = toks[idx]
+            if t.is_op:
+                valid = False
+                break
+            if t.was_quoted:
+                break
+            txt = t.text
+            if txt == "--":
+                idx += 1
+                break
+            if txt in _TIMEOUT_VALUE_FLAGS:
+                if idx + 1 >= len(toks) or toks[idx + 1].is_op:
+                    valid = False
+                    break
+                idx += 2
+                continue
+            if txt in _TIMEOUT_BOOL_FLAGS or txt.startswith(("--signal=", "--kill-after=")):
+                idx += 1
+                continue
+            if txt.startswith(("-s", "-k")) and len(txt) > 2:
+                idx += 1
+                continue
+            if txt.startswith("-") and txt != "-":
+                valid = False
+                break
+            break
+        if not valid or idx >= len(toks):
+            break
+        dur_tok = toks[idx]
+        if dur_tok.is_op or not _TIMEOUT_DURATION_RE.fullmatch(dur_tok.text):
+            break
+        idx += 1
+        if idx >= len(toks) or not any(not t.is_op for t in toks[idx:]):
+            break
+        toks = toks[idx:]
+    return toks
+
+
+def _strip_leading_timing_wrappers(seg_tokens: Sequence[_NormTok]) -> list[_NormTok]:
+    """Strip any combination of leading `time` and `timeout` wrappers until fixed point."""
+    toks = list(seg_tokens)
+    while True:
+        nxt = _strip_leading_timeout(_strip_leading_time(toks))
+        if len(nxt) == len(toks):
+            return nxt
+        toks = nxt
+
+
+def _is_harmless_mkdir_p_segment(seg_tokens: Sequence[_NormTok]) -> bool:
+    """Return True if `seg_tokens` is a pure `mkdir -p <dir...>` with no redirections or mode flags."""
+    if len(seg_tokens) < 3 or any(t.is_op for t in seg_tokens):
+        return False
+    first = seg_tokens[0]
+    if first.was_quoted or PurePosixPath(first.text).name != "mkdir":
+        return False
+    saw_p = False
+    saw_dir = False
+    after_dd = False
+    for tok in seg_tokens[1:]:
+        txt = tok.text
+        if not after_dd and not tok.was_quoted and txt == "--":
+            after_dd = True
+            continue
+        if not after_dd and not tok.was_quoted and txt in ("-p", "--parents"):
+            saw_p = True
+            continue
+        if not after_dd and not tok.was_quoted and txt.startswith("-"):
+            return False
+        if txt:
+            saw_dir = True
+    return saw_p and saw_dir
 
 
 def _is_pure_head_or_tail_args(args: Sequence[str], *, count_flag_re: re.Pattern[str]) -> bool:
@@ -558,10 +646,26 @@ def normalize_command_key(cmd: str, cwd: str = ".") -> tuple[str, str]:
     for list_op, pipe_segs in pipelines:
         cleaned_segs = [_strip_stderr_to_stdout(seg) for _, seg in pipe_segs]
         if cleaned_segs:
-            cleaned_segs[0] = _strip_leading_time(cleaned_segs[0])
+            cleaned_segs[0] = _strip_leading_timing_wrappers(cleaned_segs[0])
         while len(cleaned_segs) > 1 and _is_pure_display_pipe_segment(cleaned_segs[-1]):
             cleaned_segs.pop()
         norm_entries.append((list_op, cleaned_segs))
+
+    # Drop harmless `mkdir -p <dir...> &&` prefixes (both leading and after `&&`/`;`, e.g. `cd /app && mkdir -p out && ...`).
+    idx = 0
+    while idx < len(norm_entries):
+        if (
+            idx + 1 < len(norm_entries)
+            and norm_entries[idx + 1][0] == "&&"
+            and (idx == 0 or norm_entries[idx][0] in ("&&", ";"))
+            and len(norm_entries[idx][1]) == 1
+            and _is_harmless_mkdir_p_segment(norm_entries[idx][1][0])
+        ):
+            preserved_op = norm_entries[idx][0] if idx > 0 else None
+            norm_entries[idx + 1] = (preserved_op, norm_entries[idx + 1][1])
+            norm_entries.pop(idx)
+            continue
+        idx += 1
 
     # Drop a leading no-op `cd <dir> &&` when `<dir>` matches `norm_cwd`.
     while len(norm_entries) >= 2 and norm_entries[1][0] == "&&":
@@ -728,6 +832,7 @@ class StaleCommandRecord:
     transitive_via: tuple[str, ...] = ()
     root_drifts: tuple[InputDrift, ...] = ()
     produced_paths: tuple[str, ...] = ()
+    reads_trunk_path: bool = False
 
     @property
     def is_transitive(self) -> bool:
@@ -758,6 +863,7 @@ class StaleCommandRecord:
             "transitive_via": list(self.transitive_via),
             "root_drifts": [d.to_dict() for d in self.root_drifts],
             "produced_paths": list(self.produced_paths),
+            "reads_trunk_path": self.reads_trunk_path,
             "compact": self.format_compact(),
         }
 
@@ -1612,6 +1718,267 @@ def _is_superseded_artifact_producer(
     return _is_pure_artifact_producer_command(act, tier2_writes)
 
 
+def _extract_raw_unwrapped_command(seg: ShellSegment) -> tuple[str | None, tuple[str, ...]]:
+    """Like `_unwrap_segment_command`, but preserves directory prefix on the unwrapped command token."""
+    cleaned: list[str] = []
+    i = 0
+    toks = seg.tokens
+    while i < len(toks):
+        tok = toks[i]
+        if tok in (">&", "<&", ">", ">>", ">|", "&>", "&>>", "<", "<>", "<<", "<<<"):
+            if cleaned and cleaned[-1].isdigit():
+                cleaned.pop()
+            i += 2 if i + 1 < len(toks) else 1
+            continue
+        cleaned.append(tok)
+        i += 1
+
+    idx = 0
+    while idx < len(cleaned) and _ENV_ASSIGN_RE.match(cleaned[idx]):
+        idx += 1
+    if idx < len(cleaned) and PurePosixPath(cleaned[idx]).name == "env":
+        scan = idx + 1
+        while scan < len(cleaned):
+            t = cleaned[scan]
+            if _ENV_ASSIGN_RE.match(t):
+                scan += 1
+            elif t in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") and scan + 1 < len(cleaned):
+                scan += 2
+            elif t.startswith("-"):
+                scan += 1
+            else:
+                break
+        if scan < len(cleaned):
+            idx = scan
+    if idx >= len(cleaned):
+        return None, ()
+
+    raw_cmd = cleaned[idx]
+    args = list(cleaned[idx + 1 :])
+    while raw_cmd:
+        name = PurePosixPath(raw_cmd).name
+        if name in _SHELL_COMPOUND_PREFIXES:
+            j = 0
+            while j < len(args) and _ENV_ASSIGN_RE.match(args[j]):
+                j += 1
+            if j >= len(args):
+                return None, ()
+            raw_cmd = args[j]
+            args = args[j + 1 :]
+            continue
+        if name == "command":
+            j = 0
+            lookup_only = False
+            while j < len(args):
+                a = args[j]
+                if a == "--":
+                    j += 1
+                    break
+                if not a.startswith("-") or a == "-":
+                    break
+                if any(ch in ("v", "V") for ch in a[1:]):
+                    lookup_only = True
+                    break
+                j += 1
+            if lookup_only or j >= len(args):
+                break
+            raw_cmd = args[j]
+            args = args[j + 1 :]
+            continue
+        if name == "time":
+            j = 0
+            while j < len(args) and args[j].startswith("-") and args[j] != "--":
+                j += 1
+            if j < len(args) and args[j] == "--":
+                j += 1
+            if j >= len(args):
+                break
+            raw_cmd = args[j]
+            args = args[j + 1 :]
+            continue
+        if name == "nohup":
+            if not args:
+                break
+            raw_cmd = args[0]
+            args = args[1:]
+            continue
+        if name == "timeout":
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a == "--":
+                    j += 1
+                    break
+                if a in ("-k", "-s", "--kill-after", "--signal"):
+                    j += 2
+                    continue
+                if a.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if j + 1 >= len(args):
+                break
+            j += 1
+            raw_cmd = args[j]
+            args = args[j + 1 :]
+            continue
+        break
+    return raw_cmd, tuple(args)
+
+
+def _extract_script_operand_from_interpreter(cmd_name: str, args: Sequence[str]) -> str | None:
+    """Return the directly invoked script operand for a script interpreter, or None."""
+    if _PYTHON_BIN_RE.fullmatch(cmd_name):
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a == "-":
+                return None
+            if not a.startswith("-"):
+                return a
+            if a in ("-c", "-m"):
+                return None
+            if a in ("-W", "-X", "--check-hash-based-pycs"):
+                i += 2
+                continue
+            if a.startswith("--"):
+                i += 1
+                continue
+            for ch in a[1:]:
+                if ch in ("c", "m"):
+                    return None
+                if ch in ("W", "X"):
+                    break
+            i += 1
+        return args[i] if i < len(args) and args[i] != "-" else None
+
+    if cmd_name in _SHELL_BIN_NAMES:
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a == "-":
+                return None
+            if not a.startswith("-") and not a.startswith("+"):
+                return a
+            if a in ("-o", "+o", "--rcfile", "--init-file"):
+                i += 2
+                continue
+            if a.startswith("--") or a.startswith("+"):
+                i += 1
+                continue
+            if "c" in a[1:]:
+                return None
+            i += 1
+        return args[i] if i < len(args) and args[i] != "-" else None
+
+    if cmd_name in ("node", "nodejs", "perl", "ruby", "Rscript", "julia", "lua"):
+        inline_flags = {"-e", "-E", "-p", "--eval", "--print"}
+        value_flags = {
+            "-r", "--require", "-C", "--conditions", "--import", "--loader", "--input-type",
+            "-I", "-M", "-m", "-x", "-K", "-F", "-l",
+        }
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                i += 1
+                break
+            if a == "-":
+                return None
+            if not a.startswith("-"):
+                return a
+            if a in inline_flags or a.startswith(("--eval=", "--print=")):
+                return None
+            if a in value_flags:
+                i += 2
+                continue
+            if a.startswith("--"):
+                i += 1
+                continue
+            if cmd_name in ("node", "nodejs") and any(ch in ("e", "p") for ch in a[1:]):
+                return None
+            if cmd_name == "perl" and any(ch in ("e", "E") for ch in a[1:]):
+                return None
+            if cmd_name == "ruby" and "e" in a[1:]:
+                return None
+            i += 1
+        return args[i] if i < len(args) and args[i] != "-" else None
+
+    return None
+
+
+def _match_script_in_reads(raw_script: str, eff_cwd: str, read_paths: Collection[str]) -> str | None:
+    """Resolve `raw_script` against `eff_cwd` and match against OS-level `act.reads`."""
+    cand = raw_script.strip()
+    if not cand or cand == "-":
+        return None
+
+    # Combine with effective cwd when relative.
+    if cand.startswith("/") or eff_cwd in ("", "."):
+        norm = posixpath.normpath(cand)
+    else:
+        norm = posixpath.normpath(posixpath.join(eff_cwd, cand))
+
+    if not norm.startswith("/") and not norm.startswith(".."):
+        rel = norm.lstrip("./") if norm.startswith("./") else norm
+        if rel in read_paths:
+            return rel
+
+    # Match absolute paths (e.g. `/app/work/tmp.py` or `cd /app/work && python tmp.py`) by longest path suffix in reads.
+    norm_abs = norm if norm.startswith("/") else "/" + norm.lstrip("/")
+    matches = [rp for rp in read_paths if norm_abs == "/" + rp or norm_abs.endswith("/" + rp)]
+    if matches:
+        return max(matches, key=len)
+    return None
+
+
+def _has_deleted_invoked_script(act: _ActivityInfo, live: dict[str, LiveFileNode]) -> bool:
+    """Return True if `act`'s directly invoked script file has been deleted from `live` (and no outputs survive)."""
+    if any(wpath in live for wpath in act.writes):
+        return False
+    if not act.reads:
+        return False
+
+    parsed = parse_shell_command(act.cmd)
+    if parsed.parse_error or not parsed.segments:
+        return False
+
+    eff_cwd = (act.cwd or ".").strip() or "."
+    for seg in parsed.segments:
+        raw_cmd, args = _extract_raw_unwrapped_command(seg)
+        if not raw_cmd:
+            continue
+        cmd_name = PurePosixPath(raw_cmd).name
+        if cmd_name == "cd":
+            if args and not args[0].startswith("-"):
+                target_dir = args[0]
+                if target_dir.startswith("/") or eff_cwd in ("", "."):
+                    eff_cwd = posixpath.normpath(target_dir)
+                else:
+                    eff_cwd = posixpath.normpath(posixpath.join(eff_cwd, target_dir))
+            continue
+
+        script_candidates: list[str] = []
+        if "/" in raw_cmd:
+            script_candidates.append(raw_cmd)
+        interp_script = _extract_script_operand_from_interpreter(cmd_name, args)
+        if interp_script:
+            script_candidates.append(interp_script)
+
+        for cand in script_candidates:
+            matched_read = _match_script_in_reads(cand, eff_cwd, act.reads)
+            if matched_read is not None and matched_read not in live:
+                return True
+
+    return False
+
+
 class StalenessEngine:
     """Computes `STALE ARTIFACTS`, `STALE COMMANDS`, and reverse impact graphs."""
 
@@ -1628,8 +1995,9 @@ class StalenessEngine:
         dict[str, _ActivityInfo],
         dict[tuple[str, str], _ActivityInfo],
         set[str],
+        set[str],
     ]:
-        """Load live files, activities, live-artifact producers, latest-per-command map, and session-known paths."""
+        """Load live files, activities, live-artifact producers, latest-per-command map, known paths, and trunk paths."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
             max_pub = max(int(sess_row["basis"]), int(sess_row["dispatch"]))
@@ -1654,6 +2022,7 @@ class StalenessEngine:
             # or in this session itself so cross-session unpublished private drafts are
             # never leaked as "now deleted".
             known_paths: set[str] = set(live)
+            trunk_paths: set[str] = set()
             for hr in self.store.db.execute(
                 """
                 SELECT DISTINCT h.path
@@ -1664,6 +2033,22 @@ class StalenessEngine:
                 (max_pub,),
             ).fetchall():
                 known_paths.add(str(hr["path"]))
+            for thr in self.store.db.execute(
+                """
+                WITH latest_h AS (
+                    SELECT path, MAX(publication) AS pub
+                    FROM history
+                    GROUP BY path
+                )
+                SELECT h.path, v.mode
+                FROM latest_h lh
+                JOIN history h ON h.path = lh.path AND h.publication = lh.pub
+                JOIN versions v ON v.id = h.version
+                WHERE v.mode != 0
+                """
+            ).fetchall():
+                if not stat.S_ISDIR(int(thr["mode"])):
+                    trunk_paths.add(str(thr["path"]))
             for cr in self.store.db.execute(
                 "SELECT DISTINCT path FROM changes WHERE session = ?",
                 (self.session,),
@@ -1820,7 +2205,37 @@ class StalenessEngine:
             key = normalize_command_key(act.cmd, act.cwd)
             latest_by_cmd[key] = act
 
-        return live, activities, producers, latest_by_cmd, known_paths
+        return live, activities, producers, latest_by_cmd, known_paths, trunk_paths
+
+    def live_artifact_upstream_reads(
+        self,
+        artifact_paths: Collection[str] | None = None,
+    ) -> dict[str, tuple[str, ...]]:
+        """Map live Tier 2 artifact path -> sorted causal upstream read paths (direct + transitive)."""
+        _, _, producers, _, _, _ = self._load_graph_state()
+        targets = (
+            [p for p in artifact_paths if p in producers]
+            if artifact_paths is not None
+            else sorted(producers)
+        )
+        result: dict[str, tuple[str, ...]] = {}
+        for art_path in targets:
+            visited: set[str] = {art_path}
+            upstream: set[str] = set()
+            stack: list[str] = [art_path]
+            while stack:
+                cur = stack.pop()
+                prod = producers.get(cur)
+                if prod is None:
+                    continue
+                for in_path in _causal_reads_for_artifact(prod, cur):
+                    upstream.add(in_path)
+                    if in_path not in visited and in_path in producers:
+                        visited.add(in_path)
+                        stack.append(in_path)
+            if upstream:
+                result[art_path] = tuple(sorted(upstream))
+        return result
 
     def _direct_drifts_for_activity(
         self,
@@ -1884,6 +2299,7 @@ class StalenessEngine:
         producers: dict[str, _ActivityInfo],
         latest_by_cmd: dict[tuple[str, str], _ActivityInfo],
         known_paths: set[str] | None = None,
+        trunk_paths: set[str] | None = None,
     ) -> tuple[dict[str, StaleArtifactDetail], list[StaleCommandRecord]]:
         # Pass 1: Direct artifact staleness (OS-level happens-before filtered).
         stale_artifacts: dict[str, StaleArtifactDetail] = {}
@@ -1943,13 +2359,18 @@ class StalenessEngine:
 
         # Pass 3: Stale commands across latest run of each normalized (cmd, cwd).
         producer_act_ids = {prod.act_id for prod in producers.values()}
+        trunk_path_set = trunk_paths or set()
         stale_commands: list[StaleCommandRecord] = []
         for _, act in sorted(latest_by_cmd.items(), key=lambda kv: (kv[1].started_ns, kv[1].act_id)):
             if not act.reads:
                 continue
+            if act.exit_code is not None and act.exit_code != 0:
+                continue
             if not _is_staleness_eligible_command(act, producer_act_ids):
                 continue
             if _is_superseded_artifact_producer(act, live, producers, stale_artifacts):
+                continue
+            if _has_deleted_invoked_script(act, live):
                 continue
             direct = self._direct_drifts_for_activity(act, live, known_paths=known_paths)
             via: list[str] = []
@@ -1975,6 +2396,7 @@ class StalenessEngine:
                         transitive_via=tuple(sorted(set(via))),
                         root_drifts=_dedupe_drifts(roots),
                         produced_paths=tuple(sorted(act.writes)),
+                        reads_trunk_path=any(p in trunk_path_set for p in act.reads),
                     )
                 )
 
@@ -2080,12 +2502,13 @@ class StalenessEngine:
 
     def analyze(self) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS`, `STALE COMMANDS`, and `STALE TESTS` for the session."""
-        live, activities, producers, latest_by_cmd, known_paths = self._load_graph_state()
+        live, activities, producers, latest_by_cmd, known_paths, trunk_paths = self._load_graph_state()
         stale_artifacts_map, stale_commands = self._compute_staleness(
             live,
             producers,
             latest_by_cmd,
             known_paths=known_paths,
+            trunk_paths=trunk_paths,
         )
         stale_tests = self._compute_stale_tests(
             live,
@@ -2128,12 +2551,13 @@ class StalenessEngine:
 
     def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
         """Compute impacted stale & fresh artifacts, commands, and test cases for `paths` (or current drafts)."""
-        live, activities, producers, latest_by_cmd, known_paths = self._load_graph_state()
+        live, activities, producers, latest_by_cmd, known_paths, trunk_paths = self._load_graph_state()
         stale_artifacts_map, stale_commands = self._compute_staleness(
             live,
             producers,
             latest_by_cmd,
             known_paths=known_paths,
+            trunk_paths=trunk_paths,
         )
         all_stale_tests = self._compute_stale_tests(
             live,
@@ -2210,9 +2634,13 @@ class StalenessEngine:
         impacted_fresh_commands: list[DependentCommand] = []
 
         for _, act in sorted(latest_by_cmd.items(), key=lambda kv: (kv[1].started_ns, kv[1].act_id)):
+            if act.exit_code is not None and act.exit_code != 0:
+                continue
             if not _is_staleness_eligible_command(act, producer_act_ids):
                 continue
             if _is_superseded_artifact_producer(act, live, producers, stale_artifacts_map):
+                continue
+            if _has_deleted_invoked_script(act, live):
                 continue
             matched_reads = sorted(p for p in act.reads if p in closure_paths)
             if not matched_reads:
