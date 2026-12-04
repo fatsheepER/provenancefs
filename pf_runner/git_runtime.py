@@ -55,7 +55,7 @@ from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec
 from pf_plugins.harbor.spec import HarborTaskSpec
 from pf_runner.board import BoardService, dispatch_board_cli
-from pf_runner.compaction import build_git_workspace_snapshot
+from pf_runner.compaction import build_git_workspace_snapshot, truncate_head_tail
 from pf_runner.contracts import Arm, utc_now_iso
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
@@ -72,6 +72,7 @@ GIT_RPC_DIR = "/e2e_workspace/git-rpc"
 GIT_RPC_SOCK = f"{GIT_RPC_DIR}/git.sock"
 GIT_SHIM_MARKER = "__pf_git__"
 _DEFAULT_CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
 _MUTATING_GIT_SUBCOMMANDS = frozenset(
     {"fetch", "pull", "push", "merge", "rebase", "cherry-pick", "checkout", "switch", "branch", "reset", "worktree"}
 )
@@ -828,12 +829,22 @@ class GitRuntime:
     def compaction_snapshot(self, worker_id: str) -> str:
         """Return symmetric Git arm compaction snapshot (`git status -s` + `board list`)."""
         wt = self.worktrees_root / worker_id
-        git_status_text = ""
-        if wt.is_dir():
+
+        def _git_status() -> str:
+            if not wt.is_dir():
+                return ""
             proc = _run_host_git(["status", "--short", "--branch"], cwd=wt, timeout_sec=15.0, check=False)
-            git_status_text = (proc.stdout or proc.stderr).strip()
-        board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
-        return build_git_workspace_snapshot(git_status_text, board_resp.stdout.strip())
+            raw = (proc.stdout or proc.stderr).strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        def _board_list() -> str:
+            board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
+            raw = board_resp.stdout.strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        return build_git_workspace_snapshot(_git_status, board_list_fn=_board_list)
 
     def start_worker(self, worker_id: str) -> GitWorkerHandle:
         """Start an isolated Docker container mounted onto `worker_id`'s private `git worktree`."""

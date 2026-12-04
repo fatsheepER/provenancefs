@@ -15,7 +15,8 @@ Implements the PF experimental arm with strict physical and protocol symmetry to
 - Dedicated per-worker `Store` connections for tool execution vs RPC dispatch to
   prevent cross-thread SQLite sharing or nested `bash("pf ...")` lock deadlocks.
 - High-SNR passive `pf_context` reminder injection (`FileQueries.before_tool` /
-  `after_tool`) on file tools (`read_file`, `edit_file`, `write_file`, `search_files`).
+  `after_tool`) on file tools (`read_file`, `edit_file`, `write_file`, `search_files`)
+  and traced `bash` tool calls via persisted `pf_activity_reads`/`pf_activity_writes`.
 - Clean trunk materialization (`export_trunk`) from the latest PF publication for
   separate Harbor verification and lossless `--resume` reattachment.
 """
@@ -31,7 +32,7 @@ import stat
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +63,7 @@ from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec
 from pf_plugins.harbor.spec import HarborTaskSpec
 from pf_runner.board import BoardService, dispatch_board_cli
-from pf_runner.compaction import build_pf_workspace_snapshot
+from pf_runner.compaction import build_pf_workspace_snapshot, truncate_head_tail
 from pf_runner.contracts import PF_STATE_DIRNAME, WORKERS_DIRNAME, Arm
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
@@ -78,6 +79,8 @@ from pf_runner.host_loop import (
 )
 
 logger = logging.getLogger(__name__)
+
+_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
 
 
 def build_pf_workspace_prompt() -> str:
@@ -118,9 +121,9 @@ def _prepare_pf_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
 class _LockedDispatcher:
     """Serialize RPC requests targeting a single worker's dedicated `Store` connection."""
 
-    def __init__(self, dispatcher: PFCliDispatcher) -> None:
+    def __init__(self, dispatcher: PFCliDispatcher, *, lock: threading.RLock | None = None) -> None:
         self._dispatcher = dispatcher
-        self._lock = threading.RLock()
+        self.lock = lock if lock is not None else threading.RLock()
 
     def dispatch_request(
         self,
@@ -128,12 +131,12 @@ class _LockedDispatcher:
         *,
         cancel_event: threading.Event | None = None,
     ) -> RpcResponseFrame:
-        with self._lock:
+        with self.lock:
             return self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
 
 
 class PFAnnotatedToolWorkspace:
-    """Thin wrapper injecting gated `pf_context` passive reminders on PF file tool calls."""
+    """Thin wrapper injecting gated `pf_context` passive reminders on PF file tools and traced `bash` calls."""
 
     def __init__(
         self,
@@ -154,12 +157,16 @@ class PFAnnotatedToolWorkspace:
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         touch = None
-        with contextlib.suppress(Exception):
+        try:
             touch = self._queries.before_tool(name, arguments, root=self._workdir)
+        except Exception:
+            logger.debug("PF before_tool hook failed for %s", name, exc_info=True)
         receipt = self._inner.call(name, arguments)
         if isinstance(receipt, dict):
-            with contextlib.suppress(Exception):
+            try:
                 receipt = self._queries.after_tool(touch, receipt)
+            except Exception:
+                logger.debug("PF after_tool hook failed for %s", name, exc_info=True)
         return receipt
 
 
@@ -181,6 +188,7 @@ class PFWorkerHandle:
     ctl_sock_tmp_dir: Path | None = None
     docker_bin: str = "docker"
     runs_as_root: bool = False
+    rpc_lock: threading.RLock = field(default_factory=threading.RLock)
 
     def is_container_alive(self) -> bool:
         return is_container_running(self.container.container_id or self.container_name, docker_bin=self.docker_bin)
@@ -365,12 +373,22 @@ class PFRuntime:
         """Return symmetric PF arm compaction snapshot (`pf status` recovery panel + `board list`)."""
         with self._lock:
             handle = self._workers.get(worker_id)
-        pf_status_text = ""
-        if handle is not None:
-            with contextlib.suppress(Exception):
-                pf_status_text = format_status_text(handle.rpc_runner.status()).strip()
-        board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
-        return build_pf_workspace_snapshot(pf_status_text, board_resp.stdout.strip())
+
+        def _pf_status() -> str:
+            if handle is None:
+                return ""
+            with handle.rpc_lock:
+                raw = format_status_text(handle.rpc_runner.status()).strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        def _board_list() -> str:
+            board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
+            raw = board_resp.stdout.strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        return build_pf_workspace_snapshot(_pf_status, board_list_fn=_board_list)
 
     def start_worker(self, worker_id: str) -> PFWorkerHandle:
         """Start real `libfuse3` FUSE view + isolated Docker container for `worker_id`."""
@@ -569,6 +587,7 @@ class PFRuntime:
                     ctl_sock_tmp_dir=ctl_tmp_dir,
                     docker_bin=self.adapter.docker_bin,
                     runs_as_root=runs_as_root,
+                    rpc_lock=dispatcher.lock,
                 )
                 self._workers[worker_id] = handle
                 return handle
@@ -626,7 +645,7 @@ class PFRuntime:
 
         with contextlib.suppress(Exception):
             handle.tool_store.close()
-        with contextlib.suppress(Exception):
+        with handle.rpc_lock, contextlib.suppress(Exception):
             handle.rpc_store.close()
         if handle.ctl_sock_tmp_dir is not None:
             shutil.rmtree(handle.ctl_sock_tmp_dir, ignore_errors=True)
