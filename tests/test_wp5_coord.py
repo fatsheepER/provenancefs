@@ -717,7 +717,7 @@ def test_board_post_echoes_existing_tasks_and_omits_on_first_task(tmp_path: Path
         assert "existing_tasks[1]{id,status,claimed_by,title}:" in second_text.stdout
         assert "t1,in_progress,w1,Build walk solver" in second_text.stdout
         assert (
-            'board claim t2 && board done t2 -m "duplicate of <existing_id>"'
+            'board cancel t2 -m "duplicate of <existing_id>"'
             in second_text.stdout
         )
 
@@ -732,9 +732,8 @@ def test_board_post_echoes_existing_tasks_and_omits_on_first_task(tmp_path: Path
             {"id": "t2", "status": "open", "claimed_by": None, "title": "Build walk solver copy"},
         ]
 
-        # Deadlock-free closure of duplicate t2 via the exact hinted command unlocks [INTEGRATION]!
-        assert dispatch_board_cli(board, ["claim", "t2"], worker_id="w2").exit_code == 0
-        assert dispatch_board_cli(board, ["done", "t2", "-m", "duplicate of t1"], worker_id="w2").exit_code == 0
+        # Deadlock-free closure of duplicate t2 via the exact hinted `board cancel` command unlocks [INTEGRATION]!
+        assert dispatch_board_cli(board, ["cancel", "t2", "-m", "duplicate of t1"], worker_id="w2").exit_code == 0
         assert dispatch_board_cli(board, ["claim", "t3"], worker_id="w3").exit_code == 0
         assert dispatch_board_cli(board, ["done", "t3", "-m", "jump done"], worker_id="w3").exit_code == 0
         done_t1 = dispatch_board_cli(board, ["done", "t1", "-m", "walk done", "--json"], worker_id="w1")

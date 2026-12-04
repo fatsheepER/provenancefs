@@ -15,6 +15,7 @@ static const char *const BOARD_ACTIONS[] = {
     "post",
     "claim",
     "done",
+    "cancel",
     "note",
     "release",
     "finalize",
@@ -37,10 +38,11 @@ static void print_top_help(void) {
         "subcommands:\n"
         "  list      List tasks on the board (default when run with no args)\n"
         "  show      Show full details and notes for a task\n"
-        "  post      Post a new task to the board\n"
+        "  post      Post a new work task to the board (use `note` for announcements)\n"
         "  claim     Claim an open task\n"
         "  done      Mark a claimed task as done\n"
-        "  note      Append a short note to a task\n"
+        "  cancel    Cancel an open or self-claimed duplicate/withdrawn task\n"
+        "  note      Broadcast a short note (`board note \"<msg>\"`) or attach to a task\n"
         "  release   Release a claimed task back to open\n"
         "  finalize  Finalize the board after all tasks are complete\n"
         "flags:\n"
@@ -58,11 +60,11 @@ static void print_subcommand_help(const char *cmd) {
     const char *text = NULL;
     if (strcmp(cmd, "list") == 0) {
         text =
-            "usage: board list [--status <all|open|in_progress|done>] [--json]\n"
+            "usage: board list [--status <all|open|in_progress|done|cancelled>] [--limit <N>] [--notes <N>] [--json]\n"
             "examples:\n"
             "  board list\n"
-            "  board list --status all\n"
-            "  board list --status open --json\n";
+            "  board list --status open\n"
+            "  board list --status cancelled --json\n";
     } else if (strcmp(cmd, "show") == 0) {
         text =
             "usage: board show <task_id> [--notes <N>] [--json]\n"
@@ -71,10 +73,11 @@ static void print_subcommand_help(const char *cmd) {
             "  board show t1 --json\n";
     } else if (strcmp(cmd, "post") == 0) {
         text =
-            "usage: board post <title> [--json]\n"
+            "usage: board post \"<title>\" [--desc \"<scope & acceptance>\"] [--json]\n"
+            "note: Use `board note \"<short broadcast>\"` for announcements or status updates, not `board post`.\n"
             "examples:\n"
-            "  board post \"Implement parser unit tests\"\n"
-            "  board post \"[INTEGRATION] Final verification\" --json\n";
+            "  board post \"Implement parser unit tests\" --desc \"Cover edge cases\"\n"
+            "  board post \"Fix solver boundary condition\" --json\n";
     } else if (strcmp(cmd, "claim") == 0) {
         text =
             "usage: board claim <task_id> [--json]\n"
@@ -83,14 +86,24 @@ static void print_subcommand_help(const char *cmd) {
             "  board claim t2 --json\n";
     } else if (strcmp(cmd, "done") == 0) {
         text =
-            "usage: board done <task_id> [--note <text>] [--json]\n"
+            "usage: board done <task_id> [-m \"<summary>\"] [--note \"<summary>\"] [--json]\n"
             "examples:\n"
             "  board done t1\n"
-            "  board done t1 --note \"Verified with pytest\"\n";
+            "  board done t1 -m \"Verified with pytest\"\n";
+    } else if (strcmp(cmd, "cancel") == 0) {
+        text =
+            "usage: board cancel <task_id> [-m \"<reason>\"] [--reason \"<reason>\"] [--json]\n"
+            "description: Withdraw an open or self-claimed duplicate/mistaken task without claiming first.\n"
+            "examples:\n"
+            "  board cancel t5 -m \"duplicate of t1\"\n"
+            "  board cancel t6 --reason \"posted as note by mistake\" --json\n";
     } else if (strcmp(cmd, "note") == 0) {
         text =
-            "usage: board note <task_id> <message> [--json]\n"
+            "usage: board note \"<short broadcast>\" [--json]\n"
+            "       board note <task_id> \"<message>\" [--json]\n"
+            "description: Post a short attachment-free announcement (max 500 chars) globally or on a task.\n"
             "examples:\n"
+            "  board note \"API schema frozen; check src/api.py before editing\"\n"
             "  board note t1 \"Blocked on schema update\"\n";
     } else if (strcmp(cmd, "release") == 0) {
         text =
@@ -163,7 +176,7 @@ int main(int argc, char **argv) {
             char errmsg[256];
             snprintf(errmsg, sizeof(errmsg), "unknown flag %s", tok);
             emit_usage_error(json_mode, errmsg,
-                             "valid global flags: --json, --help, --version; subcommands: list, show, post, claim, done, note, release, finalize");
+                             "valid global flags: --json, --help, --version; subcommands: list, show, post, claim, done, cancel, note, release, finalize");
             return 2;
         }
         subcmd_idx = i;
@@ -183,7 +196,7 @@ int main(int argc, char **argv) {
         char errmsg[256];
         snprintf(errmsg, sizeof(errmsg), "unknown subcommand '%s'", argv[subcmd_idx]);
         emit_usage_error(json_mode, errmsg,
-                         "valid subcommands: list, show, post, claim, done, note, release, finalize (run `board --help` for usage)");
+                         "valid subcommands: list, show, post, claim, done, cancel, note, release, finalize (run `board --help` for usage)");
         return 2;
     }
 
