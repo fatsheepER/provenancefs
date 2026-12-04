@@ -361,7 +361,7 @@ def test_hard_cap_formula_and_strengthened_arm_symmetric_prompts(tmp_path: Path)
         spec, worker_index=1, workers_count=3, workspace_prompt="ProvenanceFS Workspace"
     )
     for w1_prompt in (w1_git, w1_pf):
-        assert "2-4" in w1_prompt
+        assert "3-6" in w1_prompt
         assert "board post" in w1_prompt
         assert "read-only inspection" in w1_prompt
         assert "BEFORE running exploratory/prototype Python scripts, editing source files" in w1_prompt

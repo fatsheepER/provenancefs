@@ -186,6 +186,7 @@ class ObservedCommandResult:
     observation: CommandObservation
     events: tuple[TraceEventFrame, ...]
     host_timed_out: bool = False
+    cancelled: bool = False
 
 
 def build_pf_trace_argv(
@@ -647,6 +648,16 @@ def run_observed_command(
     mapped to `host_trace_path`).
     """
     effective_budget = budget if budget is not None else TimeoutBudget(command_timeout_sec=None)
+    if cancel_event is not None and cancel_event.is_set():
+        return ObservedCommandResult(
+            returncode=143,
+            stdout=b"",
+            stderr=b"",
+            observation=CommandObservation(attempt_id=attempt_id, cmd=cmd_label),
+            events=(),
+            host_timed_out=False,
+            cancelled=True,
+        )
     host_path = Path(host_trace_path)
     host_path.parent.mkdir(parents=True, exist_ok=True)
     inner_out = container_trace_path if container_trace_path is not None else host_path
@@ -752,4 +763,5 @@ def run_observed_command(
         observation=obs,
         events=parsed.events,
         host_timed_out=host_timed_out,
+        cancelled=cancel_sent,
     )

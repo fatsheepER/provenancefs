@@ -86,13 +86,12 @@ _COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
 def build_pf_workspace_prompt() -> str:
     """Concise workspace synchronization reference for the PF arm (symmetric with Git)."""
     return (
-        "Workspace synchronization (ProvenanceFS):\n"
-        "- Share all source edits and generated artifacts through `pf` on trunk; "
-        "never paste file contents into `board note`.\n"
+        "Workspace synchronization (PF):\n"
+        "- Share edits and artifacts via `pf` on trunk; never paste file contents into `board note`.\n"
         "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
-        "`pf discard [paths...] -m \"<lesson>\"` (and `pf log [path[@vN]]` / `pf show <path@vN|dN|aN>` / `pf diff` / `pf impact` / `pf check` / `pf run`).\n"
-        "- Sync before resolving conflicts or running `[INTEGRATION]` checks, and publish "
-        "verified work so peers and final verification see it on trunk."
+        "`pf discard [paths...] -m \"<lesson>\"`, `pf note <path> \"<caveat>\"` "
+        "(`pf log [path[@vN]]` / `pf show <path@vN|dN|aN>` / `pf diff` / `pf impact` / `pf check` / `pf run`).\n"
+        "- Sync before conflicts or `[INTEGRATION]` checks, and publish verified work to trunk."
     )
 
 
@@ -154,6 +153,15 @@ class PFAnnotatedToolWorkspace:
 
     def compaction_status(self) -> str:
         return self._inner.compaction_status()
+
+    def configure_cancellation(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        wall_deadline: float | None = None,
+    ) -> None:
+        if callable(getattr(self._inner, "configure_cancellation", None)):
+            self._inner.configure_cancellation(cancel_event=cancel_event, wall_deadline=wall_deadline)
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         touch = None
@@ -614,6 +622,28 @@ class PFRuntime:
                     shutil.rmtree(ctl_tmp_dir, ignore_errors=True)
                 raise
 
+    def stop_worker_containers(self, worker_ids: Sequence[str]) -> None:
+        """Force-stop only live containers for `worker_ids` while keeping FUSE mounts & Stores alive.
+
+        CRITICAL: Never unmount PF FUSE mounts or close `tool_store`/`rpc_store`/`board` here so
+        exiting worker threads can cleanly complete `finish_activity()` and SQLite writes.
+        """
+        for wid in worker_ids:
+            with self._lock:
+                handle = self._workers.get(wid)
+            if handle is None or getattr(handle, "_container_stopped", False):
+                continue
+            if handle.is_container_alive():
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (PF_TRACE_DIR,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+                with contextlib.suppress(Exception):
+                    handle.container.remove(force=True)
+                handle._container_stopped = True  # type: ignore[attr-defined]
+
     def stop_worker(self, worker_id: str, *, isolated: bool = False) -> None:
         """Stop a single worker's container FIRST, then unmount FUSE and close its Store handles."""
         with self._lock:
@@ -626,16 +656,18 @@ class PFRuntime:
         if rpc_srv is not None:
             rpc_srv.unregister_session(handle.session_id)
 
-        # Best-effort reclaim ownership of root-created trace files before removing container.
-        _chown_container_paths_best_effort(
-            handle.container,
-            (PF_TRACE_DIR,),
-            runs_as_root=handle.runs_as_root,
-        )
+        if not getattr(handle, "_container_stopped", False):
+            # Best-effort reclaim ownership of root-created trace files before removing container.
+            _chown_container_paths_best_effort(
+                handle.container,
+                (PF_TRACE_DIR,),
+                runs_as_root=handle.runs_as_root,
+            )
 
-        # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
-        with contextlib.suppress(Exception):
-            handle.container.remove(force=True)
+            # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
+            with contextlib.suppress(Exception):
+                handle.container.remove(force=True)
+            handle._container_stopped = True  # type: ignore[attr-defined]
         with contextlib.suppress(Exception):
             handle.mounted.stop()
 

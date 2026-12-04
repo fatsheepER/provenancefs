@@ -1149,6 +1149,24 @@ class GitRuntime:
             self._workers[worker_id] = handle
             return handle
 
+    def stop_worker_containers(self, worker_ids: Sequence[str]) -> None:
+        """Force-stop only live containers for `worker_ids` without closing worktrees or GitRpcServer."""
+        for wid in worker_ids:
+            with self._lock:
+                handle = self._workers.get(wid)
+            if handle is None or getattr(handle, "_container_stopped", False):
+                continue
+            if handle.is_container_alive():
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (self.spec.workdir,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+                with contextlib.suppress(Exception):
+                    handle.container.remove(force=True)
+                handle._container_stopped = True  # type: ignore[attr-defined]
+
     def stop_worker(self, worker_id: str, *, isolated: bool = False) -> None:
         """Stop and remove a single worker's Docker container while preserving its worktree."""
         _ = isolated
@@ -1156,15 +1174,18 @@ class GitRuntime:
             handle = self._workers.pop(worker_id, None)
             rpc_srv = self._rpc_server
         if handle is not None:
-            _chown_container_paths_best_effort(
-                handle.container,
-                (self.spec.workdir,),
-                runs_as_root=handle.runs_as_root,
-            )
+            if not getattr(handle, "_container_stopped", False):
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (self.spec.workdir,),
+                    runs_as_root=handle.runs_as_root,
+                )
             if rpc_srv is not None:
                 rpc_srv.register_worker(worker_id, handle.worktree_dir, reclaim_ownership=None)
-            with contextlib.suppress(Exception):
-                handle.container.remove(force=True)
+            if not getattr(handle, "_container_stopped", False):
+                with contextlib.suppress(Exception):
+                    handle.container.remove(force=True)
+                handle._container_stopped = True  # type: ignore[attr-defined]
 
     def export_trunk(self, dest_dir: Path) -> Path:
         """Export authoritative `bare.git` `refs/heads/main` cleanly into `dest_dir`."""
