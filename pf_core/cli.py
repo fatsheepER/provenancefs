@@ -47,7 +47,7 @@ from .cli_format import (
 from .contracts import RpcRequestFrame, RpcResponseFrame
 from .dead_ends import discard
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC
-from .publication import publish, sync
+from .publication import normalize_workspace_path, publish, sync
 from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries
 
 VALID_COMMANDS = (
@@ -122,7 +122,7 @@ _SUB_HELP: dict[str, str] = {
     ),
     "log": (
         "usage: pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]\n"
-        "Without <path>, show recent trunk publications (default limit 10).\n"
+        "Without <path> (or with `.`), show recent trunk publications (default limit 10).\n"
         "With <path>[@vN], show single-file version history with symbol deltas, merge parents, and discarded attempts.\n"
         "flags: --dead-ends, --all, --limit N, --json, --help\n"
     ),
@@ -185,6 +185,75 @@ def _cwd_relative_to_root(raw_cwd: str | None, workspace_root: str) -> str:
     if cwd_p.is_relative_to(root_p):
         return cwd_p.relative_to(root_p).as_posix()
     return "."
+
+
+def _resolves_to_workspace_root(
+    raw_path: str,
+    *,
+    rel_cwd: str = ".",
+    workspace_root: str | None = None,
+) -> bool:
+    """Return True iff `raw_path` (without `@vN`) resolves to the workspace root."""
+    text = raw_path.strip()
+    if not text or "\x00" in text:
+        return False
+    if text.startswith("/"):
+        if workspace_root:
+            root_norm = posixpath.normpath(os.fspath(workspace_root))
+            if root_norm != "/" and ".." not in PurePosixPath(text).parts and posixpath.normpath(text) == root_norm:
+                return True
+        stripped = text.lstrip("/")
+        if not stripped:
+            return True
+        parts: list[str] = []
+        for part in PurePosixPath(stripped).parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    return False
+                parts.pop()
+            else:
+                parts.append(part)
+        return len(parts) == 0
+
+    clean_cwd = (rel_cwd or ".").strip()
+    combined = text if clean_cwd in ("", ".") else posixpath.join(clean_cwd.lstrip("/"), text)
+    parts = []
+    for part in PurePosixPath(combined).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return False
+            parts.pop()
+        else:
+            parts.append(part)
+    return len(parts) == 0
+
+
+def _normalize_workspace_scope_paths(
+    paths: Sequence[str],
+    *,
+    rel_cwd: str = ".",
+    workspace_root: str | None = None,
+) -> list[str]:
+    """Normalize workspace-root path args (`.`, `./`, `/`, `..` from subdir) to workspace-wide (`[]`).
+
+    Non-root paths are still validated via `normalize_workspace_path` so invalid or escaping
+    paths fail loudly rather than being silently ignored.
+    """
+    if not paths:
+        return []
+    has_root = False
+    kept: list[str] = []
+    for raw in paths:
+        if _resolves_to_workspace_root(raw, rel_cwd=rel_cwd, workspace_root=workspace_root):
+            has_root = True
+        else:
+            normalize_workspace_path(raw, cwd=rel_cwd)
+            kept.append(raw)
+    return [] if has_root else kept
 
 
 def _usage(msg: str, help_text: str, *, json_mode: bool) -> RpcResponseFrame:
@@ -394,11 +463,14 @@ class PFCliDispatcher:
         if reason is None or not reason.strip():
             return _usage("-m/--message is required for `publish`", _SUB_HELP["publish"], json_mode=json_mode)
 
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
         res = publish(
             self.store,
             self.session,
             reason,
-            paths,
+            scope_paths,
             notes=notes,
             ours=ours,
             resolved=resolved,
@@ -477,10 +549,13 @@ class PFCliDispatcher:
                 paths.append(tok)
                 i += 1
 
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
         res = discard(
             self.store,
             self.session,
-            paths,
+            scope_paths,
             note=note,
             cwd=rel_cwd,
             boundary=self.boundary,
@@ -578,7 +653,9 @@ class PFCliDispatcher:
         if len(pos) > 1:
             return _usage("log accepts at most one <path>[@vN] argument", _SUB_HELP["log"], json_mode=json_mode)
 
-        if not pos:
+        if not pos or _resolves_to_workspace_root(
+            pos[0], rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        ):
             trunk_res = self._queries().trunk_log(
                 dead_ends=dead_ends,
                 show_all=show_all,
@@ -655,7 +732,10 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
             return RpcResponseFrame(exit_code=0, stdout=format_diff_versions_text(res, stat_only=stat_only))
 
-        res = q.diff_drafts(pos, stat_only=stat_only, cwd=rel_cwd)
+        scope_paths = _normalize_workspace_scope_paths(
+            pos, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        res = q.diff_drafts(scope_paths, stat_only=stat_only, cwd=rel_cwd)
         if json_mode:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
         return RpcResponseFrame(exit_code=0, stdout=format_diff_drafts_text(res, stat_only=stat_only))
@@ -700,7 +780,10 @@ class PFCliDispatcher:
                 return _usage(f"unknown flag {tok!r} for `impact`", _SUB_HELP["impact"], json_mode=json_mode)
             paths.append(tok)
 
-        report = self.runner.impact(paths, cwd=rel_cwd)
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        report = self.runner.impact(scope_paths, cwd=rel_cwd)
         if json_mode:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
         return RpcResponseFrame(exit_code=0, stdout=format_impact_text(report))
@@ -721,7 +804,10 @@ class PFCliDispatcher:
                 return _usage(f"unknown flag {tok!r} for `check`", _SUB_HELP["check"], json_mode=json_mode)
             paths.append(tok)
 
-        report = self.runner.check(paths, cwd=rel_cwd)
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        report = self.runner.check(scope_paths, cwd=rel_cwd)
         if json_mode:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
         return RpcResponseFrame(exit_code=0, stdout=format_check_text(report))
