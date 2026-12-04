@@ -30,6 +30,7 @@ from .cli_format import (
     format_show_version_text,
     format_status_text,
     format_sync_text,
+    format_trunk_log_text,
     format_usage_error,
     to_toon,
 )
@@ -88,6 +89,7 @@ from .queries import (
     PassiveContextResult,
     PassiveNotice,
     PeerUpdateSummary,
+    TrunkLogResult,
     parse_file_ref,
 )
 from .reconcile import VersionSnapshot, conflict_markers_present, lineage, precompute_merges, reconcile
@@ -198,6 +200,7 @@ __all__ = [
     "TestParseResult",
     "TestParserPlugin",
     "Tier",
+    "TrunkLogResult",
     "ValidationRunner",
     "VersionSnapshot",
     "View",
@@ -222,6 +225,7 @@ __all__ = [
     "format_show_version_text",
     "format_status_text",
     "format_sync_text",
+    "format_trunk_log_text",
     "format_usage_error",
     "get_activity",
     "get_dead_end",

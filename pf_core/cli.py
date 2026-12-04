@@ -6,7 +6,7 @@ Supports:
 - `pf sync [--ours] [--resolve PATH]... [--json]`
 - `pf discard [paths...] [-m "<lesson>"] [--json]`
 - `pf note <path>[@vN] "<note>"` / `pf note <path>[@vN] -m "<note>" [--json]`
-- `pf log <path>[@vN] [--dead-ends] [--all] [--limit N] [--json]`
+- `pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]`
 - `pf show <dN | aN | path@vN> [--json]`
 - `pf diff [paths... | vA vB] [--stat] [--json]`
 - `pf cat <path>[@vN] [--json]`
@@ -41,13 +41,14 @@ from .cli_format import (
     format_show_version_text,
     format_status_text,
     format_sync_text,
+    format_trunk_log_text,
     format_usage_error,
 )
 from .contracts import RpcRequestFrame, RpcResponseFrame
 from .dead_ends import discard
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC
 from .publication import publish, sync
-from .queries import LOG_DEFAULT_LIMIT, FileQueries
+from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries
 
 VALID_COMMANDS = (
     "status",
@@ -73,7 +74,7 @@ commands:
   sync                    Pull trunk updates into session with 3-way merge
   discard [paths...] [-m] Revert drafts to baseline and record dead-end (dN)
   note <path> "<note>"    Attach an explicit per-file note for peer sessions
-  log <path> [--dead-ends] Show version chain (+ discarded attempts / --dead-ends)
+  log [path] [--dead-ends] Show recent trunk publications or a file's version chain
   show <dN|aN|path@vN>    Show full dead-end diff + failed output, activity, or version
   diff [paths...|vA vB]   Show draft diff or compare two versions
   cat <path>[@vN]         Print raw contents of a file version
@@ -85,6 +86,7 @@ examples:
   pf status
   pf publish solve.py -m "Switch integrator to RK4"
   pf discard solve.py -m "Euler diverged at dt=0.05"
+  pf log
   pf log solve.py --dead-ends
   pf show d1
   pf run -- python3 solve.py
@@ -119,8 +121,9 @@ _SUB_HELP: dict[str, str] = {
         "flags: -m/--message, --json, --help\n"
     ),
     "log": (
-        "usage: pf log <path>[@vN] [--dead-ends] [--all] [--limit N] [--json]\n"
-        "Show trunk version history with symbol deltas, merge parents, and discarded attempt count.\n"
+        "usage: pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]\n"
+        "Without <path>, show recent trunk publications (default limit 10).\n"
+        "With <path>[@vN], show single-file version history with symbol deltas, merge parents, and discarded attempts.\n"
         "flags: --dead-ends, --all, --limit N, --json, --help\n"
     ),
     "show": (
@@ -532,7 +535,7 @@ class PFCliDispatcher:
     def _handle_log(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
         dead_ends = False
         show_all = False
-        limit: int | None = LOG_DEFAULT_LIMIT
+        limit: int | None = None
         pos: list[str] = []
         end_opts = False
         i = 0
@@ -572,10 +575,26 @@ class PFCliDispatcher:
                 pos.append(tok)
                 i += 1
 
-        if len(pos) != 1:
-            return _usage("log requires exactly one <path>[@vN] argument", _SUB_HELP["log"], json_mode=json_mode)
+        if len(pos) > 1:
+            return _usage("log accepts at most one <path>[@vN] argument", _SUB_HELP["log"], json_mode=json_mode)
 
-        res = self._queries().log(pos[0], dead_ends=dead_ends, show_all=show_all, limit=limit, cwd=rel_cwd)
+        if not pos:
+            trunk_res = self._queries().trunk_log(
+                dead_ends=dead_ends,
+                show_all=show_all,
+                limit=TRUNK_LOG_DEFAULT_LIMIT if limit is None else limit,
+            )
+            if json_mode:
+                return RpcResponseFrame(exit_code=0, stdout=json.dumps(trunk_res.to_dict(), ensure_ascii=False) + "\n")
+            return RpcResponseFrame(exit_code=0, stdout=format_trunk_log_text(trunk_res))
+
+        res = self._queries().log(
+            pos[0],
+            dead_ends=dead_ends,
+            show_all=show_all,
+            limit=LOG_DEFAULT_LIMIT if limit is None else limit,
+            cwd=rel_cwd,
+        )
         if json_mode:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
         return RpcResponseFrame(exit_code=0, stdout=format_log_text(res))
