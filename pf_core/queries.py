@@ -902,6 +902,8 @@ class FileQueries:
 
     def diff_drafts(self, paths: Sequence[str] = (), *, stat_only: bool = False, cwd: str = ".") -> dict[str, Any]:
         filter_paths = {normalize_workspace_path(p, cwd=cwd) for p in paths} if paths else None
+        if filter_paths is not None and "/" in filter_paths:
+            filter_paths = None
         entries: list[dict[str, Any]] = []
         with self.store.read_transaction():
             for d in self.store.drafts(self.session):
@@ -1285,23 +1287,43 @@ class FileQueries:
         paths: Iterable[str] | None = None,
         *,
         touched_symbols: Iterable[str] | None = None,
+        include_artifacts: bool = False,
     ) -> list[InFlightPeer]:
-        """Return read-only metadata for active peers with unpublished drafts (ZERO draft content leak)."""
+        """Return read-only metadata for active peers with unpublished drafts (ZERO draft content leak).
+
+        Filters to Tier 1 (`Tier.SOURCE`) drafts by default so unpublished Tier 2 binary artifacts
+        never flood `IN-FLIGHT` awareness ("施工牌") or `pf_context` notices.
+        """
         path_filter = set(paths) if paths is not None else None
         sym_filter = {s for s in (touched_symbols or ()) if s}
 
-        rows = self.db.execute(
-            """
-            SELECT c.session, s.worker_id, c.path, c.version AS version_id, c.base,
-                   v.mode, v.tier, v.mtime_ns
-            FROM changes c
-            JOIN sessions s ON s.id = c.session
-            JOIN versions v ON v.id = c.version
-            WHERE s.status = 'active' AND c.session != ? AND c.path != '/'
-            ORDER BY c.session ASC, c.path ASC
-            """,
-            (self.session,),
-        ).fetchall()
+        if include_artifacts:
+            rows = self.db.execute(
+                """
+                SELECT c.session, s.worker_id, c.path, c.version AS version_id, c.base,
+                       v.mode, v.tier, v.mtime_ns
+                FROM changes c
+                JOIN sessions s ON s.id = c.session
+                JOIN versions v ON v.id = c.version
+                WHERE s.status = 'active' AND c.session != ? AND c.path != '/'
+                ORDER BY c.session ASC, c.path ASC
+                """,
+                (self.session,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                """
+                SELECT c.session, s.worker_id, c.path, c.version AS version_id, c.base,
+                       v.mode, v.tier, v.mtime_ns
+                FROM changes c
+                JOIN sessions s ON s.id = c.session
+                JOIN versions v ON v.id = c.version
+                WHERE s.status = 'active' AND c.session != ? AND c.path != '/'
+                  AND v.tier = ?
+                ORDER BY c.session ASC, c.path ASC
+                """,
+                (self.session, int(Tier.SOURCE)),
+            ).fetchall()
 
         if not rows:
             return []

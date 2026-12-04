@@ -90,7 +90,7 @@ def build_pf_workspace_prompt() -> str:
         "- Share all source edits and generated artifacts through `pf` on trunk; "
         "never paste file contents into `board note`.\n"
         "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
-        "`pf discard [paths...] -m \"<lesson>\"` (and `pf log <path>[@vN]` / `pf show <path@vN|dN|aN>` / `pf diff` / `pf impact` / `pf check` / `pf run`).\n"
+        "`pf discard [paths...] -m \"<lesson>\"` (and `pf log [path[@vN]]` / `pf show <path@vN|dN|aN>` / `pf diff` / `pf impact` / `pf check` / `pf run`).\n"
         "- Sync before resolving conflicts or running `[INTEGRATION]` checks, and publish "
         "verified work so peers and final verification see it on trunk."
     )
