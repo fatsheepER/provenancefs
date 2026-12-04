@@ -867,6 +867,8 @@ class ActivityRecorder:
                     "INSERT OR IGNORE INTO pf_activity_writes(act_id, path, version) VALUES(?, ?, ?)",
                     [(scope.act_id, rel, vid) for rel, vid, _, _, _ in write_rows],
                 )
+            if stdout or stderr:
+                self.store.record_activity_output(scope.act_id, stdout, stderr)
 
             for rel, vid, vnum, tier, sha in read_rows:
                 read_refs.append(ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from collections.abc import Sequence
 from typing import Any
 
@@ -13,6 +14,14 @@ from .queries import LogResult
 from .staleness import ImpactReport
 
 PF_CLI_VERSION = "0.2.0"
+
+DEFAULT_CMD_PREVIEW_CHARS = 120
+DEFAULT_STATUS_DRAFTS_LIMIT = 15
+DEFAULT_STATUS_PEER_UPDATES_LIMIT = 8
+DEFAULT_STATUS_IN_FLIGHT_LIMIT = 10
+DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT = 10
+DEFAULT_STATUS_STALE_COMMANDS_LIMIT = 8
+DEFAULT_STATUS_STALE_TESTS_LIMIT = 10
 
 _TOON_SCALAR_UNSAFE_RE = re.compile(r'[:\"\\\n\r\t]')
 _TOON_CELL_UNSAFE_RE = re.compile(r'[,:\"\\\n\r\t]')
@@ -25,15 +34,32 @@ def compact_text(text: Any, limit: int = 160) -> str:
     return cleaned[: max(0, limit - 3)] + "..."
 
 
-def _append_section_lines(lines: list[str], header: str, items: Sequence[str], *, empty: str = "none") -> None:
-    if not items:
+def _is_bare_dir_draft(draft: Any) -> bool:
+    mode = getattr(draft, "mode", 0)
+    return bool(mode) and stat.S_ISDIR(int(mode))
+
+
+def _append_section_lines(
+    lines: list[str],
+    header: str,
+    items: Sequence[str],
+    *,
+    empty: str = "none",
+    limit: int | None = None,
+    overflow_cmd: str = "pf status --all",
+) -> None:
+    total = len(items)
+    if total == 0:
         lines.append(f"{header}: {empty}")
-    elif len(items) == 1:
+    elif total == 1:
         lines.append(f"{header}: {items[0]}")
     else:
-        lines.append(f"{header} ({len(items)}):")
-        for item in items:
+        lines.append(f"{header} ({total}):")
+        shown = items if (limit is None or total <= limit) else items[:limit]
+        for item in shown:
             lines.append(f"  {item}")
+        if limit is not None and total > limit:
+            lines.append(f"  ... (+{total - limit} more; run `{overflow_cmd}`)")
 
 
 # ---------------------------------------------------------------------------
@@ -152,11 +178,12 @@ def format_cli_error(message: str, *, hint: str | None = None, json_mode: bool =
 
 
 def format_status_text(report: Any, *, show_all: bool = False) -> str:
+    visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
     behind = f" (behind by {report.trunk_head - report.basis})" if report.behind_trunk else ""
     lines: list[str] = [
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
-            f"drafts: {len(report.drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} "
+            f"drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} "
             f"| stale_commands: {len(report.staleness.stale_commands)}"
             + (f" | stale_tests: {len(report.staleness.stale_tests)}" if report.staleness.stale_tests else "")
         ),
@@ -174,12 +201,11 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             )
         _append_section_lines(lines, "CONFLICTS", conf_items)
 
-    # Drafts with changed symbol evolution.
+    # Drafts with changed symbol evolution (omitting bare directories).
     draft_evo: dict[str, dict[str, Any]] = getattr(report, "draft_evolution", {}) or {}
-    draft_limit = len(report.drafts) if show_all else 15
-    if report.drafts:
+    if visible_drafts:
         draft_items: list[str] = []
-        for d in report.drafts[:draft_limit]:
+        for d in visible_drafts:
             evo = draft_evo.get(d.path)
             evo_parts: list[str] = [d.tier.label]
             if d.deleted:
@@ -195,9 +221,12 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
                         shown_s += f" (+{len(syms) - 4})"
                     evo_parts.append(shown_s)
             draft_items.append(f"{d.handle} [{', '.join(evo_parts)}]")
-        if len(report.drafts) > draft_limit:
-            draft_items.append(f"... (+{len(report.drafts) - draft_limit} more; run `pf status --all`)")
-        _append_section_lines(lines, "DRAFTS", draft_items)
+        _append_section_lines(
+            lines,
+            "DRAFTS",
+            draft_items,
+            limit=None if show_all else DEFAULT_STATUS_DRAFTS_LIMIT,
+        )
     else:
         lines.append("DRAFTS: none")
 
@@ -206,7 +235,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     other_peers = int(getattr(report, "other_peer_updates_count", 0) or 0)
     if peer_updates or other_peers:
         peer_items: list[str] = []
-        p_limit = len(peer_updates) if show_all else 8
+        p_limit = len(peer_updates) if show_all else DEFAULT_STATUS_PEER_UPDATES_LIMIT
         for p in peer_updates[:p_limit]:
             syms = p.get("symbols") or []
             cl = p.get("changed_lines") or "+0/-0"
@@ -217,7 +246,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
                 f"{p.get('peer_handle')} [{p.get('author_label')}, pub #{p.get('publication')}] {delta_str}{note_part}"
             )
         if len(peer_updates) > p_limit:
-            peer_items.append(f"... (+{len(peer_updates) - p_limit} more)")
+            peer_items.append(f"... (+{len(peer_updates) - p_limit} more; run `pf status --all`)")
         if other_peers > 0:
             peer_items.append(f"+{other_peers} other unsynced peer file(s) outside touched scope")
         _append_section_lines(lines, "PEER UPDATES", peer_items)
@@ -230,24 +259,38 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             syms = item.get("symbols") or []
             sym_part = f" ({', '.join(syms[:4])})" if syms else ""
             inf_items.append(f"{item.get('author_label')} {item.get('action')} {item.get('path')}{sym_part} [unpublished]")
-        _append_section_lines(lines, "IN-FLIGHT", inf_items)
+        _append_section_lines(
+            lines,
+            "IN-FLIGHT",
+            inf_items,
+            limit=None if show_all else DEFAULT_STATUS_IN_FLIGHT_LIMIT,
+        )
 
     # Universal staleness sections (keep exact headers & compact line format).
     _append_section_lines(
         lines,
         "STALE ARTIFACTS",
         [a.format_compact() for a in report.staleness.stale_artifacts],
+        limit=None if show_all else DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
     )
+    stale_cmds = report.staleness.stale_commands
+    if not show_all and len(stale_cmds) > DEFAULT_STATUS_STALE_COMMANDS_LIMIT:
+        # Prefer most recent stale commands when capping default status output.
+        ordered_cmds = list(reversed(stale_cmds))
+    else:
+        ordered_cmds = list(stale_cmds)
     _append_section_lines(
         lines,
         "STALE COMMANDS",
-        [c.format_compact() for c in report.staleness.stale_commands],
+        [c.format_compact() for c in ordered_cmds],
+        limit=None if show_all else DEFAULT_STATUS_STALE_COMMANDS_LIMIT,
     )
     if report.staleness.stale_tests:
         _append_section_lines(
             lines,
             "STALE TESTS",
             [t.format_compact() for t in report.staleness.stale_tests],
+            limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
         )
 
     # Recent dead-ends.
@@ -307,16 +350,13 @@ def format_impact_text(report: ImpactReport) -> str:
         _append_section_lines(
             lines,
             "FRESH ARTIFACTS",
-            [f"{a.handle} (by {a.producer_act_id}: {a.producer_cmd})" for a in report.fresh_artifacts],
+            [a.format_compact() for a in report.fresh_artifacts],
         )
     if report.fresh_commands:
         _append_section_lines(
             lines,
             "FRESH COMMANDS",
-            [
-                f"{c.act_id}: {c.cmd} (exit={c.exit_code if c.exit_code is not None else 'running'})"
-                for c in report.fresh_commands
-            ],
+            [c.format_compact() for c in report.fresh_commands],
         )
     if report.fresh_tests:
         _append_section_lines(
@@ -330,8 +370,9 @@ def format_impact_text(report: ImpactReport) -> str:
 def format_check_text(report: Any) -> str:
     state = "fresh" if report.is_fresh else "stale"
     scope = ", ".join(report.target_paths) if report.target_paths else "all"
+    visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
     lines: list[str] = [
-        f"check: {state} (scope={scope}) | drafts: {len(report.drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_commands: {len(report.staleness.stale_commands)}",
+        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_commands: {len(report.staleness.stale_commands)}",
     ]
     _append_section_lines(
         lines,
@@ -351,7 +392,7 @@ def format_check_text(report: Any) -> str:
         )
     if report.recent_activities:
         act_items = [
-            f"{a.act_id}: {a.cmd} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
+            f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
             for a in report.recent_activities[:5]
         ]
         _append_section_lines(lines, "RECENT ACTIVITIES", act_items)
@@ -395,16 +436,18 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     if kind in ("artifact", "binary"):
         ours_p = item.get("ours_producer") or {}
         peer_p = item.get("peer_producer") or {}
+        ours_cmd = compact_text(ours_p.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
+        peer_cmd = compact_text(peer_p.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
         lines.append(
             f"  ours producer: {ours_p.get('version') or 'absent'} "
             f"({ours_p.get('size', 0)}B, sha256={ours_p.get('sha256_short', 'none')}) "
-            f"cmd={ours_p.get('cmd') or '(direct write)'} exit={ours_p.get('exit_code')} "
+            f"cmd={ours_cmd} exit={ours_p.get('exit_code')} "
             f"at={ours_p.get('timestamp') or 'unknown'}"
         )
         lines.append(
             f"  peer producer: {peer_p.get('version') or 'absent'} "
             f"({peer_p.get('size', 0)}B, sha256={peer_p.get('sha256_short', 'none')}) "
-            f"cmd={peer_p.get('cmd') or '(direct write)'} exit={peer_p.get('exit_code')} "
+            f"cmd={peer_cmd} exit={peer_p.get('exit_code')} "
             f"at={peer_p.get('timestamp') or 'unknown'}"
         )
 

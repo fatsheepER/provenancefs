@@ -34,6 +34,16 @@ def normalize_command_key(cmd: str, cwd: str = ".") -> tuple[str, str]:
     return (norm_cmd, norm_cwd)
 
 
+def compact_cmd(cmd: str, max_chars: int = 120) -> str:
+    """Collapse multiline/excessive whitespace in a command string and bound its length."""
+    cleaned = " ".join(str(cmd or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[: max(0, max_chars)]
+    return cleaned[: max_chars - 3] + "..."
+
+
 @dataclass(frozen=True, slots=True)
 class LiveFileNode:
     """Snapshot of a live non-directory file in a session."""
@@ -165,16 +175,17 @@ class StaleCommandRecord:
     def is_transitive(self) -> bool:
         return not self.direct_drifts and bool(self.transitive_via)
 
-    def format_compact(self) -> str:
+    def format_compact(self, *, max_cmd_chars: int = 120) -> str:
         rc = "running" if self.exit_code is None else f"exit={self.exit_code}"
+        cmd_preview = compact_cmd(self.cmd, max_chars=max_cmd_chars)
         if self.direct_drifts:
             reasons = "; ".join(d.format_short() for d in self.direct_drifts)
-            return f"{self.act_id}: {self.cmd} ({rc}; {reasons})"
+            return f"{self.act_id}: {cmd_preview} ({rc}; {reasons})"
         via_str = ", ".join(self.transitive_via)
         if self.root_drifts:
             root_str = "; ".join(d.format_short() for d in self.root_drifts)
-            return f"{self.act_id}: {self.cmd} ({rc}; via {via_str}; {root_str})"
-        return f"{self.act_id}: {self.cmd} ({rc}; via {via_str})"
+            return f"{self.act_id}: {cmd_preview} ({rc}; via {via_str}; {root_str})"
+        return f"{self.act_id}: {cmd_preview} ({rc}; via {via_str})"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -208,6 +219,10 @@ class DependentArtifact:
     def handle(self) -> str:
         return f"{self.artifact_path}@v{self.artifact_version}"
 
+    def format_compact(self, *, max_cmd_chars: int = 120) -> str:
+        cmd_preview = compact_cmd(self.producer_cmd, max_chars=max_cmd_chars)
+        return f"{self.handle} (by {self.producer_act_id}: {cmd_preview})"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "artifact_path": self.artifact_path,
@@ -217,6 +232,7 @@ class DependentArtifact:
             "producer_act_id": self.producer_act_id,
             "producer_cmd": self.producer_cmd,
             "via_paths": list(self.via_paths),
+            "compact": self.format_compact(),
         }
 
 
@@ -230,6 +246,11 @@ class DependentCommand:
     exit_code: int | None
     via_paths: tuple[str, ...] = ()
 
+    def format_compact(self, *, max_cmd_chars: int = 120) -> str:
+        cmd_preview = compact_cmd(self.cmd, max_chars=max_cmd_chars)
+        rc = self.exit_code if self.exit_code is not None else "running"
+        return f"{self.act_id}: {cmd_preview} (exit={rc})"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "act_id": self.act_id,
@@ -237,6 +258,7 @@ class DependentCommand:
             "cwd": self.cwd,
             "exit_code": self.exit_code,
             "via_paths": list(self.via_paths),
+            "compact": self.format_compact(),
         }
 
 
@@ -414,9 +436,13 @@ class StalenessEngine:
         dict[str, _ActivityInfo],
         dict[str, _ActivityInfo],
         dict[tuple[str, str], _ActivityInfo],
+        set[str],
     ]:
-        """Load live files, activities, live-artifact producers, and latest-per-command map."""
+        """Load live files, activities, live-artifact producers, latest-per-command map, and session-known paths."""
         with self.store.read_transaction():
+            sess_row = self.store.session(self.session)
+            max_pub = max(int(sess_row["basis"]), int(sess_row["dispatch"]))
+
             # 1. Live non-directory files in this session.
             live: dict[str, LiveFileNode] = {}
             for row in self.store.snapshot(self.session):
@@ -432,6 +458,31 @@ class StalenessEngine:
                     mode=mode,
                     sha256=row["sha256"],
                 )
+
+            # Collect paths that actually existed in this session's trunk history/dispatch
+            # or in this session itself so cross-session unpublished private drafts are
+            # never leaked as "now deleted".
+            known_paths: set[str] = set(live)
+            for hr in self.store.db.execute(
+                """
+                SELECT DISTINCT h.path
+                FROM history h
+                JOIN versions v ON v.id = h.version
+                WHERE h.publication <= ? AND v.mode != 0
+                """,
+                (max_pub,),
+            ).fetchall():
+                known_paths.add(str(hr["path"]))
+            for cr in self.store.db.execute(
+                "SELECT DISTINCT path FROM changes WHERE session = ?",
+                (self.session,),
+            ).fetchall():
+                known_paths.add(str(cr["path"]))
+            for er in self.store.db.execute(
+                "SELECT DISTINCT path FROM events WHERE session = ?",
+                (self.session,),
+            ).fetchall():
+                known_paths.add(str(er["path"]))
 
             # 2. Load completed activities (ended_ns IS NOT NULL) along with their read/write edges.
             act_rows = self.store.db.execute(
@@ -518,8 +569,16 @@ class StalenessEngine:
                 except sqlite3.OperationalError:
                     pass
 
-        # 3. For each live file, identify the latest producer activity that wrote its current version_id.
-        #    Prefer activities from this session when tied, otherwise latest ended_ns / rowid.
+        # Record paths observed in this session's own activities as session-known.
+        for act in activities.values():
+            if act.session_id == self.session:
+                known_paths.update(act.reads)
+                known_paths.update(act.writes)
+
+        # 3. For each live Tier-2 derived artifact, identify the latest producer activity
+        #    that wrote its current version_id. Prefer activities from this session when
+        #    tied, otherwise latest ended_ns / rowid. Tier-1 source files edited via shell
+        #    commands are human-authored sources, not derived artifacts.
         producers: dict[str, _ActivityInfo] = {}
         ordered_acts = sorted(
             activities.values(),
@@ -532,7 +591,7 @@ class StalenessEngine:
         for act in ordered_acts:
             for wpath, (wvid, _, _) in act.writes.items():
                 node = live.get(wpath)
-                if node is not None and node.version_id == wvid:
+                if node is not None and node.tier == Tier.ARTIFACT and node.version_id == wvid:
                     producers[wpath] = act
 
         # 4. Determine latest run per normalized (cmd, cwd) relevant to this session:
@@ -552,14 +611,15 @@ class StalenessEngine:
             key = normalize_command_key(act.cmd, act.cwd)
             latest_by_cmd[key] = act
 
-        return live, activities, producers, latest_by_cmd
+        return live, activities, producers, latest_by_cmd, known_paths
 
-    @staticmethod
     def _direct_drifts_for_activity(
+        self,
         act: _ActivityInfo,
         live: dict[str, LiveFileNode],
         *,
         exclude_self_path: str | None = None,
+        known_paths: set[str] | None = None,
     ) -> list[InputDrift]:
         drifts: list[InputDrift] = []
         for in_path, (read_vid, read_vnum, _) in sorted(act.reads.items()):
@@ -572,6 +632,15 @@ class StalenessEngine:
             if written is not None and live_node is not None and live_node.version_id == written[0]:
                 continue
             if live_node is None:
+                # Never leak another session's unpublished private draft paths as "now deleted":
+                # only report cross-session deletion if `in_path` existed in this session's
+                # trunk history/dispatch or in this session itself.
+                if (
+                    act.session_id != self.session
+                    and known_paths is not None
+                    and in_path not in known_paths
+                ):
+                    continue
                 drifts.append(
                     InputDrift(
                         input_path=in_path,
@@ -600,12 +669,18 @@ class StalenessEngine:
         live: dict[str, LiveFileNode],
         producers: dict[str, _ActivityInfo],
         latest_by_cmd: dict[tuple[str, str], _ActivityInfo],
+        known_paths: set[str] | None = None,
     ) -> tuple[dict[str, StaleArtifactDetail], list[StaleCommandRecord]]:
         # Pass 1: Direct artifact staleness.
         stale_artifacts: dict[str, StaleArtifactDetail] = {}
         for art_path, prod_act in sorted(producers.items()):
             node = live[art_path]
-            direct = self._direct_drifts_for_activity(prod_act, live, exclude_self_path=art_path)
+            direct = self._direct_drifts_for_activity(
+                prod_act,
+                live,
+                exclude_self_path=art_path,
+                known_paths=known_paths,
+            )
             if direct:
                 deduped = _dedupe_drifts(direct)
                 stale_artifacts[art_path] = StaleArtifactDetail(
@@ -658,7 +733,7 @@ class StalenessEngine:
         for _, act in sorted(latest_by_cmd.items(), key=lambda kv: (kv[1].started_ns, kv[1].act_id)):
             if not act.reads:
                 continue
-            direct = self._direct_drifts_for_activity(act, live)
+            direct = self._direct_drifts_for_activity(act, live, known_paths=known_paths)
             via: list[str] = []
             roots: list[InputDrift] = list(direct)
             for in_path in sorted(act.reads):
@@ -714,10 +789,11 @@ class StalenessEngine:
         act: _ActivityInfo,
         live: dict[str, LiveFileNode],
         stale_artifacts: dict[str, StaleArtifactDetail],
+        known_paths: set[str] | None = None,
     ) -> tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]:
         if not act.reads:
             return (), (), ()
-        direct = self._direct_drifts_for_activity(act, live)
+        direct = self._direct_drifts_for_activity(act, live, known_paths=known_paths)
         via: list[str] = []
         roots: list[InputDrift] = list(direct)
         for in_path in sorted(act.reads):
@@ -749,6 +825,7 @@ class StalenessEngine:
         activities: dict[str, _ActivityInfo],
         producers: dict[str, _ActivityInfo],
         stale_artifacts: dict[str, StaleArtifactDetail],
+        known_paths: set[str] | None = None,
     ) -> list[StaleTestRecord]:
         latest_cases = self._latest_test_cases(activities, producers)
         stale_tests: list[StaleTestRecord] = []
@@ -756,7 +833,12 @@ class StalenessEngine:
         for nodeid in sorted(latest_cases):
             act, case = latest_cases[nodeid]
             if act.act_id not in act_cache:
-                act_cache[act.act_id] = self._activity_staleness_detail(act, live, stale_artifacts)
+                act_cache[act.act_id] = self._activity_staleness_detail(
+                    act,
+                    live,
+                    stale_artifacts,
+                    known_paths=known_paths,
+                )
             direct, via, roots = act_cache[act.act_id]
             if not direct and not via:
                 continue
@@ -780,9 +862,20 @@ class StalenessEngine:
 
     def analyze(self) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS`, `STALE COMMANDS`, and `STALE TESTS` for the session."""
-        live, activities, producers, latest_by_cmd = self._load_graph_state()
-        stale_artifacts_map, stale_commands = self._compute_staleness(live, producers, latest_by_cmd)
-        stale_tests = self._compute_stale_tests(live, activities, producers, stale_artifacts_map)
+        live, activities, producers, latest_by_cmd, known_paths = self._load_graph_state()
+        stale_artifacts_map, stale_commands = self._compute_staleness(
+            live,
+            producers,
+            latest_by_cmd,
+            known_paths=known_paths,
+        )
+        stale_tests = self._compute_stale_tests(
+            live,
+            activities,
+            producers,
+            stale_artifacts_map,
+            known_paths=known_paths,
+        )
         ordered_artifacts = tuple(
             stale_artifacts_map[p] for p in sorted(stale_artifacts_map)
         )
@@ -817,9 +910,20 @@ class StalenessEngine:
 
     def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
         """Compute impacted stale & fresh artifacts, commands, and test cases for `paths` (or current drafts)."""
-        live, activities, producers, latest_by_cmd = self._load_graph_state()
-        stale_artifacts_map, stale_commands = self._compute_staleness(live, producers, latest_by_cmd)
-        all_stale_tests = self._compute_stale_tests(live, activities, producers, stale_artifacts_map)
+        live, activities, producers, latest_by_cmd, known_paths = self._load_graph_state()
+        stale_artifacts_map, stale_commands = self._compute_staleness(
+            live,
+            producers,
+            latest_by_cmd,
+            known_paths=known_paths,
+        )
+        all_stale_tests = self._compute_stale_tests(
+            live,
+            activities,
+            producers,
+            stale_artifacts_map,
+            known_paths=known_paths,
+        )
         targets = self._resolve_target_paths(paths, cwd=cwd)
 
         if not paths and not targets:
