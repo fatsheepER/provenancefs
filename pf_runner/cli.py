@@ -109,7 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--reasoning-effort",
         choices=VALID_REASONING_EFFORTS,
         default=None,
-        help="Override reasoning effort (default: high)",
+        help="Override reasoning effort (preset default: high for DeepSeek, medium for gpt-6.2-sol)",
     )
     parser.add_argument(
         "--max-request-seconds",
@@ -141,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compact-tail-tokens",
         type=int,
-        default=DEFAULT_COMPACT_TAIL_TOKENS,
+        default=None,
         help=f"Raw tail token budget preserved after Tier 2 compaction (default: {DEFAULT_COMPACT_TAIL_TOKENS})",
     )
     parser.add_argument("--run-id", default=None, help="Run identifier (e.g. TB4-R1-4.2-PF-001)")
@@ -227,12 +227,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--checkpoint-dir is required for --mode silent-prefix")
         if not args.source_dir:
             parser.error("--source-dir is required for --mode silent-prefix")
+        compact_tail_tokens = (
+            args.compact_tail_tokens
+            if args.compact_tail_tokens is not None
+            else DEFAULT_COMPACT_TAIL_TOKENS
+        )
         provider = resolve_provider(
             config_path=args.config,
             model=args.model,
             reasoning_effort=args.reasoning_effort,
             compact_threshold_tokens=args.compact_threshold_tokens,
-            compact_tail_tokens=args.compact_tail_tokens,
+            compact_tail_tokens=compact_tail_tokens,
             max_request_seconds=args.max_request_seconds,
         )
         res = run_silent_prefix(
@@ -245,7 +250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             docker_image=args.docker_image,
             native_bin_dir=args.native_bin_dir,
             compact_threshold_tokens=args.compact_threshold_tokens,
-            compact_tail_tokens=args.compact_tail_tokens,
+            compact_tail_tokens=compact_tail_tokens,
             wall_timeout_sec=args.wall_timeout_sec,
             run_id=args.run_id,
         )
@@ -303,6 +308,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.compact_threshold_tokens is not None
             else saved_cfg.get("compact_threshold_tokens")
         )
+        raw_saved_tail = saved_cfg.get("compact_tail_tokens")
+        saved_compact_tail = (
+            int(raw_saved_tail)
+            if isinstance(raw_saved_tail, int)
+            and not isinstance(raw_saved_tail, bool)
+            and raw_saved_tail >= 0
+            else None
+        )
+        compact_tail_tokens = (
+            args.compact_tail_tokens
+            if args.compact_tail_tokens is not None
+            else (saved_compact_tail if saved_compact_tail is not None else DEFAULT_COMPACT_TAIL_TOKENS)
+        )
+        raw_saved_effort = saved_cfg.get("reasoning_effort")
+        saved_reasoning_effort = (
+            raw_saved_effort.strip()
+            if isinstance(raw_saved_effort, str) and raw_saved_effort.strip()
+            else None
+        )
+        reasoning_effort = (
+            args.reasoning_effort
+            if args.reasoning_effort is not None
+            else saved_reasoning_effort
+        )
         raw_saved_max_req = saved_cfg.get("max_request_seconds")
         saved_max_req = (
             float(raw_saved_max_req)
@@ -333,14 +362,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         wall_timeout_sec = args.wall_timeout_sec if args.wall_timeout_sec is not None else DEFAULT_WALL_TIMEOUT_SEC
         max_total_tokens = args.max_total_tokens if args.max_total_tokens is not None else DEFAULT_MAX_TOTAL_TOKENS
         compact_threshold = args.compact_threshold_tokens
+        compact_tail_tokens = (
+            args.compact_tail_tokens
+            if args.compact_tail_tokens is not None
+            else DEFAULT_COMPACT_TAIL_TOKENS
+        )
+        reasoning_effort = args.reasoning_effort
         max_request_seconds = args.max_request_seconds
 
     provider = resolve_provider(
         config_path=args.config,
         model=model_name,
-        reasoning_effort=args.reasoning_effort,
+        reasoning_effort=reasoning_effort,
         compact_threshold_tokens=compact_threshold,
-        compact_tail_tokens=args.compact_tail_tokens,
+        compact_tail_tokens=compact_tail_tokens,
         max_request_seconds=max_request_seconds,
     )
 
@@ -357,7 +392,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         host_user_fallback=host_user_fallback,
         host_task_policy_path=policy_path,
         compact_threshold_tokens=compact_threshold,
-        compact_tail_tokens=args.compact_tail_tokens,
+        compact_tail_tokens=compact_tail_tokens,
         native_bin_dir=Path(args.native_bin_dir).resolve(),
         cold_start_barrier_timeout_sec=args.cold_start_barrier_timeout_sec,
         resume=is_resume,

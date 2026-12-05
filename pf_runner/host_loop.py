@@ -206,7 +206,7 @@ def _validate_value(value: Any, schema: dict[str, Any], label: str) -> Any:
 
 
 def validate_tool_args(name: str, args: Any) -> dict[str, Any]:
-    """Validate tool arguments against `TOOL_SCHEMAS` and strip nullable None optionals."""
+    """Validate tool arguments against `TOOL_SCHEMAS`, stripping nullable None and empty optional placeholders."""
     if name not in TOOL_SCHEMAS or not isinstance(args, dict):
         raise ValueError(f"Unknown tool or invalid arguments: {name!r}")
     spec = TOOL_SCHEMAS[name]
@@ -226,14 +226,38 @@ def validate_tool_args(name: str, args: Any) -> dict[str, Any]:
         cleaned[key] = _validate_value(value, props[key], key)
 
     if name == "edit_file":
-        has_single = "old" in cleaned or "new" in cleaned
-        has_edits = bool(cleaned.get("edits"))
-        if has_single and has_edits:
+        has_single_keys = "old" in cleaned or "new" in cleaned
+        has_nonempty_single = bool(cleaned.get("old")) or bool(cleaned.get("new"))
+        has_nonempty_edits = bool(cleaned.get("edits"))
+        if has_nonempty_single and has_nonempty_edits:
             raise ValueError("Cannot combine 'edits' with top-level 'old'/'new'")
-        if has_single and ("old" not in cleaned or "new" not in cleaned):
-            raise ValueError("Single-edit mode requires both 'old' and 'new'")
-        if not has_single and not has_edits:
-            raise ValueError("Provide either ('old', 'new') or non-empty 'edits'")
+        if has_nonempty_edits:
+            cleaned.pop("old", None)
+            cleaned.pop("new", None)
+        else:
+            cleaned.pop("edits", None)
+            if has_single_keys:
+                if "old" not in cleaned or "new" not in cleaned:
+                    raise ValueError("Single-edit mode requires both 'old' and 'new'")
+                if not cleaned["old"]:
+                    if not cleaned["new"]:
+                        raise ValueError("Provide either ('old', 'new') or non-empty 'edits'")
+                    raise ValueError("old text must be non-empty")
+            else:
+                raise ValueError("Provide either ('old', 'new') or non-empty 'edits'")
+    elif name in ("search_files", "glob_files"):
+        if "path" in cleaned and isinstance(cleaned["path"], str):
+            stripped_path = cleaned["path"].strip()
+            if stripped_path:
+                cleaned["path"] = stripped_path
+            else:
+                cleaned.pop("path", None)
+        if name == "search_files" and "glob" in cleaned and isinstance(cleaned["glob"], str):
+            stripped_glob = cleaned["glob"].strip()
+            if stripped_glob:
+                cleaned["glob"] = stripped_glob
+            else:
+                cleaned.pop("glob", None)
 
     return cleaned
 
@@ -825,7 +849,7 @@ class ContainerToolWorkspace:
                 reap_fn=reap_fn,
             )
 
-        if "path" in clean_args and clean_args["path"]:
+        if "path" in clean_args:
             try:
                 clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]), workdir=self._workdir)
             except ValueError as exc:
@@ -985,7 +1009,7 @@ class LocalToolWorkspace:
                 cancel_event=self._cancel_event,
             )
 
-        if "path" in clean_args and clean_args["path"]:
+        if "path" in clean_args:
             try:
                 clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]), workdir=str(self.workdir))
             except ValueError as exc:
