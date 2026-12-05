@@ -553,7 +553,32 @@ class View:
             ),
         )
 
-    def _record_change(self, path: str, vid: int) -> None:
+    def _path_exists_at_basis(self, path: str) -> bool:
+        """Return True if `path` has a live (non-deleted) trunk version at or before session basis."""
+        row = self.db.execute(
+            """
+            SELECT v.mode
+            FROM history h
+            JOIN versions v ON v.id = h.version
+            WHERE h.path = ? AND h.publication <= (SELECT basis FROM sessions WHERE id = ?)
+            ORDER BY h.publication DESC
+            LIMIT 1
+            """,
+            (path, self.session),
+        ).fetchone()
+        return row is not None and int(row["mode"]) != 0
+
+    def _record_change(self, path: str, vid: int, *, deleted: bool | None = None) -> None:
+        is_deleted = deleted
+        if is_deleted is None:
+            v_row = self.db.execute("SELECT mode FROM versions WHERE id = ?", (vid,)).fetchone()
+            is_deleted = v_row is not None and int(v_row["mode"]) == 0
+        if is_deleted and not self._path_exists_at_basis(path):
+            self.db.execute(
+                "DELETE FROM changes WHERE session = ? AND path = ?",
+                (self.session, path),
+            )
+            return
         self.db.execute(
             """
             INSERT INTO changes(session, path, version, base)
@@ -1325,7 +1350,7 @@ class View:
                             self._detached_inodes.add(pre_inode)
                         else:
                             self.db.execute("DELETE FROM nodes WHERE id=?", (pre_inode,))
-                        self._record_change(p, vid)
+                        self._record_change(p, vid, deleted=True)
                         op = "rmdir" if stat.S_ISDIR(int(pre["mode"])) else "unlink"
                         del_entry = cmd.entries.get(p)
                         self._event(
@@ -2004,7 +2029,7 @@ class View:
                     self._detached_inodes.add(inode)
                 else:
                     self.db.execute("DELETE FROM nodes WHERE id=?", (inode,))
-                self._record_change(key, vid)
+                self._record_change(key, vid, deleted=True)
                 self._event("rmdir" if directory else "unlink", key, vid, pid)
                 self._touch_parent_db(key)
 
@@ -2243,7 +2268,7 @@ class View:
                         previous=int(item["id"]),
                         author=self.session,
                     )
-                    self._record_change(src_k, tomb_vid)
+                    self._record_change(src_k, tomb_vid, deleted=True)
                     self._event("rename_from", src_k, tomb_vid, pid)
 
                     # New version at destination (chaining `previous` to victim if regular file replacement!).
