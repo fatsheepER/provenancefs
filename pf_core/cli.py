@@ -97,7 +97,7 @@ commands:
   cat <path>[@vN]         Print raw contents of a file version
   impact [paths...]       Show artifacts, commands, and tests affected by paths
   check [paths...]        Non-blocking freshness & activity health summary
-  run [opts] [--] <cmd>   Run command under pf-trace (or --at-base / --at PUB snapshot)
+  run [opts] [--] <cmd>   Run at baseline/snapshot (--at-base / --at PUB); normal bash is already traced
 
 examples:
   pf status
@@ -106,7 +106,7 @@ examples:
   pf log
   pf log solve.py --dead-ends
   pf show d1
-  pf run -- python3 solve.py
+  pf run --at-base -- python3 solve.py
 """
 
 _SUB_HELP: dict[str, str] = {
@@ -170,7 +170,11 @@ _SUB_HELP: dict[str, str] = {
     ),
     "run": (
         "usage: pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
-        "Run a command under pf-trace (recording lineage) or replay non-destructively at baseline.\n"
+        "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
+        "Use `--at-base` or `--at PUB` to run non-destructively against a baseline/publication snapshot.\n"
+        "examples:\n"
+        "  pf run --at-base -- pytest tests/\n"
+        "  pf run --at 2 -- python3 solve.py\n"
         "flags: --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
     ),
 }
@@ -1021,11 +1025,32 @@ class PFCliDispatcher:
         if not cmd_argv:
             return _subcmd_usage("run", "missing command to execute", json_mode=json_mode)
 
-        if at_base:
-            res = self.runner.run_at_base(
+        try:
+            if at_base:
+                res = self.runner.run_at_base(
+                    cmd_argv,
+                    cwd=run_cwd,
+                    publication=publication,
+                    timeout=timeout,
+                    stdin_bytes=stdin_bytes,
+                    cancel_event=cancel_event,
+                )
+                if json_mode:
+                    return RpcResponseFrame(
+                        exit_code=res.returncode,
+                        stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
+                        cancelled=res.cancelled,
+                    )
+                return RpcResponseFrame(
+                    exit_code=res.returncode,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    cancelled=res.cancelled,
+                )
+
+            res = self.runner.run(
                 cmd_argv,
                 cwd=run_cwd,
-                publication=publication,
                 timeout=timeout,
                 stdin_bytes=stdin_bytes,
                 cancel_event=cancel_event,
@@ -1042,23 +1067,13 @@ class PFCliDispatcher:
                 stderr=res.stderr,
                 cancelled=res.cancelled,
             )
-
-        res = self.runner.run(
-            cmd_argv,
-            cwd=run_cwd,
-            timeout=timeout,
-            stdin_bytes=stdin_bytes,
-            cancel_event=cancel_event,
-        )
-        if json_mode:
-            return RpcResponseFrame(
-                exit_code=res.returncode,
-                stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
-                cancelled=res.cancelled,
+        except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
+            hint = (
+                "run the command directly without `pf run`, or use `pf run --at-base -- <cmd>`"
+                if "command window already active" in str(exc).lower()
+                else None
             )
-        return RpcResponseFrame(
-            exit_code=res.returncode,
-            stdout=res.stdout,
-            stderr=res.stderr,
-            cancelled=res.cancelled,
-        )
+            return RpcResponseFrame(
+                exit_code=1,
+                stdout=format_cli_error(str(exc), hint=hint, json_mode=json_mode),
+            )

@@ -1,4 +1,5 @@
 #include "pf_trace.h"
+#include "../common/pf_rpc.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -575,6 +576,12 @@ int main(int argc, char **argv) {
         }
         close(ready_pipe[0]);
         close(go_pipe[1]);
+
+        /* Propagate trace-active marker and attempt_id to the traced subtree before PTRACE_SEIZE. */
+        (void)setenv(PF_TRACE_ACTIVE_ENV, "1", 1);
+        if (attempt_id && attempt_id[0] != '\0') {
+            (void)setenv(PF_ATTEMPT_ENV, attempt_id, 1);
+        }
 
         /* Notify parent that setpgid(0, 0) is complete and child is ready for PTRACE_SEIZE. */
         char byte = 'R';
