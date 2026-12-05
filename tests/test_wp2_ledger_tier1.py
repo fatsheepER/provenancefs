@@ -451,6 +451,7 @@ def test_tier1_single_truncation_and_batch_fold_align_1_to_1_with_events(tmp_pat
         tier1_keep_recent_tools=2,
         tier1_fold_trigger_tokens=40_000,
         tier1_fold_min_batch_chars=8_000,
+        tier1_fold_min_savings_ratio=0.0,
     )
 
     with archive(sess_dir) as db:

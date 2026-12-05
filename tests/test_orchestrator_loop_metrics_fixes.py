@@ -696,6 +696,7 @@ def test_compaction_tier1_count_counts_passes_consistently(tmp_path: Path) -> No
         tier1_keep_recent_tools=2,
         tier1_fold_trigger_tokens=40_000,
         tier1_fold_min_batch_chars=8_000,
+        tier1_fold_min_savings_ratio=0.0,
     )
     with archive(w1_dir) as db:
         t1_events = db.execute("SELECT detail FROM events WHERE kind='compaction_tier1' ORDER BY id").fetchall()

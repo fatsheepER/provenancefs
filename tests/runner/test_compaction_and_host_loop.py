@@ -334,6 +334,8 @@ def test_run_session_low_threshold_tier1_tier2_and_native_tools(tmp_path: Path) 
         compact_tail_tokens=400,
         tier1_fold_min_chars=500,
         tier1_keep_recent_tools=1,
+        tier1_fold_min_batch_chars=500,
+        tier1_fold_min_savings_ratio=0.0,
     )
 
     assert state["phase"] == "complete"
@@ -622,6 +624,7 @@ def test_tier1_batch_gating_preserves_prefix_on_small_prompts_and_batches_large(
         tier1_keep_recent_tools=2,
         tier1_fold_trigger_tokens=40_000,
         tier1_fold_min_batch_chars=8_000,
+        tier1_fold_min_savings_ratio=0.0,
     )
     assert st_large["phase"] == "complete"
     with archive(tmp_path / "sess_large") as db:
@@ -641,15 +644,36 @@ def test_tier1_batch_gating_preserves_prefix_on_small_prompts_and_batches_large(
     sample_msgs = [
         {"role": "system", "content": "sys"},
         {"role": "assistant", "content": "", "tool_calls": [_make_tool_call("x1", "bash", {"command": "echo 1"})]},
-        {"role": "tool", "tool_call_id": "x1", "content": encode({"exit_code": 0, "output": "A" * 1_500})},
+        {"role": "tool", "tool_call_id": "x1", "content": encode({"exit_code": 0, "output": "A" * 2_000})},
         {"role": "assistant", "content": "", "tool_calls": [_make_tool_call("x2", "bash", {"command": "echo 2"})]},
-        {"role": "tool", "tool_call_id": "x2", "content": encode({"exit_code": 0, "output": "B" * 1_500})},
+        {"role": "tool", "tool_call_id": "x2", "content": encode({"exit_code": 0, "output": "B" * 2_000})},
     ]
     cnt, chars = estimate_tier1_foldable_chars(sample_msgs, fold_min_chars=800, keep_recent_tools=1)
     assert cnt == 1 and chars > 1_500
-    assert not should_run_tier1_fold(sample_msgs, estimated_prompt_tokens=10_000, trigger_tokens=40_000, min_batch_chars=1_000, keep_recent_tools=1)
-    assert not should_run_tier1_fold(sample_msgs, estimated_prompt_tokens=50_000, trigger_tokens=40_000, min_batch_chars=16_000, keep_recent_tools=1)
-    assert should_run_tier1_fold(sample_msgs, estimated_prompt_tokens=50_000, trigger_tokens=40_000, min_batch_chars=1_000, keep_recent_tools=1)
+    assert not should_run_tier1_fold(
+        sample_msgs,
+        estimated_prompt_tokens=10_000,
+        trigger_tokens=40_000,
+        min_batch_chars=1_000,
+        keep_recent_tools=1,
+        min_savings_ratio=0.0,
+    )
+    assert not should_run_tier1_fold(
+        sample_msgs,
+        estimated_prompt_tokens=50_000,
+        trigger_tokens=40_000,
+        min_batch_chars=16_000,
+        keep_recent_tools=1,
+        min_savings_ratio=0.0,
+    )
+    assert should_run_tier1_fold(
+        sample_msgs,
+        estimated_prompt_tokens=50_000,
+        trigger_tokens=40_000,
+        min_batch_chars=1_000,
+        keep_recent_tools=1,
+        min_savings_ratio=0.0,
+    )
     gated = compact_tier1(sample_msgs, keep_recent_tools=1, fold_min_chars=800, min_batch_chars=16_000)
     assert gated.folded_count == 0
 
