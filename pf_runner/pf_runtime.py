@@ -26,13 +26,18 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import posixpath
 import shutil
+import signal
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import threading
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +55,7 @@ from pf_core.contracts import (
     PF_RPC_SOCK_ENV,
     PF_SESSION_ENV,
     PF_TRACE_DIR,
+    PF_WORKSPACE_ROOT_ENV,
     STORE_DB_FILENAME,
     RpcRequestFrame,
     RpcResponseFrame,
@@ -57,6 +63,7 @@ from pf_core.contracts import (
 from pf_core.mount import MountedSession, ensure_private_mount_parent, is_user_allow_other_enabled
 from pf_core.queries import FileQueries
 from pf_core.rpc import PFRpcServer
+from pf_core.snapshot_view import MountedSnapshot
 from pf_core.store import Store
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
@@ -123,13 +130,178 @@ def build_pf_workspace_prompt() -> str:
     """Concise workspace synchronization reference for the PF arm (symmetric with Git)."""
     return (
         "Workspace synchronization (PF):\n"
-        "- Publish verified edits/artifacts to trunk via `pf` (sync before conflicts/`[INTEGRATION]`); "
+        "- Publish edits/artifacts to trunk via `pf` (sync before conflicts/`[INTEGRATION]`); "
         "never paste file contents into `board note`.\n"
         "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
         "`pf discard [paths...] -m \"<lesson>\"` "
-        "(`pf log [path[@vN]]`, `pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, `pf run`).\n"
-        "- Optional: `pf note <path> \"<caveat>\"` pins key file invariants/contracts/gotchas—"
+        "(`pf log [path[@vN]]`, `pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, `pf run --at-base`).\n"
+        "- Optional: `pf note <path> \"<caveat>\"` pins file invariants/contracts/gotchas—"
         "unlike `board note` (scrolls off), PF auto-pushes it inline on peer read/edit."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _AtBaseExecResult:
+    """Container execution result returned by `PFRuntime` `at_base_runner`."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    duration_ms: int
+    timed_out: bool = False
+    cancelled: bool = False
+
+
+def _at_base_container_name(run_id: str, worker_id: str) -> str:
+    """Build a Docker-safe ephemeral `--at-base` container name (`tb4-r1-*`, <= 63 chars)."""
+    prefix = "tb4-r1-pf-"
+    uid8 = uuid.uuid4().hex[:8]
+    wid_clean = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in worker_id.lower()).strip("-") or "w"
+    suffix = f"-{wid_clean}-atbase-{uid8}"
+    run_clean = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in run_id.lower()).strip("-")
+    max_run_len = max(1, 63 - len(prefix) - len(suffix))
+    run_part = run_clean[:max_run_len].rstrip("-")
+    raw = f"{prefix}{run_part}{suffix}" if run_part else f"{prefix}run{suffix}"
+    return raw[:63].strip("-")
+
+
+def _drain_pipe_chunks(stream: Any, chunks: list[bytes]) -> None:
+    try:
+        while True:
+            data = stream.read(65536)
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def _exec_in_ephemeral_container(
+    ctr: AgentContainer,
+    argv: Sequence[str],
+    *,
+    container_cwd: str,
+    effective_user: str | None,
+    effective_home: str | None,
+    extra_env: Mapping[str, str] | None,
+    stdin_bytes: bytes | None,
+    timeout: float | None,
+    cancel_event: threading.Event | None,
+    docker_bin: str = "docker",
+) -> _AtBaseExecResult:
+    """Execute `argv` inside an ephemeral container with bounded stdin, timeout, and cancellation."""
+    t0 = time.monotonic()
+    if cancel_event is not None and cancel_event.is_set():
+        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+    assert ctr.container_id is not None
+    docker_cmd: list[str] = [docker_bin, "exec"]
+    if stdin_bytes is not None:
+        docker_cmd.append("-i")
+    docker_cmd.extend(["-w", container_cwd])
+    if effective_user is not None:
+        docker_cmd.extend(["--user", effective_user])
+    merged_exec_env: dict[str, str] = {}
+    if effective_home is not None:
+        merged_exec_env["HOME"] = effective_home
+    if extra_env:
+        merged_exec_env.update({str(k): str(v) for k, v in extra_env.items()})
+    for key, value in sorted(merged_exec_env.items()):
+        docker_cmd.extend(["-e", f"{key}={value}"])
+    docker_cmd.append(ctr.container_id)
+    docker_cmd.extend(str(part) for part in argv)
+
+    proc = subprocess.Popen(
+        docker_cmd,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    t_out = threading.Thread(target=_drain_pipe_chunks, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_pipe_chunks, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    t_in: threading.Thread | None = None
+    if stdin_bytes is not None and proc.stdin is not None:
+        def _feed_stdin(pipe: Any, payload: bytes) -> None:
+            try:
+                pipe.write(payload)
+                pipe.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
+        t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_bytes), daemon=True)
+        t_in.start()
+
+    deadline = (t0 + float(timeout)) if timeout is not None else None
+    timed_out = False
+    cancelled = False
+
+    def _abort_exec() -> None:
+        # Remove the ephemeral container first so all in-container processes die immediately.
+        with contextlib.suppress(Exception):
+            ctr.remove(force=True)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _abort_exec()
+                break
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                timed_out = True
+                _abort_exec()
+                break
+            step = 0.05
+            if deadline is not None:
+                step = min(step, max(0.005, deadline - now))
+            try:
+                proc.wait(timeout=step)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            _abort_exec()
+        raise
+    finally:
+        if t_in is not None:
+            t_in.join(timeout=1.0)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    duration_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+    if cancelled:
+        rc = 143
+    elif timed_out:
+        rc = 124
+    else:
+        rc = int(proc.returncode if proc.returncode is not None else -1)
+    return _AtBaseExecResult(
+        returncode=rc,
+        stdout=b"".join(out_chunks),
+        stderr=b"".join(err_chunks),
+        duration_ms=duration_ms,
+        timed_out=timed_out,
+        cancelled=cancelled,
     )
 
 
@@ -370,6 +542,7 @@ class PFRuntime:
         self._freeze_reason: str = ""
         self._closed = False
         self._workers: dict[str, PFWorkerHandle] = {}
+        self._at_base_containers: set[AgentContainer] = set()
 
     def freeze_trunk(self, reason: str = "frozen") -> None:
         """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
@@ -484,6 +657,156 @@ class PFRuntime:
 
         return build_pf_workspace_snapshot(_pf_status, board_list_fn=_board_list)
 
+    def _make_at_base_runner(
+        self,
+        *,
+        worker_id: str,
+        session_id: str,
+        fuse_uid: int,
+        fuse_gid: int,
+        effective_user: str | None,
+        effective_home: str | None,
+        ac_mounts: tuple[MountSpec, ...],
+    ) -> Callable[..., _AtBaseExecResult]:
+        """Return a container-side `at_base_runner` for `ValidationRunner.run_at_base()`."""
+
+        def _runner(
+            *,
+            store: Store,
+            publication: int,
+            argv: Sequence[str],
+            command: str,
+            cwd: str,
+            extra_env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+            stdin_bytes: bytes | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> _AtBaseExecResult:
+            del command  # `argv` is executed directly without extra shell wrapping.
+            assert self._agent_image is not None
+            if cancel_event is not None and cancel_event.is_set():
+                return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+            snap_parent = self.pf_state_dir / "snapshots-tmp"
+            snap_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(snap_parent, 0o700)
+            snap_root = Path(tempfile.mkdtemp(prefix=f"atbase-p{publication}-", dir=snap_parent))
+            os.chmod(snap_root, 0o700)
+            snap_mp = snap_root / "mnt"
+            snap_mp.mkdir(mode=0o755)
+
+            snap = MountedSnapshot(
+                store.path,
+                publication,
+                snap_mp,
+                uid=fuse_uid,
+                gid=fuse_gid,
+                allow_other=self.effective_allow_other,
+                fallback_to_private=True,
+                upper_root=snap_root,
+            )
+
+            ctr_env: dict[str, str] = {
+                PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
+            }
+            if effective_home is not None:
+                ctr_env["HOME"] = effective_home
+
+            cfg = self.adapter.build_agent_container_config(
+                self.spec,
+                snap_mp,
+                image=self._agent_image,
+                container_name=_at_base_container_name(self.run_id, worker_id),
+                allow_internet=self.allow_internet,
+                host_user_fallback=not self.effective_allow_other,
+                run_id=self.run_id,
+                arm=Arm.PF,
+                worker_id=None,
+                session_id=session_id,
+                extra_env=ctr_env,
+                anti_cheat_mounts=ac_mounts,
+                workspace_bind_propagation=None if self.effective_allow_other else "rslave",
+            )
+            cfg = replace(
+                cfg,
+                extra_labels={
+                    "org.provenancefs.role": "at-base",
+                    "org.provenancefs.parent-worker-id": worker_id,
+                },
+            )
+
+            ctr: AgentContainer | None = None
+            snap_started = False
+            try:
+                if self.effective_allow_other:
+                    snap.start()
+                    snap_started = True
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+                    exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
+                    try:
+                        if not exec_cwd_host.is_dir():
+                            raise FileNotFoundError(
+                                f"directory does not exist in publication #{publication}: {cwd}"
+                            )
+                    except PermissionError:
+                        # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
+                        pass
+                    ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
+                    with self._lock:
+                        self._at_base_containers.add(ctr)
+                    ctr.start()
+                else:
+                    ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
+                    with self._lock:
+                        self._at_base_containers.add(ctr)
+                    ctr.start()
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+                    snap.start()
+                    snap_started = True
+                    exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
+                    try:
+                        if not exec_cwd_host.is_dir():
+                            raise FileNotFoundError(
+                                f"directory does not exist in publication #{publication}: {cwd}"
+                            )
+                    except PermissionError:
+                        # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
+                        pass
+
+                if cancel_event is not None and cancel_event.is_set():
+                    return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+                container_cwd = (
+                    self.spec.workdir if cwd == "." else posixpath.join(self.spec.workdir, cwd)
+                )
+                return _exec_in_ephemeral_container(
+                    ctr,
+                    argv,
+                    container_cwd=container_cwd,
+                    effective_user=effective_user,
+                    effective_home=effective_home,
+                    extra_env=extra_env,
+                    stdin_bytes=stdin_bytes,
+                    timeout=timeout,
+                    cancel_event=cancel_event,
+                    docker_bin=self.adapter.docker_bin,
+                )
+            finally:
+                # Always remove container BEFORE unmounting FUSE (critical for rslave mounts!).
+                if ctr is not None:
+                    with contextlib.suppress(Exception):
+                        ctr.remove(force=True)
+                    with self._lock:
+                        self._at_base_containers.discard(ctr)
+                if snap_started:
+                    with contextlib.suppress(Exception):
+                        snap.stop()
+                shutil.rmtree(snap_root, ignore_errors=True)
+
+        return _runner
+
     def start_worker(self, worker_id: str) -> PFWorkerHandle:
         """Start real `libfuse3` FUSE view + isolated Docker container for `worker_id`."""
         with self._lock:
@@ -543,6 +866,7 @@ class PFRuntime:
                 PF_SESSION_ENV: session_id,
                 PF_RPC_SOCK_ENV: PF_RPC_SOCK,
                 BOARD_RPC_SOCK_ENV: BOARD_RPC_SOCK,
+                PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
             }
             if effective_home is not None:
                 extra_env["HOME"] = effective_home
@@ -612,6 +936,16 @@ class PFRuntime:
                     exec_prefix.extend(["-e", f"HOME={effective_home}"])
                 exec_prefix.extend(["-w", self.spec.workdir, ctr.container_id])
 
+                at_base_runner = self._make_at_base_runner(
+                    worker_id=worker_id,
+                    session_id=session_id,
+                    fuse_uid=fuse_uid,
+                    fuse_gid=fuse_gid,
+                    effective_user=effective_user,
+                    effective_home=effective_home,
+                    ac_mounts=ac_mounts,
+                )
+
                 rpc_runner = ValidationRunner(
                     rpc_store,
                     session_id,
@@ -621,6 +955,7 @@ class PFRuntime:
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
                     exec_prefix=exec_prefix,
+                    at_base_runner=at_base_runner,
                     allow_other_snapshots=self.effective_allow_other,
                 )
                 tool_runner = ValidationRunner(
@@ -632,6 +967,7 @@ class PFRuntime:
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
                     exec_prefix=exec_prefix,
+                    at_base_runner=at_base_runner,
                     allow_other_snapshots=self.effective_allow_other,
                 )
 
@@ -802,6 +1138,13 @@ class PFRuntime:
         if srv is not None:
             with contextlib.suppress(Exception):
                 srv.stop()
+
+        with self._lock:
+            at_base_ctrs = list(self._at_base_containers)
+            self._at_base_containers.clear()
+        for ab_ctr in at_base_ctrs:
+            with contextlib.suppress(Exception):
+                ab_ctr.remove(force=True)
 
         # Phase 2: Short-timeout chown + unconditional docker rm -f for all worker containers.
         for handle in handles:

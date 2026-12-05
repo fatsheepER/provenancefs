@@ -17,6 +17,8 @@
 #define PF_ATTEMPT_ENV             "PF_ATTEMPT_ID"
 #define PF_SESSION_ENV             "PF_SESSION_ID"
 #define PF_WORKER_ENV              "PF_WORKER_ID"
+#define PF_TRACE_ACTIVE_ENV        "PF_TRACE_ACTIVE"
+#define PF_WORKSPACE_ROOT_ENV      "PF_WORKSPACE_ROOT"
 
 #define PF_MAX_AT_BASE_STDIN_BYTES (512u * 1024u)
 #define PF_MAX_RPC_REQUEST_BYTES   (1024u * 1024u)

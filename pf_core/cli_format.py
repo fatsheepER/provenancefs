@@ -411,7 +411,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         hints.append("Run `pf sync` to merge unsynced peer updates")
     if not report.is_fresh:
         hints.append("Run `pf impact <path>` to inspect downstream dependencies")
-        hints.append("Run `pf run -- <cmd>` to re-execute and refresh lineage")
+        hints.append("Re-run the stale command directly to refresh lineage")
     if recent_de:
         hints.append("Run `pf show <dN>` to inspect a dead-end diff and failed output")
     hints = hints[:DEFAULT_STATUS_HELP_LIMIT]
