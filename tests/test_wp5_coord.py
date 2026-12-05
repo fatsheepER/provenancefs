@@ -203,7 +203,7 @@ def test_timeout_defaults_and_cli_max_request_seconds_propagation(
     assert ds.max_request_seconds == 1200.0
 
     gpt = Provider.openai_gpt_62_sol()
-    assert gpt.timeout_seconds == 180.0
+    assert gpt.timeout_seconds == 300.0
     assert gpt.max_request_seconds == 1200.0
 
     custom = cli_mod.resolve_provider(model="deepseek-v4.1-flash", max_request_seconds=900.0)
