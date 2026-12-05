@@ -522,6 +522,7 @@ class Provider:
         compact_threshold_tokens: int | None = None,
         compact_tail_tokens: int = DEFAULT_COMPACT_TAIL_TOKENS,
         max_retries: int | None = None,
+        timeout_seconds: float = 300.0,
     ) -> Provider:
         """Preset for OpenAI `gpt-6.2-sol` via Responses API."""
         return cls(
@@ -539,6 +540,7 @@ class Provider:
             compact_tail_tokens=compact_tail_tokens,
             max_output_tokens=65_536,
             max_retries=max_retries,
+            timeout_seconds=timeout_seconds,
         )
 
     def __post_init__(self) -> None:
@@ -746,12 +748,46 @@ _USAGE_LIMIT_RE = re.compile(
     r"GoUsageLimitError|FreeUsageLimitError|"
     r"insufficient[_ -](?:quota|balance|credit)s?|"
     r"quota[_ -](?:exceeded|exhausted)|"
+    r"billing[_ -](?:hard[_ -])?limit|"
     r"(?:usage|spend|subscription|plan|go|daily|weekly|monthly)[_ -]limit[_ -](?:reached|exceeded|exhausted)|"
     r"usage[_ -]limit[_ -]for|out of credits|"
     r"opencode\s+go.{0,40}limit|"
     r"(?:余额|额度)(?:不足|用尽|耗尽)",
     re.IGNORECASE,
 )
+
+_INCOMPATIBLE_HISTORY_RE = re.compile(
+    r"reasoning_content|reasoning_details|reasoning_signature|encrypted[_ -]content|"
+    r"without its required\b.{0,80}\breasoning\b|"
+    r"of type ['\"]?(?:reasoning|function_call|message)['\"]?.{0,120}\b(?:reasoning|without its required)\b|"
+    r"\b(?:could not|unable to|failed to)\s+decrypt\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_RESPONSES_ITEM_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:rs|fc)_[A-Za-z0-9_-]+(?![A-Za-z0-9_-])")
+
+_RESPONSES_ITEM_CONTEXT_RE = re.compile(
+    r"(?:^|\b|_)(?:"
+    r"invalid[_ -](?:input|item)|"
+    r"not[_ -]found|"
+    r"does not exist|"
+    r"missing[_ -]reasoning|"
+    r"without its required|"
+    r"unrecognized[_ -]item|unknown[_ -]item|"
+    r"(?:could not|cannot)\s+be\s+(?:verified|decrypted)"
+    r")\b|"
+    r"\bmissing\b.{0,40}\b(?:reasoning|item)\b|"
+    r"\b(?:item|input(?:\[\d+\])?)\b.{0,40}\b(?:invalid|not valid|not[_ -]found|missing|unrecognized|unknown)\b|"
+    r"\breasoning\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def incompatible_history_error(description: str) -> bool:
+    """Return True when a 400/422 error indicates incompatible reasoning or Responses item history."""
+    if _INCOMPATIBLE_HISTORY_RE.search(description):
+        return True
+    return bool(_RESPONSES_ITEM_ID_RE.search(description) and _RESPONSES_ITEM_CONTEXT_RE.search(description))
 
 _NON_TRANSIENT_HTTP_STATUSES = frozenset({401, 403, 404, 405, 413, 415})
 
@@ -909,9 +945,7 @@ def server_error(status: int, data: Any, *, retry_after_s: float | None = None) 
         return ProviderError("transient", msg, retryable=True, http_status=status, retry_after_s=effective_retry_after)
     if status in (400, 413, 422) and context_limit_error(description):
         return ProviderError("context_length", msg, http_status=status)
-    if status in (400, 422) and re.search(
-        r"reasoning_content|reasoning_details|reasoning_signature|encrypted_content", description, re.IGNORECASE
-    ):
+    if status in (400, 422) and incompatible_history_error(description):
         return ProviderError("incompatible_history", msg, http_status=status)
     if status not in _NON_TRANSIENT_HTTP_STATUSES and transient_gateway_error(description, fields):
         return ProviderError("transient", msg, retryable=True, http_status=status, retry_after_s=effective_retry_after)
@@ -1192,85 +1226,140 @@ def _cancellable_create_connection(
 
 
 class _CancellableHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, *args: Any, _cancel_guard: _CancelGuard, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        _cancel_guard: _CancelGuard | None = None,
+        _response_timeout: float | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._cancel_guard = _cancel_guard
+        self._response_timeout = _response_timeout
 
     def connect(self) -> None:
-        self.sock = _cancellable_create_connection(
-            (self.host, self.port),
-            self.timeout,
-            self.source_address,
-            guard=self._cancel_guard,
-        )
-        if self._tunnel_host:
-            self._tunnel()
+        if self._cancel_guard is not None:
+            self.sock = _cancellable_create_connection(
+                (self.host, self.port),
+                self.timeout,
+                self.source_address,
+                guard=self._cancel_guard,
+            )
+            if self._tunnel_host:
+                self._tunnel()
+            if self._cancel_guard.is_cancelled():
+                with contextlib.suppress(OSError):
+                    self.sock.close()
+                raise RequestCancelled("request cancelled")
+        else:
+            super().connect()
+        if self._response_timeout is not None and self.sock is not None:
+            self.sock.settimeout(self._response_timeout)
 
 
 class _CancellableHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, *args: Any, _cancel_guard: _CancelGuard, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        _cancel_guard: _CancelGuard | None = None,
+        _response_timeout: float | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._cancel_guard = _cancel_guard
+        self._response_timeout = _response_timeout
 
     def connect(self) -> None:
-        raw_sock = _cancellable_create_connection(
-            (self.host, self.port),
-            self.timeout,
-            self.source_address,
-            guard=self._cancel_guard,
-        )
-        self.sock = raw_sock
-        if self._tunnel_host:
-            self._tunnel()
-            server_hostname = self._tunnel_host
-        else:
-            server_hostname = self.host
-        if self._cancel_guard.is_cancelled():
-            with contextlib.suppress(OSError):
-                raw_sock.close()
-            raise RequestCancelled("request cancelled")
-        wrapped = self._context.wrap_socket(
-            raw_sock,
-            server_hostname=server_hostname,
-            do_handshake_on_connect=False,
-        )
-        self.sock = wrapped
-        self._cancel_guard.register_socket(wrapped)
-        self._cancel_guard.unregister_socket(raw_sock)
-        if self._cancel_guard.is_cancelled():
-            with contextlib.suppress(OSError):
-                wrapped.close()
-            raise RequestCancelled("request cancelled")
-        try:
-            wrapped.do_handshake()
-        except BaseException:
+        if self._cancel_guard is not None:
+            raw_sock = _cancellable_create_connection(
+                (self.host, self.port),
+                self.timeout,
+                self.source_address,
+                guard=self._cancel_guard,
+            )
+            self.sock = raw_sock
+            if self._tunnel_host:
+                self._tunnel()
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            if self._cancel_guard.is_cancelled():
+                with contextlib.suppress(OSError):
+                    raw_sock.close()
+                raise RequestCancelled("request cancelled")
+            wrapped = self._context.wrap_socket(
+                raw_sock,
+                server_hostname=server_hostname,
+                do_handshake_on_connect=False,
+            )
+            self.sock = wrapped
+            self._cancel_guard.register_socket(wrapped)
+            self._cancel_guard.unregister_socket(raw_sock)
             if self._cancel_guard.is_cancelled():
                 with contextlib.suppress(OSError):
                     wrapped.close()
-                raise RequestCancelled("request cancelled") from None
-            raise
+                raise RequestCancelled("request cancelled")
+            try:
+                wrapped.do_handshake()
+            except BaseException:
+                if self._cancel_guard.is_cancelled():
+                    with contextlib.suppress(OSError):
+                        wrapped.close()
+                    raise RequestCancelled("request cancelled") from None
+                raise
+            if self._cancel_guard.is_cancelled():
+                with contextlib.suppress(OSError):
+                    wrapped.close()
+                raise RequestCancelled("request cancelled")
+        else:
+            super().connect()
+        if self._response_timeout is not None and self.sock is not None:
+            self.sock.settimeout(self._response_timeout)
 
 
 class _CancellableHTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, guard: _CancelGuard) -> None:
+    def __init__(
+        self,
+        guard: _CancelGuard | None = None,
+        *,
+        response_timeout: float | None = None,
+    ) -> None:
         super().__init__()
         self._guard = guard
+        self._response_timeout = response_timeout
 
     def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
         return self.do_open(
-            lambda host, **kw: _CancellableHTTPConnection(host, _cancel_guard=self._guard, **kw),
+            lambda host, **kw: _CancellableHTTPConnection(
+                host,
+                _cancel_guard=self._guard,
+                _response_timeout=self._response_timeout,
+                **kw,
+            ),
             req,
         )
 
 
 class _CancellableHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, guard: _CancelGuard) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        guard: _CancelGuard | None = None,
+        *,
+        response_timeout: float | None = None,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(context=context)
         self._guard = guard
+        self._response_timeout = response_timeout
 
     def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
         return self.do_open(
-            lambda host, **kw: _CancellableHTTPSConnection(host, _cancel_guard=self._guard, **kw),
+            lambda host, **kw: _CancellableHTTPSConnection(
+                host,
+                _cancel_guard=self._guard,
+                _response_timeout=self._response_timeout,
+                **kw,
+            ),
             req,
             context=self._context,
         )
@@ -2016,20 +2105,18 @@ def send(
         headers["x-opencode-session"] = session_id
     req = urllib.request.Request(provider.endpoint, data=body.encode("utf-8"), headers=headers, method="POST")
     started = time.monotonic()
-    open_timeout = min(provider.connect_timeout_seconds, provider.timeout_seconds, provider.max_request_seconds)
+    connect_timeout = min(provider.connect_timeout_seconds, provider.timeout_seconds, provider.max_request_seconds)
+    response_timeout = min(provider.timeout_seconds, provider.max_request_seconds)
     guard = _CancelGuard(should_cancel) if should_cancel is not None else None
     guard_cm: Any = guard if guard is not None else contextlib.nullcontext()
     try:
         with guard_cm:
-            if guard is not None:
-                opener = urllib.request.build_opener(
-                    NoRedirect(),
-                    _CancellableHTTPHandler(guard),
-                    _CancellableHTTPSHandler(guard),
-                )
-            else:
-                opener = urllib.request.build_opener(NoRedirect())
-            with opener.open(req, timeout=open_timeout) as response:
+            opener = urllib.request.build_opener(
+                NoRedirect(),
+                _CancellableHTTPHandler(guard, response_timeout=response_timeout),
+                _CancellableHTTPSHandler(guard, response_timeout=response_timeout),
+            )
+            with opener.open(req, timeout=connect_timeout) as response:
                 observed["http_status"] = response.status
                 if guard is not None:
                     guard.register_socket(_get_response_socket(response))
