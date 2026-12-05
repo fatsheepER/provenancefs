@@ -665,20 +665,18 @@ def _group_atomic_messages(messages: Sequence[dict[str, Any]]) -> list[list[dict
 
 
 def _sanitize_tail_group(group: list[dict[str, Any]], *, portable: bool) -> list[dict[str, Any]]:
-    """Copy a tail group; strip opaque provider reasoning blobs if portable handoff is needed."""
+    """Copy a tail group; drop raw Responses API output items and, if portable, reasoning fields."""
     cleaned: list[dict[str, Any]] = []
     for msg in group:
         cp = copy.deepcopy(msg)
-        if portable and cp.get("role") == "assistant":
-            cp.pop("reasoning_content", None)
-            cp.pop("reasoning", None)
+        if cp.get("role") == "assistant":
+            # Always drop raw `responses_output` across Tier 2 prefix rewrites so
+            # `_messages_to_responses_input()` reconstructs stateless, ID-free
+            # assistant/function_call items instead of sending orphaned `fc_*`/`msg_*` IDs.
             cp.pop("responses_output", None)
-        elif cp.get("role") == "assistant" and isinstance(cp.get("responses_output"), list):
-            cp["responses_output"] = [
-                item
-                for item in cp["responses_output"]
-                if not (isinstance(item, dict) and item.get("type") == "reasoning")
-            ]
+            if portable:
+                cp.pop("reasoning_content", None)
+                cp.pop("reasoning", None)
         cleaned.append(cp)
     return cleaned
 

@@ -288,8 +288,46 @@ def save(db: sqlite3.Connection, state: dict[str, Any]) -> None:
     db.execute("INSERT OR REPLACE INTO checkpoint(id, state) VALUES(1, ?)", (encode(state),))
 
 
-def estimate_body_tokens(body: str) -> int:
-    """Estimate input token count for a serialized request body (~4 UTF-8 bytes/token)."""
+def _strip_body_encrypted_content(parsed: Any) -> Any | None:
+    """Return a shallow copy of a Responses payload without `encrypted_content` strings, or None if unchanged."""
+    if not isinstance(parsed, dict):
+        return None
+    items = parsed.get("input")
+    if not isinstance(items, list):
+        return None
+    changed = False
+    cleaned_items: list[Any] = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("encrypted_content"), str):
+            cleaned_items.append({k: v for k, v in item.items() if k != "encrypted_content"})
+            changed = True
+        else:
+            cleaned_items.append(item)
+    if not changed:
+        return None
+    cleaned = dict(parsed)
+    cleaned["input"] = cleaned_items
+    return cleaned
+
+
+def estimate_body_tokens(body: str, *, parsed: Any = None) -> int:
+    """Estimate input token count for a serialized request body (~4 UTF-8 bytes/token).
+
+    Strips opaque Responses API `encrypted_content` blobs from `input` items so
+    large encrypted reasoning payloads do not inflate estimated input tokens,
+    waste tokens, or fuse charges.
+    """
+    if not body:
+        return 0
+    if parsed is None and '"encrypted_content"' in body:
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+    if parsed is not None:
+        stripped = _strip_body_encrypted_content(parsed)
+        if stripped is not None:
+            return (len(encode(stripped).encode("utf-8")) + 3) // 4
     return (len(body.encode("utf-8")) + 3) // 4
 
 
@@ -338,7 +376,7 @@ def start_attempt(
         INSERT INTO attempts(logical_id, body_hash, provider, started, status, charge_for_fuse, purpose)
         VALUES(?, ?, ?, ?, 'in_flight', ?, ?)
         """,
-        (logical_id, digest, encode(identity), ts, estimate_body_tokens(body) + max_output, purpose),
+        (logical_id, digest, encode(identity), ts, estimate_body_tokens(body, parsed=parsed) + max_output, purpose),
     )
     assert cur.lastrowid is not None
     return int(cur.lastrowid), digest
