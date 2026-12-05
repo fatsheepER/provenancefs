@@ -79,11 +79,12 @@ int fsop_read_file_all(const char *path, pf_buf_t *out, bool reject_binary,
 bool fsop_glob_match(const char *pattern, const char *rel_path, bool match_basename_if_no_slash);
 void fsop_emit_error(bool json_mode, const char *error_code, const char *msg, const char *help);
 
-/* Operations (fsop_rw.c, fsop_find.c) */
+/* Operations (fsop_rw.c, fsop_find.c, fsop_reap.c) */
 int fsop_read_file(const fsop_read_opts_t *opts);
 int fsop_write_file(const fsop_write_opts_t *opts);
 int fsop_edit_file(const fsop_edit_opts_t *opts);
 int fsop_search_files(const fsop_search_opts_t *opts);
 int fsop_glob_files(const fsop_glob_opts_t *opts);
+int fsop_reap_token(const char *token, bool json_mode);
 
 #endif /* PF_FSOP_H */

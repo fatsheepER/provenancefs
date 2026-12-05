@@ -24,7 +24,8 @@ FSOP_SRCS := \
 	pf-fsop/main.c \
 	pf-fsop/fsop_util.c \
 	pf-fsop/fsop_rw.c \
-	pf-fsop/fsop_find.c
+	pf-fsop/fsop_find.c \
+	pf-fsop/fsop_reap.c
 
 FSOP_HDRS := pf-fsop/fsop.h
 FSOP_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(FSOP_SRCS))

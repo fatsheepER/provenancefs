@@ -21,13 +21,16 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterable, Mapping, Sequence
+import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pf_core.contracts import (
+    CONTAINER_FSOP_BIN,
     CONTAINER_TRACE_BIN,
+    PF_EXEC_TOKEN_ENV,
     PF_TRACE_SCHEMA_VERSION,
     AccessMode,
     TraceEventFrame,
@@ -42,7 +45,12 @@ PF_TRACE_DIR_ENV = "PF_TRACE_DIR"
 DEFAULT_COMMAND_TIMEOUT_SEC = 540.0
 DEFAULT_KILL_GRACE_MS = 1000
 DEFAULT_HOST_TIMEOUT_BUFFER_SEC = 15.0
+DEFAULT_REAP_TIMEOUT_SEC = 3.0
 DEFAULT_MAX_WARNINGS = 64
+
+_DOCKER_EXEC_VALUE_FLAGS = frozenset(
+    {"-u", "--user", "-e", "--env", "--env-file", "-w", "--workdir", "--detach-keys"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +633,121 @@ def _drain_stream(stream: Any, chunks: list[bytes]) -> None:
             stream.close()
 
 
+def _find_docker_exec_container_index(exec_prefix: Sequence[str]) -> int | None:
+    """Return index of container argument in a `docker exec ... <cid>` prefix, or None."""
+    if len(exec_prefix) < 3 or exec_prefix[1] != "exec":
+        return None
+    exe = os.path.basename(str(exec_prefix[0]))
+    if exe != "docker":
+        return None
+    i = 2
+    n = len(exec_prefix)
+    while i < n:
+        tok = str(exec_prefix[i])
+        if tok == "--":
+            return (i + 1) if (i + 1) < n else None
+        if tok in _DOCKER_EXEC_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i
+    return None
+
+
+def extract_docker_exec_token(exec_prefix: Sequence[str]) -> tuple[str, str, str | None, str] | None:
+    """Extract `(docker_bin, container_id, user, token)` from a `docker exec` prefix if tokenized."""
+    cid_idx = _find_docker_exec_container_index(exec_prefix)
+    if cid_idx is None:
+        return None
+    docker_bin = str(exec_prefix[0])
+    container_id = str(exec_prefix[cid_idx])
+    user: str | None = None
+    token: str | None = None
+    prefix_eq = f"{PF_EXEC_TOKEN_ENV}="
+    i = 2
+    while i < cid_idx:
+        tok = str(exec_prefix[i])
+        if tok in ("-u", "--user") and i + 1 < cid_idx:
+            user = str(exec_prefix[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--user="):
+            user = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok in ("-e", "--env") and i + 1 < cid_idx:
+            env_spec = str(exec_prefix[i + 1])
+            if env_spec.startswith(prefix_eq):
+                token = env_spec[len(prefix_eq) :]
+            i += 2
+            continue
+        if tok.startswith("--env="):
+            env_spec = tok.split("=", 1)[1]
+            if env_spec.startswith(prefix_eq):
+                token = env_spec[len(prefix_eq) :]
+            i += 1
+            continue
+        if tok in _DOCKER_EXEC_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
+    if not token:
+        return None
+    return docker_bin, container_id, user, token
+
+
+def inject_docker_exec_token(
+    exec_prefix: Sequence[str],
+    token: str | None = None,
+) -> tuple[list[str], str | None]:
+    """Ensure a `docker exec` prefix carries `-e PF_EXEC_TOKEN=<token>` before `<container_id>`."""
+    prefix_list = [str(part) for part in exec_prefix]
+    existing = extract_docker_exec_token(prefix_list)
+    if existing is not None:
+        return prefix_list, existing[3]
+    cid_idx = _find_docker_exec_container_index(prefix_list)
+    if cid_idx is None:
+        return prefix_list, None
+    eff_token = token or uuid.uuid4().hex
+    injected = [
+        *prefix_list[:cid_idx],
+        "-e",
+        f"{PF_EXEC_TOKEN_ENV}={eff_token}",
+        *prefix_list[cid_idx:],
+    ]
+    return injected, eff_token
+
+
+def reap_container_exec_token(
+    container_id: str,
+    token: str,
+    *,
+    fsop_bin: str = CONTAINER_FSOP_BIN,
+    user: str | None = None,
+    docker_bin: str = "docker",
+    timeout_sec: float = DEFAULT_REAP_TIMEOUT_SEC,
+) -> bool:
+    """Reap container processes matching `PF_EXEC_TOKEN=<token>` via static C11 `pf-fsop --reap-token`."""
+    if not container_id or not token:
+        return False
+    argv: list[str] = [docker_bin, "exec"]
+    if user is not None:
+        argv.extend(["--user", user])
+    argv.extend([container_id, fsop_bin, "--reap-token", token])
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return proc.returncode == 0
+    return False
+
+
 def run_observed_command(
     cmd: Sequence[str],
     *,
@@ -640,6 +763,8 @@ def run_observed_command(
     stdin_bytes: bytes | None = None,
     workspace_root: str | Path | None = None,
     cancel_event: threading.Event | None = None,
+    reap_fn: Callable[[], None] | None = None,
+    fsop_bin: str = CONTAINER_FSOP_BIN,
 ) -> ObservedCommandResult:
     """Execute a command under `pf-trace` with unified two-layer timeout & cancellation.
 
@@ -662,6 +787,30 @@ def run_observed_command(
     host_path.parent.mkdir(parents=True, exist_ok=True)
     inner_out = container_trace_path if container_trace_path is not None else host_path
 
+    effective_exec_prefix, _exec_token = inject_docker_exec_token(exec_prefix)
+    reaped = False
+
+    def _trigger_reap() -> None:
+        nonlocal reaped
+        if reaped:
+            return
+        reaped = True
+        if reap_fn is not None:
+            with contextlib.suppress(Exception):
+                reap_fn()
+            return
+        parsed_exec = extract_docker_exec_token(effective_exec_prefix)
+        if parsed_exec is not None:
+            d_bin, cid, exec_user, tok = parsed_exec
+            reap_container_exec_token(
+                cid,
+                tok,
+                fsop_bin=fsop_bin,
+                user=exec_user,
+                docker_bin=d_bin,
+                timeout_sec=DEFAULT_REAP_TIMEOUT_SEC,
+            )
+
     trace_argv = build_pf_trace_argv(
         cmd,
         trace_bin=trace_bin,
@@ -671,7 +820,7 @@ def run_observed_command(
         kill_grace_ms=effective_budget.kill_grace_ms,
         cmd_label=cmd_label,
     )
-    full_argv = [*exec_prefix, *trace_argv]
+    full_argv = [*effective_exec_prefix, *trace_argv]
 
     proc_env = dict(env) if env is not None else None
     proc = subprocess.Popen(
@@ -747,8 +896,11 @@ def run_observed_command(
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             proc.wait()
+        _trigger_reap()
         raise
     finally:
+        if cancel_sent or host_timed_out:
+            _trigger_reap()
         out_thread.join(timeout=2.0)
         err_thread.join(timeout=2.0)
 
@@ -769,6 +921,8 @@ def run_observed_command(
     else:
         parsed = TraceParseResult(events=(), malformed_lines=0, warnings=("trace file missing",))
     obs = summarize_trace(parsed, workspace_root=workspace_root)
+    if (not reaped) and (cancelled or host_timed_out or (obs.truncated and obs.truncation_reason == "timeout")):
+        _trigger_reap()
 
     return ObservedCommandResult(
         returncode=returncode,

@@ -505,11 +505,11 @@ def test_wall_timeout_mid_tool_no_false_isolation_and_zero_running_workers(
         assert w["status"] != str(WorkerStatus.RUNNING), f"Worker {w['worker_id']} left running!"
         assert w["status"] != str(WorkerStatus.ISOLATED), f"Worker {w['worker_id']} falsely isolated!"
 
-    # Order verification: stop_worker_containers -> checkpoint_state -> export_trunk -> runtime_close.
+    # Order verification (R7-1 quiescence barrier): stop_worker_containers -> runtime_close -> checkpoint_state -> export_trunk.
     assert "stop_worker_containers" in order_log
-    assert order_log.index("stop_worker_containers") < order_log.index("checkpoint_state")
+    assert order_log.index("stop_worker_containers") < order_log.index("runtime_close")
+    assert order_log.index("runtime_close") < order_log.index("checkpoint_state")
     assert order_log.index("checkpoint_state") < order_log.index("export_trunk")
-    assert order_log.index("export_trunk") < order_log.index("runtime_close")
 
     # Verification & summary files exist cleanly.
     assert (run_dir / VERIFIER_DIRNAME / "verification.json").is_file()

@@ -40,7 +40,13 @@ from pf_core.contracts import (
     CONTAINER_TRACE_BIN,
     PF_TRACE_DIR,
 )
-from pf_core.observer import TimeoutBudget, run_observed_command
+from pf_core.observer import (
+    DEFAULT_REAP_TIMEOUT_SEC,
+    TimeoutBudget,
+    inject_docker_exec_token,
+    reap_container_exec_token,
+    run_observed_command,
+)
 from pf_runner.compaction import (
     DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
     DEFAULT_TIER1_FOLD_MIN_CHARS,
@@ -311,6 +317,7 @@ def _run_subprocess_cancellable(
     stdin_bytes: bytes | None = None,
     timeout_sec: float | None = None,
     cancel_event: threading.Event | None = None,
+    on_abort: Callable[[], None] | None = None,
 ) -> tuple[int, bytes, bytes, bool]:
     """Run a subprocess in its own process group with 50ms cancel polling and timeout."""
     if cancel_event is not None and cancel_event.is_set():
@@ -345,6 +352,15 @@ def _run_subprocess_cancellable(
     deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
     timed_out = False
     cancelled = False
+    abort_called = False
+
+    def _run_on_abort() -> None:
+        nonlocal abort_called
+        if abort_called or on_abort is None:
+            return
+        abort_called = True
+        with contextlib.suppress(Exception):
+            on_abort()
 
     def _terminate_pg() -> None:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
@@ -362,11 +378,13 @@ def _run_subprocess_cancellable(
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 _terminate_pg()
+                _run_on_abort()
                 break
             now = time.monotonic()
             if deadline is not None and now >= deadline:
                 timed_out = True
                 _terminate_pg()
+                _run_on_abort()
                 break
             step = 0.05
             if deadline is not None:
@@ -378,12 +396,15 @@ def _run_subprocess_cancellable(
     except BaseException:
         if proc.poll() is None:
             _terminate_pg()
+        _run_on_abort()
         raise
     finally:
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 
     if cancelled or (cancel_event is not None and cancel_event.is_set()):
+        if not abort_called:
+            _run_on_abort()
         raise ToolCancelled("Tool cancelled during execution")
 
     rc = 124 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
@@ -399,6 +420,7 @@ def _run_fsop_json(
     cwd: str | Path | None = None,
     timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
     cancel_event: threading.Event | None = None,
+    reap_fn: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Invoke static C11 `pf-fsop --json-stdin` locally or inside a Docker container."""
     payload = (json.dumps({"tool": tool_name, "args": args}, ensure_ascii=False) + "\n").encode("utf-8")
@@ -409,6 +431,7 @@ def _run_fsop_json(
         stdin_bytes=payload,
         timeout_sec=timeout_sec,
         cancel_event=cancel_event,
+        on_abort=reap_fn,
     )
     if timed_out:
         raise subprocess.TimeoutExpired(argv, timeout_sec, output=stdout_b, stderr=stderr_b)
@@ -435,6 +458,7 @@ def _run_direct_shell(
     timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
     output_limit: int = DEFAULT_BASH_OUTPUT_LIMIT,
     cancel_event: threading.Event | None = None,
+    reap_fn: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run a shell command directly without `pf-trace` (e.g. Git arm) with bounded timeout."""
     t0 = time.monotonic()
@@ -445,6 +469,7 @@ def _run_direct_shell(
         stdin_bytes=None,
         timeout_sec=timeout_sec,
         cancel_event=cancel_event,
+        on_abort=reap_fn,
     )
     combined = stdout_b + stderr_b
 
@@ -479,6 +504,8 @@ def _run_traced_shell(
     activity_recorder: ActivityRecorder | None = None,
     expose_act_id: bool = False,
     cancel_event: threading.Event | None = None,
+    reap_fn: Callable[[], None] | None = None,
+    fsop_bin: str = CONTAINER_FSOP_BIN,
 ) -> dict[str, Any]:
     """Run a shell command under static C11 `pf-trace` and optionally persist PF lineage."""
     if cancel_event is not None and cancel_event.is_set():
@@ -522,6 +549,8 @@ def _run_traced_shell(
             cwd=cwd,
             workspace_root=workspace_root,
             cancel_event=cancel_event,
+            reap_fn=reap_fn,
+            fsop_bin=fsop_bin,
         )
         stdout_text = observed.stdout.decode("utf-8", "replace")
         stderr_text = observed.stderr.decode("utf-8", "replace")
@@ -729,14 +758,32 @@ class ContainerToolWorkspace:
         remaining_wall = self._wall_deadline - time.monotonic()
         return min(base_timeout_sec, max(1.0, remaining_wall))
 
+    def _tokenized_exec(self) -> tuple[list[str], Callable[[], None]]:
+        token = uuid.uuid4().hex
+        prefix, eff_token = inject_docker_exec_token(self.exec_prefix, token=token)
+        tok_final = eff_token or token
+
+        def _reap() -> None:
+            reap_container_exec_token(
+                self._container_id,
+                tok_final,
+                fsop_bin=self._fsop_bin,
+                user=self._user,
+                timeout_sec=DEFAULT_REAP_TIMEOUT_SEC,
+            )
+
+        return prefix, _reap
+
     def compaction_status(self) -> str:
         if self._snapshot_callback is not None:
             return self._snapshot_callback()
+        exec_prefix, reap_fn = self._tokenized_exec()
         res = _run_direct_shell(
-            self.exec_prefix,
+            exec_prefix,
             self._shell_bin,
             "pwd; git status --short --untracked-files=normal 2>/dev/null || ls -la",
             timeout_sec=15.0,
+            reap_fn=reap_fn,
         )
         return str(res.get("output") or "")
 
@@ -751,10 +798,11 @@ class ContainerToolWorkspace:
         if name == "bash":
             command = str(clean_args["command"])
             eff_timeout = self._effective_timeout(self._bash_timeout_sec)
+            exec_prefix, reap_fn = self._tokenized_exec()
             if self._trace_enabled:
                 assert self._host_trace_dir is not None
                 return _run_traced_shell(
-                    self.exec_prefix,
+                    exec_prefix,
                     self._shell_bin,
                     command,
                     trace_bin=self._trace_bin,
@@ -765,13 +813,16 @@ class ContainerToolWorkspace:
                     activity_recorder=self._activity_recorder,
                     expose_act_id=self._expose_act_id,
                     cancel_event=self._cancel_event,
+                    reap_fn=reap_fn,
+                    fsop_bin=self._fsop_bin,
                 )
             return _run_direct_shell(
-                self.exec_prefix,
+                exec_prefix,
                 self._shell_bin,
                 command,
                 timeout_sec=eff_timeout,
                 cancel_event=self._cancel_event,
+                reap_fn=reap_fn,
             )
 
         if "path" in clean_args and clean_args["path"]:
@@ -781,6 +832,7 @@ class ContainerToolWorkspace:
                 return {"error": str(exc)}
 
         eff_fsop_timeout = self._effective_timeout(self._fsop_timeout_sec)
+        exec_prefix, reap_fn = self._tokenized_exec()
         if name in ("write_file", "edit_file") and self._boundary is not None:
             try:
                 cmd_id = self._boundary.begin_command()
@@ -792,12 +844,13 @@ class ContainerToolWorkspace:
             cancelled_in_tool = False
             try:
                 return _run_fsop_json(
-                    self.exec_prefix,
+                    exec_prefix,
                     self._fsop_bin,
                     name,
                     clean_args,
                     timeout_sec=eff_fsop_timeout,
                     cancel_event=self._cancel_event,
+                    reap_fn=reap_fn,
                 )
             except ToolCancelled:
                 cancelled_in_tool = True
@@ -815,12 +868,13 @@ class ContainerToolWorkspace:
                         raise
 
         return _run_fsop_json(
-            self.exec_prefix,
+            exec_prefix,
             self._fsop_bin,
             name,
             clean_args,
             timeout_sec=eff_fsop_timeout,
             cancel_event=self._cancel_event,
+            reap_fn=reap_fn,
         )
 
 

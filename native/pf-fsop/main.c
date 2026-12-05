@@ -43,6 +43,7 @@ static void print_top_help(void) {
     const char text[] =
         "usage: pf-fsop [--json] <subcommand> [options...]\n"
         "       pf-fsop --json-stdin < request.json\n"
+        "       pf-fsop [--json] --reap-token <token>\n"
         "description: Zero-dependency container-side file tool executor honoring native container USER\n"
         "subcommands:\n"
         "  read_file     Read UTF-8 text file with 1-based line numbers and pagination\n"
@@ -51,10 +52,11 @@ static void print_top_help(void) {
         "  search_files  Search files by POSIX ERE regex or literal substring (skips Tier 3 dirs)\n"
         "  glob_files    Match files by glob pattern including ** and {a,b} (skips Tier 3 dirs)\n"
         "flags:\n"
-        "  --json          Output structured JSON\n"
-        "  --json-stdin    Read {\"tool\":...,\"args\":{...}} or [\"tool\",{...}] from stdin\n"
-        "  -h, --help      Show help (use `pf-fsop <subcommand> --help` for details)\n"
-        "  -v, --version   Print version and exit\n";
+        "  --json              Output structured JSON\n"
+        "  --json-stdin        Read {\"tool\":...,\"args\":{...}} or [\"tool\",{...}] from stdin\n"
+        "  --reap-token <tok>  Reap processes matching PF_EXEC_TOKEN=<tok> (SIGTERM -> 500ms -> SIGKILL)\n"
+        "  -h, --help          Show help (use `pf-fsop <subcommand> --help` for details)\n"
+        "  -v, --version       Print version and exit\n";
     (void)pf_write_all(STDOUT_FILENO, text, sizeof(text) - 1);
 }
 
@@ -742,6 +744,7 @@ int main(int argc, char **argv) {
     }
 
     bool json_mode = false;
+    const char *reap_token = NULL;
     int idx = 1;
     while (idx < argc && argv[idx][0] == '-') {
         if (strcmp(argv[idx], "--json") == 0) {
@@ -749,6 +752,17 @@ int main(int argc, char **argv) {
             idx++;
         } else if (strcmp(argv[idx], "--json-stdin") == 0) {
             return run_json_stdin();
+        } else if (strcmp(argv[idx], "--reap-token") == 0) {
+            if (idx + 1 >= argc) {
+                fsop_emit_error(json_mode, "invalid_args", "--reap-token requires a token value",
+                                "usage: pf-fsop [--json] --reap-token <token>");
+                return 2;
+            }
+            reap_token = argv[idx + 1];
+            idx += 2;
+        } else if (strncmp(argv[idx], "--reap-token=", 13) == 0) {
+            reap_token = argv[idx] + 13;
+            idx++;
         } else if (strcmp(argv[idx], "-h") == 0 || strcmp(argv[idx], "--help") == 0) {
             print_top_help();
             return 0;
@@ -756,9 +770,18 @@ int main(int argc, char **argv) {
             char msg[256];
             snprintf(msg, sizeof(msg), "unknown global flag '%s'", argv[idx]);
             fsop_emit_error(json_mode, "invalid_args", msg,
-                            "valid global flags: --json, --json-stdin, --help, --version; subcommands: read_file, write_file, edit_file, search_files, glob_files");
+                            "valid global flags: --json, --json-stdin, --reap-token, --help, --version; subcommands: read_file, write_file, edit_file, search_files, glob_files");
             return 2;
         }
+    }
+
+    if (reap_token != NULL) {
+        if (idx < argc) {
+            fsop_emit_error(json_mode, "invalid_args", "unexpected extra arguments after --reap-token",
+                            "usage: pf-fsop [--json] --reap-token <token>");
+            return 2;
+        }
+        return fsop_reap_token(reap_token, json_mode);
     }
 
     if (idx >= argc) {
