@@ -66,6 +66,22 @@ VALID_COMMANDS = (
     "run",
 )
 
+_VALID_COMMANDS_CSV = ", ".join(VALID_COMMANDS)
+_GLOBAL_FLAGS_HINT = (
+    f"valid global flags: --json, --cwd DIR, --version, --help; "
+    f"commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
+)
+_UNKNOWN_COMMAND_HINT = (
+    f"valid commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
+)
+_BOARD_MISUSE_ERROR = (
+    "unknown command 'board' (board is a standalone CLI, not a pf subcommand)"
+)
+_BOARD_MISUSE_HINT = (
+    'run \'board <subcmd>\' directly (e.g. \'board list\', \'board note "..."\'); '
+    "run 'pf --help' for pf commands"
+)
+
 _TOP_HELP = """\
 usage: pf [--json] [--cwd DIR] <command> [args...]
 
@@ -257,8 +273,52 @@ def _normalize_workspace_scope_paths(
     return [] if has_root else kept
 
 
+def _has_json_flag_before_dd(tokens: Sequence[str]) -> bool:
+    for tok in tokens:
+        if tok == "--":
+            return False
+        if tok == "--json":
+            return True
+    return False
+
+
+def _compact_subcmd_usage(subcmd: str) -> str:
+    """Return concise usage + flags lines (<= 3 lines) for subcommand errors."""
+    full = _SUB_HELP.get(subcmd)
+    if not full:
+        return f"hint: {_UNKNOWN_COMMAND_HINT}"
+    kept: list[str] = []
+    in_usage = False
+    for line in full.splitlines():
+        if line.startswith("usage:"):
+            in_usage = True
+            kept.append(line)
+        elif in_usage and line.startswith("       "):
+            kept.append(line)
+        else:
+            in_usage = False
+            if line.startswith("flags:"):
+                kept.append(line)
+    return "\n".join(kept) + "\n" if kept else full
+
+
 def _usage(msg: str, help_text: str, *, json_mode: bool) -> RpcResponseFrame:
     return RpcResponseFrame(exit_code=2, stdout=format_usage_error(msg, help_text, json_mode=json_mode))
+
+
+def _usage_hint(msg: str, hint: str, *, json_mode: bool) -> RpcResponseFrame:
+    help_text = hint if json_mode else f"hint: {hint}"
+    return _usage(msg, help_text, json_mode=json_mode)
+
+
+def _subcmd_usage(subcmd: str, msg: str, *, json_mode: bool) -> RpcResponseFrame:
+    return _usage(msg, _compact_subcmd_usage(subcmd), json_mode=json_mode)
+
+
+def _unknown_command_error(subcmd: str, *, json_mode: bool) -> RpcResponseFrame:
+    if subcmd == "board":
+        return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode)
+    return _usage_hint(f"unknown command {subcmd!r}", _UNKNOWN_COMMAND_HINT, json_mode=json_mode)
 
 
 def _consume_value(tokens: list[str], idx: int, flag: str, subcmd: str, *, json_mode: bool) -> tuple[str | None, int, RpcResponseFrame | None]:
@@ -266,7 +326,7 @@ def _consume_value(tokens: list[str], idx: int, flag: str, subcmd: str, *, json_
     if "=" in tok:
         return tok.split("=", 1)[1], idx + 1, None
     if idx + 1 >= len(tokens):
-        return None, idx + 1, _usage(f"{flag} requires a value", _SUB_HELP.get(subcmd, _TOP_HELP), json_mode=json_mode)
+        return None, idx + 1, _subcmd_usage(subcmd, f"{flag} requires a value", json_mode=json_mode)
     return tokens[idx + 1], idx + 2, None
 
 
@@ -319,17 +379,24 @@ class PFCliDispatcher:
             if tok == "--json":
                 json_mode = True
                 i += 1
-            elif tok == "--cwd" and i + 1 < len(tokens):
+            elif tok == "--cwd":
+                if i + 1 >= len(tokens):
+                    return _usage_hint(
+                        "--cwd requires a value",
+                        _GLOBAL_FLAGS_HINT,
+                        json_mode=json_mode,
+                    )
                 cwd_override = tokens[i + 1]
                 i += 2
             elif tok.startswith("--cwd="):
                 cwd_override = tok.split("=", 1)[1]
                 i += 1
             else:
-                return _usage(
+                eff_json = json_mode or _has_json_flag_before_dd(tokens[i + 1 :])
+                return _usage_hint(
                     f"unknown flag {tok!r}",
-                    "valid global flags: --json, --cwd, --version, --help\n" + _TOP_HELP,
-                    json_mode=json_mode,
+                    _GLOBAL_FLAGS_HINT,
+                    json_mode=eff_json,
                 )
 
         # AXI §8 Content-first: bare `pf` runs live `status`.
@@ -339,6 +406,9 @@ class PFCliDispatcher:
         else:
             subcmd = tokens[i]
             rest = tokens[i + 1 :]
+
+        if subcmd == "help":
+            return self._handle_help(rest, json_mode=json_mode)
 
         try:
             rel_cwd = (
@@ -376,7 +446,8 @@ class PFCliDispatcher:
                     stdin_bytes=stdin_bytes,
                     cancel_event=cancel_event,
                 )
-            return _usage(f"unknown command {subcmd!r}", _TOP_HELP, json_mode=json_mode)
+            eff_json = json_mode or _has_json_flag_before_dd(rest)
+            return _unknown_command_error(subcmd, json_mode=eff_json)
         except (ValueError, FileNotFoundError, OSError) as exc:
             return RpcResponseFrame(exit_code=1, stdout=format_cli_error(str(exc), json_mode=json_mode))
 
@@ -397,6 +468,42 @@ class PFCliDispatcher:
     # Subcommand handlers
     # ------------------------------------------------------------------
 
+    def _handle_help(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
+        pos: list[str] = []
+        end_opts = False
+        for idx, tok in enumerate(rest):
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                if tok in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
+                if tok == "--json":
+                    json_mode = True
+                    continue
+                eff_json = json_mode or _has_json_flag_before_dd(rest[idx + 1 :])
+                return _usage_hint(
+                    f"unknown flag {tok!r} for `help`",
+                    "usage: pf help [<command>] (run 'pf --help' for all commands)",
+                    json_mode=eff_json,
+                )
+            pos.append(tok)
+
+        if not pos:
+            return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
+        if len(pos) > 1:
+            return _usage_hint(
+                "help accepts at most one <command> argument",
+                f"usage: pf help [<command>]; {_UNKNOWN_COMMAND_HINT}",
+                json_mode=json_mode,
+            )
+        target = pos[0]
+        if target == "help":
+            return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
+        if target in _SUB_HELP:
+            return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP[target])
+        return _unknown_command_error(target, json_mode=json_mode)
+
     def _handle_status(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
         show_all = False
         for tok in rest:
@@ -407,7 +514,7 @@ class PFCliDispatcher:
             elif tok == "--all":
                 show_all = True
             else:
-                return _usage(f"unknown argument {tok!r} for `status`", _SUB_HELP["status"], json_mode=json_mode)
+                return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
 
         report = self.runner.status()
         if json_mode:
@@ -452,17 +559,17 @@ class PFCliDispatcher:
                     resolved.append(val)
                 elif flag == "--note":
                     if "=" in tok or i + 2 >= len(rest):
-                        return _usage("--note requires two arguments: PATH TEXT", _SUB_HELP["publish"], json_mode=json_mode)
+                        return _subcmd_usage("publish", "--note requires two arguments: PATH TEXT", json_mode=json_mode)
                     notes[rest[i + 1]] = rest[i + 2]
                     i += 3
                 else:
-                    return _usage(f"unknown flag {flag!r} for `publish`", _SUB_HELP["publish"], json_mode=json_mode)
+                    return _subcmd_usage("publish", f"unknown flag {flag!r} for `publish`", json_mode=json_mode)
             else:
                 paths.append(tok)
                 i += 1
 
         if reason is None or not reason.strip():
-            return _usage("-m/--message is required for `publish`", _SUB_HELP["publish"], json_mode=json_mode)
+            return _subcmd_usage("publish", "-m/--message is required for `publish`", json_mode=json_mode)
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
@@ -517,7 +624,7 @@ class PFCliDispatcher:
                 assert val is not None
                 resolved.append(val)
             else:
-                return _usage(f"unknown argument {tok!r} for `sync`", _SUB_HELP["sync"], json_mode=json_mode)
+                return _subcmd_usage("sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode)
 
         res = sync(
             self.store,
@@ -569,7 +676,7 @@ class PFCliDispatcher:
                     assert val is not None
                     note = val
                 else:
-                    return _usage(f"unknown flag {flag!r} for `discard`", _SUB_HELP["discard"], json_mode=json_mode)
+                    return _subcmd_usage("discard", f"unknown flag {flag!r} for `discard`", json_mode=json_mode)
             else:
                 paths.append(tok)
                 i += 1
@@ -613,18 +720,18 @@ class PFCliDispatcher:
                         return err
                     msg_flag = val
                 else:
-                    return _usage(f"unknown flag {flag!r} for `note`", _SUB_HELP["note"], json_mode=json_mode)
+                    return _subcmd_usage("note", f"unknown flag {flag!r} for `note`", json_mode=json_mode)
             else:
                 pos.append(tok)
                 i += 1
 
         if msg_flag is not None:
             if len(pos) != 1:
-                return _usage("note with -m requires exactly one <path> argument", _SUB_HELP["note"], json_mode=json_mode)
+                return _subcmd_usage("note", "note with -m requires exactly one <path> argument", json_mode=json_mode)
             ref, message = pos[0], msg_flag
         else:
             if len(pos) != 2:
-                return _usage('note requires <path> "<note>" (or <path> -m "<note>")', _SUB_HELP["note"], json_mode=json_mode)
+                return _subcmd_usage("note", 'note requires <path> "<note>" (or <path> -m "<note>")', json_mode=json_mode)
             ref, message = pos[0], pos[1]
 
         res = self._queries().note(ref, message, cwd=rel_cwd)
@@ -668,15 +775,15 @@ class PFCliDispatcher:
                         if limit <= 0:
                             raise ValueError
                     except ValueError:
-                        return _usage(f"--limit must be a positive integer (got {val!r})", _SUB_HELP["log"], json_mode=json_mode)
+                        return _subcmd_usage("log", f"--limit must be a positive integer (got {val!r})", json_mode=json_mode)
                 else:
-                    return _usage(f"unknown flag {flag!r} for `log`", _SUB_HELP["log"], json_mode=json_mode)
+                    return _subcmd_usage("log", f"unknown flag {flag!r} for `log`", json_mode=json_mode)
             else:
                 pos.append(tok)
                 i += 1
 
         if len(pos) > 1:
-            return _usage("log accepts at most one <path>[@vN] argument", _SUB_HELP["log"], json_mode=json_mode)
+            return _subcmd_usage("log", "log accepts at most one <path>[@vN] argument", json_mode=json_mode)
 
         if not pos or _resolves_to_workspace_root(
             pos[0], rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
@@ -714,11 +821,11 @@ class PFCliDispatcher:
                 if tok == "--json":
                     json_mode = True
                     continue
-                return _usage(f"unknown flag {tok!r} for `show`", _SUB_HELP["show"], json_mode=json_mode)
+                return _subcmd_usage("show", f"unknown flag {tok!r} for `show`", json_mode=json_mode)
             pos.append(tok)
 
         if len(pos) != 1:
-            return _usage("show requires exactly one handle (<dN>, <aN>, or <path>[@vN])", _SUB_HELP["show"], json_mode=json_mode)
+            return _subcmd_usage("show", "show requires exactly one handle (<dN>, <aN>, or <path>[@vN])", json_mode=json_mode)
 
         kind, payload = self._queries().show(pos[0], cwd=rel_cwd)
         if json_mode:
@@ -747,7 +854,7 @@ class PFCliDispatcher:
                 if tok == "--stat":
                     stat_only = True
                     continue
-                return _usage(f"unknown flag {tok!r} for `diff`", _SUB_HELP["diff"], json_mode=json_mode)
+                return _subcmd_usage("diff", f"unknown flag {tok!r} for `diff`", json_mode=json_mode)
             pos.append(tok)
 
         q = self._queries()
@@ -778,11 +885,11 @@ class PFCliDispatcher:
                 if tok == "--json":
                     json_mode = True
                     continue
-                return _usage(f"unknown flag {tok!r} for `cat`", _SUB_HELP["cat"], json_mode=json_mode)
+                return _subcmd_usage("cat", f"unknown flag {tok!r} for `cat`", json_mode=json_mode)
             pos.append(tok)
 
         if len(pos) != 1:
-            return _usage("cat requires exactly one <path>[@vN] argument", _SUB_HELP["cat"], json_mode=json_mode)
+            return _subcmd_usage("cat", "cat requires exactly one <path>[@vN] argument", json_mode=json_mode)
 
         content = self._queries().cat(pos[0], cwd=rel_cwd)
         if json_mode:
@@ -802,7 +909,7 @@ class PFCliDispatcher:
                 json_mode = True
                 continue
             if not end_opts and tok.startswith("-"):
-                return _usage(f"unknown flag {tok!r} for `impact`", _SUB_HELP["impact"], json_mode=json_mode)
+                return _subcmd_usage("impact", f"unknown flag {tok!r} for `impact`", json_mode=json_mode)
             paths.append(tok)
 
         scope_paths = _normalize_workspace_scope_paths(
@@ -826,7 +933,7 @@ class PFCliDispatcher:
                 json_mode = True
                 continue
             if not end_opts and tok.startswith("-"):
-                return _usage(f"unknown flag {tok!r} for `check`", _SUB_HELP["check"], json_mode=json_mode)
+                return _subcmd_usage("check", f"unknown flag {tok!r} for `check`", json_mode=json_mode)
             paths.append(tok)
 
         scope_paths = _normalize_workspace_scope_paths(
@@ -867,12 +974,14 @@ class PFCliDispatcher:
             elif tok == "--at-base":
                 at_base = True
                 i += 1
-            elif tok == "--at" and i + 1 < len(rest):
+            elif tok == "--at":
+                if i + 1 >= len(rest):
+                    return _subcmd_usage("run", "--at requires a value", json_mode=json_mode)
                 at_base = True
                 try:
                     publication = int(rest[i + 1])
                 except ValueError:
-                    return _usage(f"invalid --at publication: {rest[i + 1]!r}", _SUB_HELP["run"], json_mode=json_mode)
+                    return _subcmd_usage("run", f"invalid --at publication: {rest[i + 1]!r}", json_mode=json_mode)
                 i += 2
             elif tok.startswith("--at="):
                 at_base = True
@@ -880,33 +989,37 @@ class PFCliDispatcher:
                 try:
                     publication = int(raw_pub)
                 except ValueError:
-                    return _usage(f"invalid --at publication: {raw_pub!r}", _SUB_HELP["run"], json_mode=json_mode)
+                    return _subcmd_usage("run", f"invalid --at publication: {raw_pub!r}", json_mode=json_mode)
                 i += 1
-            elif tok == "--cwd" and i + 1 < len(rest):
+            elif tok == "--cwd":
+                if i + 1 >= len(rest):
+                    return _subcmd_usage("run", "--cwd requires a value", json_mode=json_mode)
                 run_cwd = _relative_cwd(rest[i + 1])
                 i += 2
             elif tok.startswith("--cwd="):
                 run_cwd = _relative_cwd(tok.split("=", 1)[1])
                 i += 1
-            elif tok == "--timeout" and i + 1 < len(rest):
+            elif tok == "--timeout":
+                if i + 1 >= len(rest):
+                    return _subcmd_usage("run", "--timeout requires a value", json_mode=json_mode)
                 try:
                     timeout = float(rest[i + 1])
                 except ValueError:
-                    return _usage(f"invalid --timeout value: {rest[i + 1]!r}", _SUB_HELP["run"], json_mode=json_mode)
+                    return _subcmd_usage("run", f"invalid --timeout value: {rest[i + 1]!r}", json_mode=json_mode)
                 i += 2
             elif tok.startswith("--timeout="):
                 raw_t = tok.split("=", 1)[1]
                 try:
                     timeout = float(raw_t)
                 except ValueError:
-                    return _usage(f"invalid --timeout value: {raw_t!r}", _SUB_HELP["run"], json_mode=json_mode)
+                    return _subcmd_usage("run", f"invalid --timeout value: {raw_t!r}", json_mode=json_mode)
                 i += 1
             else:
-                return _usage(f"unknown flag {tok!r} for `run`", _SUB_HELP["run"], json_mode=json_mode)
+                return _subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=json_mode)
 
         cmd_argv = rest[i:]
         if not cmd_argv:
-            return _usage("missing command to execute", _SUB_HELP["run"], json_mode=json_mode)
+            return _subcmd_usage("run", "missing command to execute", json_mode=json_mode)
 
         if at_base:
             res = self.runner.run_at_base(
