@@ -50,6 +50,7 @@ from pf_core.observer import (
 from pf_runner.compaction import (
     DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
     DEFAULT_TIER1_FOLD_MIN_CHARS,
+    DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO,
     DEFAULT_TIER1_FOLD_TRIGGER_FRACTION,
     DEFAULT_TIER1_FOLD_TRIGGER_TOKENS,
     DEFAULT_TIER1_KEEP_RECENT_TOOLS,
@@ -1303,6 +1304,7 @@ def _apply_tier2_compaction(
     state["messages"] = res.messages
     state["last_prompt_tokens"] = 0
     state["last_prompt_msg_count"] = 0
+    state["tier1_fold_frontier"] = 0
     state["pending_hash"] = None
     state["logical_id"] = new_id()
     state["compaction_tier2_count"] = int(state.get("compaction_tier2_count", 0)) + 1
@@ -1388,6 +1390,7 @@ def run_session(
     tier1_keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
     tier1_fold_trigger_tokens: int | None = None,
     tier1_fold_min_batch_chars: int | None = None,
+    tier1_fold_min_savings_ratio: float = DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO,
     stop_after_turns: int | None = None,
     stop_at_tokens: int | None = None,
     wall_timeout_sec: float | None = None,
@@ -1530,6 +1533,7 @@ def run_session(
                 "pending_hash": None,
                 "last_prompt_tokens": 0,
                 "last_prompt_msg_count": 0,
+                "tier1_fold_frontier": 0,
                 "active_tool": None,
                 "queue": [],
                 "answer": None,
@@ -1552,6 +1556,7 @@ def run_session(
                         m.pop("reasoning", None)
                 state["last_prompt_tokens"] = 0
                 state["last_prompt_msg_count"] = 0
+                state["tier1_fold_frontier"] = 0
             clean_task = clean(task)
             state["tasks"].append(clean_task)
             state["messages"].append({"role": "user", "content": clean_task})
@@ -1786,37 +1791,53 @@ def run_session(
                     prev_field = previous.get("reasoning_field", "reasoning_content")
                     target_field = provider.reasoning_field
                     if prev_field and target_field and prev_field != target_field:
+                        renamed_reasoning = False
                         for message in state["messages"]:
                             if message.get("role") == "assistant" and prev_field in message and target_field not in message:
                                 message[target_field] = message.pop(prev_field)
+                                renamed_reasoning = True
+                        if renamed_reasoning:
+                            state["tier1_fold_frontier"] = 0
                 state.update(provider=provider.identity, pending_hash=None, logical_id=new_id())
                 checkpoint(db, state, "provider_change", {"from": previous, "to": provider.identity})
 
             # Step A: Cache-friendly batch/threshold-gated Tier 1 folding of older bulky tool outputs.
             # Oversized single tool outputs are already head/tail truncated append-only in `_execute_next_tool`,
             # so gating historical folding avoids busting the provider KV prefix cache every turn.
+            frontier = max(0, int(state.get("tier1_fold_frontier") or 0))
+            prompt_tokens_est = _estimate_input_tokens(state)
             if should_run_tier1_fold(
                 state["messages"],
-                estimated_prompt_tokens=_estimate_input_tokens(state),
+                estimated_prompt_tokens=prompt_tokens_est,
                 trigger_tokens=effective_tier1_trigger_tokens,
                 min_batch_chars=effective_tier1_min_batch_chars,
                 fold_min_chars=tier1_fold_min_chars,
                 keep_recent_tools=tier1_keep_recent_tools,
+                min_savings_ratio=tier1_fold_min_savings_ratio,
+                min_msg_index=frontier,
             ):
                 t1 = compact_tier1(
                     state["messages"],
                     max_tool_chars=tier1_max_tool_chars,
                     fold_min_chars=tier1_fold_min_chars,
                     keep_recent_tools=tier1_keep_recent_tools,
+                    min_msg_index=frontier,
                 )
                 if t1.folded_count > 0 or t1.truncated_count > 0:
                     state["messages"] = t1.messages
+                    if t1.folded_count > 0:
+                        state["tier1_fold_frontier"] = len(state["messages"])
                     # Count 1 per Tier-1 compaction pass/event (aligned with `_execute_next_tool`
                     # truncation passes, `compaction_tier1` events, and `compaction_tier2_count`).
                     state["compaction_tier1_count"] = int(state.get("compaction_tier1_count", 0)) + 1
                     # Invalidate exact prompt token cache because earlier messages shrank.
                     state["last_prompt_tokens"] = 0
                     state["last_prompt_msg_count"] = 0
+                    net_savings_ratio = (
+                        round(t1.tokens_saved_est / prompt_tokens_est, 4)
+                        if prompt_tokens_est > 0
+                        else 0.0
+                    )
                     checkpoint(
                         db,
                         state,
@@ -1827,6 +1848,9 @@ def run_session(
                             "truncated_count": t1.truncated_count,
                             "chars_saved": t1.chars_saved,
                             "tokens_saved_est": t1.tokens_saved_est,
+                            "frontier_msg_index": int(state.get("tier1_fold_frontier") or 0),
+                            "prompt_tokens_est": prompt_tokens_est,
+                            "net_savings_ratio": net_savings_ratio,
                         },
                     )
 

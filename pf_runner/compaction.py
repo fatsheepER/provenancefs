@@ -61,6 +61,7 @@ DEFAULT_TIER1_SNIPPET_CHARS = 240
 DEFAULT_TIER1_FOLD_TRIGGER_TOKENS = 40_000
 DEFAULT_TIER1_FOLD_TRIGGER_FRACTION = 0.50
 DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS = 16_000
+DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO = 0.25
 DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS = 16_384
 
 logger = logging.getLogger(__name__)
@@ -92,13 +93,12 @@ _COMPACTION_SYSTEM_PROMPT = (
 def _strip_encrypted_for_estimate(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     cleaned: list[dict[str, Any]] = []
     for msg in messages:
-        if isinstance(msg, dict) and isinstance(msg.get("responses_output"), list):
-            cp = dict(msg)
-            cp["responses_output"] = [
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(msg.get("responses_output"), list):
+            stripped_items = [
                 {k: v for k, v in item.items() if k != "encrypted_content"} if isinstance(item, dict) else item
                 for item in msg["responses_output"]
             ]
-            cleaned.append(cp)
+            cleaned.append({"role": "assistant", "responses_output": stripped_items})
         else:
             cleaned.append(msg)
     return cleaned
@@ -276,21 +276,69 @@ def _is_folded_tier1_payload(raw_content: str) -> bool:
     return isinstance(parsed, dict) and parsed.get("folded_tier1") is True
 
 
+def estimate_tier1_foldable_savings(
+    messages: Sequence[dict[str, Any]],
+    *,
+    fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
+    keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
+    snippet_chars: int = DEFAULT_TIER1_SNIPPET_CHARS,
+    min_msg_index: int = 0,
+) -> tuple[int, int, int]:
+    """Count older unfolded tool messages eligible for Tier 1 folding and measure net savings.
+
+    Returns `(foldable_count, raw_chars, net_chars_saved)` for tool messages with
+    `idx >= min_msg_index` outside the newest `keep_recent_tools` tool messages
+    whose folded payload is strictly shorter than `raw_content`.
+    """
+    floor_idx = max(0, int(min_msg_index))
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    protected_start = max(0, len(tool_indices) - max(0, int(keep_recent_tools)))
+    eligible_indices = [idx for idx in tool_indices[:protected_start] if idx >= floor_idx]
+    if not eligible_indices:
+        return 0, 0, 0
+
+    call_index = _build_tool_call_index(messages)
+    foldable_count = 0
+    raw_chars = 0
+    net_chars_saved = 0
+    for idx in eligible_indices:
+        msg = messages[idx]
+        raw_content = msg.get("content")
+        if not isinstance(raw_content, str) or len(raw_content) < fold_min_chars:
+            continue
+        if _is_folded_tier1_payload(raw_content):
+            continue
+        cid = str(msg.get("tool_call_id") or "")
+        tool_name, tool_args = call_index.get(cid, ("", {}))
+        folded = _fold_tool_payload(raw_content, tool_name, tool_args, snippet_chars=snippet_chars)
+        if folded is None or len(folded) >= len(raw_content):
+            continue
+        orig_len = len(raw_content)
+        foldable_count += 1
+        raw_chars += orig_len
+        net_chars_saved += orig_len - len(folded)
+    return foldable_count, raw_chars, net_chars_saved
+
+
 def estimate_tier1_foldable_chars(
     messages: Sequence[dict[str, Any]],
     *,
     fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
     keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
+    min_msg_index: int = 0,
 ) -> tuple[int, int]:
     """Count older unfolded tool messages eligible for Tier 1 folding and their total chars.
 
     Read-only helper used to gate Tier 1 folding into coarse cache-friendly batches.
     """
+    floor_idx = max(0, int(min_msg_index))
     tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     protected_start = max(0, len(tool_indices) - max(0, int(keep_recent_tools)))
     foldable_count = 0
     foldable_chars = 0
     for idx in tool_indices[:protected_start]:
+        if idx < floor_idx:
+            continue
         raw_content = messages[idx].get("content")
         if not isinstance(raw_content, str) or len(raw_content) < fold_min_chars:
             continue
@@ -309,22 +357,30 @@ def should_run_tier1_fold(
     min_batch_chars: int = DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
     fold_min_chars: int = DEFAULT_TIER1_FOLD_MIN_CHARS,
     keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
+    min_savings_ratio: float = DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO,
+    min_msg_index: int = 0,
+    snippet_chars: int = DEFAULT_TIER1_SNIPPET_CHARS,
 ) -> bool:
     """Return True when prompt size and accumulated foldable older tool output justify a batch fold.
 
-    Gating historical message mutation behind both a prompt-token floor and a
-    minimum batch size prevents per-turn KV prefix cache invalidation.
+    Gating historical message mutation behind a prompt-token floor, a minimum net-char
+    batch size, and a minimum prompt savings ratio prevents premature KV prefix cache
+    invalidation.
     """
     if estimated_prompt_tokens < trigger_tokens:
         return False
-    foldable_count, foldable_chars = estimate_tier1_foldable_chars(
+    foldable_count, _raw_chars, net_chars_saved = estimate_tier1_foldable_savings(
         messages,
         fold_min_chars=fold_min_chars,
         keep_recent_tools=keep_recent_tools,
+        snippet_chars=snippet_chars,
+        min_msg_index=min_msg_index,
     )
     if foldable_count <= 0:
         return False
-    return foldable_chars >= min_batch_chars
+    if net_chars_saved < min_batch_chars:
+        return False
+    return min_savings_ratio <= 0 or ((net_chars_saved + 3) // 4) >= int(estimated_prompt_tokens * min_savings_ratio)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,17 +402,19 @@ def compact_tier1(
     keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
     snippet_chars: int = DEFAULT_TIER1_SNIPPET_CHARS,
     min_batch_chars: int = 0,
+    min_msg_index: int = 0,
 ) -> Tier1CompactionResult:
     """Apply Tier 1 compaction in-memory without invoking any LLM.
 
-    1. Truncates oversized text fields in any tool message exceeding `max_tool_chars`
-       using bounded head/tail preservation.
-    2. Folds older bulky tool messages (outside the newest `keep_recent_tools` tool
-       messages and longer than `fold_min_chars`) into concise structured summaries
-       retaining command/path, exit code, and head/tail snippets. When
-       `min_batch_chars > 0`, historical folding is skipped unless total foldable
-       chars across older tool outputs reaches `min_batch_chars`.
+    1. Truncates oversized text fields in any tool message at `idx >= min_msg_index`
+       exceeding `max_tool_chars` using bounded head/tail preservation.
+    2. Folds older bulky tool messages at `idx >= min_msg_index` (outside the newest
+       `keep_recent_tools` tool messages and longer than `fold_min_chars`) into concise
+       structured summaries retaining command/path, exit code, and head/tail snippets.
+       When `min_batch_chars > 0`, historical folding is skipped unless net chars saved
+       across eligible older tool outputs reaches `min_batch_chars`.
     """
+    floor_idx = max(0, int(min_msg_index))
     copied = [copy.deepcopy(m) for m in messages]
     call_index = _build_tool_call_index(copied)
 
@@ -366,18 +424,22 @@ def compact_tier1(
 
     allow_fold = True
     if min_batch_chars > 0:
-        _cnt, foldable_chars = estimate_tier1_foldable_chars(
+        _cnt, _raw_chars, net_chars_saved = estimate_tier1_foldable_savings(
             copied,
             fold_min_chars=fold_min_chars,
             keep_recent_tools=keep_recent_tools,
+            snippet_chars=snippet_chars,
+            min_msg_index=floor_idx,
         )
-        allow_fold = foldable_chars >= min_batch_chars
+        allow_fold = net_chars_saved >= min_batch_chars
 
     folded_count = 0
     truncated_count = 0
     chars_saved = 0
 
     for idx in tool_indices:
+        if idx < floor_idx:
+            continue
         msg = copied[idx]
         raw_content = msg.get("content")
         if not isinstance(raw_content, str):
@@ -408,8 +470,8 @@ def compact_tier1(
                         msg["content"] = new_content
                         truncated_count += 1
                         chars_saved += orig_len - len(new_content)
-                        continue
-            # Fallback for raw string or non-standard oversized JSON
+                continue
+            # Fallback for raw string or non-dict oversized payload
             new_text, did_trunc = truncate_head_tail(raw_content, max_chars=max_tool_chars)
             if did_trunc and len(new_text) < orig_len:
                 msg["content"] = new_text
