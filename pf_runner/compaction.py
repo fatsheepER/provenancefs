@@ -902,7 +902,7 @@ def compact_tier2(
         },
     ]
 
-    compaction_provider = replace(provider, reasoning_effort="low")
+    compaction_provider = replace(provider, reasoning_effort="low", reasoning_summary=None)
     max_out = min(compaction_provider.max_output_tokens, DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS)
     req_body = encode(compaction_provider.body(compaction_prompt_messages, tools=None, max_output_tokens=max_out))
     logical_id = f"compact-{uuid.uuid4().hex[:12]}"

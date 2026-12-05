@@ -64,6 +64,7 @@ from pf_runner.compaction import (
 )
 from pf_runner.contracts import (
     DEFAULT_COMPACT_TAIL_TOKENS,
+    IntegrityWarning,
     PauseReason,
 )
 from pf_runner.host_archive import (
@@ -87,6 +88,7 @@ from pf_runner.host_provider import (
     ProviderError,
     compute_backoff_delay,
     input_item_limit_error,
+    reasoning_summary_unsupported_error,
     send,
 )
 
@@ -1534,6 +1536,7 @@ def run_session(
                 "last_prompt_tokens": 0,
                 "last_prompt_msg_count": 0,
                 "tier1_fold_frontier": 0,
+                "reasoning_summary_disabled": False,
                 "active_tool": None,
                 "queue": [],
                 "answer": None,
@@ -1655,6 +1658,11 @@ def run_session(
         if state.get("phase") == "paused":
             state["phase"] = "tools" if state.get("queue") else "model"
 
+        def _effective_provider() -> Provider:
+            if state.get("reasoning_summary_disabled") and provider.reasoning_summary is not None:
+                return replace(provider, reasoning_summary=None)
+            return provider
+
         def _notify_progress() -> None:
             if on_progress is not None:
                 on_progress(int(state.get("turns", 0)), int(state.get("total_tokens", 0)))
@@ -1664,7 +1672,7 @@ def run_session(
                 _apply_tier2_compaction(
                     db,
                     state,
-                    provider,
+                    _effective_provider(),
                     workspace,
                     snapshot_callback=snapshot_callback,
                     tail_tokens=effective_tail_tokens,
@@ -1798,7 +1806,12 @@ def run_session(
                                 renamed_reasoning = True
                         if renamed_reasoning:
                             state["tier1_fold_frontier"] = 0
-                state.update(provider=provider.identity, pending_hash=None, logical_id=new_id())
+                state.update(
+                    provider=provider.identity,
+                    pending_hash=None,
+                    logical_id=new_id(),
+                    reasoning_summary_disabled=False,
+                )
                 checkpoint(db, state, "provider_change", {"from": previous, "to": provider.identity})
 
             # Step A: Cache-friendly batch/threshold-gated Tier 1 folding of older bulky tool outputs.
@@ -1880,12 +1893,13 @@ def run_session(
                 checkpoint(db, state, "token_fuse", {"tokens_for_fuse": charged, "limit": provider.token_fuse})
                 return state
 
-            body = encode(provider.body(state["messages"], tools))
+            effective_provider = _effective_provider()
+            body = encode(effective_provider.body(state["messages"], tools))
             observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
             start_ts = time.monotonic()
             with db:
                 number, state["pending_hash"] = start_attempt(
-                    db, state["logical_id"], body, provider.identity, time.time(), purpose="turn"
+                    db, state["logical_id"], body, effective_provider.identity, time.time(), purpose="turn"
                 )
                 state["pause"] = None
                 save(db, state)
@@ -1894,7 +1908,7 @@ def run_session(
                 message = clean(
                     _call_transport(
                         transport,
-                        provider,
+                        effective_provider,
                         state["id"],
                         body,
                         observed,
@@ -1978,6 +1992,47 @@ def run_session(
                     event(db, kind, {"physical_attempt": number, "message": clean(str(error))})
                     save(db, state)
                 _notify_progress()
+
+                if (
+                    kind == "rejected"
+                    and effective_provider.reasoning_summary is not None
+                    and reasoning_summary_unsupported_error(str(error))
+                ):
+                    prev_summary = effective_provider.reasoning_summary
+                    state["reasoning_summary_disabled"] = True
+                    state["pause"] = None
+                    state["pending_hash"] = None
+                    state["logical_id"] = new_id()
+                    fallback_warning = IntegrityWarning(
+                        code="reasoning_summary_fallback",
+                        message=(
+                            f"Provider rejected reasoning.summary={prev_summary!r} ({clean(str(error))[:200]}); "
+                            "disabling reasoning.summary for this session and retrying."
+                        ),
+                        expected=str(prev_summary),
+                        actual="disabled",
+                    )
+                    existing_w = list(state.get("warnings") or [])
+                    existing_w.append(fallback_warning.to_dict())
+                    state["warnings"] = existing_w
+                    logger.warning(
+                        "[%s] %s (expected=%s actual=%s)",
+                        fallback_warning.code,
+                        fallback_warning.message,
+                        fallback_warning.expected,
+                        fallback_warning.actual,
+                    )
+                    checkpoint(
+                        db,
+                        state,
+                        "reasoning_summary_fallback",
+                        {
+                            "physical_attempt": number,
+                            "previous_reasoning_summary": prev_summary,
+                            "message": clean(str(error)),
+                        },
+                    )
+                    continue
 
                 if kind == "incompatible_history" and state.get("portable_for") != provider.identity:
                     state["portable_for"] = provider.identity

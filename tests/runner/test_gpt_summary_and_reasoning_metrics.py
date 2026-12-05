@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import pf_runner.cli as cli_mod
+from pf_runner.compaction import compact_tier2
 from pf_runner.contracts import (
     RUN_STATE_FILENAME,
     SESSION_DB_FILENAME,
@@ -21,6 +22,7 @@ from pf_runner.contracts import (
     SummaryMetrics,
 )
 from pf_runner.host_archive import archive, encode, finish_attempt, start_attempt, summarize_session_usage
+from pf_runner.host_loop import run_session
 from pf_runner.host_provider import (
     TOOLS,
     Provider,
@@ -782,3 +784,231 @@ def test_offline_replay_tb4_pf_005_retained_reasoning_tokens() -> None:
     assert replayed.cost_timing.retained_output_tokens == expected_output
     assert replayed.cost_timing.total_tokens == expected_total
     assert replayed.cost_timing.retained_reasoning_tokens <= replayed.cost_timing.retained_output_tokens
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 2: Tier 2 compaction drops reasoning_summary + host_loop 400 fallback
+# ---------------------------------------------------------------------------
+
+
+class _DummyWorkspace:
+    identity = {"kind": "dummy"}
+
+    def compaction_status(self) -> str:
+        return "dummy status"
+
+    def call(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+        return {"tool": name, "args": arguments}
+
+
+def test_tier2_compaction_drops_reasoning_summary(tmp_path: Path) -> None:
+    provider = Provider.openai_gpt_62_sol(reasoning_summary="detailed")
+    captured: list[tuple[Provider, dict[str, object]]] = []
+
+    def _transport(prov: Provider, _sid: str, body: str, observed: dict[str, object]) -> dict[str, object]:
+        captured.append((prov, json.loads(body)))
+        observed["http_status"] = 200
+        observed["done"] = True
+        observed["finish"] = "stop"
+        observed["usage"] = {"input_tokens": 120, "output_tokens": 60}
+        return {
+            "role": "assistant",
+            "content": (
+                "## 当前目标与子单\n- Goal\n\n"
+                "## 已完成改动与产物\n- none\n\n"
+                "## 已验证通过与失败项\n- ok\n\n"
+                "## 已排除的死胡同与约束\n- none\n\n"
+                "## 未决问题与下一步\n- next\n"
+            ),
+        }
+
+    msgs = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "Solve task"},
+        {"role": "assistant", "content": "Working"},
+    ]
+    with archive(tmp_path / "sess") as db:
+        compact_tier2(
+            msgs,
+            provider,
+            session_id="s1",
+            db=db,
+            snapshot_callback=lambda: "snap",
+            transport=_transport,
+        )
+
+    assert len(captured) == 1
+    used_prov, req_json = captured[0]
+    assert provider.reasoning_summary == "detailed"
+    assert used_prov.reasoning_effort == "low"
+    assert used_prov.reasoning_summary is None
+    assert req_json["reasoning"] == {"effort": "low"}
+
+
+def test_host_loop_reasoning_summary_400_fallback_retry_and_resume(tmp_path: Path) -> None:
+    sess_dir = tmp_path / "sess"
+    provider = Provider.openai_gpt_62_sol(reasoning_summary="auto")
+    calls: list[tuple[Provider, dict[str, object]]] = []
+
+    def _transport(prov: Provider, _sid: str, body: str, observed: dict[str, object]) -> dict[str, object]:
+        parsed = json.loads(body)
+        calls.append((prov, parsed))
+        if len(calls) == 1:
+            observed["http_status"] = 400
+            raise server_error(
+                400,
+                {
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": (
+                            "Your organization must be verified to generate reasoning summaries. "
+                            "Please go to: https://platform.openai.com/settings/organization/general"
+                        ),
+                    }
+                },
+            )
+        observed["http_status"] = 200
+        observed["done"] = True
+        observed["finish"] = "stop"
+        observed["usage"] = {
+            "input_tokens": 100,
+            "output_tokens": 30,
+            "output_tokens_details": {"reasoning_tokens": 12},
+        }
+        return {
+            "role": "assistant",
+            "content": f"OK call #{len(calls)}",
+            "responses_output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": f"OK call #{len(calls)}"}],
+                }
+            ],
+        }
+
+    # Initial run: call 1 gets 400 unverified org -> auto-fallback & immediate retry on call 2 succeeds
+    st1 = run_session(
+        sess_dir,
+        provider,
+        _DummyWorkspace(),
+        task="Initial task",
+        transport=_transport,
+        wait=lambda _s: None,
+    )
+    assert len(calls) == 2
+    assert calls[0][0].reasoning_summary == "auto"
+    assert calls[0][1]["reasoning"] == {"effort": "medium", "summary": "auto"}
+    assert calls[1][0].reasoning_summary is None
+    assert calls[1][1]["reasoning"] == {"effort": "medium"}
+
+    assert st1["phase"] == "complete"
+    assert st1["pause"] is None
+    assert st1["answer"] == "OK call #2"
+    assert st1["reasoning_summary_disabled"] is True
+    warning_codes = [w["code"] for w in st1["warnings"]]
+    assert "reasoning_summary_fallback" in warning_codes
+    assert "provider_config_drift" not in warning_codes
+
+    with archive(sess_dir) as db:
+        ev_kinds = [str(r[0]) for r in db.execute("SELECT kind FROM events ORDER BY id ASC").fetchall()]
+        assert "reasoning_summary_fallback" in ev_kinds
+        assert "provider_change" not in ev_kinds
+        att_rows = db.execute("SELECT logical_id, status FROM attempts ORDER BY id ASC").fetchall()
+        assert len(att_rows) == 2
+        assert att_rows[0]["status"] == "rejected"
+        assert att_rows[1]["status"] == "ok"
+        assert att_rows[0]["logical_id"] != att_rows[1]["logical_id"]
+
+    # Resume with the SAME provider (still configured with reasoning_summary="auto"):
+    # remembers reasoning_summary_disabled=True immediately, zero 400 retry, zero provider_change/drift!
+    st2 = run_session(
+        sess_dir,
+        provider,
+        _DummyWorkspace(),
+        task="Follow-up task after resume",
+        transport=_transport,
+        wait=lambda _s: None,
+    )
+    assert len(calls) == 3
+    assert calls[2][0].reasoning_summary is None
+    assert calls[2][1]["reasoning"] == {"effort": "medium"}
+    assert st2["phase"] == "complete"
+    assert st2["pause"] is None
+    assert st2["reasoning_summary_disabled"] is True
+    resumed_codes = [w["code"] for w in st2["warnings"]]
+    assert "provider_config_drift" not in resumed_codes
+    assert resumed_codes.count("reasoning_summary_fallback") == 1
+
+    with archive(sess_dir) as db:
+        ev_kinds2 = [str(r[0]) for r in db.execute("SELECT kind FROM events ORDER BY id ASC").fetchall()]
+        assert "provider_change" not in ev_kinds2
+        assert ev_kinds2.count("reasoning_summary_fallback") == 1
+
+
+def test_host_loop_non_summary_400_remains_rejected_untouched(tmp_path: Path) -> None:
+    sess_dir = tmp_path / "sess-non-summary"
+    provider = Provider.openai_gpt_62_sol(reasoning_summary="auto")
+    calls = 0
+
+    def _transport(_prov: Provider, _sid: str, _body: str, observed: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        observed["http_status"] = 400
+        raise server_error(
+            400,
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Invalid value for 'reasoning.effort': 'ultra' is not supported.",
+                }
+            },
+        )
+
+    st = run_session(
+        sess_dir,
+        provider,
+        _DummyWorkspace(),
+        task="Bad effort test",
+        transport=_transport,
+        wait=lambda _s: None,
+    )
+    assert calls == 1
+    assert st["pause"] == "rejected"
+    assert st["reasoning_summary_disabled"] is False
+    assert all(w["code"] != "reasoning_summary_fallback" for w in st["warnings"])
+    with archive(sess_dir) as db:
+        ev_kinds = [str(r[0]) for r in db.execute("SELECT kind FROM events ORDER BY id ASC").fetchall()]
+        assert "reasoning_summary_fallback" not in ev_kinds
+
+
+def test_host_loop_summary_400_does_not_loop_when_summary_already_none(tmp_path: Path) -> None:
+    sess_dir = tmp_path / "sess-no-loop"
+    provider = Provider.openai_gpt_62_sol(reasoning_summary=None)
+    calls = 0
+
+    def _transport(_prov: Provider, _sid: str, _body: str, observed: dict[str, object]) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        observed["http_status"] = 400
+        raise server_error(
+            400,
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Unsupported value for 'reasoning.summary'",
+                }
+            },
+        )
+
+    st = run_session(
+        sess_dir,
+        provider,
+        _DummyWorkspace(),
+        task="No loop test",
+        transport=_transport,
+        wait=lambda _s: None,
+    )
+    assert calls == 1
+    assert st["pause"] == "rejected"
+    assert st["reasoning_summary_disabled"] is False
