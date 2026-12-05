@@ -281,7 +281,7 @@ def build_worker1_kickoff_prompt(*, workers_count: int = 3) -> str:
     return (
         f"You are Worker 1 of {workers_count} peer workers sharing a decentralized task board; "
         'first do a brief structural inspection (task statement, config, entrypoints), quickly post all 3-6 concrete, independent subtasks (including independent verification / edge-case testing where helpful) together in one batch/turn using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers can start immediately, and save deep mathematical derivation, prototyping, or coding for AFTER posting and claiming your own subtask. '
-        'Then claim ONE task with `board claim <id>` (each worker may hold at most 1 `in_progress` task at a time—never chain multiple `board claim` commands or claim/announce ownership of tasks you have not successfully claimed; if broadcasting a note after claiming, chain with `&&`, not `;`, and only announce the task actually claimed), finish with `board done <id> -m "<summary>"` or release with `board release <id>` before claiming another (use `board note "<short broadcast>"` for announcements instead of `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
+        'Then claim ONE task with `board claim <id>` (or atomically post and claim follow-up work via `board post "<title>" --claim`; each worker may hold at most 1 `in_progress` task at a time—never chain multiple `board claim` commands or claim/announce ownership of tasks you have not successfully claimed; if broadcasting a note after claiming, chain with `&&`, not `;`, and only announce the task actually claimed), finish with `board done <id> -m "<summary>"` or release with `board release <id>` before claiming another (use `board note "<short broadcast>"` for announcements instead of `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
     )
 
 
@@ -452,6 +452,7 @@ class BoardService:
         db_path: Path | str,
         *,
         max_note_chars: int = DEFAULT_BOARD_NOTE_MAX_CHARS,
+        active_offboard_peers_fn: Callable[[str | None], Sequence[dict[str, Any]]] | None = None,
     ) -> None:
         if max_note_chars <= 0:
             raise ValueError(f"max_note_chars must be > 0: {max_note_chars}")
@@ -466,6 +467,10 @@ class BoardService:
         self._shutdown_event = threading.Event()
         self._shutdown_signal: ShutdownSignal | None = None
         self._shutdown_listeners: list[Callable[[ShutdownSignal], None]] = []
+        self._integration_unlock_listeners: list[Callable[[BoardTask, str], None]] = []
+        self._active_offboard_peers_fn: Callable[[str | None], Sequence[dict[str, Any]]] | None = (
+            active_offboard_peers_fn
+        )
         self._closed = False
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -836,6 +841,29 @@ class BoardService:
             with contextlib.suppress(Exception):
                 cb(signal)
 
+    def _notify_integration_unlocked(self, task: BoardTask, triggered_by_worker: str) -> None:
+        with self._lock:
+            listeners = list(self._integration_unlock_listeners)
+        for cb in listeners:
+            with contextlib.suppress(Exception):
+                cb(task, triggered_by_worker)
+
+    def register_integration_unlock_listener(self, callback: Callable[[BoardTask, str], None]) -> None:
+        """Register a host callback invoked whenever `complete_task`/`cancel_task` unlocks `[INTEGRATION]`."""
+        with self._lock:
+            self._integration_unlock_listeners.append(callback)
+
+    def get_active_offboard_peers(self, exclude_worker: str | None = None) -> list[dict[str, Any]]:
+        """Invoke the injected read-only off-board peer activity callback, if configured."""
+        fn = self._active_offboard_peers_fn
+        if fn is None:
+            return []
+        try:
+            peers = fn(exclude_worker)
+        except Exception:
+            return []
+        return [dict(p) for p in peers if isinstance(p, dict)]
+
     # ------------------------------------------------------------------
     # Atomic transactional board operations
     # ------------------------------------------------------------------
@@ -846,8 +874,16 @@ class BoardService:
         *,
         desc: str = "",
         worker_id: str = "host",
+        claim: bool = False,
     ) -> tuple[BoardTask, str | None]:
-        """Atomically post a new `open` normal task.
+        """Atomically post a new normal task (optionally claiming it in the same transaction).
+
+        When `claim=True`, verifies the caller holds no active normal `in_progress` task
+        (raising `worker_already_has_active_task` and rolling back with zero orphan rows
+        if one exists), cancels any active `[INTEGRATION]` task via the existing rework
+        path, inserts the new task directly as `in_progress` claimed by `worker_id`, and
+        sequentially records both `post` and `claim` audit events in one `BEGIN IMMEDIATE`
+        transaction.
 
         If the board is currently in integration state (an uncompleted
         `[INTEGRATION]` task exists), cleanly reverts from integration back to
@@ -876,6 +912,30 @@ class BoardService:
             self._begin_immediate()
             try:
                 self._ensure_not_finalized()
+                if claim:
+                    held = self._conn.execute(
+                        """
+                        SELECT id, title FROM tasks
+                        WHERE status = 'in_progress' AND claimed_by = ? AND is_integration = 0
+                        ORDER BY seq ASC LIMIT 1
+                        """,
+                        (clean_worker,),
+                    ).fetchone()
+                    if held is not None:
+                        held_id = str(held["id"])
+                        raise BoardError(
+                            f"worker '{clean_worker}' already holds active task '{held_id}' "
+                            "(cannot post with --claim: max 1 in_progress task per worker)",
+                            help_text=(
+                                f'Finish it with `board done {held_id} -m "<summary>"` '
+                                f"or release it with `board release {held_id}` before posting with `--claim`, "
+                                "or omit `--claim` to post an open task"
+                            ),
+                            code="worker_already_has_active_task",
+                            exit_code=1,
+                            extra={"active_task_id": held_id},
+                        )
+
                 now = utc_now_iso()
                 task_id, seq = self._allocate_task_id()
                 reverted_id: str | None = None
@@ -897,31 +957,67 @@ class BoardService:
                     prev_claimer = None
                     prev_status = None
 
+                if claim:
+                    still_held = self._conn.execute(
+                        "SELECT id FROM tasks WHERE status = 'in_progress' AND claimed_by = ? ORDER BY seq ASC LIMIT 1",
+                        (clean_worker,),
+                    ).fetchone()
+                    if still_held is not None:
+                        held_id = str(still_held["id"])
+                        raise BoardError(
+                            f"worker '{clean_worker}' already holds active task '{held_id}' "
+                            "(cannot post with --claim: max 1 in_progress task per worker)",
+                            help_text=(
+                                f'Finish it with `board done {held_id} -m "<summary>"` '
+                                f"or release it with `board release {held_id}` before posting with `--claim`"
+                            ),
+                            code="worker_already_has_active_task",
+                            exit_code=1,
+                            extra={"active_task_id": held_id},
+                        )
+
+                initial_status = str(BoardTaskStatus.IN_PROGRESS if claim else BoardTaskStatus.OPEN)
+                initial_claimed_by = clean_worker if claim else None
+                initial_claimed_at = now if claim else None
+
                 self._conn.execute(
                     """
                     INSERT INTO tasks (
                         id, seq, title, description, status, claimed_by, claimed_at,
                         created_by, result, is_integration, created_at, updated_at, completed_at
-                    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, '', 0, ?, ?, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, NULL)
                     """,
                     (
                         task_id,
                         seq,
                         clean_title,
                         clean_desc,
-                        str(BoardTaskStatus.OPEN),
+                        initial_status,
+                        initial_claimed_by,
+                        initial_claimed_at,
                         clean_worker,
                         now,
                         now,
                     ),
                 )
+                post_detail: dict[str, Any] = {"title": clean_title, "has_desc": bool(clean_desc)}
+                if claim:
+                    post_detail["claimed"] = True
                 self._record_event(
                     ts=now,
                     worker_id=clean_worker,
                     action=BoardEventAction.POST,
                     task_id=task_id,
-                    detail={"title": clean_title, "has_desc": bool(clean_desc)},
+                    detail=post_detail,
                 )
+                if claim:
+                    self._record_event(
+                        ts=now,
+                        worker_id=clean_worker,
+                        action=BoardEventAction.CLAIM,
+                        task_id=task_id,
+                        detail={"is_integration": False, "via_post_claim": True},
+                    )
                 if reverted_id is not None:
                     self._record_event(
                         ts=now,
@@ -1283,10 +1379,14 @@ class BoardService:
                 self._rollback_quietly()
                 raise
 
-            if unlocked_integration is not None:
-                self._cond.notify_all()
             assert done_row is not None
-            return _row_to_task(done_row), False, unlocked_integration
+            done_task = _row_to_task(done_row)
+
+        if unlocked_integration is not None:
+            self._notify_integration_unlocked(unlocked_integration, clean_worker)
+            with self._cond:
+                self._cond.notify_all()
+        return done_task, False, unlocked_integration
 
     def cancel_task(
         self,
@@ -1389,9 +1489,14 @@ class BoardService:
                 self._rollback_quietly()
                 raise
 
-            self._cond.notify_all()
             assert cancelled_row is not None
-            return _row_to_task(cancelled_row), False, unlocked_integration
+            cancelled_task = _row_to_task(cancelled_row)
+
+        if unlocked_integration is not None:
+            self._notify_integration_unlocked(unlocked_integration, clean_worker)
+        with self._cond:
+            self._cond.notify_all()
+        return cancelled_task, False, unlocked_integration
 
     def post_note(
         self,
@@ -1885,6 +1990,50 @@ class BoardService:
             ).fetchall()
             return [_row_to_event(r) for r in rows]
 
+    def max_event_id(self, worker_id: str | None = None) -> int:
+        """Return the highest audit event id recorded in `events` (optionally scoped to `worker_id`)."""
+        with self._lock:
+            if worker_id is not None:
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM events WHERE worker_id = ?",
+                    (worker_id,),
+                ).fetchone()
+            else:
+                row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM events").fetchone()
+            return int(row["max_id"] or 0) if row is not None else 0
+
+    def worker_board_status(self, worker_id: str) -> dict[str, Any]:
+        """Return lightweight board status for off-board work awareness checks."""
+        with self._lock:
+            finalized = self._get_meta("finalized") == "1"
+            non_cancelled_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tasks WHERE status != 'cancelled'"
+            ).fetchone()
+            non_cancelled = int(non_cancelled_row["cnt"] or 0) if non_cancelled_row is not None else 0
+            active_row = self._conn.execute(
+                "SELECT id FROM tasks WHERE status = 'in_progress' AND claimed_by = ? ORDER BY seq ASC LIMIT 1",
+                (worker_id,),
+            ).fetchone()
+            active_task_id = str(active_row["id"]) if active_row is not None else None
+            integ_row = self._get_active_integration_row()
+            integ_active = integ_row is not None
+            integ_id = str(integ_row["id"]) if integ_row is not None else None
+            integ_status = str(integ_row["status"]) if integ_row is not None else None
+            integ_claimer = (
+                str(integ_row["claimed_by"])
+                if (integ_row is not None and integ_row["claimed_by"] is not None)
+                else None
+            )
+            return {
+                "finalized": finalized,
+                "non_cancelled_tasks": non_cancelled,
+                "active_task_id": active_task_id,
+                "integration_active": integ_active,
+                "integration_task_id": integ_id,
+                "integration_status": integ_status,
+                "integration_claimer": integ_claimer,
+            }
+
     def is_finalized(self) -> bool:
         with self._lock:
             return self._get_meta("finalized") == "1"
@@ -2238,10 +2387,12 @@ def _format_help_text(subcmd: str | None = None, *, max_note_chars: int = DEFAUL
         )
     if subcmd == "post":
         return (
-            'usage: board post "<title>" [--desc "<scope & acceptance>"] [--json]\n'
-            'note: Use `board note "<short broadcast>"` for announcements or status updates, not `board post`.\n'
+            'usage: board post "<title>" [--desc "<scope & acceptance>"] [--claim|-c] [--json]\n'
+            'note: Pass `--claim` (`-c`) to atomically post and claim the task in one transaction (and cleanly pause `[INTEGRATION]` if active).\n'
+            '  Use `board note "<short broadcast>"` for announcements or status updates, not `board post`.\n'
             "examples:\n"
             '  board post "Implement parser unit tests" --desc "Cover edge cases"\n'
+            '  board post "Stress-test hidden configs" --claim\n'
             '  board post "Fix solver boundary condition" --json\n'
         )
     if subcmd == "claim":
@@ -2400,6 +2551,29 @@ def _require_worker(worker_id: str | None, action: str) -> str:
     return worker_id.strip()
 
 
+def _format_active_offboard_peers_warning(peers: Sequence[dict[str, Any]]) -> str | None:
+    """Format a 1-line non-blocking objective warning for active off-board peers, or None."""
+    entries: list[str] = []
+    for peer in peers:
+        wid = str(peer.get("worker_id") or "").strip()
+        if not wid:
+            continue
+        in_flight_tool = peer.get("in_flight_tool")
+        in_flight_sec = peer.get("in_flight_sec")
+        last_tool_ago_sec = peer.get("last_tool_ago_sec")
+        if isinstance(in_flight_tool, str) and in_flight_tool.strip():
+            dur = _format_compact_age(float(in_flight_sec) if in_flight_sec is not None else 0.0)
+            entries.append(f"{wid} (in-flight {in_flight_tool.strip()} {dur}, no claimed task)")
+        elif last_tool_ago_sec is not None:
+            ago = _format_compact_age(float(last_tool_ago_sec))
+            entries.append(f"{wid} (last tool {ago} ago, no claimed task)")
+        else:
+            entries.append(f"{wid} (running, no claimed task)")
+    if not entries:
+        return None
+    return f"warning: active off-board peer(s): {', '.join(entries)}"
+
+
 def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus | None) -> str:
     integ_state = state["integration_state"]
     integ_id = state["integration_task_id"]
@@ -2421,7 +2595,11 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
         f"({counts['open']} open, {counts['in_progress']} in_progress, {counts['done']} done{cancelled_suffix})"
     )
 
-    lines = [integ_line, summary_line]
+    lines = [integ_line]
+    offboard_warning = state.get("offboard_peers_warning")
+    if isinstance(offboard_warning, str) and offboard_warning.strip():
+        lines.append(offboard_warning.strip())
+    lines.append(summary_line)
     tasks: list[dict[str, Any]] = state["tasks"]
     if not tasks:
         if status_filter is not None:
@@ -2657,6 +2835,13 @@ def dispatch_board_cli(
                     ) from exc
 
             state = board.list_state(status=status_filter, limit=limit, notes_limit=notes_limit)
+            if state["integration_state"] in (str(IntegrationState.UNLOCKED), str(IntegrationState.IN_PROGRESS)):
+                offboard_peers = board.get_active_offboard_peers(exclude_worker=effective_worker)
+                offboard_warning = _format_active_offboard_peers_warning(offboard_peers)
+                if offboard_peers:
+                    state["active_offboard_peers"] = offboard_peers
+                if offboard_warning:
+                    state["offboard_peers_warning"] = offboard_warning
             hold_notice: str | None = None
             if effective_worker and effective_worker.strip():
                 with contextlib.suppress(BoardError):
@@ -2709,25 +2894,29 @@ def dispatch_board_cli(
                 "post",
                 sub_args,
                 value_flags={"--desc": "desc", "--description": "desc"},
-                valid_flags_help='--desc "<scope & acceptance>", --json',
+                bool_flags={"--claim": "claim", "-c": "claim"},
+                valid_flags_help='--desc "<scope & acceptance>", --claim (-c), --json',
                 forbid_attachments=True,
             )
             if not pos:
                 raise BoardError(
                     "task title is required for `post`",
-                    help_text='Run `board post "<title>" --desc "<scope & acceptance>"`',
+                    help_text='Run `board post "<title>" --desc "<scope & acceptance>"` (add `--claim` to claim atomically)',
                     code="missing_title",
                     exit_code=2,
                 )
             if len(pos) > 1:
                 raise BoardError(
                     "too many positional arguments for `post`; quote the title string",
-                    help_text='Run `board post "<title>" --desc "<scope & acceptance>"`',
+                    help_text='Run `board post "<title>" --desc "<scope & acceptance>"` (add `--claim` to claim atomically)',
                     code="unexpected_args",
                     exit_code=2,
                 )
             actor = _require_worker(effective_worker, "post")
-            task, reverted_id = board.post_task(pos[0], desc=opts.get("desc", ""), worker_id=actor)
+            auto_claim = "claim" in opts
+            task, reverted_id = board.post_task(
+                pos[0], desc=opts.get("desc", ""), worker_id=actor, claim=auto_claim
+            )
             all_other = [
                 t
                 for t in board.list_tasks(limit=1000)
@@ -2762,11 +2951,16 @@ def dispatch_board_cli(
                     "task": task.to_dict(),
                     "reverted_integration_task_id": reverted_id,
                 }
+                if auto_claim:
+                    payload["claimed"] = True
                 if existing_entries:
                     payload["existing_tasks"] = existing_entries
                 resp = _format_ok_json(payload)
             else:
-                lines = [f'posted: {task.id} ({task.status}) "{task.title}"']
+                if auto_claim:
+                    lines = [f'posted & claimed: {task.id} ({task.status} by {task.claimed_by}) "{task.title}"']
+                else:
+                    lines = [f'posted: {task.id} ({task.status}) "{task.title}"']
                 if reverted_id is not None:
                     lines.append(
                         f"rework: reverted {INTEGRATION_TASK_TAG} task {reverted_id}; "
@@ -2784,10 +2978,22 @@ def dispatch_board_cli(
                             f"showing: {len(existing_entries)} of {len(all_other)} other tasks; "
                             "run `board list` to see all"
                         )
+                    if auto_claim:
+                        lines.append(
+                            f'help: Run `board done {task.id} -m "<summary>"` when finished, '
+                            f"`board release {task.id}` to release, or if {task.id} duplicates an existing task "
+                            f'withdraw it via `board cancel {task.id} -m "duplicate of <existing_id>"`'
+                        )
+                    else:
+                        lines.append(
+                            f"help: Run `board claim {task.id}` to start, or if {task.id} duplicates an existing task "
+                            f'withdraw it via `board cancel {task.id} -m "duplicate of <existing_id>"` '
+                            '(use `board note "<short broadcast>"` for announcements, not `board post`)'
+                        )
+                elif auto_claim:
                     lines.append(
-                        f"help: Run `board claim {task.id}` to start, or if {task.id} duplicates an existing task "
-                        f'withdraw it via `board cancel {task.id} -m "duplicate of <existing_id>"` '
-                        '(use `board note "<short broadcast>"` for announcements, not `board post`)'
+                        f'help: Run `board done {task.id} -m "<summary>"` when finished, '
+                        f"or `board release {task.id}` to release (max 1 in_progress task per worker)"
                     )
                 else:
                     lines.append(
@@ -2837,8 +3043,16 @@ def dispatch_board_cli(
                 )
             actor = _require_worker(effective_worker, "claim")
             task = board.claim_next_task(actor) if use_next else board.claim_task(pos[0], worker_id=actor)
+            offboard_peers = board.get_active_offboard_peers(exclude_worker=actor) if task.is_integration else []
+            offboard_warning = _format_active_offboard_peers_warning(offboard_peers) if task.is_integration else None
             if json_mode:
-                resp = _format_ok_json({"task": task.to_dict()})
+                claim_payload: dict[str, Any] = {"task": task.to_dict()}
+                if task.is_integration:
+                    if offboard_peers:
+                        claim_payload["active_offboard_peers"] = offboard_peers
+                    if offboard_warning:
+                        claim_payload["offboard_peers_warning"] = offboard_warning
+                resp = _format_ok_json(claim_payload)
             else:
                 lines = [f'claimed: {task.id} ({task.status} by {task.claimed_by}) "{task.title}"']
                 if task.description:
@@ -2850,8 +3064,12 @@ def dispatch_board_cli(
                         )
                     lines.append(f"desc: {desc_preview}")
                 if task.is_integration:
+                    if offboard_warning:
+                        lines.append(offboard_warning)
                     lines.append(
-                        'help: Run `board finalize -m "<summary>"` when integration passes, '
+                        "help: WARNING: board finalize immediately terminates ALL peer workers and exports trunk for grading. "
+                        "Coordinate via board note or wait for active peers before running board finalize. "
+                        'Run `board finalize -m "<summary>"` when integration passes, '
                         'or `board post "<title>" --desc "<scope>"` if a gap is found'
                     )
                 else:
@@ -2881,13 +3099,38 @@ def dispatch_board_cli(
                 pos[0], worker_id=actor, summary=opts.get("summary", "")
             )
             if json_mode:
-                resp = _format_ok_json(
-                    {
-                        "task": task.to_dict(),
-                        "already_done": already_done,
-                        "integration_task": unlocked.to_dict() if unlocked is not None else None,
-                    }
-                )
+                done_payload: dict[str, Any] = {
+                    "task": task.to_dict(),
+                    "already_done": already_done,
+                    "integration_task": unlocked.to_dict() if unlocked is not None else None,
+                }
+                if not already_done and unlocked is None:
+                    open_tasks = board.list_tasks(status=BoardTaskStatus.OPEN, limit=1000)
+                    if open_tasks:
+                        done_payload["open_tasks_total"] = len(open_tasks)
+                        done_payload["open_tasks"] = [
+                            {"id": item.id, "title": _short_title(item.title)} for item in open_tasks[:3]
+                        ]
+                    else:
+                        now_dt = datetime.now(UTC)
+                        peer_active = [
+                            item
+                            for item in board.list_tasks(status=BoardTaskStatus.IN_PROGRESS, limit=1000)
+                            if item.claimed_by != actor
+                        ]
+                        if peer_active:
+                            done_payload["peer_in_progress"] = [
+                                {
+                                    "id": item.id,
+                                    "claimed_by": item.claimed_by,
+                                    "age": _format_compact_age(
+                                        _hold_age_seconds(item.claimed_at, item.updated_at, now_dt=now_dt)
+                                    ),
+                                    "title": _short_title(item.title),
+                                }
+                                for item in peer_active
+                            ]
+                resp = _format_ok_json(done_payload)
             elif already_done:
                 resp = RpcResponseFrame(exit_code=0, stdout=f"done: {task.id} already done (no-op)\n")
             else:
@@ -2896,7 +3139,55 @@ def dispatch_board_cli(
                     lines.append(f'integration_unlocked: {unlocked.id} "{unlocked.title}"')
                     lines.append(f"help: All normal tasks are done; run `board claim {unlocked.id}` to verify integration")
                 else:
-                    lines.append("help: Run `board claim --next` or `board list --status open` to claim the next open task")
+                    open_tasks = board.list_tasks(status=BoardTaskStatus.OPEN, limit=1000)
+                    if open_tasks:
+                        top_open = open_tasks[:3]
+                        lines.append(f"open_tasks[{len(top_open)}]{{id,title}}:")
+                        for item in top_open:
+                            lines.append(f"  {_toon_cell(item.id)},{_toon_cell(_short_title(item.title))}")
+                        if len(open_tasks) > len(top_open):
+                            lines.append(
+                                f"showing: {len(top_open)} of {len(open_tasks)} open tasks; "
+                                "run `board list --status open` to see all"
+                            )
+                        lines.append(
+                            f"help: {len(open_tasks)} open task(s) remain; "
+                            f"run `board claim --next` (or `board claim {top_open[0].id}`) to claim the next open task"
+                        )
+                    else:
+                        now_dt = datetime.now(UTC)
+                        peer_active = [
+                            item
+                            for item in board.list_tasks(status=BoardTaskStatus.IN_PROGRESS, limit=1000)
+                            if item.claimed_by != actor
+                        ]
+                        if peer_active:
+                            lines.append(f"peer_in_progress[{len(peer_active)}]{{id,claimed_by,age,title}}:")
+                            for item in peer_active:
+                                age_cell = _format_compact_age(
+                                    _hold_age_seconds(item.claimed_at, item.updated_at, now_dt=now_dt)
+                                )
+                                lines.append(
+                                    f"  {_toon_cell(item.id)},{_toon_cell(item.claimed_by)},"
+                                    f"{_toon_cell(age_cell)},{_toon_cell(_short_title(item.title))}"
+                                )
+                            lines.append(
+                                'help: Before starting follow-up edits/stress-tests, register atomically via '
+                                'board post "<title>" --claim (so peers & [INTEGRATION] see you are active); '
+                                "otherwise reply briefly with no tool calls to wait idle."
+                            )
+                        else:
+                            integ_state, integ_task = board.integration_state()
+                            if integ_state == IntegrationState.UNLOCKED and integ_task is not None:
+                                lines.append(f'integration_unlocked: {integ_task.id} "{integ_task.title}"')
+                                lines.append(
+                                    f"help: All normal tasks are done; run `board claim {integ_task.id}` to verify integration"
+                                )
+                            else:
+                                lines.append(
+                                    'help: No open tasks remain; run `board list` to inspect board state '
+                                    'or register follow-up work via board post "<title>" --claim'
+                                )
                 resp = RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
         elif subcmd == str(BoardAction.CANCEL):
