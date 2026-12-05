@@ -787,6 +787,7 @@ def test_pf_sync_and_publish_append_nonblocking_stale_artifacts(tmp_path: Path) 
         {
             "submission/core.py": "K = 1\n",
             "submission/extra.py": "E = 1\n",
+            "results/.keep": "",
         },
     )
     try:

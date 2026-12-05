@@ -43,6 +43,33 @@ def _is_bare_dir_draft(draft: Any) -> bool:
     return bool(mode) and stat.S_ISDIR(int(mode))
 
 
+def _stale_artifact_sort_key(art: Any) -> tuple[int, str]:
+    rank = getattr(art, "scope_rank", None)
+    path = str(getattr(art, "artifact_path", ""))
+    if rank is not None:
+        return (int(rank), path)
+    if getattr(art, "in_trunk", False):
+        return (0, path)
+    if "/" not in path:
+        return (2, path)
+    if getattr(art, "in_trunk_dir", True):
+        return (1, path)
+    return (3, path)
+
+
+def _split_stale_artifacts_by_tier(stale_artifacts: Sequence[Any]) -> tuple[list[Any], list[Any]]:
+    ordered = sorted(stale_artifacts, key=_stale_artifact_sort_key)
+    tier_a: list[Any] = []
+    tier_b: list[Any] = []
+    for art in ordered:
+        t = getattr(art, "tier", None)
+        if t == "B" or (t is None and _stale_artifact_sort_key(art)[0] >= 3):
+            tier_b.append(art)
+        else:
+            tier_a.append(art)
+    return tier_a, tier_b
+
+
 def _append_section_lines(
     lines: list[str],
     header: str,
@@ -183,11 +210,17 @@ def format_cli_error(message: str, *, hint: str | None = None, json_mode: bool =
 
 def format_status_text(report: Any, *, show_all: bool = False) -> str:
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
+    tier_a_stale, tier_b_stale = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
+    stale_art_summary = (
+        f"{len(tier_a_stale)} (+{len(tier_b_stale)} local)"
+        if tier_b_stale
+        else str(len(tier_a_stale))
+    )
     behind = f" (behind by {report.trunk_head - report.basis})" if report.behind_trunk else ""
     lines: list[str] = [
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
-            f"drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} "
+            f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
             f"| stale_commands: {len(report.staleness.stale_commands)}"
             + (f" | stale_tests: {len(report.staleness.stale_tests)}" if report.staleness.stale_tests else "")
         ),
@@ -205,13 +238,34 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             )
         _append_section_lines(lines, "CONFLICTS", conf_items)
 
-    # 2. STALE ARTIFACTS (default max 5).
-    _append_section_lines(
-        lines,
-        "STALE ARTIFACTS",
-        [a.format_compact() for a in report.staleness.stale_artifacts],
-        limit=None if show_all else DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
-    )
+    # 2. STALE ARTIFACTS (Tier A default max 5 + Tier B collapsed summary; lossless on --all).
+    if show_all:
+        _append_section_lines(
+            lines,
+            "STALE ARTIFACTS",
+            [a.format_compact() for a in (*tier_a_stale, *tier_b_stale)],
+            limit=None,
+        )
+    elif not tier_a_stale and not tier_b_stale:
+        lines.append("STALE ARTIFACTS: none")
+    elif not tier_a_stale and tier_b_stale:
+        lines.append(
+            f"STALE ARTIFACTS (0): +{len(tier_b_stale)} unpublished local outside trunk dirs (pf status --all)"
+        )
+    elif len(tier_a_stale) == 1 and not tier_b_stale:
+        lines.append(f"STALE ARTIFACTS: {tier_a_stale[0].format_compact()}")
+    else:
+        lines.append(f"STALE ARTIFACTS ({len(tier_a_stale)}):")
+        for art in tier_a_stale[:DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT]:
+            lines.append(f"  {art.format_compact()}")
+        if len(tier_a_stale) > DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT:
+            lines.append(
+                f"  ... (+{len(tier_a_stale) - DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT} more; run `pf status --all`)"
+            )
+        if tier_b_stale:
+            lines.append(
+                f"  +{len(tier_b_stale)} unpublished local stale artifact(s) outside trunk dirs (pf status --all)"
+            )
 
     # 3. PEER UPDATES (default max 5; collapse non-overlapping unsynced peer files).
     peer_updates = tuple(getattr(report, "peer_updates", ()) or ())
@@ -375,10 +429,11 @@ def format_impact_text(report: ImpactReport) -> str:
     lines.append(
         f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_commands: {len(report.stale_commands)}"
     )
+    ordered_stale = sorted(report.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
         lines,
         "STALE ARTIFACTS",
-        [a.format_compact() for a in report.stale_artifacts],
+        [a.format_compact() for a in ordered_stale],
     )
     _append_section_lines(
         lines,
@@ -419,10 +474,11 @@ def format_check_text(report: Any) -> str:
     lines: list[str] = [
         f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_commands: {len(report.staleness.stale_commands)}",
     ]
+    ordered_stale = sorted(report.staleness.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
         lines,
         "STALE ARTIFACTS",
-        [a.format_compact() for a in report.staleness.stale_artifacts],
+        [a.format_compact() for a in ordered_stale],
     )
     _append_section_lines(
         lines,
@@ -508,14 +564,18 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
 
 
 def _append_mutation_stale_artifacts(lines: list[str], stale_artifacts: Sequence[Any]) -> None:
-    total = len(stale_artifacts)
-    if total == 0:
+    tier_a, tier_b = _split_stale_artifacts_by_tier(stale_artifacts)
+    if not tier_a:
         return
-    lines.append(f"STALE ARTIFACTS ({total}):")
-    for art in stale_artifacts[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]:
+    lines.append(f"STALE ARTIFACTS ({len(tier_a)}):")
+    for art in tier_a[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]:
         lines.append(f"  {art.format_compact()}")
-    if total > DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT:
-        lines.append(f"  ... (+{total - DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT} more; run `pf status`)")
+    if len(tier_a) > DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT:
+        lines.append(f"  ... (+{len(tier_a) - DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT} more; run `pf status`)")
+    if tier_b:
+        lines.append(
+            f"  +{len(tier_b)} unpublished local stale artifact(s) outside trunk dirs (pf status --all)"
+        )
 
 
 def format_publish_text(result: PublishResult, *, stale_artifacts: Sequence[Any] = ()) -> str:

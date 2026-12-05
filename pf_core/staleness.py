@@ -24,7 +24,7 @@ from typing import Any
 from .contracts import StaleArtifactRecord, Tier, normalize_relpath, validate_identifier
 from .plugin_api import TestCaseOutcome, TestCaseStatus
 from .queries import ShellSegment, is_pf_control_plane_subcommand, parse_shell_command
-from .store import Store
+from .store import Store, parent_path
 
 _LIST_SEP_OPS = frozenset({"&&", "||", ";", "&", "\n"})
 _PIPE_SEP_OPS = frozenset({"|", "|&"})
@@ -763,6 +763,8 @@ class StaleArtifactDetail:
     direct_drifts: tuple[InputDrift, ...] = ()
     transitive_via: tuple[str, ...] = ()
     root_drifts: tuple[InputDrift, ...] = ()
+    in_trunk: bool = False
+    in_trunk_dir: bool = True
 
     @property
     def handle(self) -> str:
@@ -771,6 +773,27 @@ class StaleArtifactDetail:
     @property
     def is_transitive(self) -> bool:
         return not self.direct_drifts and bool(self.transitive_via)
+
+    @property
+    def scope_rank(self) -> int:
+        """Objective trunk-membership ranking (zero hardcoded directory/filename rules).
+
+        0 (Tier A): tracked on trunk (`in_trunk == True`).
+        1 (Tier A): unpublished artifact inside an existing trunk subdirectory.
+        2 (Tier A): unpublished artifact at workspace root (no directory slash).
+        3 (Tier B): unpublished artifact inside a private subdirectory never tracked on trunk.
+        """
+        if self.in_trunk:
+            return 0
+        if "/" not in self.artifact_path:
+            return 2
+        if self.in_trunk_dir:
+            return 1
+        return 3
+
+    @property
+    def tier(self) -> str:
+        return "A" if self.scope_rank < 3 else "B"
 
     def to_contract_records(self) -> list[StaleArtifactRecord]:
         """Convert to canonical `pf_core.contracts.StaleArtifactRecord` entries."""
@@ -814,6 +837,10 @@ class StaleArtifactDetail:
             "direct_drifts": [d.to_dict() for d in self.direct_drifts],
             "transitive_via": list(self.transitive_via),
             "root_drifts": [d.to_dict() for d in self.root_drifts],
+            "in_trunk": self.in_trunk,
+            "in_trunk_dir": self.in_trunk_dir,
+            "scope_rank": self.scope_rank,
+            "tier": self.tier,
             "compact": self.format_compact(),
         }
 
@@ -2269,8 +2296,9 @@ class StalenessEngine:
         dict[tuple[str, str], _ActivityInfo],
         set[str],
         set[str],
+        set[str],
     ]:
-        """Load live files, activities, live-artifact producers, latest-per-command map, known paths, and trunk paths."""
+        """Load live files, activities, live-artifact producers, latest-per-command map, known/trunk paths & trunk dirs."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
             session_basis = int(sess_row["basis"])
@@ -2297,6 +2325,7 @@ class StalenessEngine:
             # never leaked as "now deleted".
             known_paths: set[str] = set(live)
             trunk_paths: set[str] = set()
+            trunk_dirs: set[str] = {"/"}
             for hr in self.store.db.execute(
                 """
                 SELECT DISTINCT h.path
@@ -2321,8 +2350,16 @@ class StalenessEngine:
                 WHERE v.mode != 0
                 """
             ).fetchall():
-                if not stat.S_ISDIR(int(thr["mode"])):
-                    trunk_paths.add(str(thr["path"]))
+                rel = str(thr["path"])
+                mode = int(thr["mode"])
+                if stat.S_ISDIR(mode):
+                    trunk_dirs.add(rel)
+                else:
+                    trunk_paths.add(rel)
+                anc = parent_path(rel)
+                while anc and anc != "/":
+                    trunk_dirs.add(anc)
+                    anc = parent_path(anc)
             for cr in self.store.db.execute(
                 "SELECT DISTINCT path FROM changes WHERE session = ?",
                 (self.session,),
@@ -2491,14 +2528,14 @@ class StalenessEngine:
             key = normalize_command_key(act.cmd, act.cwd)
             latest_by_cmd[key] = act
 
-        return live, activities, producers, latest_by_cmd, known_paths, trunk_paths
+        return live, activities, producers, latest_by_cmd, known_paths, trunk_paths, trunk_dirs
 
     def live_artifact_upstream_reads(
         self,
         artifact_paths: Collection[str] | None = None,
     ) -> dict[str, tuple[str, ...]]:
         """Map live Tier 2 artifact path -> sorted causal upstream read paths (direct + transitive)."""
-        _, _, producers, _, _, _ = self._load_graph_state()
+        _, _, producers, _, _, _, _ = self._load_graph_state()
         targets = (
             [p for p in artifact_paths if p in producers]
             if artifact_paths is not None
@@ -2589,7 +2626,16 @@ class StalenessEngine:
         latest_by_cmd: dict[tuple[str, str], _ActivityInfo],
         known_paths: set[str] | None = None,
         trunk_paths: set[str] | None = None,
+        trunk_dirs: set[str] | None = None,
     ) -> tuple[dict[str, StaleArtifactDetail], list[StaleCommandRecord]]:
+        trunk_path_set = trunk_paths or set()
+        trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
+
+        def _scope_flags(path: str) -> tuple[bool, bool]:
+            in_trunk = path in trunk_path_set
+            in_trunk_dir = in_trunk or (parent_path(path) in trunk_dir_set)
+            return in_trunk, in_trunk_dir
+
         # Pass 1: Direct artifact staleness (OS-level happens-before filtered).
         stale_artifacts: dict[str, StaleArtifactDetail] = {}
         for art_path, prod_act in sorted(producers.items()):
@@ -2603,6 +2649,7 @@ class StalenessEngine:
             )
             if direct:
                 deduped = _dedupe_drifts(direct)
+                in_trunk, in_trunk_dir = _scope_flags(art_path)
                 stale_artifacts[art_path] = StaleArtifactDetail(
                     artifact_path=art_path,
                     artifact_version_id=node.version_id,
@@ -2614,6 +2661,8 @@ class StalenessEngine:
                     direct_drifts=deduped,
                     transitive_via=(),
                     root_drifts=deduped,
+                    in_trunk=in_trunk,
+                    in_trunk_dir=in_trunk_dir,
                 )
 
         # Pass 2: Transitive artifact staleness propagation (fixed-point, happens-before filtered).
@@ -2632,6 +2681,7 @@ class StalenessEngine:
                         via.append(in_path)
                         roots.extend(upstream_stale.root_drifts)
                 if via:
+                    in_trunk, in_trunk_dir = _scope_flags(art_path)
                     stale_artifacts[art_path] = StaleArtifactDetail(
                         artifact_path=art_path,
                         artifact_version_id=node.version_id,
@@ -2643,12 +2693,13 @@ class StalenessEngine:
                         direct_drifts=(),
                         transitive_via=tuple(sorted(set(via))),
                         root_drifts=_dedupe_drifts(roots),
+                        in_trunk=in_trunk,
+                        in_trunk_dir=in_trunk_dir,
                     )
                     changed = True
 
         # Pass 3: Stale commands across latest run of each normalized (cmd, cwd).
         producer_act_ids = {prod.act_id for prod in producers.values()}
-        trunk_path_set = trunk_paths or set()
         stale_commands: list[StaleCommandRecord] = []
         for _, act in sorted(latest_by_cmd.items(), key=lambda kv: (kv[1].started_ns, kv[1].act_id)):
             if not act.reads:
@@ -2791,13 +2842,14 @@ class StalenessEngine:
 
     def analyze(self) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS`, `STALE COMMANDS`, and `STALE TESTS` for the session."""
-        live, activities, producers, latest_by_cmd, known_paths, trunk_paths = self._load_graph_state()
+        live, activities, producers, latest_by_cmd, known_paths, trunk_paths, trunk_dirs = self._load_graph_state()
         stale_artifacts_map, stale_commands = self._compute_staleness(
             live,
             producers,
             latest_by_cmd,
             known_paths=known_paths,
             trunk_paths=trunk_paths,
+            trunk_dirs=trunk_dirs,
         )
         stale_tests = self._compute_stale_tests(
             live,
@@ -2807,7 +2859,7 @@ class StalenessEngine:
             known_paths=known_paths,
         )
         ordered_artifacts = tuple(
-            stale_artifacts_map[p] for p in sorted(stale_artifacts_map)
+            sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
         )
         return StalenessReport(
             session_id=self.session,
@@ -2840,13 +2892,14 @@ class StalenessEngine:
 
     def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
         """Compute impacted stale & fresh artifacts, commands, and test cases for `paths` (or current drafts)."""
-        live, activities, producers, latest_by_cmd, known_paths, trunk_paths = self._load_graph_state()
+        live, activities, producers, latest_by_cmd, known_paths, trunk_paths, trunk_dirs = self._load_graph_state()
         stale_artifacts_map, stale_commands = self._compute_staleness(
             live,
             producers,
             latest_by_cmd,
             known_paths=known_paths,
             trunk_paths=trunk_paths,
+            trunk_dirs=trunk_dirs,
         )
         all_stale_tests = self._compute_stale_tests(
             live,
@@ -2862,7 +2915,9 @@ class StalenessEngine:
             return ImpactReport(
                 session_id=self.session,
                 target_paths=(),
-                stale_artifacts=tuple(stale_artifacts_map[p] for p in sorted(stale_artifacts_map)),
+                stale_artifacts=tuple(
+                    sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
+                ),
                 stale_commands=tuple(stale_commands),
                 fresh_artifacts=(),
                 fresh_commands=(),
@@ -2976,6 +3031,8 @@ class StalenessEngine:
                         via_paths=tuple(matched_reads),
                     )
                 )
+
+        impacted_stale_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
 
         return ImpactReport(
             session_id=self.session,
