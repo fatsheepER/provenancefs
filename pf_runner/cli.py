@@ -33,6 +33,7 @@ from pf_runner.host_loop import DEFAULT_HOST_NATIVE_BIN_DIR
 from pf_runner.host_provider import (
     DEFAULT_MAX_REQUEST_SECONDS,
     VALID_REASONING_EFFORTS,
+    VALID_REASONING_SUMMARIES,
     Provider,
 )
 from pf_runner.orchestrator import (
@@ -47,12 +48,29 @@ from pf_runner.orchestrator import (
 
 logger = logging.getLogger(__name__)
 
+_UNSET: Any = object()
+_CLI_REASONING_SUMMARY_CHOICES = (*VALID_REASONING_SUMMARIES, "none")
+
+
+def _normalize_cli_reasoning_summary(value: Any) -> Any:
+    if value is _UNSET:
+        return _UNSET
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned.lower() == "none":
+            return None
+        return cleaned
+    return value
+
 
 def resolve_provider(
     *,
     config_path: str | Path | None = None,
     model: str | None = None,
     reasoning_effort: str | None = None,
+    reasoning_summary: Any = _UNSET,
     compact_threshold_tokens: int | None = None,
     compact_tail_tokens: int | None = None,
     max_request_seconds: float | None = None,
@@ -73,6 +91,8 @@ def resolve_provider(
         updates["model"] = model.strip()
     if reasoning_effort is not None:
         updates["reasoning_effort"] = reasoning_effort
+    if reasoning_summary is not _UNSET:
+        updates["reasoning_summary"] = _normalize_cli_reasoning_summary(reasoning_summary)
     if compact_threshold_tokens is not None:
         updates["compact_threshold_tokens"] = int(compact_threshold_tokens)
     if compact_tail_tokens is not None:
@@ -110,6 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_REASONING_EFFORTS,
         default=None,
         help="Override reasoning effort (preset default: high for DeepSeek, medium for gpt-6.2-sol)",
+    )
+    parser.add_argument(
+        "--reasoning-summary",
+        choices=_CLI_REASONING_SUMMARY_CHOICES,
+        default=None,
+        help="Override Responses API reasoning summary (auto, concise, detailed, or none; preset default: auto for gpt-6.2-sol)",
     )
     parser.add_argument(
         "--max-request-seconds",
@@ -232,10 +258,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.compact_tail_tokens is not None
             else DEFAULT_COMPACT_TAIL_TOKENS
         )
+        silent_reasoning_summary = (
+            _normalize_cli_reasoning_summary(args.reasoning_summary)
+            if args.reasoning_summary is not None
+            else _UNSET
+        )
         provider = resolve_provider(
             config_path=args.config,
             model=args.model,
             reasoning_effort=args.reasoning_effort,
+            reasoning_summary=silent_reasoning_summary,
             compact_threshold_tokens=args.compact_threshold_tokens,
             compact_tail_tokens=compact_tail_tokens,
             max_request_seconds=args.max_request_seconds,
@@ -332,6 +364,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.reasoning_effort is not None
             else saved_reasoning_effort
         )
+        if args.reasoning_summary is not None:
+            reasoning_summary: Any = _normalize_cli_reasoning_summary(args.reasoning_summary)
+        elif "reasoning_summary" in saved_cfg:
+            raw_saved_summary = saved_cfg.get("reasoning_summary")
+            if raw_saved_summary is None:
+                reasoning_summary = None
+            elif isinstance(raw_saved_summary, str) and raw_saved_summary.strip():
+                reasoning_summary = _normalize_cli_reasoning_summary(raw_saved_summary)
+            else:
+                reasoning_summary = _UNSET
+        else:
+            reasoning_summary = _UNSET
         raw_saved_max_req = saved_cfg.get("max_request_seconds")
         saved_max_req = (
             float(raw_saved_max_req)
@@ -368,12 +412,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             else DEFAULT_COMPACT_TAIL_TOKENS
         )
         reasoning_effort = args.reasoning_effort
+        reasoning_summary = (
+            _normalize_cli_reasoning_summary(args.reasoning_summary)
+            if args.reasoning_summary is not None
+            else _UNSET
+        )
         max_request_seconds = args.max_request_seconds
 
     provider = resolve_provider(
         config_path=args.config,
         model=model_name,
         reasoning_effort=reasoning_effort,
+        reasoning_summary=reasoning_summary,
         compact_threshold_tokens=compact_threshold,
         compact_tail_tokens=compact_tail_tokens,
         max_request_seconds=max_request_seconds,

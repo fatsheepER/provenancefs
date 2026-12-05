@@ -972,6 +972,7 @@ class MultiWorkerOrchestrator:
             "endpoint": self.config.provider.endpoint,
             "protocol": self.config.provider.protocol,
             "reasoning_effort": self.config.provider.reasoning_effort,
+            "reasoning_summary": self.config.provider.reasoning_summary,
             "api_key_env": self.config.provider.api_key_env,
             "max_request_seconds": self.config.provider.max_request_seconds,
             "git_commit_short": self.git_commit_short,
