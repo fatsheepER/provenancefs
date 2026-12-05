@@ -77,10 +77,12 @@ static void print_subcommand_help(const char *cmd) {
             "  board show t1 --json\n";
     } else if (strcmp(cmd, "post") == 0) {
         text =
-            "usage: board post \"<title>\" [--desc \"<scope & acceptance>\"] [--json]\n"
-            "note: Use `board note \"<short broadcast>\"` for announcements or status updates, not `board post`.\n"
+            "usage: board post \"<title>\" [--desc \"<scope & acceptance>\"] [--claim|-c] [--json]\n"
+            "note: Pass `--claim` (`-c`) to atomically post and claim the task in one transaction (and cleanly pause `[INTEGRATION]` if active).\n"
+            "  Use `board note \"<short broadcast>\"` for announcements or status updates, not `board post`.\n"
             "examples:\n"
             "  board post \"Implement parser unit tests\" --desc \"Cover edge cases\"\n"
+            "  board post \"Stress-test hidden configs\" --claim\n"
             "  board post \"Fix solver boundary condition\" --json\n";
     } else if (strcmp(cmd, "claim") == 0) {
         text =
