@@ -373,6 +373,122 @@ def test_cli_reasoning_summary_fresh_and_resume_restoration(
     assert captured[-1].provider.reasoning_summary == "auto"
 
 
+def test_cli_resume_cross_model_and_config_reasoning_summary_sovereignty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_dir = _make_fake_task_dir(tmp_path)
+    captured: list[RunConfig] = []
+
+    def _fake_run(cfg: RunConfig) -> RunResult:
+        captured.append(cfg)
+        return _make_fake_run_result(cfg)
+
+    monkeypatch.setattr(cli_mod, "run_multi_worker", _fake_run)
+
+    # 1. Resuming a saved gpt-6.2-sol run with --model deepseek-v4.1-flash succeeds with reasoning_summary=None
+    gpt_run = tmp_path / "TB4-R1-4.2-PF-101"
+    gpt_run.mkdir(parents=True)
+    (gpt_run / RUN_CONFIG_FILENAME).write_text(
+        json.dumps(
+            {
+                "run_id": "TB4-R1-4.2-PF-101",
+                "task_dir": str(task_dir),
+                "arm": "pf",
+                "workers_count": 3,
+                "model": "gpt-6.2-sol",
+                "protocol": "responses",
+                "reasoning_effort": "medium",
+                "reasoning_summary": "auto",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_mod.main(["--resume", str(gpt_run), "--model", "deepseek-v4.1-flash", "--json"]) == 0
+    assert captured[-1].provider.protocol == "chat_completions"
+    assert captured[-1].provider.reasoning_summary is None
+
+    # Explicit --reasoning-summary auto with deepseek still fails loud with ValueError
+    with pytest.raises(ValueError, match="reasoning_summary"):
+        cli_mod.main(
+            [
+                "--resume",
+                str(gpt_run),
+                "--model",
+                "deepseek-v4.1-flash",
+                "--reasoning-summary",
+                "auto",
+                "--json",
+            ]
+        )
+
+    # 2. Resuming a saved DeepSeek run with --model gpt-6.2-sol gets GPT's "auto" default (not DeepSeek's null)
+    ds_run = tmp_path / "TB4-R1-4.2-PF-102"
+    ds_run.mkdir(parents=True)
+    (ds_run / RUN_CONFIG_FILENAME).write_text(
+        json.dumps(
+            {
+                "run_id": "TB4-R1-4.2-PF-102",
+                "task_dir": str(task_dir),
+                "arm": "pf",
+                "workers_count": 3,
+                "model": "deepseek-v4.1-flash",
+                "protocol": "chat_completions",
+                "reasoning_effort": "high",
+                "reasoning_summary": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_mod.main(["--resume", str(ds_run), "--model", "gpt-6.2-sol", "--json"]) == 0
+    assert captured[-1].provider.protocol == "responses"
+    assert captured[-1].provider.reasoning_summary == "auto"
+
+    # 3. Resuming with --config <responses.yaml> preserves YAML's reasoning_summary without clobbering
+    resp_yaml = tmp_path / "responses.yaml"
+    resp_yaml.write_text(
+        "\n".join(
+            [
+                "provider: openai",
+                "endpoint: https://api.openai.com/v1/responses",
+                "model: gpt-6.2-sol",
+                "api_key_env: OPENAI_API_KEY",
+                "protocol: responses",
+                "replay_family: openai-responses",
+                "reasoning_effort: medium",
+                "reasoning_field: null",
+                "reasoning_summary: concise",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert cli_mod.main(["--resume", str(ds_run), "--config", str(resp_yaml), "--json"]) == 0
+    assert captured[-1].provider.reasoning_summary == "concise"
+
+    # 4. Resuming a GPT run with --config <chat_completions.yaml> succeeds with reasoning_summary=None
+    chat_yaml = tmp_path / "chat.yaml"
+    chat_yaml.write_text(
+        "\n".join(
+            [
+                "provider: opencode",
+                "endpoint: https://opencode.ai/inference/go/openai/v1/chat/completions",
+                "model: deepseek-v4.1-flash",
+                "api_key_env: OPENCODE_API_KEY",
+                "protocol: chat_completions",
+                "replay_family: deepseek-chat",
+                "reasoning_effort: high",
+                "reasoning_field: reasoning_content",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert cli_mod.main(["--resume", str(gpt_run), "--config", str(chat_yaml), "--json"]) == 0
+    assert captured[-1].provider.protocol == "chat_completions"
+    assert captured[-1].provider.reasoning_summary is None
+
+
 def test_orchestrator_persists_reasoning_summary_in_run_config(tmp_path: Path) -> None:
     task_dir = _make_fake_task_dir(tmp_path)
 

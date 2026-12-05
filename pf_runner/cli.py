@@ -65,6 +65,13 @@ def _normalize_cli_reasoning_summary(value: Any) -> Any:
     return value
 
 
+def _infer_preset_protocol(model: str | None) -> str:
+    raw_model = (model or "deepseek-v4.1-flash").strip().lower()
+    if "gpt-6.2-sol" in raw_model or "gpt" in raw_model or "codex" in raw_model:
+        return "responses"
+    return "chat_completions"
+
+
 def resolve_provider(
     *,
     config_path: str | Path | None = None,
@@ -78,13 +85,10 @@ def resolve_provider(
     """Resolve a `Provider` from YAML `--config` or built-in TB4 model presets."""
     if config_path is not None:
         prov = Provider.load(config_path)
+    elif _infer_preset_protocol(model) == "responses":
+        prov = Provider.openai_gpt_62_sol()
     else:
-        raw_model = (model or "deepseek-v4.1-flash").strip()
-        lower = raw_model.lower()
-        if "gpt-6.2-sol" in lower or "gpt" in lower or "codex" in lower:
-            prov = Provider.openai_gpt_62_sol()
-        else:
-            prov = Provider.opencode_deepseek_v41_flash()
+        prov = Provider.opencode_deepseek_v41_flash()
 
     updates: dict[str, Any] = {}
     if model is not None:
@@ -366,12 +370,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.reasoning_summary is not None:
             reasoning_summary: Any = _normalize_cli_reasoning_summary(args.reasoning_summary)
-        elif "reasoning_summary" in saved_cfg:
-            raw_saved_summary = saved_cfg.get("reasoning_summary")
-            if raw_saved_summary is None:
-                reasoning_summary = None
-            elif isinstance(raw_saved_summary, str) and raw_saved_summary.strip():
-                reasoning_summary = _normalize_cli_reasoning_summary(raw_saved_summary)
+        elif args.config is None and "reasoning_summary" in saved_cfg:
+            target_protocol = _infer_preset_protocol(model_name)
+            raw_saved_proto = saved_cfg.get("protocol")
+            saved_protocol = (
+                raw_saved_proto.strip().lower()
+                if isinstance(raw_saved_proto, str) and raw_saved_proto.strip()
+                else _infer_preset_protocol(saved_cfg.get("model") or saved_state.get("model"))
+            )
+            if target_protocol == "responses" and saved_protocol == "responses":
+                raw_saved_summary = saved_cfg.get("reasoning_summary")
+                if raw_saved_summary is None:
+                    reasoning_summary = None
+                elif isinstance(raw_saved_summary, str) and raw_saved_summary.strip():
+                    reasoning_summary = _normalize_cli_reasoning_summary(raw_saved_summary)
+                else:
+                    reasoning_summary = _UNSET
             else:
                 reasoning_summary = _UNSET
         else:
