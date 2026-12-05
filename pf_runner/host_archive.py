@@ -288,8 +288,46 @@ def save(db: sqlite3.Connection, state: dict[str, Any]) -> None:
     db.execute("INSERT OR REPLACE INTO checkpoint(id, state) VALUES(1, ?)", (encode(state),))
 
 
-def estimate_body_tokens(body: str) -> int:
-    """Estimate input token count for a serialized request body (~4 UTF-8 bytes/token)."""
+def _strip_body_encrypted_content(parsed: Any) -> Any | None:
+    """Return a shallow copy of a Responses payload without `encrypted_content` strings, or None if unchanged."""
+    if not isinstance(parsed, dict):
+        return None
+    items = parsed.get("input")
+    if not isinstance(items, list):
+        return None
+    changed = False
+    cleaned_items: list[Any] = []
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("encrypted_content"), str):
+            cleaned_items.append({k: v for k, v in item.items() if k != "encrypted_content"})
+            changed = True
+        else:
+            cleaned_items.append(item)
+    if not changed:
+        return None
+    cleaned = dict(parsed)
+    cleaned["input"] = cleaned_items
+    return cleaned
+
+
+def estimate_body_tokens(body: str, *, parsed: Any = None) -> int:
+    """Estimate input token count for a serialized request body (~4 UTF-8 bytes/token).
+
+    Strips opaque Responses API `encrypted_content` blobs from `input` items so
+    large encrypted reasoning payloads do not inflate estimated input tokens,
+    waste tokens, or fuse charges.
+    """
+    if not body:
+        return 0
+    if parsed is None and '"encrypted_content"' in body:
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            parsed = None
+    if parsed is not None:
+        stripped = _strip_body_encrypted_content(parsed)
+        if stripped is not None:
+            return (len(encode(stripped).encode("utf-8")) + 3) // 4
     return (len(body.encode("utf-8")) + 3) // 4
 
 
@@ -338,7 +376,7 @@ def start_attempt(
         INSERT INTO attempts(logical_id, body_hash, provider, started, status, charge_for_fuse, purpose)
         VALUES(?, ?, ?, ?, 'in_flight', ?, ?)
         """,
-        (logical_id, digest, encode(identity), ts, estimate_body_tokens(body) + max_output, purpose),
+        (logical_id, digest, encode(identity), ts, estimate_body_tokens(body, parsed=parsed) + max_output, purpose),
     )
     assert cur.lastrowid is not None
     return int(cur.lastrowid), digest
@@ -624,9 +662,11 @@ class SessionUsageSummary:
     retained_input_tokens: int = 0
     retained_output_tokens: int = 0
     retained_cached_tokens: int = 0
+    retained_reasoning_tokens: int = 0
     compaction_input_tokens: int = 0
     compaction_output_tokens: int = 0
     compaction_cached_tokens: int = 0
+    compaction_reasoning_tokens: int = 0
     compaction_tokens: int = 0
     compaction_attempts: int = 0
     waste_tokens: int = 0
@@ -641,9 +681,11 @@ class SessionUsageSummary:
             "retained_input_tokens": self.retained_input_tokens,
             "retained_output_tokens": self.retained_output_tokens,
             "retained_cached_tokens": self.retained_cached_tokens,
+            "retained_reasoning_tokens": self.retained_reasoning_tokens,
             "compaction_input_tokens": self.compaction_input_tokens,
             "compaction_output_tokens": self.compaction_output_tokens,
             "compaction_cached_tokens": self.compaction_cached_tokens,
+            "compaction_reasoning_tokens": self.compaction_reasoning_tokens,
             "compaction_tokens": self.compaction_tokens,
             "compaction_attempts": self.compaction_attempts,
             "waste_tokens": self.waste_tokens,
@@ -667,9 +709,10 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     sel_in = "input_tokens" if "input_tokens" in cols else "NULL AS input_tokens"
     sel_out = "output_tokens" if "output_tokens" in cols else "NULL AS output_tokens"
     sel_cached = "cached_tokens" if "cached_tokens" in cols else "NULL AS cached_tokens"
+    sel_reasoning = "reasoning_tokens" if "reasoning_tokens" in cols else "NULL AS reasoning_tokens"
     select_sql = (
         f"SELECT status, {sel_usage}, {sel_latency}, charge_for_fuse, {sel_purpose}, "
-        f"{sel_body_hash}, {sel_observed}, {sel_response}, {sel_in}, {sel_out}, {sel_cached} "
+        f"{sel_body_hash}, {sel_observed}, {sel_response}, {sel_in}, {sel_out}, {sel_cached}, {sel_reasoning} "
         "FROM attempts ORDER BY id ASC"
     )
     rows = db.execute(select_sql).fetchall()
@@ -677,9 +720,11 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     retained_in = 0
     retained_out = 0
     retained_cached = 0
+    retained_reasoning = 0
     comp_in = 0
     comp_out = 0
     comp_cached = 0
+    comp_reasoning = 0
     comp_attempts = 0
     waste = 0
     total_fuse = 0
@@ -700,6 +745,7 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
             col_in,
             col_out,
             col_cached,
+            col_reasoning,
         ) = row
         status = str(raw_status)
         purpose = str(raw_purpose or "turn")
@@ -726,10 +772,14 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
             row_in = mu.input_tokens
             row_out = mu.output_tokens
             row_cached = mu.cached_tokens
+            row_reasoning = mu.reasoning_tokens
+            if row_reasoning == 0 and col_reasoning is not None:
+                row_reasoning = max(0, int(col_reasoning))
         elif col_in is not None or col_out is not None:
             row_in = max(0, int(col_in or 0))
             row_out = max(0, int(col_out or 0))
             row_cached = max(0, int(col_cached or 0))
+            row_reasoning = max(0, int(col_reasoning or 0))
         elif status != "ok":
             obs_dict: dict[str, Any] | None = None
             if isinstance(raw_observed, str) and raw_observed:
@@ -755,14 +805,17 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
                     resp_dict,
                 )
                 row_cached = 0
+                row_reasoning = 0
             else:
                 row_in = 0
                 row_out = 0
                 row_cached = 0
+                row_reasoning = 0
         else:
             row_in = 0
             row_out = 0
             row_cached = 0
+            row_reasoning = max(0, int(col_reasoning or 0))
 
         if purpose == "compaction":
             if status == "ok":
@@ -770,6 +823,7 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
                 comp_in += row_in
                 comp_out += row_out
                 comp_cached += row_cached
+                comp_reasoning += row_reasoning
             else:
                 failed += 1
                 waste += row_in + row_out
@@ -779,6 +833,7 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
                 retained_in += row_in
                 retained_out += row_out
                 retained_cached += row_cached
+                retained_reasoning += row_reasoning
             else:
                 failed += 1
                 waste += row_in + row_out
@@ -790,9 +845,11 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
         retained_input_tokens=retained_in,
         retained_output_tokens=retained_out,
         retained_cached_tokens=retained_cached,
+        retained_reasoning_tokens=retained_reasoning,
         compaction_input_tokens=comp_in,
         compaction_output_tokens=comp_out,
         compaction_cached_tokens=comp_cached,
+        compaction_reasoning_tokens=comp_reasoning,
         compaction_tokens=comp_total,
         compaction_attempts=comp_attempts,
         waste_tokens=waste,

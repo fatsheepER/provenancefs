@@ -972,6 +972,7 @@ class MultiWorkerOrchestrator:
             "endpoint": self.config.provider.endpoint,
             "protocol": self.config.provider.protocol,
             "reasoning_effort": self.config.provider.reasoning_effort,
+            "reasoning_summary": self.config.provider.reasoning_summary,
             "api_key_env": self.config.provider.api_key_env,
             "max_request_seconds": self.config.provider.max_request_seconds,
             "git_commit_short": self.git_commit_short,
@@ -1578,6 +1579,10 @@ class MultiWorkerOrchestrator:
     def _finalize_worker_exit_snapshot(self, worker_id: str, iso_event: threading.Event) -> None:
         if iso_event.is_set():
             return
+        with self._lock:
+            snap = self._worker_snapshots.get(worker_id)
+        if snap is not None and snap.status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED):
+            return
         if self._board is not None and self._board.is_finalized():
             self._update_worker_snapshot(worker_id, status=WorkerStatus.DONE, clear_pause=True)
         elif self._stop_reason == PauseReason.USAGE_LIMIT:
@@ -1941,7 +1946,26 @@ class MultiWorkerOrchestrator:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
-                if self._board.is_finalized() or self._stop_event.is_set() or self._teardown_started.is_set():
+                if self._is_stopping():
+                    break
+
+                if pause == str(PauseReason.CONFIGURATION):
+                    self._update_worker_snapshot(
+                        worker_id,
+                        status=WorkerStatus.FAILED,
+                        pause_reason=PauseReason.CONFIGURATION,
+                    )
+                    self._trigger_team_stop(
+                        PauseReason.CONFIGURATION,
+                        summary=f"Configuration error on {worker_id}",
+                    )
+                    break
+
+                if pause == str(PauseReason.TOKEN_FUSE):
+                    self._trigger_team_stop(
+                        PauseReason.TOKEN_FUSE,
+                        summary=f"Worker {worker_id} token fuse reached",
+                    )
                     break
 
                 if pause == str(PauseReason.WORKSPACE_ERROR) or iso_event.is_set() or (not handle.is_container_alive()):
@@ -1976,7 +2000,13 @@ class MultiWorkerOrchestrator:
                             self._update_worker_snapshot(worker_id, status=WorkerStatus.WAITING)
                             break
                 else:
-                    idle_completions = 0
+                    if self._is_stopping():
+                        break
+                    self._isolate_worker(
+                        worker_id,
+                        reason_detail=f"session_paused:{pause or state.get('phase') or 'unknown'}",
+                    )
+                    return
 
             # Normal exit path for this worker.
             self._finalize_worker_exit_snapshot(worker_id, iso_event)
@@ -2259,6 +2289,9 @@ class MultiWorkerOrchestrator:
             elif self._stop_reason == PauseReason.USAGE_LIMIT:
                 run_status = RunStatus.HOLD
                 pause_reason = PauseReason.USAGE_LIMIT
+            elif self._stop_reason == PauseReason.CONFIGURATION:
+                run_status = RunStatus.FAILED
+                pause_reason = PauseReason.CONFIGURATION
             elif self._stop_reason in (PauseReason.TOKEN_FUSE, PauseReason.OPERATOR_STOP):
                 run_status = RunStatus.PAUSED
                 pause_reason = self._stop_reason

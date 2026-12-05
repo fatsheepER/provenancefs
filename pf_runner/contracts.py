@@ -382,6 +382,7 @@ class CostTimingMetrics:
     retained_input_tokens: int = 0
     retained_output_tokens: int = 0
     retained_cached_tokens: int = 0
+    retained_reasoning_tokens: int = 0
     compaction_tokens: int = 0
     waste_tokens: int = 0
     total_tokens: int = 0
@@ -394,6 +395,7 @@ class CostTimingMetrics:
             "retained_input_tokens": self.retained_input_tokens,
             "retained_output_tokens": self.retained_output_tokens,
             "retained_cached_tokens": self.retained_cached_tokens,
+            "retained_reasoning_tokens": self.retained_reasoning_tokens,
             "compaction_tokens": self.compaction_tokens,
             "waste_tokens": self.waste_tokens,
             "total_tokens": self.total_tokens,
@@ -409,6 +411,7 @@ class CostTimingMetrics:
             retained_input_tokens=int(data.get("retained_input_tokens", 0)),
             retained_output_tokens=int(data.get("retained_output_tokens", 0)),
             retained_cached_tokens=int(data.get("retained_cached_tokens", 0)),
+            retained_reasoning_tokens=int(data.get("retained_reasoning_tokens", 0)),
             compaction_tokens=int(data.get("compaction_tokens", 0)),
             waste_tokens=int(data.get("waste_tokens", 0)),
             total_tokens=int(data.get("total_tokens", 0)),

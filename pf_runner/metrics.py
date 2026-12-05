@@ -424,6 +424,7 @@ def _analyze_worker_session(
         "retained_input_tokens": 0,
         "retained_output_tokens": 0,
         "retained_cached_tokens": 0,
+        "retained_reasoning_tokens": 0,
         "compaction_tokens": 0,
         "waste_tokens": 0,
         "total_tokens": 0,
@@ -447,6 +448,7 @@ def _analyze_worker_session(
             stats["retained_input_tokens"] = usage.retained_input_tokens
             stats["retained_output_tokens"] = usage.retained_output_tokens
             stats["retained_cached_tokens"] = usage.retained_cached_tokens
+            stats["retained_reasoning_tokens"] = usage.retained_reasoning_tokens
             stats["compaction_tokens"] = usage.compaction_tokens
             stats["waste_tokens"] = usage.waste_tokens
             stats["total_tokens"] = usage.total_tokens
@@ -567,6 +569,7 @@ def collect_summary_metrics(
     retained_in = 0
     retained_out = 0
     retained_cached = 0
+    retained_reasoning = 0
     comp_tokens = 0
     waste_tokens = 0
     total_tokens = 0
@@ -585,6 +588,7 @@ def collect_summary_metrics(
         retained_in += ws["retained_input_tokens"]
         retained_out += ws["retained_output_tokens"]
         retained_cached += ws["retained_cached_tokens"]
+        retained_reasoning += ws["retained_reasoning_tokens"]
         comp_tokens += ws["compaction_tokens"]
         waste_tokens += ws["waste_tokens"]
         total_tokens += ws["total_tokens"]
@@ -675,6 +679,7 @@ def collect_summary_metrics(
         retained_input_tokens=retained_in,
         retained_output_tokens=retained_out,
         retained_cached_tokens=retained_cached,
+        retained_reasoning_tokens=retained_reasoning,
         compaction_tokens=comp_tokens,
         waste_tokens=waste_tokens,
         total_tokens=total_tokens,

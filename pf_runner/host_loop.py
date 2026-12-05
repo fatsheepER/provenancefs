@@ -50,6 +50,7 @@ from pf_core.observer import (
 from pf_runner.compaction import (
     DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
     DEFAULT_TIER1_FOLD_MIN_CHARS,
+    DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO,
     DEFAULT_TIER1_FOLD_TRIGGER_FRACTION,
     DEFAULT_TIER1_FOLD_TRIGGER_TOKENS,
     DEFAULT_TIER1_KEEP_RECENT_TOOLS,
@@ -63,6 +64,7 @@ from pf_runner.compaction import (
 )
 from pf_runner.contracts import (
     DEFAULT_COMPACT_TAIL_TOKENS,
+    IntegrityWarning,
     PauseReason,
 )
 from pf_runner.host_archive import (
@@ -86,6 +88,7 @@ from pf_runner.host_provider import (
     ProviderError,
     compute_backoff_delay,
     input_item_limit_error,
+    reasoning_summary_unsupported_error,
     send,
 )
 
@@ -206,7 +209,7 @@ def _validate_value(value: Any, schema: dict[str, Any], label: str) -> Any:
 
 
 def validate_tool_args(name: str, args: Any) -> dict[str, Any]:
-    """Validate tool arguments against `TOOL_SCHEMAS` and strip nullable None optionals."""
+    """Validate tool arguments against `TOOL_SCHEMAS`, stripping nullable None and empty optional placeholders."""
     if name not in TOOL_SCHEMAS or not isinstance(args, dict):
         raise ValueError(f"Unknown tool or invalid arguments: {name!r}")
     spec = TOOL_SCHEMAS[name]
@@ -226,14 +229,38 @@ def validate_tool_args(name: str, args: Any) -> dict[str, Any]:
         cleaned[key] = _validate_value(value, props[key], key)
 
     if name == "edit_file":
-        has_single = "old" in cleaned or "new" in cleaned
-        has_edits = bool(cleaned.get("edits"))
-        if has_single and has_edits:
+        has_single_keys = "old" in cleaned or "new" in cleaned
+        has_nonempty_single = bool(cleaned.get("old")) or bool(cleaned.get("new"))
+        has_nonempty_edits = bool(cleaned.get("edits"))
+        if has_nonempty_single and has_nonempty_edits:
             raise ValueError("Cannot combine 'edits' with top-level 'old'/'new'")
-        if has_single and ("old" not in cleaned or "new" not in cleaned):
-            raise ValueError("Single-edit mode requires both 'old' and 'new'")
-        if not has_single and not has_edits:
-            raise ValueError("Provide either ('old', 'new') or non-empty 'edits'")
+        if has_nonempty_edits:
+            cleaned.pop("old", None)
+            cleaned.pop("new", None)
+        else:
+            cleaned.pop("edits", None)
+            if has_single_keys:
+                if "old" not in cleaned or "new" not in cleaned:
+                    raise ValueError("Single-edit mode requires both 'old' and 'new'")
+                if not cleaned["old"]:
+                    if not cleaned["new"]:
+                        raise ValueError("Provide either ('old', 'new') or non-empty 'edits'")
+                    raise ValueError("old text must be non-empty")
+            else:
+                raise ValueError("Provide either ('old', 'new') or non-empty 'edits'")
+    elif name in ("search_files", "glob_files"):
+        if "path" in cleaned and isinstance(cleaned["path"], str):
+            stripped_path = cleaned["path"].strip()
+            if stripped_path:
+                cleaned["path"] = stripped_path
+            else:
+                cleaned.pop("path", None)
+        if name == "search_files" and "glob" in cleaned and isinstance(cleaned["glob"], str):
+            stripped_glob = cleaned["glob"].strip()
+            if stripped_glob:
+                cleaned["glob"] = stripped_glob
+            else:
+                cleaned.pop("glob", None)
 
     return cleaned
 
@@ -825,7 +852,7 @@ class ContainerToolWorkspace:
                 reap_fn=reap_fn,
             )
 
-        if "path" in clean_args and clean_args["path"]:
+        if "path" in clean_args:
             try:
                 clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]), workdir=self._workdir)
             except ValueError as exc:
@@ -985,7 +1012,7 @@ class LocalToolWorkspace:
                 cancel_event=self._cancel_event,
             )
 
-        if "path" in clean_args and clean_args["path"]:
+        if "path" in clean_args:
             try:
                 clean_args["path"] = _validate_workspace_relpath(str(clean_args["path"]), workdir=str(self.workdir))
             except ValueError as exc:
@@ -1279,6 +1306,7 @@ def _apply_tier2_compaction(
     state["messages"] = res.messages
     state["last_prompt_tokens"] = 0
     state["last_prompt_msg_count"] = 0
+    state["tier1_fold_frontier"] = 0
     state["pending_hash"] = None
     state["logical_id"] = new_id()
     state["compaction_tier2_count"] = int(state.get("compaction_tier2_count", 0)) + 1
@@ -1364,6 +1392,7 @@ def run_session(
     tier1_keep_recent_tools: int = DEFAULT_TIER1_KEEP_RECENT_TOOLS,
     tier1_fold_trigger_tokens: int | None = None,
     tier1_fold_min_batch_chars: int | None = None,
+    tier1_fold_min_savings_ratio: float = DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO,
     stop_after_turns: int | None = None,
     stop_at_tokens: int | None = None,
     wall_timeout_sec: float | None = None,
@@ -1506,6 +1535,8 @@ def run_session(
                 "pending_hash": None,
                 "last_prompt_tokens": 0,
                 "last_prompt_msg_count": 0,
+                "tier1_fold_frontier": 0,
+                "reasoning_summary_disabled": False,
                 "active_tool": None,
                 "queue": [],
                 "answer": None,
@@ -1528,6 +1559,7 @@ def run_session(
                         m.pop("reasoning", None)
                 state["last_prompt_tokens"] = 0
                 state["last_prompt_msg_count"] = 0
+                state["tier1_fold_frontier"] = 0
             clean_task = clean(task)
             state["tasks"].append(clean_task)
             state["messages"].append({"role": "user", "content": clean_task})
@@ -1626,6 +1658,11 @@ def run_session(
         if state.get("phase") == "paused":
             state["phase"] = "tools" if state.get("queue") else "model"
 
+        def _effective_provider() -> Provider:
+            if state.get("reasoning_summary_disabled") and provider.reasoning_summary is not None:
+                return replace(provider, reasoning_summary=None)
+            return provider
+
         def _notify_progress() -> None:
             if on_progress is not None:
                 on_progress(int(state.get("turns", 0)), int(state.get("total_tokens", 0)))
@@ -1635,7 +1672,7 @@ def run_session(
                 _apply_tier2_compaction(
                     db,
                     state,
-                    provider,
+                    _effective_provider(),
                     workspace,
                     snapshot_callback=snapshot_callback,
                     tail_tokens=effective_tail_tokens,
@@ -1762,37 +1799,58 @@ def run_session(
                     prev_field = previous.get("reasoning_field", "reasoning_content")
                     target_field = provider.reasoning_field
                     if prev_field and target_field and prev_field != target_field:
+                        renamed_reasoning = False
                         for message in state["messages"]:
                             if message.get("role") == "assistant" and prev_field in message and target_field not in message:
                                 message[target_field] = message.pop(prev_field)
-                state.update(provider=provider.identity, pending_hash=None, logical_id=new_id())
+                                renamed_reasoning = True
+                        if renamed_reasoning:
+                            state["tier1_fold_frontier"] = 0
+                state.update(
+                    provider=provider.identity,
+                    pending_hash=None,
+                    logical_id=new_id(),
+                    reasoning_summary_disabled=False,
+                )
                 checkpoint(db, state, "provider_change", {"from": previous, "to": provider.identity})
 
             # Step A: Cache-friendly batch/threshold-gated Tier 1 folding of older bulky tool outputs.
             # Oversized single tool outputs are already head/tail truncated append-only in `_execute_next_tool`,
             # so gating historical folding avoids busting the provider KV prefix cache every turn.
+            frontier = max(0, int(state.get("tier1_fold_frontier") or 0))
+            prompt_tokens_est = _estimate_input_tokens(state)
             if should_run_tier1_fold(
                 state["messages"],
-                estimated_prompt_tokens=_estimate_input_tokens(state),
+                estimated_prompt_tokens=prompt_tokens_est,
                 trigger_tokens=effective_tier1_trigger_tokens,
                 min_batch_chars=effective_tier1_min_batch_chars,
                 fold_min_chars=tier1_fold_min_chars,
                 keep_recent_tools=tier1_keep_recent_tools,
+                min_savings_ratio=tier1_fold_min_savings_ratio,
+                min_msg_index=frontier,
             ):
                 t1 = compact_tier1(
                     state["messages"],
                     max_tool_chars=tier1_max_tool_chars,
                     fold_min_chars=tier1_fold_min_chars,
                     keep_recent_tools=tier1_keep_recent_tools,
+                    min_msg_index=frontier,
                 )
                 if t1.folded_count > 0 or t1.truncated_count > 0:
                     state["messages"] = t1.messages
+                    if t1.folded_count > 0:
+                        state["tier1_fold_frontier"] = len(state["messages"])
                     # Count 1 per Tier-1 compaction pass/event (aligned with `_execute_next_tool`
                     # truncation passes, `compaction_tier1` events, and `compaction_tier2_count`).
                     state["compaction_tier1_count"] = int(state.get("compaction_tier1_count", 0)) + 1
                     # Invalidate exact prompt token cache because earlier messages shrank.
                     state["last_prompt_tokens"] = 0
                     state["last_prompt_msg_count"] = 0
+                    net_savings_ratio = (
+                        round(t1.tokens_saved_est / prompt_tokens_est, 4)
+                        if prompt_tokens_est > 0
+                        else 0.0
+                    )
                     checkpoint(
                         db,
                         state,
@@ -1803,6 +1861,9 @@ def run_session(
                             "truncated_count": t1.truncated_count,
                             "chars_saved": t1.chars_saved,
                             "tokens_saved_est": t1.tokens_saved_est,
+                            "frontier_msg_index": int(state.get("tier1_fold_frontier") or 0),
+                            "prompt_tokens_est": prompt_tokens_est,
+                            "net_savings_ratio": net_savings_ratio,
                         },
                     )
 
@@ -1832,12 +1893,13 @@ def run_session(
                 checkpoint(db, state, "token_fuse", {"tokens_for_fuse": charged, "limit": provider.token_fuse})
                 return state
 
-            body = encode(provider.body(state["messages"], tools))
+            effective_provider = _effective_provider()
+            body = encode(effective_provider.body(state["messages"], tools))
             observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
             start_ts = time.monotonic()
             with db:
                 number, state["pending_hash"] = start_attempt(
-                    db, state["logical_id"], body, provider.identity, time.time(), purpose="turn"
+                    db, state["logical_id"], body, effective_provider.identity, time.time(), purpose="turn"
                 )
                 state["pause"] = None
                 save(db, state)
@@ -1846,7 +1908,7 @@ def run_session(
                 message = clean(
                     _call_transport(
                         transport,
-                        provider,
+                        effective_provider,
                         state["id"],
                         body,
                         observed,
@@ -1930,6 +1992,47 @@ def run_session(
                     event(db, kind, {"physical_attempt": number, "message": clean(str(error))})
                     save(db, state)
                 _notify_progress()
+
+                if (
+                    kind == "rejected"
+                    and effective_provider.reasoning_summary is not None
+                    and reasoning_summary_unsupported_error(str(error))
+                ):
+                    prev_summary = effective_provider.reasoning_summary
+                    state["reasoning_summary_disabled"] = True
+                    state["pause"] = None
+                    state["pending_hash"] = None
+                    state["logical_id"] = new_id()
+                    fallback_warning = IntegrityWarning(
+                        code="reasoning_summary_fallback",
+                        message=(
+                            f"Provider rejected reasoning.summary={prev_summary!r} ({clean(str(error))[:200]}); "
+                            "disabling reasoning.summary for this session and retrying."
+                        ),
+                        expected=str(prev_summary),
+                        actual="disabled",
+                    )
+                    existing_w = list(state.get("warnings") or [])
+                    existing_w.append(fallback_warning.to_dict())
+                    state["warnings"] = existing_w
+                    logger.warning(
+                        "[%s] %s (expected=%s actual=%s)",
+                        fallback_warning.code,
+                        fallback_warning.message,
+                        fallback_warning.expected,
+                        fallback_warning.actual,
+                    )
+                    checkpoint(
+                        db,
+                        state,
+                        "reasoning_summary_fallback",
+                        {
+                            "physical_attempt": number,
+                            "previous_reasoning_summary": prev_summary,
+                            "message": clean(str(error)),
+                        },
+                    )
+                    continue
 
                 if kind == "incompatible_history" and state.get("portable_for") != provider.identity:
                     state["portable_for"] = provider.identity

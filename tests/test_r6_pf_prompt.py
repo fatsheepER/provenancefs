@@ -57,6 +57,7 @@ def test_pf_workspace_prompt_preserves_commands_and_dual_arm_symmetry() -> None:
         "pf impact",
         "pf check",
         "pf run",
+        "pf run --at-base",
         "[INTEGRATION]",
         "never paste file contents into `board note`",
     ):
