@@ -38,6 +38,7 @@ from pf_runner.contracts import DEFAULT_COMPACT_TAIL_TOKENS
 
 SUPPORTED_PROTOCOLS = ("chat_completions", "responses")
 VALID_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VALID_REASONING_SUMMARIES = ("auto", "concise", "detailed")
 _CHAT_REASONING_EFFORTS = ("none", *VALID_REASONING_EFFORTS)
 
 DEFAULT_COMPACT_FRACTION = 0.70
@@ -474,6 +475,7 @@ class Provider:
     protocol: str = "chat_completions"
     prompt_cache_ttl: str | None = None
     allow_insecure_local: bool = False
+    reasoning_summary: str | None = None
 
     @classmethod
     def load(cls, path: str | Path) -> Provider:
@@ -523,6 +525,7 @@ class Provider:
         compact_tail_tokens: int = DEFAULT_COMPACT_TAIL_TOKENS,
         max_retries: int | None = None,
         timeout_seconds: float = 300.0,
+        reasoning_summary: str | None = "auto",
     ) -> Provider:
         """Preset for OpenAI `gpt-6.2-sol` via Responses API."""
         return cls(
@@ -541,6 +544,7 @@ class Provider:
             max_output_tokens=65_536,
             max_retries=max_retries,
             timeout_seconds=timeout_seconds,
+            reasoning_summary=reasoning_summary,
         )
 
     def __post_init__(self) -> None:
@@ -554,9 +558,15 @@ class Provider:
         if self.protocol == "responses":
             if self.reasoning_effort is not None and self.reasoning_effort not in VALID_REASONING_EFFORTS:
                 raise ValueError(f"Unsupported reasoning_effort for responses protocol: {self.reasoning_effort!r}")
+            if self.reasoning_summary is not None and self.reasoning_summary not in VALID_REASONING_SUMMARIES:
+                raise ValueError(f"Unsupported reasoning_summary for responses protocol: {self.reasoning_summary!r}")
         else:
             if self.reasoning_effort is not None and self.reasoning_effort not in _CHAT_REASONING_EFFORTS:
                 raise ValueError(f"Unsupported reasoning_effort: {self.reasoning_effort!r}")
+            if self.reasoning_summary is not None:
+                raise ValueError(
+                    f"Unsupported reasoning_summary for {self.protocol} protocol: {self.reasoning_summary!r}"
+                )
             if self.reasoning_field not in (None, "reasoning_content", "reasoning"):
                 raise ValueError("Unsupported assistant reasoning field")
         if self.prompt_cache_ttl is not None and (
@@ -620,8 +630,13 @@ class Provider:
             }
             if tools:
                 payload["tools"] = responses_tools(tools)
+            reasoning_cfg: dict[str, Any] = {}
             if self.reasoning_effort is not None:
-                payload["reasoning"] = {"effort": self.reasoning_effort}
+                reasoning_cfg["effort"] = self.reasoning_effort
+            if self.reasoning_summary is not None:
+                reasoning_cfg["summary"] = self.reasoning_summary
+            if reasoning_cfg:
+                payload["reasoning"] = reasoning_cfg
             if self.prompt_cache_ttl is not None:
                 payload["prompt_cache_options"] = {"ttl": self.prompt_cache_ttl}
             return payload
@@ -781,6 +796,19 @@ _RESPONSES_ITEM_CONTEXT_RE = re.compile(
     r"\breasoning\b",
     re.IGNORECASE | re.DOTALL,
 )
+
+
+_REASONING_SUMMARY_UNSUPPORTED_RE = re.compile(
+    r"verified to generate reasoning summar(?:y|ies)|"
+    r"(?:unsupported|invalid|unknown|unrecognized).{0,80}reasoning[._]summary|"
+    r"reasoning[._]summary.{0,80}(?:not supported|unsupported|does not support|not allowed|not permitted|not available|requires verification|must be verified)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def reasoning_summary_unsupported_error(description: str) -> bool:
+    """Return True when a 400/422 error indicates unverified org or unsupported `reasoning.summary`."""
+    return bool(_REASONING_SUMMARY_UNSUPPORTED_RE.search(description))
 
 
 def incompatible_history_error(description: str) -> bool:
