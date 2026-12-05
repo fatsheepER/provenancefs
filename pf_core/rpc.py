@@ -14,6 +14,7 @@ import os
 import select
 import socket
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -75,6 +76,8 @@ class PFRpcServer:
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        self._conn_lock = threading.Lock()
+        self._conn_threads: set[threading.Thread] = set()
 
     def register_session(self, session_id: str, dispatcher: RpcRequestDispatcher) -> None:
         with self._lock:
@@ -115,14 +118,22 @@ class PFRpcServer:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
-        if self._sock is not None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
             with contextlib.suppress(OSError):
-                self._sock.close()
-            self._sock = None
+                sock.close()
         self.sock_path.unlink(missing_ok=True)
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        with self._conn_lock:
+            threads = list(self._conn_threads)
+        cur = threading.current_thread()
+        for t in threads:
+            if t is not cur:
+                t.join(timeout=5.0)
 
     def __enter__(self) -> PFRpcServer:
         return self.start()
@@ -132,23 +143,40 @@ class PFRpcServer:
         return False
 
     def _serve_loop(self) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None:
+            return
         while not self._stop.is_set():
             try:
-                conn, _ = self._sock.accept()
+                conn, _ = sock.accept()
             except TimeoutError:
                 continue
             except OSError:
                 break
-            worker = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
+            worker = threading.Thread(target=self._handle_conn, args=(conn,), name="pf-rpc-conn", daemon=True)
+            with self._conn_lock:
+                self._conn_threads.add(worker)
             worker.start()
 
     @staticmethod
-    def _read_line(conn: socket.socket, limit: int = MAX_RPC_REQUEST_BYTES) -> tuple[bytes, bytes] | None:
+    def _read_line(
+        conn: socket.socket,
+        limit: int = MAX_RPC_REQUEST_BYTES,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[bytes, bytes] | None:
         buf = bytearray()
-        conn.settimeout(10.0)
+        deadline = time.monotonic() + 10.0
+        conn.settimeout(0.2)
         while len(buf) <= limit:
-            chunk = conn.recv(4096)
+            if stop_event is not None and stop_event.is_set():
+                return None
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out waiting for PF RPC request line")
+            try:
+                chunk = conn.recv(4096)
+            except TimeoutError:
+                continue
             if not chunk:
                 break
             buf.extend(chunk)
@@ -160,59 +188,32 @@ class PFRpcServer:
         return bytes(buf), b""
 
     def _handle_conn(self, conn: socket.socket) -> None:
-        with conn:
-            try:
-                read_res = self._read_line(conn)
-                if read_res is None:
+        cur = threading.current_thread()
+        try:
+            with conn:
+                try:
+                    read_res = self._read_line(conn, stop_event=self._stop)
+                    if read_res is None:
+                        return
+                    first_line, trailing = read_res
+                    if not first_line.strip():
+                        return
+                    frame = parse_rpc_client_frame(first_line)
+                    if not isinstance(frame, RpcRequestFrame):
+                        resp = RpcResponseFrame(exit_code=2, stderr="pf: unexpected initial cancel frame\n")
+                        conn.sendall(resp.to_jsonl())
+                        return
+                except Exception as exc:
+                    resp = RpcResponseFrame(exit_code=2, stderr=f"pf: invalid RPC request: {exc}\n")
+                    with contextlib.suppress(OSError):
+                        conn.sendall(resp.to_jsonl())
                     return
-                first_line, trailing = read_res
-                if not first_line.strip():
-                    return
-                frame = parse_rpc_client_frame(first_line)
-                if not isinstance(frame, RpcRequestFrame):
-                    resp = RpcResponseFrame(exit_code=2, stderr="pf: unexpected initial cancel frame\n")
-                    conn.sendall(resp.to_jsonl())
-                    return
-            except Exception as exc:
-                resp = RpcResponseFrame(exit_code=2, stderr=f"pf: invalid RPC request: {exc}\n")
-                with contextlib.suppress(OSError):
-                    conn.sendall(resp.to_jsonl())
-                return
 
-            cancel_event = threading.Event()
-            done_event = threading.Event()
+                cancel_event = threading.Event()
+                done_event = threading.Event()
 
-            def _watch_cancel() -> None:
-                buf = bytearray(trailing)
-                while b"\n" in buf:
-                    nl = buf.index(b"\n")
-                    line = bytes(buf[: nl + 1])
-                    del buf[: nl + 1]
-                    with contextlib.suppress(Exception):
-                        parsed = parse_rpc_client_frame(line)
-                        if isinstance(parsed, RpcCancelFrame):
-                            cancel_event.set()
-                            return
-                while not done_event.is_set() and not self._stop.is_set():
-                    try:
-                        readable, _, errored = select.select([conn], [], [conn], 0.05)
-                    except (OSError, ValueError):
-                        break
-                    if errored:
-                        cancel_event.set()
-                        break
-                    if not readable:
-                        continue
-                    try:
-                        chunk = conn.recv(4096)
-                    except OSError:
-                        cancel_event.set()
-                        break
-                    if not chunk:
-                        # Client closed connection / POLLHUP.
-                        cancel_event.set()
-                        break
-                    buf.extend(chunk)
+                def _watch_cancel() -> None:
+                    buf = bytearray(trailing)
                     while b"\n" in buf:
                         nl = buf.index(b"\n")
                         line = bytes(buf[: nl + 1])
@@ -222,20 +223,55 @@ class PFRpcServer:
                             if isinstance(parsed, RpcCancelFrame):
                                 cancel_event.set()
                                 return
+                    while not done_event.is_set():
+                        if self._stop.is_set():
+                            cancel_event.set()
+                            return
+                        try:
+                            readable, _, errored = select.select([conn], [], [conn], 0.05)
+                        except (OSError, ValueError):
+                            break
+                        if errored:
+                            cancel_event.set()
+                            break
+                        if not readable:
+                            continue
+                        try:
+                            chunk = conn.recv(4096)
+                        except OSError:
+                            cancel_event.set()
+                            break
+                        if not chunk:
+                            # Client closed connection / POLLHUP.
+                            cancel_event.set()
+                            break
+                        buf.extend(chunk)
+                        while b"\n" in buf:
+                            nl = buf.index(b"\n")
+                            line = bytes(buf[: nl + 1])
+                            del buf[: nl + 1]
+                            with contextlib.suppress(Exception):
+                                parsed = parse_rpc_client_frame(line)
+                                if isinstance(parsed, RpcCancelFrame):
+                                    cancel_event.set()
+                                    return
 
-            watcher = threading.Thread(target=_watch_cancel, daemon=True)
-            watcher.start()
-            try:
-                target_dispatcher = self._resolve_dispatcher(frame)
-                resp = target_dispatcher.dispatch_request(frame, cancel_event=cancel_event)
-            except Exception as exc:
-                resp = RpcResponseFrame(exit_code=1, stderr=f"pf: internal error: {exc}\n")
-            finally:
-                done_event.set()
-                watcher.join(timeout=1.0)
+                watcher = threading.Thread(target=_watch_cancel, daemon=True)
+                watcher.start()
+                try:
+                    target_dispatcher = self._resolve_dispatcher(frame)
+                    resp = target_dispatcher.dispatch_request(frame, cancel_event=cancel_event)
+                except Exception as exc:
+                    resp = RpcResponseFrame(exit_code=1, stderr=f"pf: internal error: {exc}\n")
+                finally:
+                    done_event.set()
+                    watcher.join(timeout=1.0)
 
-            with contextlib.suppress(OSError):
-                conn.sendall(resp.to_jsonl())
+                with contextlib.suppress(OSError):
+                    conn.sendall(resp.to_jsonl())
+        finally:
+            with self._conn_lock:
+                self._conn_threads.discard(cur)
 
 
 # Backward-compatible alias used in earlier TB4-R1-2.2 code/tests.

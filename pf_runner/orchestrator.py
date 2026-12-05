@@ -1871,6 +1871,10 @@ class MultiWorkerOrchestrator:
 
             def _on_board_shutdown(sig: ShutdownSignal) -> None:
                 if sig.reason == "finalized":
+                    rt = self._runtime
+                    if rt is not None and callable(getattr(rt, "freeze_trunk", None)):
+                        with contextlib.suppress(Exception):
+                            rt.freeze_trunk("board_finalized")
                     self._stop_event.set()
                     # Cancel peer workers immediately; let the finalizing worker's `board finalize`
                     # command exit cleanly (watchdog cancels all workers shortly if it lingers).
@@ -2021,7 +2025,26 @@ class MultiWorkerOrchestrator:
                 rem_join = max(0.1, join_deadline - time.monotonic())
                 t.join(timeout=rem_join)
 
-            # 5. Determine terminal/paused RunStatus and normalize worker snapshots (never leave "running").
+            # 5. Hard quiescence barrier: freeze trunk, close board RPC, and idempotently close runtime
+            # (stopping RPC servers + draining in-flight connections, force-removing all worker containers,
+            # unmounting FUSE, closing stores) unconditionally for ALL terminal states BEFORE status
+            # finalization, WAL checkpoint, trunk export, verification, or summary metrics.
+            freeze_reason = (
+                "board_finalized"
+                if self._board.is_finalized()
+                else (str(self._stop_reason) if self._stop_reason is not None else "run_teardown")
+            )
+            if callable(getattr(self._runtime, "freeze_trunk", None)):
+                with contextlib.suppress(Exception):
+                    self._runtime.freeze_trunk(freeze_reason)
+            if self._board_rpc is not None:
+                with contextlib.suppress(Exception):
+                    self._board_rpc.close()
+                self._board_rpc = None
+            with contextlib.suppress(Exception):
+                self._runtime.close()
+
+            # 6. Determine terminal/paused RunStatus and normalize worker snapshots (never leave "running").
             ended_at = utc_now_iso()
             if self._board.is_finalized():
                 run_status = RunStatus.COMPLETED
@@ -2069,9 +2092,17 @@ class MultiWorkerOrchestrator:
                 elif self._stop_reason is not None and snap.pause_reason is None:
                     self._update_worker_snapshot(wid, pause_reason=self._stop_reason)
 
-            # 6. ONLY AFTER all threads have exited: checkpoint DBs -> build pending_final_state
+            # Close host BoardService before truncating board.sqlite3 WAL so no active handle blocks TRUNCATE.
+            if self._board is not None:
+                with contextlib.suppress(Exception):
+                    self._board.close()
+                self._board = None
+
+            # 7. ONLY AFTER hard quiescence barrier: checkpoint DBs -> build pending_final_state
             # -> export_trunk() & verifier -> write verification.json, summary.json, run_state.json.
             self._runtime.checkpoint_state()
+            if self.config.arm == Arm.PF:
+                _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
             _checkpoint_sqlite_wal(board_db_path)
             for wid in self.worker_ids:
                 _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
@@ -2117,21 +2148,26 @@ class MultiWorkerOrchestrator:
             fatal_error = True
             raise
         finally:
-            # 7. Tear down runtime (unmounts FUSE, closes stores/RPC), board RPC/service, and final WAL checkpoint.
+            # 8. Fallback idempotent teardown (for early exceptions) and final WAL checkpoint.
             if in_main:
                 if prev_int is not None:
                     signal.signal(signal.SIGINT, prev_int)
                 if prev_term is not None:
                     signal.signal(signal.SIGTERM, prev_term)
             if self._runtime is not None:
+                if callable(getattr(self._runtime, "freeze_trunk", None)):
+                    with contextlib.suppress(Exception):
+                        self._runtime.freeze_trunk("run_finally")
                 with contextlib.suppress(Exception):
                     self._runtime.close()
             if self._board_rpc is not None:
                 with contextlib.suppress(Exception):
                     self._board_rpc.close()
+                self._board_rpc = None
             if self._board is not None:
                 with contextlib.suppress(Exception):
                     self._board.close()
+                self._board = None
             _checkpoint_sqlite_wal(board_db_path)
             if self.config.arm == Arm.PF:
                 _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)

@@ -74,7 +74,49 @@ GIT_SHIM_MARKER = "__pf_git__"
 _DEFAULT_CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
 _MUTATING_GIT_SUBCOMMANDS = frozenset(
-    {"fetch", "pull", "push", "merge", "rebase", "cherry-pick", "checkout", "switch", "branch", "reset", "worktree"}
+    {
+        "fetch",
+        "pull",
+        "push",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "checkout",
+        "switch",
+        "branch",
+        "reset",
+        "worktree",
+        "tag",
+        "send-pack",
+        "receive-pack",
+        "update-ref",
+        "symbolic-ref",
+    }
+)
+_FROZEN_REJECTED_GIT_SUBCOMMANDS = frozenset(
+    {
+        "push",
+        "send-pack",
+        "receive-pack",
+        "update-ref",
+        "symbolic-ref",
+        "commit",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "pull",
+        "fetch",
+        "reset",
+        "revert",
+        "checkout",
+        "switch",
+        "branch",
+        "tag",
+        "worktree",
+        "am",
+        "notes",
+        "replace",
+    }
 )
 _WORKTREE_RECLAIM_GIT_SUBCOMMANDS = frozenset(
     {
@@ -441,12 +483,31 @@ class GitRpcServer:
         self._registry_lock = threading.RLock()
         self._git_repo_lock = threading.Lock()
         self._events_lock = threading.Lock()
+        self._freeze_lock = threading.Lock()
+        self._trunk_frozen = threading.Event()
+        self._freeze_reason: str = ""
 
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._conn_lock = threading.Lock()
         self._conn_threads: set[threading.Thread] = set()
+
+    def freeze_trunk(self, reason: str = "frozen") -> None:
+        """Immediately reject all further Git push and mutating ref write ops."""
+        with self._freeze_lock:
+            if not self._trunk_frozen.is_set():
+                self._freeze_reason = str(reason or "frozen")
+                self._trunk_frozen.set()
+
+    @property
+    def is_trunk_frozen(self) -> bool:
+        return self._trunk_frozen.is_set()
+
+    @property
+    def freeze_reason(self) -> str:
+        with self._freeze_lock:
+            return self._freeze_reason
 
     def register_worker(
         self,
@@ -497,20 +558,25 @@ class GitRpcServer:
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.close()
-        if self._accept_thread is not None:
-            self._accept_thread.join(timeout=3.0)
-            self._accept_thread = None
+        self.sock_path.unlink(missing_ok=True)
+        accept_thread = self._accept_thread
+        self._accept_thread = None
+        if accept_thread is not None and accept_thread is not threading.current_thread():
+            accept_thread.join(timeout=3.0)
         with self._conn_lock:
             threads = list(self._conn_threads)
+        cur = threading.current_thread()
         for t in threads:
-            t.join(timeout=3.0)
-        self.sock_path.unlink(missing_ok=True)
+            if t is not cur:
+                t.join(timeout=5.0)
 
     def _accept_loop(self) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None:
+            return
         while not self._stop.is_set():
             try:
-                conn, _ = self._sock.accept()
+                conn, _ = sock.accept()
             except TimeoutError:
                 continue
             except OSError:
@@ -581,8 +647,17 @@ class GitRpcServer:
         subcmd = _detect_git_subcommand(git_argv)
         host_cwd = self._resolve_host_cwd(worktree_dir, frame.cwd)
 
+        is_help_flag = _git_argv_has_flag(git_argv, frozenset({"-h", "--help"}))
+        is_abort_flag = _git_argv_has_flag(git_argv, frozenset({"--abort"}))
+        is_frozen_write = (subcmd in _FROZEN_REJECTED_GIT_SUBCOMMANDS) and (not is_help_flag)
+
         host_uid = os.getuid()
-        if reclaim_cb is not None and host_uid != 0 and subcmd in _WORKTREE_RECLAIM_GIT_SUBCOMMANDS:
+        if (
+            reclaim_cb is not None
+            and host_uid != 0
+            and subcmd in _WORKTREE_RECLAIM_GIT_SUBCOMMANDS
+            and not (self._trunk_frozen.is_set() and is_frozen_write)
+        ):
             foreign_rels = _find_foreign_owned_relpaths(worktree_dir, host_uid)
             if foreign_rels:
                 target_paths: Sequence[str] = (
@@ -595,12 +670,11 @@ class GitRpcServer:
 
         t0 = time.monotonic()
         env = _worker_git_env(worker_id)
-        lock_ctx: Any = self._git_repo_lock if subcmd in _MUTATING_GIT_SUBCOMMANDS else contextlib.nullcontext()
+        needs_repo_lock = subcmd in _MUTATING_GIT_SUBCOMMANDS or is_frozen_write
+        lock_ctx: Any = self._git_repo_lock if needs_repo_lock else contextlib.nullcontext()
         conflict_detected = False
         track_sync_facts = subcmd in _SYNC_FACT_GIT_SUBCOMMANDS
         track_push_facts = subcmd == "push"
-        is_help_flag = _git_argv_has_flag(git_argv, frozenset({"-h", "--help"}))
-        is_abort_flag = _git_argv_has_flag(git_argv, frozenset({"--abort"}))
         head_changed = False
         refs_changed = False
         effective_sync = False
@@ -608,6 +682,30 @@ class GitRpcServer:
         effective_publish = False
         try:
             with lock_ctx:
+                if self._trunk_frozen.is_set() and is_frozen_write:
+                    reason = self.freeze_reason or "trunk_frozen"
+                    msg = f"git {subcmd}: rejected because trunk is frozen ({reason})\n"
+                    dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+                    reject_record: dict[str, Any] = {
+                        "ts": utc_now_iso(),
+                        "worker_id": worker_id,
+                        "subcommand": subcmd,
+                        "argv": git_argv,
+                        "exit_code": 1,
+                        "conflict_detected": False,
+                        "duration_ms": dur_ms,
+                        "frozen_rejected": True,
+                        "freeze_reason": reason,
+                    }
+                    if track_sync_facts:
+                        reject_record["head_changed"] = False
+                        reject_record["refs_changed"] = False
+                        reject_record["effective_sync"] = False
+                    if track_push_facts:
+                        reject_record["trunk_head_changed"] = False
+                        reject_record["effective_publish"] = False
+                    self._append_event(reject_record)
+                    return RpcResponseFrame(exit_code=1, stderr=msg)
                 head_before: str | None = None
                 origin_main_before: str | None = None
                 bare_repo: Path | None = None
@@ -922,7 +1020,30 @@ class GitRuntime:
         self._seed_info: SeedWorkspaceInfo | None = None
         self._rpc_server: GitRpcServer | None = None
         self._lock = threading.RLock()
+        self._freeze_lock = threading.Lock()
+        self._trunk_frozen = threading.Event()
+        self._freeze_reason: str = ""
+        self._closed = False
         self._workers: dict[str, GitWorkerHandle] = {}
+
+    def freeze_trunk(self, reason: str = "frozen") -> None:
+        """Immediately reject all further Git push and mutating ref write ops."""
+        with self._freeze_lock:
+            if not self._trunk_frozen.is_set():
+                self._freeze_reason = str(reason or "frozen")
+                self._trunk_frozen.set()
+        srv = self._rpc_server
+        if srv is not None:
+            srv.freeze_trunk(reason)
+
+    @property
+    def is_trunk_frozen(self) -> bool:
+        return self._trunk_frozen.is_set()
+
+    @property
+    def freeze_reason(self) -> str:
+        with self._freeze_lock:
+            return self._freeze_reason
 
     def workspace_prompt(self) -> str:
         return build_git_workspace_prompt()
@@ -1035,6 +1156,7 @@ class GitRuntime:
     def prepare(self, worker_ids: Sequence[str]) -> None:
         """Initialize or reattach Git bare repo, worktrees, bin dir, and `GitRpcServer`."""
         with self._lock:
+            self._closed = False
             self._init_bare_and_worktrees_repo()
             _prepare_git_bin_dir(self.bin_dir, self.native_bin_dir)
             if self._rpc_server is None:
@@ -1045,6 +1167,8 @@ class GitRuntime:
                     bare_repo_dir=self.bare_repo_dir,
                     socket_mode=0o666,
                 ).start()
+                if self._trunk_frozen.is_set():
+                    self._rpc_server.freeze_trunk(self.freeze_reason)
             for wid in worker_ids:
                 wt = self._ensure_worker_worktree(wid)
                 self._rpc_server.register_worker(wid, wt)
@@ -1200,6 +1324,7 @@ class GitRuntime:
                     handle.container,
                     (self.spec.workdir,),
                     runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
                 )
             if rpc_srv is not None:
                 rpc_srv.register_worker(worker_id, handle.worktree_dir, reclaim_ownership=None)
@@ -1245,14 +1370,31 @@ class GitRuntime:
         return None
 
     def close(self) -> None:
-        """Tear down all worker containers and the host `GitRpcServer` cleanly."""
-        with self._lock:
-            worker_ids = list(self._workers.keys())
-        for wid in worker_ids:
-            self.stop_worker(wid)
+        """Idempotently tear down `GitRpcServer` first, then all worker containers cleanly."""
+        # Phase 1: Freeze trunk writes and stop GitRpcServer (close socket + drain in-flight threads).
+        self.freeze_trunk("runtime_closing")
         with self._lock:
             srv = self._rpc_server
             self._rpc_server = None
+            handles = list(self._workers.values())
+            self._workers.clear()
+
         if srv is not None:
             with contextlib.suppress(Exception):
                 srv.close()
+
+        # Phase 2: Short-timeout chown + unconditional docker rm -f for all worker containers.
+        for handle in handles:
+            if not getattr(handle, "_container_stopped", False):
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (self.spec.workdir,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+            with contextlib.suppress(Exception):
+                handle.container.remove(force=True)
+            handle._container_stopped = True  # type: ignore[attr-defined]
+
+        with self._lock:
+            self._closed = True

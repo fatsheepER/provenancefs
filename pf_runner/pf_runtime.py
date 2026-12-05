@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from pf_core.cli import PFCliDispatcher
-from pf_core.cli_format import format_status_text
+from pf_core.cli_format import format_cli_error, format_status_text
 from pf_core.contracts import (
     BOARD_RPC_DIR,
     BOARD_RPC_SOCK,
@@ -81,6 +81,42 @@ from pf_runner.host_loop import (
 logger = logging.getLogger(__name__)
 
 _COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
+_PF_WRITE_SUBCOMMANDS = frozenset({"publish", "sync", "discard", "note", "run"})
+
+
+def _detect_pf_subcommand(argv: Sequence[str]) -> tuple[str, bool, bool]:
+    """Return `(subcommand, json_mode, is_help)` skipping global PF flags."""
+    json_mode = False
+    i = 0
+    tokens = [str(t) for t in argv]
+    while i < len(tokens) and tokens[i].startswith("-"):
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-h", "--help", "-v", "-V", "--version"):
+            return "", json_mode, True
+        if tok == "--json":
+            json_mode = True
+            i += 1
+        elif tok == "--cwd" and i + 1 < len(tokens):
+            i += 2
+        elif tok.startswith("--cwd="):
+            i += 1
+        else:
+            return "", json_mode, False
+    if i >= len(tokens):
+        return "status", json_mode, False
+    subcmd = tokens[i]
+    is_help = False
+    for tok in tokens[i + 1 :]:
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            is_help = True
+        elif tok == "--json":
+            json_mode = True
+    return subcmd, json_mode, is_help
 
 
 def build_pf_workspace_prompt() -> str:
@@ -122,9 +158,18 @@ def _prepare_pf_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
 class _LockedDispatcher:
     """Serialize RPC requests targeting a single worker's dedicated `Store` connection."""
 
-    def __init__(self, dispatcher: PFCliDispatcher, *, lock: threading.RLock | None = None) -> None:
+    def __init__(
+        self,
+        dispatcher: PFCliDispatcher,
+        *,
+        lock: threading.RLock | None = None,
+        frozen_event: threading.Event | None = None,
+        freeze_reason_fn: Callable[[], str] | None = None,
+    ) -> None:
         self._dispatcher = dispatcher
         self.lock = lock if lock is not None else threading.RLock()
+        self._frozen_event = frozen_event
+        self._freeze_reason_fn = freeze_reason_fn
 
     def dispatch_request(
         self,
@@ -133,6 +178,24 @@ class _LockedDispatcher:
         cancel_event: threading.Event | None = None,
     ) -> RpcResponseFrame:
         with self.lock:
+            if self._frozen_event is not None and self._frozen_event.is_set():
+                subcmd, json_mode, is_help = _detect_pf_subcommand(req.argv)
+                if subcmd in _PF_WRITE_SUBCOMMANDS and not is_help:
+                    reason = (
+                        self._freeze_reason_fn()
+                        if self._freeze_reason_fn is not None
+                        else "trunk_frozen"
+                    ) or "trunk_frozen"
+                    msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
+                    if json_mode:
+                        return RpcResponseFrame(
+                            exit_code=1,
+                            stdout=format_cli_error(msg, json_mode=True),
+                        )
+                    return RpcResponseFrame(
+                        exit_code=1,
+                        stderr=f"{msg}\n",
+                    )
             return self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
 
 
@@ -302,7 +365,27 @@ class PFRuntime:
         self._seed_info: SeedWorkspaceInfo | None = None
         self._rpc_server: PFRpcServer | None = None
         self._lock = threading.RLock()
+        self._freeze_lock = threading.Lock()
+        self._trunk_frozen = threading.Event()
+        self._freeze_reason: str = ""
+        self._closed = False
         self._workers: dict[str, PFWorkerHandle] = {}
+
+    def freeze_trunk(self, reason: str = "frozen") -> None:
+        """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
+        with self._freeze_lock:
+            if not self._trunk_frozen.is_set():
+                self._freeze_reason = str(reason or "frozen")
+                self._trunk_frozen.set()
+
+    @property
+    def is_trunk_frozen(self) -> bool:
+        return self._trunk_frozen.is_set()
+
+    @property
+    def freeze_reason(self) -> str:
+        with self._freeze_lock:
+            return self._freeze_reason
 
     def workspace_prompt(self) -> str:
         return build_pf_workspace_prompt()
@@ -366,6 +449,7 @@ class PFRuntime:
     def prepare(self, worker_ids: Sequence[str]) -> None:
         """Initialize or reattach PF Store, bin dir, and `PFRpcServer`."""
         with self._lock:
+            self._closed = False
             self._init_store(worker_ids)
             _prepare_pf_bin_dir(self.bin_dir, self.native_bin_dir)
             if self._rpc_server is None:
@@ -551,7 +635,11 @@ class PFRuntime:
                     allow_other_snapshots=self.effective_allow_other,
                 )
 
-                dispatcher = _LockedDispatcher(PFCliDispatcher(rpc_runner))
+                dispatcher = _LockedDispatcher(
+                    PFCliDispatcher(rpc_runner),
+                    frozen_event=self._trunk_frozen,
+                    freeze_reason_fn=lambda: self.freeze_reason,
+                )
                 self._rpc_server.register_session(session_id, dispatcher)
 
                 def _snap_cb(wid: str = worker_id) -> str:
@@ -664,6 +752,7 @@ class PFRuntime:
                 handle.container,
                 (PF_TRACE_DIR,),
                 runs_as_root=handle.runs_as_root,
+                timeout_sec=3.0,
             )
 
             # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
@@ -700,15 +789,45 @@ class PFRuntime:
                 conn.close()
 
     def close(self) -> None:
-        """Tear down all worker containers, FUSE mounts, RPC server, and WAL-checkpoint Store."""
-        with self._lock:
-            worker_ids = list(self._workers.keys())
-        for wid in worker_ids:
-            self.stop_worker(wid)
+        """Idempotently tear down RPC server first, then all containers, then FUSE mounts, stores, and WAL."""
+        # Phase 1: Freeze trunk writes and stop PFRpcServer (close socket + drain in-flight threads).
+        self.freeze_trunk("runtime_closing")
         with self._lock:
             srv = self._rpc_server
             self._rpc_server = None
+            handles = list(self._workers.values())
+            self._workers.clear()
+            already_closed = self._closed
+
         if srv is not None:
             with contextlib.suppress(Exception):
                 srv.stop()
-        self.checkpoint_state()
+
+        # Phase 2: Short-timeout chown + unconditional docker rm -f for all worker containers.
+        for handle in handles:
+            if not getattr(handle, "_container_stopped", False):
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (PF_TRACE_DIR,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+            with contextlib.suppress(Exception):
+                handle.container.remove(force=True)
+            handle._container_stopped = True  # type: ignore[attr-defined]
+
+        # Phase 3: Unmount all FUSE mounts, close tool/rpc stores, clean temp dirs, WAL checkpoint.
+        for handle in handles:
+            with contextlib.suppress(Exception):
+                handle.mounted.stop()
+            with contextlib.suppress(Exception):
+                handle.tool_store.close()
+            with handle.rpc_lock, contextlib.suppress(Exception):
+                handle.rpc_store.close()
+            if handle.ctl_sock_tmp_dir is not None:
+                shutil.rmtree(handle.ctl_sock_tmp_dir, ignore_errors=True)
+
+        if srv is not None or handles or not already_closed:
+            self.checkpoint_state()
+        with self._lock:
+            self._closed = True
