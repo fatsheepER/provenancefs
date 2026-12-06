@@ -102,9 +102,15 @@ def test_cpr_folding_100_writes_unlink_tmp_rename_and_tier3_isolation(tmp_path: 
         view.release(eph_fh, pid=1001)
         view.unlink("/results/ephemeral.scratch", pid=1001)
 
+        # Seeded Tier 3 subtree (`/__pycache__`) is preserved in session scratch with zero SQLite rows.
+        assert "__pycache__" in view.children("/")
+        seed_pyc_fh = view.open("/__pycache__/solve.cpython-313.pyc", os.O_RDONLY, pid=1001)
+        assert view.read(seed_pyc_fh, 64, 0, pid=1001) == b"\x00\x00compiled-pyc"
+        view.release(seed_pyc_fh, pid=1001)
+
         # Tier 3 scratch files written inside command: must remain visible in View, zero SQLite rows!
-        view.create("/__pycache__", stat.S_IFDIR | 0o755, pid=1001)
-        pyc_fh = view.create("/__pycache__/solve.cpython-313.pyc", stat.S_IFREG | 0o644, pid=1001)
+        view.create("/submission/__pycache__", stat.S_IFDIR | 0o755, pid=1001)
+        pyc_fh = view.create("/submission/__pycache__/solve.cpython-313.pyc", stat.S_IFREG | 0o644, pid=1001)
         view.write(pyc_fh, b"\x00bytecode", 0, pid=1001)
         view.release(pyc_fh, pid=1001)
         swp_fh = view.create("/submission/solve.py.swp", stat.S_IFREG | 0o644, pid=1001)
@@ -131,6 +137,8 @@ def test_cpr_folding_100_writes_unlink_tmp_rename_and_tier3_isolation(tmp_path: 
             "results/ephemeral.scratch",
             "__pycache__",
             "__pycache__/solve.cpython-313.pyc",
+            "submission/__pycache__",
+            "submission/__pycache__/solve.cpython-313.pyc",
             "submission/solve.py.swp",
         ):
             assert store.versions_for_path(absent) == []
@@ -138,8 +146,9 @@ def test_cpr_folding_100_writes_unlink_tmp_rename_and_tier3_isolation(tmp_path: 
 
         # Tier 3 files remain readable through View!
         assert "__pycache__" in view.children("/")
+        assert "__pycache__" in view.children("/submission")
         assert "solve.py.swp" in view.children("/submission")
-        rfh = view.open("/__pycache__/solve.cpython-313.pyc", os.O_RDONLY, pid=1002)
+        rfh = view.open("/submission/__pycache__/solve.cpython-313.pyc", os.O_RDONLY, pid=1002)
         assert view.read(rfh, 64, 0, pid=1002) == b"\x00bytecode"
         view.release(rfh, pid=1002)
 

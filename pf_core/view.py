@@ -57,6 +57,7 @@ class OpenHandle:
     is_scratch: bool = False
     os_fd: int | None = None
     scratch_path: Path | None = None
+    scratch_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +300,7 @@ class View:
         is_scratch: bool = False,
         os_fd: int | None = None,
         scratch_path: Path | None = None,
+        scratch_key: str | None = None,
     ) -> int:
         fh = self._next_fh
         self._next_fh += 1
@@ -311,6 +313,7 @@ class View:
             is_scratch=is_scratch,
             os_fd=os_fd,
             scratch_path=scratch_path,
+            scratch_key=scratch_key,
         )
         return fh
 
@@ -611,10 +614,11 @@ class View:
                 if handle.is_scratch:
                     assert handle.os_fd is not None or handle.scratch_path is not None
                     st = os.fstat(handle.os_fd) if handle.os_fd is not None else handle.scratch_path.lstat()  # type: ignore[union-attr]
+                    skey = handle.scratch_key or ""
                     return {
                         "inode": handle.inode,
-                        "path": "",
-                        "live_path": str(handle.scratch_path) if handle.scratch_path else None,
+                        "path": skey,
+                        "live_path": skey if skey else None,
                         "mode": st.st_mode,
                         "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
                         "mtime_ns": st.st_mtime_ns,
@@ -674,6 +678,76 @@ class View:
 
             return sorted(names)
 
+    def children_entries(self, path: str) -> list[tuple[str, int, int]]:
+        """Return sorted `(name, inode, mode)` entries for `path` (non-zero `d_ino` for libfuse3)."""
+        with self._lock:
+            key = path_key(path)
+            row = self._lookup_node(key)
+            if not stat.S_ISDIR(row["mode"]):
+                fail(errno.ENOTDIR, path)
+            if row.get("is_scratch"):
+                host_dir = self._scratch_host_path(key)
+                if not host_dir.is_dir() or host_dir.is_symlink():
+                    return []
+                out: list[tuple[str, int, int]] = []
+                try:
+                    with os.scandir(host_dir) as it:
+                        for entry in sorted(it, key=lambda e: e.name):
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            out.append((entry.name, self._scratch_inode(st), st.st_mode))
+                except OSError:
+                    return []
+                return out
+
+            entries: dict[str, tuple[int, int]] = {}
+            if not self.db.in_transaction:
+                self._sync_cache()
+            for r in self.db.execute(
+                """
+                SELECT n.path, n.id AS inode, v.mode
+                FROM nodes n JOIN versions v ON v.id = n.version
+                WHERE n.session = ? AND n.parent = ?
+                ORDER BY n.path
+                """,
+                (self.session, key),
+            ):
+                bname = basename_of(str(r["path"]))
+                ino = int(r["inode"])
+                dirty = self._dirty.get(ino)
+                mode = dirty.base_mode if dirty is not None else int(r["mode"])
+                entries[bname] = (ino, mode)
+
+            if self._cmd is not None:
+                for p, entry in self._cmd.entries.items():
+                    if parent_path(p) != key:
+                        continue
+                    bname = basename_of(p)
+                    if entry.mode == 0:
+                        entries.pop(bname, None)
+                    else:
+                        entries[bname] = (int(entry.inode), int(entry.mode))
+
+            host_dir = self._scratch_host_path(key)
+            if host_dir.is_dir() and not host_dir.is_symlink():
+                try:
+                    with os.scandir(host_dir) as it:
+                        for entry in it:
+                            sc_name = entry.name
+                            sc_key = child_path(key, sc_name)
+                            try:
+                                sc_st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if self._is_scratch_path(sc_key, mode=sc_st.st_mode):
+                                entries[sc_name] = (self._scratch_inode(sc_st), sc_st.st_mode)
+                except OSError:
+                    pass
+
+            return [(name, ino, mode) for name, (ino, mode) in sorted(entries.items())]
+
     def directory_links(self, path: str) -> int:
         with self._lock:
             key = path_key(path)
@@ -702,6 +776,7 @@ class View:
                 is_dir=True,
                 is_scratch=bool(row.get("is_scratch")),
                 scratch_path=self._scratch_host_path(key) if row.get("is_scratch") else None,
+                scratch_key=key if row.get("is_scratch") else None,
             )
 
     def releasedir(self, fh: int | None) -> None:
@@ -1583,6 +1658,7 @@ class View:
                         is_scratch=True,
                         os_fd=fd,
                         scratch_path=host_p,
+                        scratch_key=key,
                     )
                 fail(errno.EOPNOTSUPP, path)
 
@@ -1686,6 +1762,7 @@ class View:
                         is_scratch=True,
                         os_fd=fd,
                         scratch_path=host_p,
+                        scratch_key=key,
                     ),
                     False,
                 )
