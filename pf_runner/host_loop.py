@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import inspect
 import json
 import logging
@@ -925,6 +926,7 @@ class LocalToolWorkspace:
         boundary: CommandBoundary | Any | None = None,
         snapshot_callback: Callable[[], str] | None = None,
         expose_act_id: bool = False,
+        extra_env: dict[str, str] | None = None,
         cancel_event: threading.Event | None = None,
         wall_deadline: float | None = None,
     ) -> None:
@@ -941,6 +943,12 @@ class LocalToolWorkspace:
         self._boundary = coerce_boundary(boundary)
         self._snapshot_callback = snapshot_callback
         self._expose_act_id = bool(expose_act_id)
+        self._extra_env: dict[str, str] = {str(k): str(v) for k, v in (extra_env or {}).items()}
+        self._exec_prefix: tuple[str, ...] = (
+            ("env", *(f"{k}={v}" for k, v in sorted(self._extra_env.items())))
+            if self._extra_env
+            else ()
+        )
         self._cancel_event: threading.Event | None = cancel_event
         self._wall_deadline: float | None = float(wall_deadline) if wall_deadline is not None else None
         self._shell_bin = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
@@ -990,7 +998,7 @@ class LocalToolWorkspace:
             eff_timeout = self._effective_timeout(self._bash_timeout_sec)
             if self._trace_enabled:
                 return _run_traced_shell(
-                    (),
+                    self._exec_prefix,
                     self._shell_bin,
                     command,
                     trace_bin=self._trace_bin,
@@ -1004,7 +1012,7 @@ class LocalToolWorkspace:
                     cancel_event=self._cancel_event,
                 )
             return _run_direct_shell(
-                (),
+                self._exec_prefix,
                 self._shell_bin,
                 command,
                 cwd=self.workdir,
@@ -1384,6 +1392,7 @@ def run_session(
     retry_tool: Callable[[dict[str, Any]], bool] | None = None,
     task_id: str | None = None,
     system: str = SYSTEM,
+    initial_messages: Sequence[dict[str, Any]] | None = None,
     snapshot_callback: Callable[[], str] | None = None,
     compact_threshold_tokens: int | None = None,
     compact_tail_tokens: int | None = None,
@@ -1519,19 +1528,24 @@ def run_session(
                     },
                 )
         else:
-            if not task:
+            if not task and not initial_messages:
                 raise ValueError("A new session requires a task")
             integrity_warnings = check_session_integrity(db, saved_state=None)
+            seed_messages = (
+                [copy.deepcopy(m) for m in initial_messages]
+                if initial_messages
+                else [{"role": "system", "content": system}]
+            )
             state = {
                 "id": new_id(),
                 "origin": provider.identity,
                 "provider": provider.identity,
                 "workspace": ws_identity,
                 "git_commit_short": git_commit_short,
-                "phase": "complete",
+                "phase": "model" if (initial_messages and task is None) else "complete",
                 "tasks": [],
                 "draft_paths": [],
-                "messages": [{"role": "system", "content": system}],
+                "messages": seed_messages,
                 "pending_hash": None,
                 "last_prompt_tokens": 0,
                 "last_prompt_msg_count": 0,
@@ -1550,6 +1564,10 @@ def run_session(
                 "total_tokens": 0,
                 "warnings": [w.to_dict() for w in integrity_warnings],
             }
+            if initial_messages and task is None:
+                if task_id is not None:
+                    state["task_id"] = task_id
+                checkpoint(db, state, "fork_resume", {"initial_messages": len(seed_messages)})
 
         if task is not None:
             if provider.protocol == "chat_completions":
