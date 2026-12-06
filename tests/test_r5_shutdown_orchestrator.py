@@ -741,9 +741,7 @@ def test_midrun_anti_starvation_wake_stagger_cap_early_and_integration_silence(t
         provider=_mock_provider(),
         workers_count=3,
         midrun_idle_wake_sec=240.0,
-        midrun_idle_early_sec=120.0,
-        midrun_idle_stagger_sec=30.0,
-        max_midrun_idle_probes=2,
+        max_midrun_idle_probes=1,
     )
     orch = MultiWorkerOrchestrator(cfg, adapter=_FakeAdapter(spec))
     board = BoardService(tmp_path / "board.sqlite3")
@@ -761,7 +759,8 @@ def test_midrun_anti_starvation_wake_stagger_cap_early_and_integration_silence(t
         orch._enter_idle_parked("w3", now_mono=110.0)
 
         all_tasks = board.list_tasks(limit=1000)
-        # Before 240s with no new done/note -> nobody wakes.
+        # Before 240s -> nobody wakes (even if a board note is posted; early_sec removed in TB4-R2-2.2).
+        board.post_note("Module B halfway", worker_id="w1")
         assert orch._try_claim_midrun_idle_wake("w2", all_tasks=all_tasks, now_mono=300.0) is False
         assert orch._try_claim_midrun_idle_wake("w3", all_tasks=all_tasks, now_mono=300.0) is False
 
@@ -770,28 +769,20 @@ def test_midrun_anti_starvation_wake_stagger_cap_early_and_integration_silence(t
         assert orch._try_claim_midrun_idle_wake("w2", all_tasks=all_tasks, now_mono=360.0) is True
         assert orch._midrun_probe_count["w2"] == 1
 
-        # Stagger blocks w3 for 30s (until t >= 390).
-        assert orch._try_claim_midrun_idle_wake("w3", all_tasks=all_tasks, now_mono=389.0) is False
-        assert orch._try_claim_midrun_idle_wake("w3", all_tasks=all_tasks, now_mono=390.0) is True
+        # Once w2 is popped, w3 (>= 240s idle) is next longest-idle eligible worker.
+        assert orch._try_claim_midrun_idle_wake("w3", all_tasks=all_tasks, now_mono=360.0) is True
         assert orch._midrun_probe_count["w3"] == 1
 
-        # w2 re-parks at t=400. Second probe requires 2x backoff (480s -> t=880), unless early signal arrives.
+        # 1-probe cap reached (frozen TB4-R2 default): even after 5000s, w2 will NOT wake again until reset.
         orch._enter_idle_parked("w2", now_mono=400.0)
-        assert orch._try_claim_midrun_idle_wake("w2", all_tasks=all_tasks, now_mono=640.0) is False
-        # Post a board note -> early trigger reduces base from 240s to 120s (2x backoff = 240s -> t=640!).
-        board.post_note("Module B halfway", worker_id="w1")
-        assert orch._try_claim_midrun_idle_wake("w2", all_tasks=all_tasks, now_mono=640.0) is True
-        assert orch._midrun_probe_count["w2"] == 2
-
-        # 2-probe cap reached: even after 2000s, w2 will NOT wake again until reset.
-        orch._enter_idle_parked("w2", now_mono=650.0)
         assert orch._try_claim_midrun_idle_wake("w2", all_tasks=all_tasks, now_mono=5000.0) is False
 
-        # Integration finale: finish t2 -> unlocks [INTEGRATION], w1 claims it -> w3 stays SILENTLY parked!
+        # Integration finale: finish t2 -> unlocks [INTEGRATION], w1 claims it -> idle peers stay SILENTLY parked!
         _, _, integ = board.complete_task(t2.id, worker_id="w1", summary="module B done")
         assert integ is not None
         board.claim_task(integ.id, worker_id="w1")
         assert board.integration_state()[0] == IntegrationState.IN_PROGRESS
+        orch._midrun_probe_count["w3"] = 0
         orch._enter_idle_parked("w3", now_mono=650.0)
         all_tasks_integ = board.list_tasks(limit=1000)
         assert orch._try_claim_midrun_idle_wake("w3", all_tasks=all_tasks_integ, now_mono=5000.0) is False
@@ -926,8 +917,6 @@ def test_midrun_probe_rational_pass_preserves_worker_thread_survival(
         wall_timeout_sec=10,
         max_idle_completions=1,  # Turn 1 completes t1 (count=1); any probe increment would immediately kill w2!
         midrun_idle_wake_sec=0.05,
-        midrun_idle_early_sec=0.05,
-        midrun_idle_stagger_sec=0.01,
         max_midrun_idle_probes=2,
         cold_start_barrier_timeout_sec=5.0,
         skip_verifier=True,
@@ -940,12 +929,12 @@ def test_midrun_probe_rational_pass_preserves_worker_thread_survival(
     assert res.run_state.status == RunStatus.COMPLETED
     assert len(w2_probes_seen) == 2
     assert w2_claimed_late_task.is_set()
-    # Mid-run wake prompt embeds live board snapshot and all 3 choices.
+    # Mid-run wake prompt embeds live board snapshot with silent-wait as primary Option 1.
     assert "Current board snapshot (`board list`)" in w2_probes_seen[0]
     assert "Long part 2" in w2_probes_seen[0]
-    assert "1. Post and claim 1 orthogonal" in w2_probes_seen[0]
-    assert "2. Post a brief `board note`" in w2_probes_seen[0]
-    assert "3. Reply briefly" in w2_probes_seen[0]
+    assert "1. Stay silent / wait" in w2_probes_seen[0]
+    assert '2. Post and claim 1 concrete task atomically via `board post "<title>" --claim`' in w2_probes_seen[0]
+    assert "3. Post a brief `board note`" in w2_probes_seen[0]
 
 
 # ---------------------------------------------------------------------------
@@ -973,10 +962,11 @@ def test_ambient_board_list_snapshot_and_subtask_guidance_alignment(
     assert "2-4" not in w1_pf
     assert w1_git.split("## Workspace synchronization")[0] == w1_pf.split("## Workspace synchronization")[0]
 
-    # 2. Mid-run wake prompt embeds snapshot cleanly.
+    # 2. Mid-run wake prompt embeds snapshot cleanly with silent-wait primary option.
     wake_prompt = _build_midrun_idle_wake_prompt("summary: 2 total (0 open, 1 in_progress, 1 done)")
     assert "summary: 2 total" in wake_prompt
-    assert "1. Post and claim 1 orthogonal" in wake_prompt
+    assert "1. Stay silent / wait" in wake_prompt
+    assert "hidden-config stress test" not in wake_prompt
 
     # 3. Live orchestrator embeds compact `board list` snapshot in peer startup prompt & open-task wake prompt.
     run_dir = tmp_path / "run-ambient"

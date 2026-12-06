@@ -861,10 +861,11 @@ def test_symmetric_prompts_and_run_config_offboard_knobs(tmp_path: Path) -> None
         )
         assert git_p.split("## Git Workspace")[0] == pf_p.split("## ProvenanceFS Workspace")[0]
 
-    # Mid-run idle wake prompt mentions `board post "<title>" --claim`
+    # Mid-run idle wake prompt has silent-wait as Option 1 and mentions `board post "<title>" --claim` in Option 2
     wake_prompt = _build_midrun_idle_wake_prompt("summary: 2 total")
     assert 'board post "<title>" --claim' in wake_prompt
-    assert "1. Post and claim 1 orthogonal" in wake_prompt
+    assert "1. Stay silent / wait" in wake_prompt
+    assert "2. Post and claim 1 concrete task" in wake_prompt
 
     # Hold reminder notice mentions `board post "<title>" --claim`
     task_dir = _make_fake_task_dir(tmp_path)

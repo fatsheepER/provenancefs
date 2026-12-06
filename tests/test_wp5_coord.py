@@ -363,8 +363,9 @@ def test_hard_cap_formula_and_strengthened_arm_symmetric_prompts(tmp_path: Path)
     for w1_prompt in (w1_git, w1_pf):
         assert "3-6" in w1_prompt
         assert "board post" in w1_prompt
-        assert "read-only inspection" in w1_prompt
-        assert "BEFORE running exploratory/prototype Python scripts, editing source files" in w1_prompt
+        assert "read-only structural inspection" in w1_prompt
+        assert "save deep investigation, prototyping, or editing source files for AFTER posting and claiming" in w1_prompt
+        assert w1_prompt.count("3-6 concrete, independent subtasks") == 1
     # Strictly arm-symmetric outside workspace section.
     assert w1_git.split("## Git Workspace")[0] == w1_pf.split("## ProvenanceFS Workspace")[0]
 

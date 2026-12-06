@@ -623,7 +623,7 @@ def test_cold_start_barrier_timeout_releases_peer_worker_with_guidance(
     assert w1_started.is_set()
     assert w2_started.is_set(), "w2 should have been released when cold-start barrier elapsed"
     assert elapsed < 2.8, f"Expected w2 release well before wall_timeout, took {elapsed:.2f}s"
-    assert "first 1-2 quick exploration turns" in captured_prompts["w1"]
+    assert "single batch/turn" in captured_prompts["w1"]
     assert "cold-start wait elapsed" in captured_prompts["w2"]
     assert "board list" in captured_prompts["w2"]
     assert "without duplicating Worker 1's work" in captured_prompts["w2"]

@@ -1005,7 +1005,7 @@ class View:
             for inode in list(self._dirty):
                 self._freeze_inode(inode)
             # If called from `pf publish` / `pf sync` / `pf discard` chained inside an
-            # active `bash` CPR window (e.g. `python3 solve.py && pf publish`), flush
+            # active `bash` CPR window (e.g. `make build && pf publish`), flush
             # buffered command entries to SQLite/CAS and immediately reopen the same
             # command window so the outer `end_command(cid)` still succeeds and merges results.
             if self._cmd is not None and self._cmd.entries:

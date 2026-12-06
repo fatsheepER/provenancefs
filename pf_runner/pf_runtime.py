@@ -130,13 +130,12 @@ def build_pf_workspace_prompt() -> str:
     """Concise workspace synchronization reference for the PF arm (symmetric with Git)."""
     return (
         "Workspace synchronization (PF):\n"
-        "- Publish edits/artifacts to trunk via `pf` (sync before conflicts/`[INTEGRATION]`); "
+        "- Publish edits/artifacts via `pf` (sync before conflicts/`[INTEGRATION]`); "
         "never paste file contents into `board note`.\n"
         "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
-        "`pf discard [paths...] -m \"<lesson>\"` "
-        "(`pf log [path[@vN]]`, `pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, `pf run --at-base`).\n"
-        "- Optional: `pf note <path> \"<caveat>\"` pins file invariants/contracts/gotchas—"
-        "unlike `board note` (scrolls off), PF auto-pushes it inline on peer read/edit."
+        "`pf discard [paths...] -m \"<lesson>\"`, `pf log [path[@vN]]`, "
+        "`pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, `pf run --at-base`.\n"
+        "- Optional: `pf note <path> \"<caveat>\"` attaches a per-file note shown on peer read/edit."
     )
 
 

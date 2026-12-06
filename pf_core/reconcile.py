@@ -8,8 +8,9 @@ Handles:
   local conflict slice plus peer note and verification status.
 - Tier 2 (Artifact) & binary files: detects concurrent peer updates without
   corrupting binary bytes, returning both sides' producer command, exit code,
-  and ISO-8601 UTC timestamp; supports resolution via re-computation or explicit
-  `--ours` / `--resolve` override with preserved dual-parent DAG lineage.
+  ISO-8601 UTC timestamp, validation status, and upstream input freshness
+  relative to current trunk; supports resolution via re-computation or explicit
+  `--theirs` / `--ours` / `--resolve` override with preserved lineage.
 - Structural conflicts (`delete/modify`, `type`, `mode`, `link target`,
   `directory/file` parent coherence).
 """
@@ -17,6 +18,7 @@ Handles:
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import stat
@@ -292,15 +294,30 @@ class Reconciliation:
         head: int,
         merged_text: dict[tuple[str | None, str | None, str | None], tuple[bytes | None, str | None, list[str], int | None]]
         | None = None,
+        *,
+        op: str = "publish",
     ) -> None:
         self.store = store
         self.db = store.db
         self.session = session
         self.head = int(head)
+        self.op = op
         self.versions: dict[int | None, VersionSnapshot] = {None: ABSENT}
         self.public: dict[str, VersionSnapshot] = {}
         self.merged_text = merged_text
         self.marker_sizes: dict[str, int | None] = {}
+        self._table_cols_cache: dict[str, set[str]] = {}
+
+    def _table_columns(self, table: str) -> set[str]:
+        cached = self._table_cols_cache.get(table)
+        if cached is not None:
+            return cached
+        try:
+            cols = {str(r["name"]) for r in self.db.execute(f"PRAGMA table_info({table})").fetchall()}
+        except sqlite3.OperationalError:
+            cols = set()
+        self._table_cols_cache[table] = cols
+        return cols
 
     def version(self, vid: int | None) -> VersionSnapshot:
         if vid is None:
@@ -430,8 +447,229 @@ class Reconciliation:
         except KeyError:
             raise MergeInputsChanged from None
 
-    def producer_provenance(self, version: VersionSnapshot) -> dict[str, Any]:
-        """Collect producer command, exit code, and UTC timestamp for a version (Tier 2 conflict detail)."""
+    def _version_in_history(self, path: str, version_id: int) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM history WHERE path = ? AND version = ? AND publication <= ? LIMIT 1",
+            (path, int(version_id), self.head),
+        ).fetchone()
+        return row is not None
+
+    def _path_ever_in_history(self, path: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM history WHERE path = ? AND publication <= ? LIMIT 1",
+            (path, self.head),
+        ).fetchone()
+        return row is not None
+
+    def _draft_built_on_trunk_version(self, draft_vid: int, trunk_vid: int) -> bool:
+        row = self.db.execute("SELECT previous FROM versions WHERE id = ?", (int(draft_vid),)).fetchone()
+        if row is not None and row["previous"] is not None and int(row["previous"]) == int(trunk_vid):
+            return True
+        try:
+            mp = self.db.execute(
+                "SELECT 1 FROM pf_merge_parents WHERE version = ? AND parent = ? LIMIT 1",
+                (int(draft_vid), int(trunk_vid)),
+            ).fetchone()
+            if mp is not None:
+                return True
+        except sqlite3.OperationalError:
+            pass
+        return False
+
+    def artifact_input_freshness(
+        self,
+        version: VersionSnapshot,
+        *,
+        act_id: str | None,
+        write_done_ns: int | None = None,
+        exact_causal: bool | None = None,
+    ) -> dict[str, Any]:
+        """Compare a binary/artifact version's upstream inputs against current trunk (`self.head`).
+
+        Strictly reports objective facts (using `pf_artifact_inputs` when present with graceful
+        fallback to `pf_activity_reads`), never making an automated resolution decision.
+        """
+        if version.id is None or act_id is None:
+            return {
+                "status": "unknown",
+                "source": "none",
+                "trunk_head": self.head,
+                "total_inputs": 0,
+                "fresh_count": 0,
+                "stale_count": 0,
+                "local_draft_count": 0,
+                "untracked_count": 0,
+                "stale_inputs": [],
+                "local_draft_inputs": [],
+                "fresh_inputs": [],
+            }
+
+        input_rows: list[tuple[str, int, int, str | None, int]] = []
+        source = "activity_reads"
+        used_exact_table = False
+        try:
+            ai_rows = self.db.execute(
+                """
+                SELECT ai.input_path, v.id AS input_version_id, v.version AS input_version_num,
+                       v.sha256 AS input_sha256, v.mode AS input_mode
+                FROM pf_artifact_inputs ai
+                JOIN versions v ON v.id = ai.input_version
+                WHERE ai.act_id = ? AND ai.artifact_path = ? AND ai.artifact_version = ?
+                  AND ai.input_path != ?
+                ORDER BY ai.input_path ASC
+                """,
+                (act_id, version.path, int(version.id), version.path),
+            ).fetchall()
+            if exact_causal or ai_rows:
+                used_exact_table = True
+                source = "pf_artifact_inputs"
+                input_rows = [
+                    (
+                        str(r["input_path"]),
+                        int(r["input_version_id"]),
+                        int(r["input_version_num"]),
+                        r["input_sha256"],
+                        int(r["input_mode"]),
+                    )
+                    for r in ai_rows
+                ]
+        except sqlite3.OperationalError:
+            used_exact_table = False
+
+        if not used_exact_table:
+            read_cols = self._table_columns("pf_activity_reads")
+            ts_select = "r.first_read_ns" if "first_read_ns" in read_cols else "NULL AS first_read_ns"
+            try:
+                r_rows = self.db.execute(
+                    f"""
+                    SELECT r.path AS input_path, v.id AS input_version_id, v.version AS input_version_num,
+                           v.sha256 AS input_sha256, v.mode AS input_mode, {ts_select}
+                    FROM pf_activity_reads r
+                    JOIN versions v ON v.id = r.version
+                    WHERE r.act_id = ? AND r.path != ?
+                    ORDER BY r.path ASC
+                    """,
+                    (act_id, version.path),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                r_rows = []
+            seen_inputs: set[str] = set()
+            for r in r_rows:
+                in_path = str(r["input_path"])
+                if in_path in seen_inputs:
+                    continue
+                read_ns = int(r["first_read_ns"]) if r["first_read_ns"] is not None else None
+                if read_ns is not None and write_done_ns is not None and read_ns > write_done_ns:
+                    continue
+                seen_inputs.add(in_path)
+                input_rows.append(
+                    (
+                        in_path,
+                        int(r["input_version_id"]),
+                        int(r["input_version_num"]),
+                        r["input_sha256"],
+                        int(r["input_mode"]),
+                    )
+                )
+
+        stale_inputs: list[dict[str, Any]] = []
+        local_draft_inputs: list[dict[str, Any]] = []
+        fresh_inputs: list[str] = []
+        untracked_count = 0
+
+        for in_path, built_vid, built_vnum, built_sha256, built_mode in input_rows:
+            built_handle = f"{in_path}@v{built_vnum}"
+            trunk_v = self.public_version(in_path)
+            if trunk_v.id is None or trunk_v.mode == 0:
+                if self._path_ever_in_history(in_path):
+                    stale_inputs.append(
+                        {
+                            "path": in_path,
+                            "built_version": built_handle,
+                            "trunk_version": "deleted",
+                            "state": "deleted_on_trunk",
+                        }
+                    )
+                else:
+                    untracked_count += 1
+                    local_draft_inputs.append(
+                        {
+                            "path": in_path,
+                            "built_version": built_handle,
+                            "trunk_version": "untracked",
+                            "state": "untracked_on_trunk",
+                        }
+                    )
+                continue
+
+            if trunk_v.id == built_vid or (
+                trunk_v.sha256 is not None
+                and built_sha256 is not None
+                and trunk_v.sha256 == built_sha256
+                and trunk_v.mode == built_mode
+            ):
+                fresh_inputs.append(built_handle)
+                continue
+
+            trunk_handle = trunk_v.handle or f"{in_path}@v{trunk_v.version}"
+            if self._version_in_history(in_path, built_vid):
+                stale_inputs.append(
+                    {
+                        "path": in_path,
+                        "built_version": built_handle,
+                        "trunk_version": trunk_handle,
+                        "state": "stale",
+                    }
+                )
+            elif self._draft_built_on_trunk_version(built_vid, trunk_v.id):
+                local_draft_inputs.append(
+                    {
+                        "path": in_path,
+                        "built_version": built_handle,
+                        "trunk_version": trunk_handle,
+                        "state": "local_draft_on_trunk",
+                    }
+                )
+            else:
+                stale_inputs.append(
+                    {
+                        "path": in_path,
+                        "built_version": built_handle,
+                        "trunk_version": trunk_handle,
+                        "state": "stale",
+                    }
+                )
+
+        total_inputs = len(input_rows)
+        stale_count = len(stale_inputs)
+        local_draft_count = len(local_draft_inputs) - untracked_count
+        fresh_count = len(fresh_inputs)
+
+        if total_inputs == 0:
+            status = "no_inputs" if exact_causal else "unknown"
+        elif stale_count > 0:
+            status = "stale"
+        elif local_draft_count > 0 or untracked_count > 0:
+            status = "local_draft"
+        else:
+            status = "fresh"
+
+        return {
+            "status": status,
+            "source": source,
+            "trunk_head": self.head,
+            "total_inputs": total_inputs,
+            "fresh_count": fresh_count,
+            "stale_count": stale_count,
+            "local_draft_count": local_draft_count,
+            "untracked_count": untracked_count,
+            "stale_inputs": stale_inputs,
+            "local_draft_inputs": local_draft_inputs,
+            "fresh_inputs": fresh_inputs,
+        }
+
+    def producer_provenance(self, version: VersionSnapshot, *, session_hint: str | None = None) -> dict[str, Any]:
+        """Collect producer command, exit code, UTC timestamp, validation, and input freshness for a version."""
         if version.id is None:
             return {
                 "version": None,
@@ -441,11 +679,16 @@ class Reconciliation:
                 "cmd": None,
                 "exit_code": None,
                 "timestamp": None,
+                "verification": self._peer_verification_status("", None, None),
+                "freshness": self.artifact_input_freshness(version, act_id=None),
             }
+        write_cols = self._table_columns("pf_activity_writes")
+        write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
+        exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
         act_row = self.db.execute(
-            """
+            f"""
             SELECT a.act_id, a.session_id, a.cmd, a.cwd, a.exit_code, a.duration_ms,
-                   a.started_ns, a.ended_ns
+                   a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}
             FROM pf_activity_writes w
             JOIN activities a ON a.act_id = w.act_id
             WHERE w.path = ? AND w.version = ?
@@ -454,7 +697,14 @@ class Reconciliation:
             """,
             (version.path, version.id),
         ).fetchone()
-        if act_row is None:
+        write_done_ns: int | None = None
+        exact_causal: bool | None = None
+        if act_row is not None:
+            if act_row["write_done_ns"] is not None:
+                write_done_ns = int(act_row["write_done_ns"])
+            if act_row["exact_causal"] is not None:
+                exact_causal = bool(act_row["exact_causal"])
+        else:
             act_row = self.db.execute(
                 """
                 SELECT a.act_id, a.session_id, a.cmd, a.cwd, a.exit_code, a.duration_ms,
@@ -472,15 +722,30 @@ class Reconciliation:
             if act_row is not None
             else version.mtime_ns
         )
+        act_id = str(act_row["act_id"]) if act_row is not None else None
+        eff_session = (
+            str(act_row["session_id"])
+            if act_row is not None and act_row["session_id"]
+            else (session_hint or version.author)
+        )
+        verification = self._peer_verification_status(version.path, eff_session, version.id)
+        freshness = self.artifact_input_freshness(
+            version,
+            act_id=act_id,
+            write_done_ns=write_done_ns,
+            exact_causal=exact_causal,
+        )
         return {
             "version": version.handle,
             "tier": int(version.tier),
             "sha256_short": version.sha256_short,
             "size": version.size,
-            "act_id": str(act_row["act_id"]) if act_row is not None else None,
+            "act_id": act_id,
             "cmd": str(act_row["cmd"]) if act_row is not None else None,
             "exit_code": int(act_row["exit_code"]) if (act_row is not None and act_row["exit_code"] is not None) else None,
             "timestamp": _iso_from_ns(ts_ns),
+            "verification": verification,
+            "freshness": freshness,
         }
 
     def _peer_verification_status(self, path: str, peer_session: str | None, peer_vid: int | None) -> dict[str, Any]:
@@ -684,6 +949,44 @@ class Reconciliation:
                 (self.session, path, desired.id, peer.id),
             )
 
+    def _conflict_advice(self, path: str, kind: str) -> str:
+        if self.op == "sync":
+            return {
+                "text": (
+                    f"Edit `{path}` to resolve conflict markers (or adopt peer via `pf sync --theirs {path}`), "
+                    "then run `pf sync` again."
+                ),
+                "artifact": (
+                    f"Choose one: adopt peer (`pf sync --theirs {path}`), keep yours (`pf sync --ours {path}`), "
+                    f"or rebuild `{path}` against latest trunk."
+                ),
+                "binary": (
+                    f"Choose one: adopt peer (`pf sync --theirs {path}`), keep yours (`pf sync --ours {path}`), "
+                    f"or rebuild `{path}` against latest trunk."
+                ),
+                "directory/file": (
+                    "Review the private subtree and public changes. Select the whole subtree and pass `pf sync --resolve`."
+                ),
+            }.get(
+                kind,
+                f"Adopt peer (`pf sync --theirs {path}`) or choose the desired state and run `pf sync --resolve {path}`.",
+            )
+        return {
+            "text": "Edit this file in the same session, remove the PF conflict markers, then run `pf publish` again.",
+            "artifact": (
+                f"Choose one: adopt peer (`pf sync --theirs {path}`), keep yours (`pf publish --ours {path} -m \"...\"`), "
+                f"or rebuild `{path}` against latest trunk."
+            ),
+            "binary": (
+                f"Choose one: adopt peer (`pf sync --theirs {path}`), keep yours (`pf publish --ours {path} -m \"...\"`), "
+                f"or rebuild `{path}` against latest trunk."
+            ),
+            "directory/file": "Review the private subtree and public changes. Select the whole subtree and pass `--resolve`.",
+        }.get(
+            kind,
+            f"Choose the desired state for `{path}` in this session, then run `pf publish --resolve {path} -m \"...\"`.",
+        )
+
     def conflict(
         self,
         path: str,
@@ -695,24 +998,11 @@ class Reconciliation:
         excerpt: list[str],
     ) -> dict[str, Any]:
         why = self.peer_info(path, kind)
-        advice = {
-            "text": "Edit this file in the same session, remove the PF conflict markers, then run `pf publish` again.",
-            "artifact": (
-                f"Re-compute `{path}` against latest trunk, or run `pf publish --ours {path} -m \"...\"` "
-                "to explicitly publish your version."
-            ),
-            "binary": (
-                f"Update `{path}` in this session, or run `pf publish --ours {path} -m \"...\"` "
-                "to explicitly publish your version."
-            ),
-            "directory/file": "Review the private subtree and public changes. Select the whole subtree and pass `--resolve`.",
-        }.get(
-            kind,
-            f"Choose the desired state for `{path}` in this session, then run `pf publish --resolve {path} -m \"...\"`.",
-        )
+        advice = self._conflict_advice(path, kind)
         detail: dict[str, Any] = {
             "path": path,
             "kind": kind,
+            "op": self.op,
             "is_tier2": bool(ours.is_tier2 or peer.is_tier2),
             "base": base.handle,
             "draft": ours.handle,
@@ -724,15 +1014,22 @@ class Reconciliation:
         if kind == "text":
             detail["marker_size"] = self.marker_sizes.get(path) or 7
         if kind in ("artifact", "binary"):
-            ours_prod = self.producer_provenance(ours)
-            peer_prod = self.producer_provenance(peer)
+            ours_prod = self.producer_provenance(ours, session_hint=self.session)
+            peer_prod = self.producer_provenance(peer, session_hint=why.get("author"))
             peer_prod["author"] = why.get("author")
             peer_prod["author_label"] = why.get("author_label")
             peer_prod["publication"] = why.get("publication")
             peer_prod["reason"] = why.get("reason")
             peer_prod["note"] = why.get("note")
+            if why.get("verification") is not None:
+                peer_prod["verification"] = why["verification"]
             detail["ours_producer"] = ours_prod
             detail["peer_producer"] = peer_prod
+            detail["freshness_comparison"] = {
+                "trunk_head": self.head,
+                "ours": ours_prod["freshness"],
+                "peer": peer_prod["freshness"],
+            }
 
         self.db.execute(
             """
@@ -805,6 +1102,8 @@ def reconcile(
     pull: bool = True,
     resolved: Iterable[str] = (),
     ours_override: bool = False,
+    theirs_override: bool = False,
+    override_paths: Iterable[str] | None = None,
     merged_text: dict[tuple[str | None, str | None, str | None], tuple[bytes | None, str | None, list[str], int | None]]
     | None = None,
     publish: bool = True,
@@ -814,11 +1113,27 @@ def reconcile(
 
     Returns `(candidate_version_ids_by_path, conflicts)`.
     """
-    state = Reconciliation(store, session, head, merged_text)
+    if ours_override and theirs_override:
+        raise ValueError("cannot combine --ours and --theirs")
+
+    op = "publish" if publish else "sync"
+    state = Reconciliation(store, session, head, merged_text, op=op)
     db = store.db
     basis = int(store.session(session)["basis"])
     selected = set(paths)
     resolved_set = set(resolved)
+    override_scope: set[str] | None = set(override_paths) if override_paths else None
+
+    def _in_override_scope(p: str) -> bool:
+        if not override_scope:
+            return True
+        return any(_includes(p, root) for root in override_scope)
+
+    def _record_sync_theirs_event(p: str, adopted_ver: VersionSnapshot) -> None:
+        db.execute(
+            "INSERT INTO events(session, op, path, version, basis, pid, ts_ns) VALUES(?, 'sync_theirs', ?, ?, ?, ?, ?)",
+            (session, p, adopted_ver.id, head, os.getpid(), time.time_ns()),
+        )
 
     drafts = {str(r["path"]): r for r in db.execute("SELECT * FROM changes WHERE session=?", (session,))}
     try:
@@ -837,6 +1152,7 @@ def reconcile(
     candidate: dict[str, VersionSnapshot] = {}
     conflicts: dict[str, dict[str, Any]] = {}
     pulled_raw: dict[str, tuple[VersionSnapshot, VersionSnapshot]] = {}
+    adopted_theirs_paths: set[str] = set()
     merged_raw: dict[str, tuple[VersionSnapshot, VersionSnapshot, VersionSnapshot, VersionSnapshot]] = {}
 
     if pull and head > basis:
@@ -861,6 +1177,7 @@ def reconcile(
         latest = state.peer_info(root, str(detail.get("kind", "")))
         if latest.get("publication") != (detail.get("peer") or {}).get("publication"):
             detail["peer"] = latest
+            detail["op"] = op
             peer_ver = state.public_version(root)
             detail["public"] = peer_ver.handle
             detail["next"] = "Trunk advanced since this conflict was reported. Review the latest peer state and resolve again."
@@ -870,13 +1187,24 @@ def reconcile(
                 if stat.S_ISREG(peer_c.mode) and len({ours_c.sha256, base_c.sha256, peer_c.sha256}) == 3:
                     _, _, detail["diff"], _ = state.text_result(ours_c, base_c, peer_c)
             elif detail.get("kind") in ("artifact", "binary"):
-                peer_prod = state.producer_provenance(peer_ver)
+                draft_row = drafts.get(root)
+                ours_ver = state.version(draft_row["version"]) if draft_row is not None else state.local(root)
+                ours_prod = state.producer_provenance(ours_ver, session_hint=session)
+                peer_prod = state.producer_provenance(peer_ver, session_hint=latest.get("author"))
                 peer_prod["author"] = latest.get("author")
                 peer_prod["author_label"] = latest.get("author_label")
                 peer_prod["publication"] = latest.get("publication")
                 peer_prod["reason"] = latest.get("reason")
                 peer_prod["note"] = latest.get("note")
+                if latest.get("verification") is not None:
+                    peer_prod["verification"] = latest["verification"]
+                detail["ours_producer"] = ours_prod
                 detail["peer_producer"] = peer_prod
+                detail["freshness_comparison"] = {
+                    "trunk_head": head,
+                    "ours": ours_prod["freshness"],
+                    "peer": peer_prod["freshness"],
+                }
             db.execute(
                 "UPDATE pf_conflicts SET peer=?, detail=? WHERE session=? AND path=?",
                 (peer_ver.id, json.dumps(detail, ensure_ascii=False), session, root),
@@ -901,12 +1229,26 @@ def reconcile(
         peer = state.public_version(path)
         ours = state.version(draft["version"]) if draft is not None else state.local(path)
         base = state.version(draft["base"]) if draft is not None else peer
+        orig_ours = ours
+        orig_base = base
+        resolved_with_ours = False
 
         if conflict is not None:
             detail = json.loads(conflict["detail"])
             kind_prev = str(detail.get("kind", ""))
             is_binary_or_artifact = kind_prev in ("artifact", "binary")
-            explicitly_resolved = (path in resolved_set) or (ours_override and is_binary_or_artifact)
+            in_scope = _in_override_scope(path)
+
+            if theirs_override and in_scope and kind_prev != "directory/file":
+                db.execute("DELETE FROM pf_conflicts WHERE session=? AND path=?", (session, path))
+                _record_sync_theirs_event(path, peer)
+                if summary is not None and not _is_dir_only_change(orig_ours, peer):
+                    pulled_raw[path] = (orig_ours, peer)
+                    adopted_theirs_paths.add(path)
+                updates[path] = peer
+                continue
+
+            explicitly_resolved = (path in resolved_set) or (ours_override and in_scope and is_binary_or_artifact)
 
             if kind_prev == "text":
                 fixed_text = ours.id != conflict["work"]
@@ -915,15 +1257,38 @@ def reconcile(
                     raw = _read_version_content(state.store, ours)
                     has_markers = conflict_markers_present(raw, int(detail.get("marker_size") or 7))
                 if has_markers or (path not in resolved_set and not fixed_text):
+                    detail["op"] = op
+                    detail["next"] = state._conflict_advice(path, kind_prev)
                     conflicts[path] = detail
                     continue
             else:
                 recomputed = is_binary_or_artifact and ours.id != conflict["work"]
                 if not explicitly_resolved and not recomputed:
+                    detail["op"] = op
+                    detail["next"] = state._conflict_advice(path, kind_prev)
+                    if is_binary_or_artifact:
+                        ours_prod = state.producer_provenance(ours, session_hint=session)
+                        peer_prod = state.producer_provenance(peer, session_hint=(detail.get("peer") or {}).get("author"))
+                        why = detail.get("peer") or {}
+                        peer_prod["author"] = why.get("author")
+                        peer_prod["author_label"] = why.get("author_label")
+                        peer_prod["publication"] = why.get("publication")
+                        peer_prod["reason"] = why.get("reason")
+                        peer_prod["note"] = why.get("note")
+                        if why.get("verification") is not None:
+                            peer_prod["verification"] = why["verification"]
+                        detail["ours_producer"] = ours_prod
+                        detail["peer_producer"] = peer_prod
+                        detail["freshness_comparison"] = {
+                            "trunk_head": head,
+                            "ours": ours_prod["freshness"],
+                            "peer": peer_prod["freshness"],
+                        }
                     conflicts[path] = detail
                     continue
                 if explicitly_resolved or recomputed:
                     base = peer
+                    resolved_with_ours = bool(ours_override and in_scope and is_binary_or_artifact)
 
             if ours.id is not None and ours.value != peer.value:
                 old_peer = (
@@ -935,19 +1300,30 @@ def reconcile(
             db.execute("DELETE FROM pf_conflicts WHERE session=? AND path=?", (session, path))
 
         result, kind, excerpt = state.merge(path, base, ours, peer)
-        if kind in ("artifact", "binary") and ours_override:
+        if kind is not None and kind != "directory/file" and theirs_override and _in_override_scope(path):
+            _record_sync_theirs_event(path, peer)
+            result = peer
+            kind = None
+            excerpt = []
+            if summary is not None and not _is_dir_only_change(orig_ours, peer):
+                pulled_raw[path] = (orig_ours, peer)
+                adopted_theirs_paths.add(path)
+        elif kind in ("artifact", "binary") and ours_override and _in_override_scope(path):
             # Explicit `--ours` override on Tier 2 / binary conflict preserves dual-parent DAG lineage!
             result = state.merge_version(path, ours, peer, ours.mode, blob=ours)
             kind = None
             excerpt = []
+            resolved_with_ours = True
 
         if kind is not None:
             conflicts[path] = state.conflict(path, kind, result, base, ours, peer, excerpt)
         else:
             if result.value != peer.value:
                 candidate[path] = result
-            if summary is not None and not _is_dir_only_change(ours, result):
-                if ours.value == base.value and peer.value != base.value:
+            if summary is not None and path not in adopted_theirs_paths and not _is_dir_only_change(orig_ours, result):
+                if resolved_with_ours and result.id != orig_ours.id and result.id != peer.id:
+                    merged_raw[path] = (orig_base, orig_ours, peer, result)
+                elif ours.value == base.value and peer.value != base.value:
                     pulled_raw[path] = (ours, peer)
                 elif (
                     ours.value != base.value
@@ -1003,9 +1379,15 @@ def reconcile(
     if summary is not None:
         for conflict_path in conflicts:
             pulled_raw.pop(conflict_path, None)
+            adopted_theirs_paths.discard(conflict_path)
             merged_raw.pop(conflict_path, None)
         summary["pulled"] = [
-            {"path": p, "old": old, "peer": peer}
+            {
+                "path": p,
+                "old": old,
+                "peer": peer,
+                "resolution": "theirs" if p in adopted_theirs_paths else None,
+            }
             for p, (old, peer) in sorted(pulled_raw.items())
             if p in updates
         ]

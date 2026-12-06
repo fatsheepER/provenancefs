@@ -410,4 +410,4 @@ def test_git_and_pf_workspace_prompts_stay_symmetric_without_refspec_coaching() 
     assert "`git push`" in git_p
     assert "HEAD:main" not in git_p
     assert "worker/" not in git_p
-    assert abs(len(git_p) - len(pf_p)) < 120
+    assert abs(len(git_p) - len(pf_p)) < 60

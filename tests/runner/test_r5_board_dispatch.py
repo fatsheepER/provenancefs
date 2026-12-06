@@ -436,8 +436,9 @@ def test_list_age_column_long_held_helper_and_cli_soft_reminder(tmp_path: Path) 
 
         expected_notice = (
             'notice: you have held t1 for 48m (0 open tasks); '
-            'run `board done t1 -m "..."` if finished, `board post` to split remaining polish, '
-            "or `board release t1` to hand off."
+            'run `board done t1 -m "..."` if finished or `board release t1` to hand off. '
+            "[INTEGRATION] unlocks only when all open/in_progress normal tasks close; "
+            "avoid spawning non-essential polish tasks."
         )
         lst_w1 = dispatch_board_cli(board, ["list"], worker_id="w1")
         assert lst_w1.exit_code == 0
