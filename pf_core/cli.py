@@ -160,7 +160,7 @@ _SUB_HELP: dict[str, str] = {
     ),
     "impact": (
         "usage: pf impact [--json] [paths...]\n"
-        "Show stale and fresh artifacts/commands/tests impacted by paths (defaults to session drafts).\n"
+        "Show stale and fresh artifacts and tests impacted by paths (defaults to session drafts).\n"
         "flags: --json, --help\n"
     ),
     "check": (

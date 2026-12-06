@@ -133,14 +133,13 @@ def test_compound_byte_identical_rebuild_publish_and_status_no_false_stale(tmp_p
         assert publish(store, "w2", "initial artifacts", boundary=view).state == "published"
         _write_via_view(view, "submission/solve.py", "SOLVE = 2  # refactor\n")
 
-        # Sanity check: before rebuilding, all 3 artifacts and a1 are genuinely stale.
+        # Sanity check: before rebuilding, all 3 artifacts are genuinely stale.
         before = runner.status()
         assert {a.artifact_path for a in before.staleness.stale_artifacts} == {
             "results/walk.npz",
             "results/jump.npz",
             "results/run.npz",
         }
-        assert [c.act_id for c in before.staleness.stale_commands] == ["a1"]
 
         # a2: compound bash command regenerates all 3 artifacts with IDENTICAL bytes
         # (mixing O_TRUNC overwrite and .tmp -> rename), then runs `pf publish` & `pf status`.
@@ -166,7 +165,7 @@ def test_compound_byte_identical_rebuild_publish_and_status_no_false_stale(tmp_p
         st_resp = cli.dispatch(["status"])
         assert st_resp.exit_code == 0
         assert "STALE ARTIFACTS: none" in st_resp.stdout
-        assert "STALE COMMANDS: none" in st_resp.stdout
+        assert "STALE COMMANDS" not in st_resp.stdout
 
         chk = runner.check()
         assert chk.is_fresh
@@ -248,7 +247,7 @@ def test_compound_content_changed_rebuild_status_without_publish(tmp_path: Path)
         st_json = json.loads(cli.dispatch(["status", "--json"]).stdout)
         assert st_json["fresh"] is True
         assert st_json["stale_artifacts"] == []
-        assert st_json["stale_commands"] == []
+        assert "stale_commands" not in st_json
         assert {d["handle"] for d in st_json["drafts"]} >= {"submission/solve.py@v2", "results/out.npz@v2"}
 
         # Command finishes cleanly and merges prior_flushes.
@@ -766,7 +765,7 @@ def test_real_fuse_mounted_compound_command_publish_and_status(tmp_path: Path) -
         st_resp = cli.dispatch(["status"])
         assert st_resp.exit_code == 0
         assert "STALE ARTIFACTS: none" in st_resp.stdout
-        assert "STALE COMMANDS: none" in st_resp.stdout
+        assert "STALE COMMANDS" not in st_resp.stdout
 
         # Finish activity -> full lineage persisted and still fresh.
         rec2 = runner.recorder.finish_activity(

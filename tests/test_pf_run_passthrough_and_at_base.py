@@ -187,10 +187,9 @@ def test_cli_help_and_stale_hint_updated() -> None:
     assert "--at-base" in run_help
     assert "--at PUB" in run_help
 
-    # Stale command hint in `pf status` must guide direct re-run, not `pf run --`.
-    stale_cmd = SimpleNamespace(
-        reads_trunk_path=True,
-        format_compact=lambda: "a1: pytest (read app.py@v1, now @v2)",
+    # Stale hint in `pf status` must guide direct rebuild/re-run, not `pf run --`.
+    stale_test = SimpleNamespace(
+        format_compact=lambda: "tests/test_app.py::test_ok [pass, a1] (from app.py@v1, now @v2)",
     )
     report = StatusReport(
         session_id="w1",
@@ -200,12 +199,11 @@ def test_cli_help_and_stale_hint_updated() -> None:
         staleness=StalenessReport(
             session_id="w1",
             stale_artifacts=(),
-            stale_commands=(stale_cmd,),  # type: ignore[arg-type]
-            stale_tests=(),
+            stale_tests=(stale_test,),  # type: ignore[arg-type]
         ),
     )
     rendered = format_status_text(report)
-    assert "Re-run the stale command directly to refresh lineage" in rendered
+    assert "Rebuild stale artifacts or re-run stale tests directly to refresh lineage" in rendered
     assert "Run `pf run -- <cmd>`" not in rendered
 
 

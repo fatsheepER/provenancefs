@@ -4,7 +4,7 @@ Host-side POSIX workspace provenance store, C11 zero-dependency static container
 
 ## Layered Architecture
 
-- `pf_core/` — Language- and benchmark-agnostic provenance core: FUSE session views, 3-tier storage + Btrfs reflink CAS, CPR command-level path folding, `pf.toml` policy, general command lineage (`STALE ARTIFACTS` / `STALE COMMANDS`), `publish` / `sync` / `discard` / `note`, read-only in-flight awareness, and UDS RPC server.
+- `pf_core/` — Language- and benchmark-agnostic provenance core: FUSE session views, 3-tier storage + Btrfs reflink CAS, CPR command-level path folding, `pf.toml` policy, objective artifact & test lineage (`STALE ARTIFACTS` / `STALE TESTS`), `publish` / `sync` / `discard` / `note`, read-only in-flight awareness, and UDS RPC server.
 - `native/` — Pure C11 static ELF toolchain (`gcc -O2 -Wall -Wextra -Werror -static`, zero dynamic deps): `pf`, `board`, `pf-fsop`, and `pf-trace`, mounted read-only into arbitrary Linux containers regardless of whether Python is installed.
 - `pf_plugins/` — Pluggable ecosystem & benchmark adapters:
   - `pf_plugins/harbor/` — Self-contained Harbor benchmark adapter (native support for Terminal-Bench 4.0 and `schema_version = "1.4"` compatibility for Multi-step-SWE).

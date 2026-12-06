@@ -6,7 +6,7 @@ Aggregates deterministic objective facts from persisted run artifacts:
    and mean completed normal-task duration from `board.sqlite3`.
 3. CollaborationMetrics: board action counts (`post`/`claim`/`done`/`release`/`note`),
    arm-symmetric trunk syncs/publishes, and merge conflicts.
-4. ArtifactFreshnessMetrics: `STALE ARTIFACTS` and `STALE COMMANDS` notice counts.
+4. ArtifactFreshnessMetrics: `STALE ARTIFACTS` and `STALE TESTS` notice counts.
 5. NegativeExpCompactionMetrics: `pf discard` totals (with/without `-m`), all 4 passive
    notice channels, and Tier 1/2 compaction counts.
 """
@@ -70,7 +70,7 @@ _PF_CONFLICT_RECEIPT_RE = re.compile(
     re.MULTILINE,
 )
 _STALE_ARTIFACTS_HEADER_RE = re.compile(r"STALE\s+ARTIFACTS\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
-_STALE_COMMANDS_HEADER_RE = re.compile(r"STALE\s+(?:COMMANDS|TESTS)\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
+_STALE_TESTS_HEADER_RE = re.compile(r"STALE\s+TESTS\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
 
 
 def _parse_iso_ts(value: str | None) -> float | None:
@@ -252,11 +252,11 @@ def _load_git_events(run_dir: Path) -> tuple[int, int, int]:
 
 
 def _count_stale_mentions(text: str) -> tuple[int, int]:
-    """Return `(stale_artifacts_hits, stale_commands_hits)` from rendered stale section headers."""
+    """Return `(stale_artifacts_hits, stale_tests_hits)` from rendered stale section headers."""
     if not text:
         return 0, 0
     art_section_hits = 0
-    cmd_section_hits = 0
+    test_section_hits = 0
     for line in text.splitlines():
         m_art = _STALE_ARTIFACTS_HEADER_RE.search(line)
         if m_art:
@@ -264,13 +264,13 @@ def _count_stale_mentions(text: str) -> tuple[int, int]:
             rest = (m_art.group(2) or "").strip().lower()
             if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
                 art_section_hits += 1
-        m_cmd = _STALE_COMMANDS_HEADER_RE.search(line)
-        if m_cmd:
-            cnt = int(m_cmd.group(1)) if m_cmd.group(1) else None
-            rest = (m_cmd.group(2) or "").strip().lower()
+        m_test = _STALE_TESTS_HEADER_RE.search(line)
+        if m_test:
+            cnt = int(m_test.group(1)) if m_test.group(1) else None
+            rest = (m_test.group(2) or "").strip().lower()
             if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
-                cmd_section_hits += 1
-    return art_section_hits, cmd_section_hits
+                test_section_hits += 1
+    return art_section_hits, test_section_hits
 
 
 def _is_effective_pf_sync_receipt(cmd: str, out_txt: str, exit_code: int) -> bool:
@@ -433,7 +433,7 @@ def _analyze_worker_session(
         "pf_conflicts": 0,
         "git_conflicts": 0,
         "stale_artifacts_notices": 0,
-        "stale_commands_notices": 0,
+        "stale_tests_notices": 0,
         "compaction_tier1_count": 0,
         "compaction_tier2_count": 0,
         "integrity_warnings": [],
@@ -515,9 +515,9 @@ def _analyze_worker_session(
                 elif _GIT_CONFLICT_SUBCMD_RE.search(cmd) and _is_git_conflict_output(out_txt):
                     stats["git_conflicts"] += 1
 
-                art_hits, cmd_hits = _count_stale_mentions(out_txt)
+                art_hits, test_hits = _count_stale_mentions(out_txt)
                 stats["stale_artifacts_notices"] += art_hits
-                stats["stale_commands_notices"] += cmd_hits
+                stats["stale_tests_notices"] += test_hits
     finally:
         conn.close()
 
@@ -578,7 +578,7 @@ def collect_summary_metrics(
     pf_conflicts_from_receipts = 0
     git_conflicts_from_receipts = 0
     stale_artifacts_notices = 0
-    stale_commands_notices = 0
+    stale_tests_notices = 0
     comp_t1 = 0
     comp_t2 = 0
     worker_warnings: list[IntegrityWarning] = []
@@ -597,7 +597,7 @@ def collect_summary_metrics(
         pf_conflicts_from_receipts += ws["pf_conflicts"]
         git_conflicts_from_receipts += ws["git_conflicts"]
         stale_artifacts_notices += ws["stale_artifacts_notices"]
-        stale_commands_notices += ws["stale_commands_notices"]
+        stale_tests_notices += ws["stale_tests_notices"]
         comp_t1 += ws["compaction_tier1_count"]
         comp_t2 += ws["compaction_tier2_count"]
         worker_warnings.extend(ws["integrity_warnings"])
@@ -701,7 +701,7 @@ def collect_summary_metrics(
 
     artifact_freshness = ArtifactFreshnessMetrics(
         stale_artifacts_notices=stale_artifacts_notices,
-        stale_commands_notices=stale_commands_notices,
+        stale_tests_notices=stale_tests_notices,
     )
 
     negative_exp_compaction = NegativeExpCompactionMetrics(

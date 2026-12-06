@@ -613,38 +613,39 @@ def test_orchestrator_guards_non_positive_remaining_wall_before_run_session(
 
 def test_count_stale_mentions_counts_only_rendered_section_headers() -> None:
     # Truncated `pf status` top summary counters only (no rendered STALE sections) -> (0, 0)!
-    header_only = "session: w1 | basis: #2 | head: #3\ndrafts: 1 | stale_artifacts: 2 | stale_commands: 3\n"
+    header_only = "session: w1 | basis: #2 | head: #3\ndrafts: 1 | stale_artifacts: 2 | stale_tests: 3\n"
     assert _count_stale_mentions(header_only) == (0, 0)
 
     # Clean `pf status` with zeros -> (0, 0).
     clean_status = (
         "session: w1 | basis: #2 | head: #2\n"
-        "drafts: 0 | stale_artifacts: 0 | stale_commands: 0\n"
+        "drafts: 0 | stale_artifacts: 0 | stale_tests: 0\n"
         "DRAFTS: none\n"
         "STALE ARTIFACTS: none\n"
-        "STALE COMMANDS: none\n"
     )
     assert _count_stale_mentions(clean_status) == (0, 0)
 
     # Full `pf status` with BOTH header summary AND rendered section headers -> counts rendered sections only!
+    # Legacy `STALE COMMANDS` lines are ignored (no longer scanned).
     full_status = (
         "session: w1 | basis: #2 | head: #3\n"
-        "drafts: 1 | stale_artifacts: 2 | stale_commands: 1\n"
+        "drafts: 1 | stale_artifacts: 2 | stale_tests: 1\n"
         "STALE ARTIFACTS (2):\n"
         "  results/a.npz@v1\n"
         "  results/b.npz@v1\n"
         "STALE COMMANDS: act_1: python3 sim.py\n"
+        "STALE TESTS: tests/test_a.py::test_ok [pass, a1]\n"
     )
     assert _count_stale_mentions(full_status) == (1, 1)
 
-    # Full `pf status` with rendered STALE COMMANDS + STALE TESTS sections -> (0, 2).
+    # Rendered STALE TESTS section without STALE ARTIFACTS -> (0, 1); legacy STALE COMMANDS ignored.
     with_tests = (
-        "drafts: 0 | stale_artifacts: 0 | stale_commands: 1 | stale_tests: 1\n"
+        "drafts: 0 | stale_artifacts: 0 | stale_tests: 1\n"
         "STALE ARTIFACTS: none\n"
         "STALE COMMANDS: act_1: make\n"
-        "STALE TESTS: act_2: pytest\n"
+        "STALE TESTS: tests/test_a.py::test_ok [pass, a2]\n"
     )
-    assert _count_stale_mentions(with_tests) == (0, 2)
+    assert _count_stale_mentions(with_tests) == (0, 1)
 
 
 def test_compaction_tier1_count_counts_passes_consistently(tmp_path: Path) -> None:

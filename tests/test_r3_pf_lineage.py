@@ -151,16 +151,14 @@ def test_a52_compound_command_prevents_false_stale_artifacts_while_keeping_stale
         assert engine.analyze().is_fresh
 
         # 1. Edit `tools/check_traj.py` (read strictly AFTER .npz writes):
-        #    artifacts MUST remain fresh; compound command `a1` MUST be stale.
+        #    artifacts MUST remain fresh (no false staleness from post-write read).
         _write_via_view(view, "tools/check_traj.py", b"CHECK = 2\n")
         rep = engine.analyze()
         assert rep.stale_artifacts == ()
-        assert [c.act_id for c in rep.stale_commands] == [rec.act_id]
 
         imp_check = engine.impact(["tools/check_traj.py"])
         assert imp_check.stale_artifacts == ()
         assert imp_check.fresh_artifacts == ()
-        assert [c.act_id for c in imp_check.stale_commands] == [rec.act_id]
 
         # 2. Edit `biped_model.py` (resolved from `.pyc`, read BEFORE .npz writes):
         #    BOTH `.npz` artifacts MUST become stale.
@@ -216,12 +214,11 @@ def test_transitive_artifact_staleness_respects_happens_before(tmp_path: Path) -
         _write_via_view(view, "results/walk.npz", b"PK\x03\x04\x00walk-v1")
         recorder.finish_activity(s2, events=evs, workspace_root="/app")
 
-        # Mutate `configs/visible.json` -> `results/other.npz` is stale, `a2` command is transitively stale,
-        # but `results/walk.npz` MUST NOT be transitively marked stale!
+        # Mutate `configs/visible.json` -> `results/other.npz` is stale,
+        # and `results/walk.npz` MUST NOT be transitively marked stale!
         _write_via_view(view, "configs/visible.json", b'{"v": 2}\n')
         rep = engine.analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/other.npz"]
-        assert {c.act_id for c in rep.stale_commands} == {"a1", "a2"}
 
 
 def test_concurrent_pipeline_preserves_all_stage_inputs(tmp_path: Path) -> None:
@@ -477,17 +474,17 @@ def test_legacy_null_timestamps_and_idempotent_schema_migration(tmp_path: Path) 
         _write_via_view(view, "make_trajectories.py", b"TRAJ = 2\n")
         rep = StalenessEngine(rw_store, "w1").analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/walk.npz"]
-        assert [c.act_id for c in rep.stale_commands] == ["a1"]
+        assert rep.stale_artifacts[0].producer_act_id == "a1"
 
 
 # ---------------------------------------------------------------------------
-# Defect 2: Heredoc / inline-edit artifact producers orthogonal to STALE COMMANDS
+# Defect 2: Heredoc / inline-edit artifact producers preserve exact `STALE ARTIFACTS` lineage
 # ---------------------------------------------------------------------------
 
 
-def test_heredoc_and_inline_artifact_producers_excluded_from_stale_commands(tmp_path: Path) -> None:
+def test_heredoc_and_inline_artifact_producers_keep_exact_stale_artifacts_lineage(tmp_path: Path) -> None:
     """Reproduce `a72` (`cat >> biped_core.py <<'PYEOF' ... python sweep1.py`) & `a77` patterns:
-    Tier-2 artifacts stay 100% tracked in `STALE ARTIFACTS` while heredoc/inline wrappers stay out of `STALE COMMANDS`."""
+    Tier-2 artifacts stay 100% tracked in `STALE ARTIFACTS` with exact `producer_act_id` and `producer_cmd`."""
     seed = _make_seed(tmp_path)
     db_path = tmp_path / "state" / "store.sqlite3"
     heredoc_edit_cmd = (
@@ -544,25 +541,28 @@ def test_heredoc_and_inline_artifact_producers_excluded_from_stale_commands(tmp_
             ),
         )
 
-        # Fresh impact: all 3 Tier-2 artifacts tracked, ONLY clean `a3` in fresh_commands!
+        # Fresh impact: all 3 Tier-2 artifacts tracked with exact producers!
         imp_fresh = engine.impact(["submission/biped_core.py"])
         assert {a.artifact_path for a in imp_fresh.fresh_artifacts} == {
             "work/proto_cf.npy",
             "work/proto_q.npy",
             "results/walk.npz",
         }
-        assert [c.act_id for c in imp_fresh.fresh_commands] == ["a3"]
 
-        # Mutate `submission/biped_core.py` -> ALL 3 Tier-2 artifacts become stale,
-        # while ONLY `a3` appears in STALE COMMANDS (a1 & a2 excluded!).
+        # Mutate `submission/biped_core.py` -> ALL 3 Tier-2 artifacts become stale with exact producer_act_id & cmd.
         _write_via_view(view, "submission/biped_core.py", b"CORE = 3\n")
         rep = engine.analyze()
-        assert {a.artifact_path for a in rep.stale_artifacts} == {
+        by_path = {a.artifact_path: a for a in rep.stale_artifacts}
+        assert set(by_path) == {
             "work/proto_cf.npy",
             "work/proto_q.npy",
             "results/walk.npz",
         }
-        assert [c.act_id for c in rep.stale_commands] == ["a3"]
+        assert by_path["work/proto_cf.npy"].producer_act_id == "a1"
+        assert by_path["work/proto_cf.npy"].producer_cmd == heredoc_edit_cmd
+        assert by_path["work/proto_q.npy"].producer_act_id == "a2"
+        assert by_path["results/walk.npz"].producer_act_id == "a3"
+        assert by_path["results/walk.npz"].producer_cmd == clean_cmd
 
         # Underlying lineage edges for a1 & a2 remain 100% lossless in SQLite.
         a1 = get_activity(store, "a1")
@@ -602,10 +602,6 @@ def test_offline_replay_pf005_store_migration_a72_and_a52(tmp_path: Path) -> Non
     # 1. Direct read-only verification on the frozen PF-005 store (never writes to runs/).
     with Store(OFFLINE_PF005_DB, read_only=True) as ro_store:
         rep_w1 = StalenessEngine(ro_store, "w1").analyze()
-        w1_stale_cmds = [c.act_id for c in rep_w1.stale_commands]
-        assert "a72" not in w1_stale_cmds
-        assert "a77" not in w1_stale_cmds
-        assert "a98" in w1_stale_cmds
         # All 7 Tier-2 proto artifacts remain tracked in w1's STALE ARTIFACTS!
         assert {a.artifact_path for a in rep_w1.stale_artifacts} >= {
             "work/proto_cf.npy",
@@ -627,10 +623,9 @@ def test_offline_replay_pf005_store_migration_a72_and_a52(tmp_path: Path) -> Non
         assert "first_read_ns" in r_cols
         assert "write_done_ns" in w_cols
 
-        # Before backfilling a52 timestamps, legacy NULL fallback preserves existing behavior.
+        # Before backfilling a52 timestamps, legacy NULL fallback preserves existing STALE ARTIFACTS.
         rep_w1_migrated = StalenessEngine(store, "w1").analyze()
-        assert "a72" not in [c.act_id for c in rep_w1_migrated.stale_commands]
-        assert "a77" not in [c.act_id for c in rep_w1_migrated.stale_commands]
+        assert len(rep_w1_migrated.stale_artifacts) == 7
 
         # Backfill a52's causal timestamps computed by `summarize_trace()` from the real a52 trace.
         parsed = parse_trace_file(OFFLINE_PF005_A52_TRACE)
@@ -652,7 +647,6 @@ def test_offline_replay_pf005_store_migration_a72_and_a52(tmp_path: Path) -> Non
                     (ts, path),
                 )
 
-        # Now `w2`'s false STALE ARTIFACTS on walk.npz & jump.npz vanish, while `a52` STAYS in STALE COMMANDS!
+        # Now `w2`'s false STALE ARTIFACTS on walk.npz & jump.npz vanish!
         rep_w2 = StalenessEngine(store, "w2").analyze()
         assert rep_w2.stale_artifacts == ()
-        assert "a52" in [c.act_id for c in rep_w2.stale_commands]

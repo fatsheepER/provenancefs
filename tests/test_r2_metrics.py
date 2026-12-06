@@ -351,7 +351,8 @@ def test_frozen_tb4_r1_4_1_pf_004_metrics() -> None:
     assert summary.collaboration.trunk_publishes == 1
     assert summary.collaboration.board_dones == 1
     assert summary.cost_timing.avg_task_duration_ms == 1.31
-    assert summary.artifact_freshness.stale_commands_notices == 1
+    assert summary.artifact_freshness.stale_commands_notices == 0
+    assert summary.artifact_freshness.stale_tests_notices == 0
     assert summary.negative_exp_compaction.passive_notices_by_kind["in_flight"] == 6
 
 
@@ -378,6 +379,8 @@ def test_frozen_tb4_r1_4_1_pf_005_metrics() -> None:
     assert summary.collaboration.board_dones == 1
     assert summary.cost_timing.avg_task_duration_ms == 264886.51
     assert summary.artifact_freshness.stale_artifacts_notices == 2
-    assert summary.artifact_freshness.stale_commands_notices == 2
+    assert summary.artifact_freshness.stale_commands_notices == 0
+    assert summary.artifact_freshness.stale_tests_notices == 0
+    assert legacy.artifact_freshness.stale_tests_notices == 0
     assert summary.negative_exp_compaction.passive_notices_by_kind["peer_update"] == 1
     assert summary.negative_exp_compaction.passive_notices_by_kind["in_flight"] == 9
