@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pf_core.contracts import PassiveNoticeKind, validate_identifier
+from pf_core.contracts import PassiveNoticeKind, validate_identifier, validate_sha256
 
 # ---------------------------------------------------------------------------
 # Schema versions & on-disk run layout constants
@@ -26,9 +26,11 @@ from pf_core.contracts import PassiveNoticeKind, validate_identifier
 RUN_STATE_SCHEMA_VERSION = "pf.run_state.v1"
 SUMMARY_SCHEMA_VERSION = "pf.summary.v1"
 BOARD_SCHEMA_VERSION = "pf.board.v1"
+RECOVERY_TAX_SCHEMA_VERSION = "pf.recovery_tax.v1"
 
 RUN_STATE_FILENAME = "run_state.json"
 SUMMARY_FILENAME = "summary.json"
+RECOVERY_TAX_FILENAME = "recovery_tax.json"
 BOARD_DB_FILENAME = "board.sqlite3"
 PF_STATE_DIRNAME = "pf-state"
 WORKERS_DIRNAME = "workers"
@@ -38,6 +40,7 @@ CHECKPOINTS_DIRNAME = "checkpoints"
 
 # Runtime process / container / systemd conventions (monitored by swe-watch)
 SYSTEMD_UNIT_PREFIX = "tb4-r1-"
+SYSTEMD_UNIT_PREFIXES: tuple[str, ...] = ("tb4-r1-", "tb4-r2-")
 DOCKER_LABEL_RUN_ID = "org.provenancefs.run-id"
 DOCKER_LABEL_ARM = "org.provenancefs.arm"
 DOCKER_LABEL_WORKER_ID = "org.provenancefs.worker-id"
@@ -50,7 +53,7 @@ DEFAULT_COMPACT_TAIL_TOKENS = 16_000
 DEFAULT_BOARD_NOTE_MAX_CHARS = 800
 INTEGRATION_TASK_TAG = "[INTEGRATION]"
 
-STANDARD_RUN_ID_RE = re.compile(r"^TB4-R1-[0-9]+\.[0-9]+[a-z]?-(?:(?:Git|PF)-)?[0-9]{3}$")
+STANDARD_RUN_ID_RE = re.compile(r"^TB4-R[12]-[0-9]+\.[0-9]+[a-z]?-(?:(?:Git|PF)-)?[0-9]{3}$")
 
 # Required SQLite tables for read-only monitor schema_drift verification.
 RUNNER_REQUIRED_TABLES: dict[str, dict[str, frozenset[str]]] = {
@@ -597,4 +600,74 @@ class SummaryMetrics:
 
     @classmethod
     def from_json(cls, raw: str) -> SummaryMetrics:
+        return cls.from_dict(json.loads(raw))
+
+
+# ---------------------------------------------------------------------------
+# Track B Deterministic Recovery Tax Ledger (`recovery_tax.json`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryTaxLedger:
+    """Deterministic objective Recovery Tax ledger for Track B fork runs (zero heuristics)."""
+
+    run_id: str
+    task_slug: str
+    arm: Arm
+    checkpoint_id: str
+    fork_checkpoint_sha256: str
+    post_fork_turns: int = 0
+    post_fork_total_tokens: int = 0
+    post_fork_wall_ms: int = 0
+    reward: float | None = None
+    schema_version: str = RECOVERY_TAX_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        validate_identifier(self.run_id, field_name="run_id")
+        validate_identifier(self.task_slug, field_name="task_slug")
+        validate_identifier(self.checkpoint_id, field_name="checkpoint_id")
+        validate_sha256(self.fork_checkpoint_sha256)
+        if self.post_fork_turns < 0:
+            raise ValueError(f"post_fork_turns must be >= 0: {self.post_fork_turns}")
+        if self.post_fork_total_tokens < 0:
+            raise ValueError(f"post_fork_total_tokens must be >= 0: {self.post_fork_total_tokens}")
+        if self.post_fork_wall_ms < 0:
+            raise ValueError(f"post_fork_wall_ms must be >= 0: {self.post_fork_wall_ms}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "run_id": self.run_id,
+            "task_slug": self.task_slug,
+            "arm": str(self.arm),
+            "checkpoint_id": self.checkpoint_id,
+            "fork_checkpoint_sha256": self.fork_checkpoint_sha256,
+            "post_fork_turns": self.post_fork_turns,
+            "post_fork_total_tokens": self.post_fork_total_tokens,
+            "post_fork_wall_ms": self.post_fork_wall_ms,
+            "reward": self.reward,
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RecoveryTaxLedger:
+        raw_reward = data.get("reward")
+        return cls(
+            schema_version=str(data.get("schema_version", RECOVERY_TAX_SCHEMA_VERSION)),
+            run_id=str(data["run_id"]),
+            task_slug=str(data["task_slug"]),
+            arm=Arm(data["arm"]),
+            checkpoint_id=str(data["checkpoint_id"]),
+            fork_checkpoint_sha256=str(data["fork_checkpoint_sha256"]),
+            post_fork_turns=int(data.get("post_fork_turns", 0)),
+            post_fork_total_tokens=int(data.get("post_fork_total_tokens", 0)),
+            post_fork_wall_ms=int(data.get("post_fork_wall_ms", 0)),
+            reward=float(raw_reward) if raw_reward is not None else None,
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> RecoveryTaxLedger:
         return cls.from_dict(json.loads(raw))

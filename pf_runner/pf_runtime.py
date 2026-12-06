@@ -470,7 +470,9 @@ def materialize_pf_trunk(store_db_path: Path, dest_dir: Path, *, publication: in
                 dir_modes.append((dst, stat.S_IMODE(mode)))
             elif stat.S_ISLNK(mode):
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                link_target = store.read_version_bytes(entry).decode("utf-8", errors="surrogateescape")
+                link_target = store.read_version_bytes(int(entry["version_id"])).decode(
+                    "utf-8", errors="surrogateescape"
+                )
                 if dst.exists() or dst.is_symlink():
                     dst.unlink()
                 os.symlink(link_target, dst)
