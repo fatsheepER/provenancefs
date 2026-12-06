@@ -722,11 +722,36 @@ def _make_fuse_classes():
                 "st_atime": int(row["mtime_ns"]),
             }
 
-        def readdir(self, path: str, fh: Any) -> list[str]:
+        def readdir(self, path: str, fh: Any) -> list[tuple[str, dict[str, int], int]]:
             row = self.view.node(path, fh or None)
+            cur_ino = int(row["inode"])
+            cur_mode = int(row["mode"])
             if row["live_path"] is None:
-                return [".", ".."]
-            return [".", "..", *self.view.children(row["path"])]
+                return [
+                    (".", {"st_ino": cur_ino, "st_mode": cur_mode}, 0),
+                    ("..", {"st_ino": cur_ino, "st_mode": stat.S_IFDIR | 0o755}, 0),
+                ]
+            dir_key = str(row["path"])
+            parent_ino = cur_ino
+            parent_mode = cur_mode
+            if dir_key and dir_key != "/":
+                parent_key = dir_key.rsplit("/", 1)[0] if "/" in dir_key else "/"
+                try:
+                    p_row = self.view.node(parent_key)
+                    parent_ino = int(p_row["inode"])
+                    parent_mode = int(p_row["mode"])
+                except OSError:
+                    pass
+            result: list[tuple[str, dict[str, int], int]] = [
+                (".", {"st_ino": cur_ino, "st_mode": cur_mode}, 0),
+                ("..", {"st_ino": parent_ino, "st_mode": parent_mode}, 0),
+            ]
+            for name in self.view.children(dir_key):
+                c_key = child_path(dir_key, name)
+                c_entry = self.view._lookup_or_none(c_key)
+                if c_entry is not None:
+                    result.append((name, {"st_ino": int(c_entry.inode), "st_mode": int(c_entry.mode)}, 0))
+            return result
 
         def opendir(self, path: str) -> int:
             return self.view.opendir(path)

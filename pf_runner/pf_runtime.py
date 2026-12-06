@@ -84,6 +84,7 @@ from pf_runner.host_loop import (
     DEFAULT_HOST_NATIVE_BIN_DIR,
     ContainerToolWorkspace,
 )
+from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME, write_effective_policy
 
 logger = logging.getLogger(__name__)
 
@@ -518,6 +519,8 @@ class PFRuntime:
         self.host_user_fallback = (not allow_other_avail) if host_user_fallback is None else bool(host_user_fallback)
         self.effective_allow_other = allow_other_avail and (not self.host_user_fallback)
         self.host_task_policy_path = Path(host_task_policy_path).resolve() if host_task_policy_path else None
+        self.effective_policy_path = self.run_dir / EFFECTIVE_POLICY_FILENAME
+        self._active_policy_path: Path | None = self.host_task_policy_path
         self.native_bin_dir = Path(native_bin_dir).resolve()
         self.bash_timeout_sec = float(bash_timeout_sec)
         self.fsop_timeout_sec = float(fsop_timeout_sec)
@@ -589,11 +592,17 @@ class PFRuntime:
                     skipped_protected_relpaths=(),
                     anti_cheat_mounts=ac_mounts,
                 )
+            self._active_policy_path = write_effective_policy(
+                self.effective_policy_path,
+                spec=self.spec,
+                seed_dir=self.seed_dir,
+                user_policy_path=self.host_task_policy_path,
+            )
             store = Store.initialize(
                 self.store_db_path,
                 self.seed_dir,
                 origin=f"tb4:{self.spec.slug}",
-                host_task_policy=self.host_task_policy_path,
+                host_task_policy=self._active_policy_path,
             )
             try:
                 for wid in worker_ids:
@@ -612,8 +621,19 @@ class PFRuntime:
                 skipped_protected_relpaths=(),
                 anti_cheat_mounts=ac_mounts,
             )
+            if self.effective_policy_path.is_file():
+                self._active_policy_path = self.effective_policy_path
+            elif self.seed_dir.is_dir():
+                self._active_policy_path = write_effective_policy(
+                    self.effective_policy_path,
+                    spec=self.spec,
+                    seed_dir=self.seed_dir,
+                    user_policy_path=self.host_task_policy_path,
+                )
+            else:
+                self._active_policy_path = self.host_task_policy_path
             # Re-open existing Store on `--resume`; ensure all requested worker sessions exist.
-            with Store(self.store_db_path, host_task_policy=self.host_task_policy_path) as store:
+            with Store(self.store_db_path, host_task_policy=self._active_policy_path) as store:
                 for wid in worker_ids:
                     exists = store.db.execute("SELECT 1 FROM sessions WHERE id = ?", (wid,)).fetchone()
                     if exists is None:
@@ -850,7 +870,7 @@ class PFRuntime:
                 gid=fuse_gid,
                 allow_other=self.effective_allow_other,
                 fallback_to_private=True,
-                host_task_policy_path=self.host_task_policy_path,
+                host_task_policy_path=self._active_policy_path,
                 control_sock=ctl_sock,
             )
 
@@ -926,8 +946,8 @@ class PFRuntime:
                 assert ctr.container_id is not None
 
                 # Dedicated Store connections: one for worker tool thread, one for RPC server thread.
-                tool_store = Store(self.store_db_path, host_task_policy=self.host_task_policy_path)
-                rpc_store = Store(self.store_db_path, host_task_policy=self.host_task_policy_path)
+                tool_store = Store(self.store_db_path, host_task_policy=self._active_policy_path)
+                rpc_store = Store(self.store_db_path, host_task_policy=self._active_policy_path)
 
                 exec_prefix: list[str] = ["docker", "exec", "-i"]
                 if effective_user is not None:

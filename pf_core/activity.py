@@ -34,7 +34,6 @@ from typing import Any, Protocol, runtime_checkable
 
 from .contracts import (
     AccessMode,
-    PolicySource,
     Tier,
     TraceEventFrame,
     TraceEventKind,
@@ -51,8 +50,8 @@ from .view import CommandFreezeResult, View
 _ACT_ID_NUM_RE = re.compile(r"^a([1-9][0-9]*)$")
 
 # Recognized human-authored source/config/doc extensions that should stay Tier 1
-# even when created via a shell command (e.g. `cat > solve.py <<EOF`) and later read
-# by another command (e.g. `python3 solve.py`), unless executed directly as a binary
+# even when created via a shell command (e.g. `cat > app.py <<EOF`) and later read
+# by another command (e.g. `python3 app.py`), unless executed directly as a binary
 # or already classified as Tier 2 by policy/content safety valve.
 _RECOGNIZED_SOURCE_EXTENSIONS = frozenset(
     {
@@ -438,7 +437,9 @@ def _should_promote_tier1_intermediate(
     """Decide whether a command-generated newly created Tier 1 file should promote to Tier 2.
 
     Guardrails:
-    - Never promote Tier 3 scratch files or files explicitly pinned to `[tier1] include`.
+    - Never promote Tier 3 scratch files, files explicitly pinned to `[tier1] include`,
+      or files tracked orthogonally via `[derived] include` (derived text outputs stay
+      Tier 1 for text diff / 3-way merge while entering `STALE ARTIFACTS`).
     - Promote when:
       1. The file is executed directly (`execve`) and is extensionless or non-source (e.g. `./solver`), OR
       2. The file has no recognized human source/config extension (e.g. extensionless `./solver`,
@@ -447,8 +448,8 @@ def _should_promote_tier1_intermediate(
     dec = policy.classify_path(relpath, mode=mode)
     if dec.tier == Tier.SCRATCH:
         return False
-    if dec.tier == Tier.SOURCE and not dec.needs_content_check and dec.source != PolicySource.BUILTIN:
-        # Explicitly pinned to Tier 1 by host/repo pf.toml `[tier1] include`.
+    if dec.explicit_tier1 or dec.is_derived:
+        # Explicitly pinned to Tier 1 (`[tier1] include`) or orthogonal `[derived] include`.
         return False
     if dec.tier == Tier.ARTIFACT:
         return True

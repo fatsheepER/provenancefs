@@ -22,6 +22,7 @@ from typing import Any
 
 from .contracts import StaleArtifactRecord, Tier, normalize_relpath, validate_identifier
 from .plugin_api import TestCaseOutcome, TestCaseStatus
+from .policy import PolicyEngine
 from .store import Store, parent_path
 
 
@@ -514,6 +515,11 @@ class StalenessEngine:
             return resolved
         return fallback
 
+    @staticmethod
+    def _is_tracked_artifact(node: LiveFileNode, policy: PolicyEngine) -> bool:
+        """Return True iff `node` enters `STALE ARTIFACTS` (Tier 2 or orthogonal `[derived]`)."""
+        return node.tier == Tier.ARTIFACT or policy.is_derived(node.path, mode=node.mode)
+
     def _overlay_in_flight_producers_in_tx(
         self,
         *,
@@ -521,10 +527,11 @@ class StalenessEngine:
         live: dict[str, LiveFileNode],
         producers: dict[str, _ActivityInfo],
         latest_prior_producer_by_path: dict[str, _ActivityInfo],
+        policy: PolicyEngine,
     ) -> None:
-        """Overlay live Tier-2 artifacts flushed during an active in-flight command of `self.session`.
+        """Overlay live tracked artifacts (Tier 2 or `[derived]`) flushed during an active in-flight command.
 
-        Inside compound shell commands (e.g. `python solve.py && pf publish && pf status`),
+        Inside compound shell commands (e.g. `python build.py && pf publish && pf status`),
         `View.freeze_all()` flushes newly generated or byte-identically rewritten artifacts
         to SQLite/CAS before the outer shell exits and calls `finish_activity()`. Without
         incorporating those flushed FUSE write events, `StalenessEngine` would evaluate
@@ -569,7 +576,7 @@ class StalenessEngine:
         for er in ev_rows:
             path = str(er["path"])
             live_node = live.get(path)
-            if live_node is None or live_node.tier != Tier.ARTIFACT:
+            if live_node is None or not self._is_tracked_artifact(live_node, policy):
                 continue
             ev_vid = int(er["version"])
             if live_node.version_id != ev_vid:
@@ -900,10 +907,12 @@ class StalenessEngine:
                     for exact_map in act.exact_artifact_inputs.values():
                         known_paths.update(exact_map)
 
-            # 3. For each live Tier-2 derived artifact, identify the latest producer activity
-            #    that wrote its current version_id. Prefer activities from this session when
-            #    tied, otherwise latest ended_ns / rowid. Tier-1 source files edited via shell
-            #    commands are human-authored sources, not derived artifacts.
+            # 3. For each live tracked artifact (Tier 2 or orthogonal `[derived]`), identify
+            #    the latest producer activity that wrote its current version_id. Prefer
+            #    activities from this session when tied, otherwise latest ended_ns / rowid.
+            #    Non-derived Tier-1 source files edited via shell commands are human-authored
+            #    sources, not derived artifacts.
+            policy = self.store.resolve_policy(self.session)
             producers: dict[str, _ActivityInfo] = {}
             latest_prior_producer_by_path: dict[str, _ActivityInfo] = {}
             ordered_acts = sorted(
@@ -917,18 +926,19 @@ class StalenessEngine:
             for act in ordered_acts:
                 for wpath, (wvid, _, _) in act.writes.items():
                     node = live.get(wpath)
-                    if node is not None and node.tier == Tier.ARTIFACT:
+                    if node is not None and self._is_tracked_artifact(node, policy):
                         latest_prior_producer_by_path[wpath] = act
                         if node.version_id == wvid:
                             producers[wpath] = act
 
-            # 3b. Incorporate live Tier-2 artifact writes flushed inside an active in-flight
+            # 3b. Incorporate live tracked artifact writes flushed inside an active in-flight
             #     compound command (same atomic read transaction).
             self._overlay_in_flight_producers_in_tx(
                 session_basis=session_basis,
                 live=live,
                 producers=producers,
                 latest_prior_producer_by_path=latest_prior_producer_by_path,
+                policy=policy,
             )
 
         return live, activities, producers, known_paths, trunk_paths, trunk_dirs
