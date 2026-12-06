@@ -273,7 +273,7 @@ def test_pf_workspace_prompt_documents_optional_log_path_and_keeps_symmetry() ->
     assert "pf log [path[@vN]]" in pf_prompt
     assert "pf log <path>[@vN]" not in pf_prompt
     assert "pf show <path@vN|dN|aN>" in pf_prompt
-    assert abs(len(pf_prompt) - len(git_prompt)) < 120
+    assert abs(len(pf_prompt) - len(git_prompt)) < 60
 
 
 # ---------------------------------------------------------------------------

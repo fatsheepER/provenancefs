@@ -3,7 +3,7 @@
 Supports:
 - `pf` / `pf status [--all] [--json]`
 - `pf publish [paths...] -m "<note>" [--note PATH TEXT]... [--ours] [--resolve PATH]... [--json]`
-- `pf sync [--ours] [--resolve PATH]... [--json]`
+- `pf sync [--ours | --theirs] [--resolve PATH]... [--json] [paths...]`
 - `pf discard [paths...] [-m "<lesson>"] [--json]`
 - `pf note <path>[@vN] "<note>"` / `pf note <path>[@vN] -m "<note>" [--json]`
 - `pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]`
@@ -88,7 +88,7 @@ usage: pf [--json] [--cwd DIR] <command> [args...]
 commands:
   status                  Recovery panel: drafts, peer updates, staleness, dead-ends (default)
   publish [paths...] -m   Atomically publish drafts (or file group) with 3-way merge
-  sync                    Pull trunk updates into session with 3-way merge
+  sync [paths...]         Pull trunk updates into session (--theirs / --ours on conflicts)
   discard [paths...] [-m] Revert drafts to baseline and record dead-end (dN)
   note <path> "<note>"    Attach an explicit per-file note for peer sessions
   log [path] [--dead-ends] Show recent trunk publications or a file's version chain
@@ -101,12 +101,12 @@ commands:
 
 examples:
   pf status
-  pf publish solve.py -m "Switch integrator to RK4"
-  pf discard solve.py -m "Euler diverged at dt=0.05"
+  pf publish src/app.py -m "Handle empty input edge case"
+  pf discard src/app.py -m "Caching approach failed concurrency test"
   pf log
-  pf log solve.py --dead-ends
+  pf log src/app.py --dead-ends
   pf show d1
-  pf run --at-base -- python3 solve.py
+  pf run --at-base -- pytest tests/
 """
 
 _SUB_HELP: dict[str, str] = {
@@ -121,9 +121,10 @@ _SUB_HELP: dict[str, str] = {
         "flags: -m/--message, --note PATH TEXT, --ours, --resolve PATH, --json, --help\n"
     ),
     "sync": (
-        "usage: pf sync [--ours] [--resolve PATH]... [--json]\n"
+        "usage: pf sync [--ours | --theirs] [--resolve PATH]... [--json] [--] [paths...]\n"
         "Pull trunk publications into this session and 3-way merge non-overlapping drafts.\n"
-        "flags: --ours, --resolve PATH, --json, --help\n"
+        "With `--theirs [paths...]` or `--ours [paths...]`, adopt trunk or keep local draft on conflicts.\n"
+        "flags: --ours, --theirs, --resolve PATH, --json, --help\n"
     ),
     "discard": (
         "usage: pf discard [paths...] [-m <lesson>] [--json]\n"
@@ -174,7 +175,7 @@ _SUB_HELP: dict[str, str] = {
         "Use `--at-base` or `--at PUB` to run non-destructively against a baseline/publication snapshot.\n"
         "examples:\n"
         "  pf run --at-base -- pytest tests/\n"
-        "  pf run --at 2 -- python3 solve.py\n"
+        "  pf run --at 2 -- pytest tests/\n"
         "flags: --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
     ),
 }
@@ -608,32 +609,60 @@ class PFCliDispatcher:
 
     def _handle_sync(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
         resolved: list[str] = []
+        paths: list[str] = []
         ours = False
+        theirs = False
+        end_opts = False
         i = 0
         while i < len(rest):
             tok = rest[i]
-            flag = tok.split("=", 1)[0]
-            if flag in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["sync"])
-            if flag == "--json":
-                json_mode = True
+            if not end_opts and tok == "--":
+                end_opts = True
                 i += 1
-            elif flag == "--ours":
-                ours = True
-                i += 1
-            elif flag == "--resolve":
-                val, i, err = _consume_value(rest, i, flag, "sync", json_mode=json_mode)
-                if err is not None:
-                    return err
-                assert val is not None
-                resolved.append(val)
+                continue
+            if not end_opts and tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["sync"])
+                if flag == "--json":
+                    json_mode = True
+                    i += 1
+                elif flag == "--ours":
+                    ours = True
+                    i += 1
+                elif flag == "--theirs":
+                    theirs = True
+                    i += 1
+                elif flag == "--resolve":
+                    val, i, err = _consume_value(rest, i, flag, "sync", json_mode=json_mode)
+                    if err is not None:
+                        return err
+                    assert val is not None
+                    resolved.append(val)
+                else:
+                    return _subcmd_usage("sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode)
             else:
-                return _subcmd_usage("sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode)
+                paths.append(tok)
+                i += 1
 
+        if ours and theirs:
+            return _subcmd_usage("sync", "cannot combine --ours and --theirs for `sync`", json_mode=json_mode)
+        if paths and not (ours or theirs):
+            return _subcmd_usage(
+                "sync",
+                f"positional path argument(s) for `sync` require --ours or --theirs (got {paths[0]!r})",
+                json_mode=json_mode,
+            )
+
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
         res = sync(
             self.store,
             self.session,
             ours=ours,
+            theirs=theirs,
+            paths=scope_paths,
             resolved=resolved,
             cwd=rel_cwd,
             boundary=self.boundary,

@@ -10,7 +10,8 @@ Design principles (VISION.md):
 - Non-overlapping Tier 1 concurrent edits silently 3-way merge with dual-parent DAG
   lineage (`pf_merge_parents`) and accurate trunk `version_semantics`.
 - Tier 2 binary/artifact conflicts report both sides' producer command, exit code,
-  and timestamp, and can be resolved by re-computation or explicit `--ours` override.
+  timestamp, validation status, and upstream input freshness relative to trunk,
+  and can be resolved by re-computation or explicit `--theirs` / `--ours` override.
 """
 
 from __future__ import annotations
@@ -283,6 +284,21 @@ def _peer_pub_meta(store: Store, path: str, peer_ver: VersionSnapshot, old_basis
         (path, int(old_basis), int(head)),
     ).fetchall()
     if not rows:
+        rows = store.db.execute(
+            """
+            SELECT h.publication, h.version, p.session AS author, s.worker_id,
+                   p.reason, h.note AS public_note, fn.note AS file_note
+            FROM history h
+            JOIN publications p ON p.id = h.publication
+            LEFT JOIN sessions s ON s.id = p.session
+            LEFT JOIN file_notes fn ON fn.version = h.version AND fn.session = p.session
+            WHERE h.path = ? AND h.publication <= ?
+            ORDER BY h.publication DESC
+            LIMIT 1
+            """,
+            (path, int(head)),
+        ).fetchall()
+    if not rows:
         return {"peer": "peer", "publication": None, "reason": "", "note": None}
     latest = rows[0]
     notes = list(dict.fromkeys(v for r in rows for v in (r["file_note"], r["public_note"]) if v))
@@ -305,23 +321,26 @@ def _summarize_reconcile(
         path = str(item["path"])
         old_v: VersionSnapshot = item["old"]
         peer_v: VersionSnapshot = item["peer"]
+        resolution = item.get("resolution")
         action = "delete" if not peer_v.mode else ("add" if not old_v.mode else "modify")
         meta = _peer_pub_meta(store, path, peer_v, old_basis, head)
         sem = store.get_version_semantics([peer_v.id] if peer_v.id else []).get(peer_v.id or -1)
-        pulled.append(
-            {
-                "path": path,
-                "action": action,
-                "from_version": old_v.handle,
-                "version": peer_v.handle,
-                "peer": meta["peer"],
-                "publication": meta["publication"],
-                "changed_lines": sem.changed_lines if sem is not None else None,
-                "symbols": list(_format_symbol_tokens(sem)),
-                "reason": meta["reason"],
-                "note": meta["note"],
-            }
-        )
+        entry: dict[str, Any] = {
+            "path": path,
+            "action": action,
+            "from_version": old_v.handle,
+            "version": peer_v.handle,
+            "peer": meta["peer"],
+            "publication": meta["publication"],
+            "changed_lines": sem.changed_lines if sem is not None else None,
+            "symbols": list(_format_symbol_tokens(sem)),
+            "reason": meta["reason"],
+            "note": meta["note"],
+        }
+        if resolution == "theirs":
+            entry["resolution"] = "theirs"
+            entry["dropped_draft"] = old_v.handle
+        pulled.append(entry)
 
     merged: list[dict[str, Any]] = []
     for item in raw_summary.get("merged") or ():
@@ -389,14 +408,21 @@ def sync(
     session: str,
     *,
     ours: bool = False,
+    theirs: bool = False,
+    paths: Sequence[str] = (),
     resolved: Iterable[str] = (),
     cwd: str = ".",
     boundary: Any = None,
 ) -> SyncResult:
     """Pull latest trunk publications into `session`, silently 3-way merging non-overlapping Tier 1 drafts."""
+    if ours and theirs:
+        raise ValueError("cannot combine --ours and --theirs")
+    if paths and not (ours or theirs):
+        raise ValueError("positional path arguments for sync require --ours or --theirs")
     sid = validate_identifier(session, field_name="session")
     store.session(sid)
     freeze_boundary_if_possible(boundary)
+    req_paths = sorted({normalize_workspace_path(p, cwd=cwd) for p in paths})
     resolved_keys = sorted({normalize_workspace_path(p, cwd=cwd) for p in resolved})
 
     while True:
@@ -405,6 +431,13 @@ def sync(
             old_basis = int(info["basis"])
             head = _public_head(store)
             drafts, conflicts_before = _private_state(store, sid)
+            for target in req_paths:
+                exists = store.db.execute(
+                    "SELECT 1 FROM nodes WHERE session=? AND path=? UNION SELECT 1 FROM history WHERE path=? LIMIT 1",
+                    (sid, target, target),
+                ).fetchone()
+                if exists is None and target not in drafts and target not in conflicts_before:
+                    raise ValueError(f"unknown path in session: {target!r}")
             selected = {p for p in (drafts.keys() | conflicts_before.keys()) if p != "/"}
             precomputed = precompute_merges(store, sid, head, selected)
 
@@ -425,6 +458,8 @@ def sync(
                     pull=True,
                     resolved=resolved_keys,
                     ours_override=ours,
+                    theirs_override=theirs,
+                    override_paths=req_paths or None,
                     merged_text=precomputed,
                     publish=False,
                     summary=raw_summary,
