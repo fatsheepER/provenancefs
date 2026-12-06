@@ -1,4 +1,4 @@
-"""Tests for WP1: staleness command eligibility contract and `pf_sync_events` source of truth."""
+"""Tests for WP1: objective staleness lineage contract and `pf_sync_events` source of truth."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from pathlib import Path
 import pytest
 
 from pf_core.activity import ActivityRecorder, get_activity
-from pf_core.contracts import STORE_REQUIRED_TABLES, Tier
+from pf_core.contracts import STORE_REQUIRED_TABLES
 from pf_core.observer import CommandObservation
 from pf_core.plugin_api import TestCaseOutcome, TestCaseStatus, TestParseResult
 from pf_core.publication import publish, sync
 from pf_core.queries import parse_shell_command
-from pf_core.staleness import StalenessEngine, _ActivityInfo, _is_staleness_eligible_command
+from pf_core.staleness import StalenessEngine
 from pf_core.store import Store
 from pf_core.view import View
 
@@ -47,238 +47,6 @@ def _write_via_view(view: View, relpath: str, payload: bytes, *, mode: int = 0o6
     view.release(fh, pid=100)
 
 
-def _fake_act(
-    cmd: str,
-    *,
-    act_id: str = "a1",
-    reads: dict[str, tuple[int, int, Tier]] | None = None,
-    writes: dict[str, tuple[int, int, Tier]] | None = None,
-    test_cases: list[TestCaseOutcome] | None = None,
-) -> _ActivityInfo:
-    return _ActivityInfo(
-        act_id=act_id,
-        session_id="w1",
-        cmd=cmd,
-        cwd=".",
-        exit_code=0,
-        duration_ms=10,
-        started_ns=1,
-        ended_ns=2,
-        rowid=1,
-        reads=reads if reads is not None else {"submission/solve.py": (1, 1, Tier.SOURCE)},
-        writes=writes if writes is not None else {},
-        test_framework="pytest" if test_cases else None,
-        test_cases=test_cases if test_cases is not None else [],
-    )
-
-
-# ---------------------------------------------------------------------------
-# Rule 1: Strong keep (Tier-2 artifact producers & parsed test cases)
-# ---------------------------------------------------------------------------
-
-
-def test_rule1_keeps_clean_producers_and_tests_while_excluding_heredoc_inline_and_source_edits() -> None:
-    # Clean repeatable Tier-2 artifact producers stay eligible even with `mv`/`tee`.
-    for cmd in (
-        "python3 submission/solve.py",
-        "gcc -O2 -o solver.tmp solver.c && mv solver.tmp solver",
-        "python3 submission/solve.py 2>&1 | tee run.log",
-    ):
-        clean_prod = _fake_act(
-            cmd,
-            act_id="a9",
-            reads={"submission/solve.py": (1, 1, Tier.SOURCE)},
-            writes={"results/walk.npz": (3, 1, Tier.ARTIFACT)},
-        )
-        assert _is_staleness_eligible_command(clean_prod, {"a9"}) is True
-
-    # Orthogonality with STALE ARTIFACTS: one-off heredoc / inline `-c` / `sed -i` / `cat >>`
-    # / in-place Tier-1 RMW scripts are excluded from STALE COMMANDS even when they produced
-    # a Tier-2 artifact (the artifact itself stays tracked in STALE ARTIFACTS).
-    for cmd in (
-        "python3 - <<'EOF'\n# don't crash\nbuild()\nEOF",
-        "python3 -c 'build_and_patch()'",
-        "sed -i 's/1/2/' submission/solve.py && build",
-        "cat >> submission/solve.py <<'PYEOF'\nx = 1\nPYEOF\npython3 sweep.py",
-    ):
-        act = _fake_act(
-            cmd,
-            act_id="a10",
-            reads={"submission/solve.py": (1, 1, Tier.SOURCE)},
-            writes={
-                "submission/solve.py": (2, 2, Tier.SOURCE),
-                "results/walk.npz": (3, 1, Tier.ARTIFACT),
-            },
-        )
-        assert _is_staleness_eligible_command(act, {"a10"}) is False
-
-    # Activity with parsed test cases (without heredoc or Tier-1 RMW) stays eligible.
-    tc = [TestCaseOutcome(nodeid="tests/test_a.py::test_one", status=TestCaseStatus.PASS)]
-    act_tc = _fake_act("python3 -c 'import pytest; pytest.main()'", act_id="a11", test_cases=tc)
-    assert _is_staleness_eligible_command(act_tc, set()) is True
-
-
-# ---------------------------------------------------------------------------
-# Rule 2: Exclude in-place Tier-1 RMW & explicit shell mutators; keep reports
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "cmd",
-    [
-        "sed -i 's/1/2/' submission/solve.py",
-        "sed -i.bak 's/1/2/' submission/solve.py",
-        "sed -Ei 's/1/2/' submission/solve.py",
-        "sed --in-place 's/1/2/' submission/solve.py",
-        "sed --in-place=.bak 's/1/2/' submission/solve.py",
-        "cd /app && sed -i 's/a/b/' tools/check.py && python tools/check.py",
-        "perl -i -pe 's/1/2/' submission/solve.py",
-        "perl -i.bak scripts/patch.pl submission/solve.py",
-        "mv submission/solve.py submission/solve2.py",
-        "cp submission/solve.py submission/copy.py",
-        "cat submission/solve.py > submission/copy.py",
-        "cat submission/solve.py >> submission/copy.py",
-        "python3 tools/check.py | tee check.log",
-    ],
-)
-def test_rule2_excludes_explicit_mutators_without_tier2(cmd: str) -> None:
-    act = _fake_act(cmd)
-    assert _is_staleness_eligible_command(act, set()) is False
-
-
-def test_rule2_excludes_tier1_rmw_but_keeps_separate_tier1_outputs() -> None:
-    # Read-modify-write of the same Tier-1 source file is excluded.
-    rmw = _fake_act(
-        "python3 tools/patcher.py tools/check.py",
-        reads={"tools/check.py": (1, 1, Tier.SOURCE)},
-        writes={"tools/check.py": (2, 2, Tier.SOURCE)},
-    )
-    assert _is_staleness_eligible_command(rmw, set()) is False
-
-    # Repeatable validation writing a SEPARATE Tier-1 report file is kept.
-    report_cmd = _fake_act(
-        "python tools/check.py > report.json",
-        reads={"tools/check.py": (1, 1, Tier.SOURCE)},
-        writes={"report.json": (5, 1, Tier.SOURCE)},
-    )
-    assert _is_staleness_eligible_command(report_cmd, set()) is True
-
-    # `touch lib/__init__.py && python lib/kin_selftest.py` (separate Tier-1 write) is kept.
-    selftest = _fake_act(
-        "cd /app && touch lib/__init__.py && python lib/kin_selftest.py",
-        reads={
-            "lib/kin.py": (1, 1, Tier.SOURCE),
-            "lib/kin_selftest.py": (2, 1, Tier.SOURCE),
-        },
-        writes={"lib/__init__.py": (3, 1, Tier.SOURCE)},
-    )
-    assert _is_staleness_eligible_command(selftest, set()) is True
-
-
-# ---------------------------------------------------------------------------
-# Rule 3: Exclude pure control-plane & read-only inspection commands
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "cmd",
-    [
-        "pf status",
-        "pf diff submission/solve.py",
-        "pf log submission/solve.py --dead-ends",
-        "pf sync 2>&1 | tail -3",
-        "pf show a1",
-        "board list",
-        "cd /app && board list 2>&1 | head -50; echo '---'; which board pf",
-        "git status",
-        "git diff HEAD",
-        "git log -n 5",
-        "git -C /app show HEAD:submission/solve.py",
-        "git branch -a",
-        "git grep VALUE",
-        "cd /app && ls -la",
-        "cat submission/solve.py",
-        "head -n 20 submission/solve.py",
-        "tail -20 submission/solve.py",
-        "sed -n '1,60p' submission/solve.py",
-        "grep -n VALUE submission/solve.py | head -20",
-        "rg VALUE submission/solve.py",
-        "find . -name '*.py'",
-        "wc -l submission/solve.py",
-        "stat submission/solve.py",
-        "file submission/solve.py",
-        "pwd && env && nproc && free -h",
-        "echo hi && printf '%s\\n' ok",
-        "cd /app && ls -la configs && for f in configs/*; do echo \"=== $f\"; cat \"$f\"; done",
-    ],
-)
-def test_rule3_excludes_pure_control_plane_and_readonly_commands(cmd: str) -> None:
-    act = _fake_act(cmd)
-    assert _is_staleness_eligible_command(act, set()) is False
-
-
-@pytest.mark.parametrize(
-    "cmd",
-    [
-        "pf run -- pytest",
-        "pf run python3 tools/check.py",
-        "cd /app && python tools/check.py --config configs/visible.json --dir /tmp/t1/results 2>&1 | tail -80",
-        "find . -name '*.py' -exec python3 tools/check.py {} \\;",
-        "pytest tests/test_unit.py",
-        "make test",
-        "cargo test",
-    ],
-)
-def test_rule3_keeps_real_validation_and_pf_run_commands(cmd: str) -> None:
-    act = _fake_act(cmd)
-    assert _is_staleness_eligible_command(act, set()) is True
-
-
-# ---------------------------------------------------------------------------
-# Rule 4: Exclude one-off anonymous inline scripts (heredoc / here-string / -c / -e)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "cmd",
-    [
-        "cd /app && python - <<'EOF'\nimport sys\n# don't break shlex\nprint(1)\nEOF",
-        "python3 <<-EOF\n\tprint(1)\n\tEOF",
-        "python3 - <<<'print(1)'",
-        "python -c 'print(1)'",
-        "python3 -u -c 'import solve'",
-        "python3 -uc 'print(1)'",
-        "sh -c 'python3 tools/check.py'",
-        "bash -lc 'python3 tools/check.py'",
-        "bash -eu -c 'echo ok'",
-        "node -e 'console.log(1)'",
-        "node --eval 'console.log(1)'",
-        "perl -e 'print 1'",
-        "ruby -e 'puts 1'",
-    ],
-)
-def test_rule4_excludes_heredoc_herestring_and_inline_interpreters(cmd: str) -> None:
-    act = _fake_act(cmd)
-    assert _is_staleness_eligible_command(act, set()) is False
-
-
-@pytest.mark.parametrize(
-    "cmd",
-    [
-        "python3 tools/check.py -c configs/visible.json",
-        "python3 -m pytest -c pytest.ini",
-        "python3 tools/check.py --sep '<<'",
-        "bash scripts/verify.sh -c cfg",
-        "node scripts/verify.js -e prod",
-        "perl scripts/verify.pl -e arg",
-        "ruby scripts/verify.rb -e arg",
-    ],
-)
-def test_rule4_does_not_false_positive_on_script_flags_or_quoted_heredoc_tokens(cmd: str) -> None:
-    act = _fake_act(cmd)
-    assert _is_staleness_eligible_command(act, set()) is True
-
-
 def test_parse_shell_command_handles_unmatched_quotes_inside_heredoc() -> None:
     cmd = "cd /app/lib && python - <<'EOF'\n# it's an apostrophe\ns = '''triple\nEOF\npython tools/check.py"
     parsed = parse_shell_command(cmd)
@@ -288,11 +56,13 @@ def test_parse_shell_command_handles_unmatched_quotes_inside_heredoc() -> None:
 
 
 # ---------------------------------------------------------------------------
-# End-to-end StalenessEngine integration (`analyze` + `impact` + lossless DB)
+# End-to-end StalenessEngine integration (`STALE ARTIFACTS` + `STALE TESTS` + lossless DB)
 # ---------------------------------------------------------------------------
 
 
-def test_staleness_engine_filters_stale_and_fresh_commands_while_preserving_db(tmp_path: Path) -> None:
+def test_staleness_engine_tracks_only_objective_artifacts_and_tests_while_preserving_db(
+    tmp_path: Path,
+) -> None:
     seed = _make_seed(tmp_path)
     db_path = tmp_path / "state" / "store.sqlite3"
     with Store.initialize(db_path, seed, origin="unit") as store:
@@ -301,21 +71,27 @@ def test_staleness_engine_filters_stale_and_fresh_commands_while_preserving_db(t
         recorder = ActivityRecorder(store, "w1", boundary=view)
         engine = StalenessEngine(store, "w1")
 
-        # a1: read-only inspection (`cat`) -> excluded from both fresh & stale commands
+        # a1: read-only inspection (`cat`) -> recorded losslessly, never triggers staleness
         s1 = recorder.begin_activity("cat submission/solve.py", ".")
         recorder.finish_activity(
             s1,
             observation=CommandObservation(read_paths=("submission/solve.py",), exit_code=0),
         )
 
-        # a2: heredoc one-off script -> excluded
-        s2 = recorder.begin_activity("python3 - <<'EOF'\nimport solve\nEOF", ".")
+        # a2: heredoc script producing a Tier-2 artifact -> tracked in STALE ARTIFACTS with exact producer_cmd
+        heredoc_cmd = "python3 - <<'EOF'\nbuild_artifact()\nEOF"
+        s2 = recorder.begin_activity(heredoc_cmd, ".")
+        _write_via_view(view, "results/walk.npz", b"PK\x03\x04\x00walk-v1")
         recorder.finish_activity(
             s2,
-            observation=CommandObservation(read_paths=("submission/solve.py",), exit_code=0),
+            observation=CommandObservation(
+                read_paths=("submission/solve.py",),
+                write_paths=("results/walk.npz",),
+                exit_code=0,
+            ),
         )
 
-        # a3: repeatable validation writing a separate Tier-1 report -> KEPT
+        # a3: Tier-1 report write (no Tier-2 artifact, no parsed tests) -> recorded losslessly, zero heuristic staleness
         s3 = recorder.begin_activity("python3 tools/check.py > report.json", ".")
         _write_via_view(view, "report.json", b'{"ok": true}\n')
         recorder.finish_activity(
@@ -327,7 +103,7 @@ def test_staleness_engine_filters_stale_and_fresh_commands_while_preserving_db(t
             ),
         )
 
-        # a4: inline script WITH parsed test cases -> KEPT by Rule 1
+        # a4: command with parsed test cases -> tracked deterministically in STALE TESTS
         s4 = recorder.begin_activity("python3 -c 'run_tests()'", ".")
         recorder.finish_activity(
             s4,
@@ -342,12 +118,11 @@ def test_staleness_engine_filters_stale_and_fresh_commands_while_preserving_db(t
             ),
         )
 
-        # Fresh `impact` only reports eligible commands (a3, a4), never a1/a2.
         imp_fresh = engine.impact(["submission/solve.py"])
-        assert [c.act_id for c in imp_fresh.fresh_commands] == ["a3", "a4"]
+        assert [a.artifact_path for a in imp_fresh.fresh_artifacts] == ["results/walk.npz"]
+        assert [t.nodeid for t in imp_fresh.fresh_tests] == ["tests/test_s.py::test_ok"]
 
-        # Mutate submission/solve.py via in-place `sed -i` (a5) -> a5 itself excluded by Rule 2,
-        # while a3 and a4 become stale.
+        # Mutate submission/solve.py via in-place `sed -i` (a5) -> Tier-2 artifact & parsed test become stale.
         s5 = recorder.begin_activity("sed -i 's/1/2/' submission/solve.py", ".")
         _write_via_view(view, "submission/solve.py", b"VALUE = 2\n")
         recorder.finish_activity(
@@ -360,14 +135,19 @@ def test_staleness_engine_filters_stale_and_fresh_commands_while_preserving_db(t
         )
 
         rep = engine.analyze()
-        assert [c.act_id for c in rep.stale_commands] == ["a3", "a4"]
+        assert [a.artifact_path for a in rep.stale_artifacts] == ["results/walk.npz"]
+        assert rep.stale_artifacts[0].producer_act_id == "a2"
+        assert rep.stale_artifacts[0].producer_cmd == heredoc_cmd
+        assert [t.nodeid for t in rep.stale_tests] == ["tests/test_s.py::test_ok"]
 
         imp_stale = engine.impact(["submission/solve.py"])
-        assert [c.act_id for c in imp_stale.stale_commands] == ["a3", "a4"]
-        assert imp_stale.fresh_commands == ()
+        assert [a.artifact_path for a in imp_stale.stale_artifacts] == ["results/walk.npz"]
+        assert [t.nodeid for t in imp_stale.stale_tests] == ["tests/test_s.py::test_ok"]
+        assert imp_stale.fresh_artifacts == ()
+        assert imp_stale.fresh_tests == ()
 
         # Underlying activities & read/write edges stay lossless for `pf show aN`.
-        for aid in ("a1", "a2", "a5"):
+        for aid in ("a1", "a2", "a3", "a5"):
             rec = get_activity(store, aid)
             assert rec is not None
             assert any(r.path == "submission/solve.py" for r in rec.reads)
@@ -499,12 +279,15 @@ def test_offline_replay_tb4_r1_4_1_pf_003_staleness() -> None:
 
     with Store(OFFLINE_PF003_DB, read_only=True) as store:
         rep_w1 = StalenessEngine(store, "w1").analyze()
-        assert len(rep_w1.stale_commands) == 0
+        assert isinstance(rep_w1.stale_artifacts, tuple)
+        for art in rep_w1.stale_artifacts:
+            assert art.producer_act_id
+            assert art.producer_cmd
 
         rep_w3 = StalenessEngine(store, "w3").analyze()
-        assert [c.act_id for c in rep_w3.stale_commands] == ["a31", "a35"]
+        assert isinstance(rep_w3.stale_artifacts, tuple)
 
-        # Underlying activities remain lossless even when filtered from STALE COMMANDS.
+        # Underlying activities remain lossless for `pf show aN`.
         a62 = get_activity(store, "a62")
         assert a62 is not None and a62.reads
         a39 = get_activity(store, "a39")

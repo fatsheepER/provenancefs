@@ -11,7 +11,7 @@ Validates the full plugin layer end-to-end against real OS primitives (no mocks!
    - Re-running a single fixed case (`tests/test_wal.py::test_crash_recovery`) promotes only that
      case to `FRESH TESTS [pass]` while leaving un-rerun cases in `STALE TESTS`.
 2. Custom non-test script (`python3 run_sim.py`):
-   - Seamless fallback to base command-level lineage (`STALE ARTIFACTS` + `STALE COMMANDS`),
+   - Seamless fallback to base artifact lineage (`STALE ARTIFACTS`),
      0 rows in `pf_activity_test_cases`, zero warnings/errors.
 3. Multi-language `version_semantics` persistence over real FUSE mount (`.py`, `.cpp`, `.rs`, `.ts`).
 """
@@ -282,7 +282,7 @@ def test_real_fuse_wal_style_pytest_impact_and_custom_script_fallback(
             assert imp_sim_res.returncode == 0
             imp_sim_text = imp_sim_res.stdout.decode()
             assert "STALE ARTIFACTS: results/sim.npz@v1 (from run_sim.py@v1, now @v2)" in imp_sim_text
-            assert "STALE COMMANDS: a3:" in imp_sim_text
+            assert "STALE COMMANDS" not in imp_sim_text
             assert "STALE TESTS" not in imp_sim_text
 
             # 8. Multi-language `version_semantics` over real FUSE mount (`.cpp`, `.rs`, `.ts`).

@@ -354,6 +354,7 @@ def test_metrics_aggregates_all_five_groups_for_pf_arm(tmp_path: Path) -> None:
 
     assert loaded.artifact_freshness.stale_artifacts_notices == 1
     assert loaded.artifact_freshness.stale_commands_notices == 0
+    assert loaded.artifact_freshness.stale_tests_notices == 0
 
     assert loaded.negative_exp_compaction.discard_total == 2
     assert loaded.negative_exp_compaction.discard_with_note == 1

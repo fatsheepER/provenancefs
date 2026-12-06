@@ -462,15 +462,17 @@ class CollaborationMetrics:
 
 @dataclass(frozen=True, slots=True)
 class ArtifactFreshnessMetrics:
-    """Group 4: Stale artifact and stale command notice counts."""
+    """Group 4: Stale artifact and stale test notice counts (`stale_commands_notices` kept for legacy `summary.json`)."""
 
     stale_artifacts_notices: int = 0
     stale_commands_notices: int = 0
+    stale_tests_notices: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "stale_artifacts_notices": self.stale_artifacts_notices,
             "stale_commands_notices": self.stale_commands_notices,
+            "stale_tests_notices": self.stale_tests_notices,
         }
 
     @classmethod
@@ -478,6 +480,7 @@ class ArtifactFreshnessMetrics:
         return cls(
             stale_artifacts_notices=int(data.get("stale_artifacts_notices", 0)),
             stale_commands_notices=int(data.get("stale_commands_notices", 0)),
+            stale_tests_notices=int(data.get("stale_tests_notices", 0)),
         )
 
 

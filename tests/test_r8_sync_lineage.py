@@ -244,12 +244,11 @@ def test_pf_sync_then_build_records_synced_versions_and_new_files_fresh(
         report = StalenessEngine(store, "w3").analyze()
         assert report.is_fresh
         assert report.stale_artifacts == ()
-        assert report.stale_commands == ()
 
         st_resp = cli3.dispatch(["status"])
         assert st_resp.exit_code == 0
         assert "STALE ARTIFACTS: none" in st_resp.stdout
-        assert "STALE COMMANDS: none" in st_resp.stdout
+        assert "STALE COMMANDS" not in st_resp.stdout
 
         # Subsequent edit to the newly synced file MUST accurately mark results/run.npz stale!
         _write_via_view(v3, "submission/new_helper.py", "HELPER = 2\n")
@@ -853,4 +852,4 @@ def test_real_fuse_mounted_pf_sync_then_build_end_to_end(tmp_path: Path) -> None
         post_st = cli.dispatch(["status"])
         assert post_st.exit_code == 0
         assert "STALE ARTIFACTS: none" in post_st.stdout
-        assert "STALE COMMANDS: none" in post_st.stdout
+        assert "STALE COMMANDS" not in post_st.stdout

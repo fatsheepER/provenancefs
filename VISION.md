@@ -8,8 +8,8 @@
 
 独立仓库 `provenancefs` 明确分为三层，严守关注点分离：
 
-- **PF 通用底座（`pf_core/` + `native/`）**：100% 语言与基准无关。负责宿主机 FUSE 会话视图、三层 Tier 存储与 Btrfs CAS、CPR 命令级路径折叠、`pf.toml` 策略解析、通用命令读写血缘（`STALE ARTIFACTS` / `STALE COMMANDS`）、`publish` / `sync` / `discard` / `note` / `--at-base`、只读“施工牌”与被动提醒门控，以及纯 C11 零依赖静态容器工具链（`pf` / `board` / `pf-fsop` / `pf-trace`）。即便目标项目零测试框架、容器内无 Python 运行时，底座依然完整工作。
-- **生态与基准插件层（`pf_plugins/`）**：按需插拔，绝不污染核心表结构与查询契约。包含自包含 Harbor 基准适配器（`pf_plugins/harbor/`，原生驱动 Terminal-Bench 4.0 并预留 Multi-step-SWE `schema_version = "1.4"` 兼容）、可选测试框架用例解析器（`pf_plugins/test_parsers/`）与多语言 AST 符号增量插件（`pf_plugins/semantics/`）；未命中插件时无缝退回底座命令级血缘。
+- **PF 通用底座（`pf_core/` + `native/`）**：100% 语言与基准无关。负责宿主机 FUSE 会话视图、三层 Tier 存储与 Btrfs CAS、CPR 命令级路径折叠、`pf.toml` 策略解析、通用产物与测试血缘（`STALE ARTIFACTS`，配合测试解析插件提供用例级 `STALE TESTS`）、`publish` / `sync` / `discard` / `note` / `--at-base`、只读“施工牌”与被动提醒门控，以及纯 C11 零依赖静态容器工具链（`pf` / `board` / `pf-fsop` / `pf-trace`）。即便目标项目零测试框架、容器内无 Python 运行时，底座依然完整工作。
+- **生态与基准插件层（`pf_plugins/`）**：按需插拔，绝不污染核心表结构与查询契约。包含自包含 Harbor 基准适配器（`pf_plugins/harbor/`，原生驱动 Terminal-Bench 4.0 并预留 Multi-step-SWE `schema_version = "1.4"` 兼容）、可选测试框架用例解析器（`pf_plugins/test_parsers/`）与多语言 AST 符号增量插件（`pf_plugins/semantics/`）；未命中插件时无缝退回底座产物与活动读写血缘。
 - **对称协同与执行层（`pf_runner/`）**：为对照实验提供 100% 对称的宿主机执行循环、Provider 适配、Codex 风格两级上下文压缩、无中心平权抢单板（`board.sqlite3`）、Track B 分叉检查点协议、Git `worktree` 与 PF 双臂运行器、容错续跑与指标账本。
 
 ## 溯源只陈述事实，不做裁决

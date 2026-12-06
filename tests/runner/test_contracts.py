@@ -129,6 +129,7 @@ def test_summary_metrics_five_groups_round_trip() -> None:
         artifact_freshness=ArtifactFreshnessMetrics(
             stale_artifacts_notices=3,
             stale_commands_notices=2,
+            stale_tests_notices=4,
         ),
         negative_exp_compaction=NegativeExpCompactionMetrics(
             discard_total=4,
@@ -162,6 +163,7 @@ def test_summary_metrics_five_groups_round_trip() -> None:
     assert set(dumped["artifact_freshness"]) == {
         "stale_artifacts_notices",
         "stale_commands_notices",
+        "stale_tests_notices",
     }
     assert set(dumped["negative_exp_compaction"]) == {
         "discard_total",
@@ -250,6 +252,7 @@ def test_summary_metrics_legacy_deserialization_ignores_deprecated_heuristic_key
     assert from_dict.collaboration.merge_conflicts == 2
     assert from_dict.artifact_freshness.stale_artifacts_notices == 2
     assert from_dict.artifact_freshness.stale_commands_notices == 3
+    assert from_dict.artifact_freshness.stale_tests_notices == 0
     assert from_dict.negative_exp_compaction.passive_notices_by_kind["in_flight"] == 9
     assert from_dict.negative_exp_compaction.compaction_tier1_count == 9
     reserialized = from_dict.to_dict()

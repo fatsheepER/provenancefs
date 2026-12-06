@@ -21,7 +21,6 @@ DEFAULT_STATUS_DRAFTS_LIMIT = 8
 DEFAULT_STATUS_PEER_UPDATES_LIMIT = 5
 DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
 DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT = 5
-DEFAULT_STATUS_STALE_COMMANDS_LIMIT = 3
 DEFAULT_STATUS_STALE_TESTS_LIMIT = 10
 DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
 DEFAULT_STATUS_HELP_LIMIT = 2
@@ -221,8 +220,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
             f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
-            f"| stale_commands: {len(report.staleness.stale_commands)}"
-            + (f" | stale_tests: {len(report.staleness.stale_tests)}" if report.staleness.stale_tests else "")
+            f"| stale_tests: {len(report.staleness.stale_tests)}"
         ),
     ]
 
@@ -360,24 +358,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     else:
         lines.append("DRAFTS: none")
 
-    # 6. STALE COMMANDS (default max 3, prioritizing commands reading existing trunk paths).
-    stale_cmds = report.staleness.stale_commands
-    if show_all:
-        ordered_cmds = list(stale_cmds)
-    else:
-        ordered_cmds = [
-            c
-            for _, c in sorted(
-                enumerate(stale_cmds),
-                key=lambda pair: (0 if getattr(pair[1], "reads_trunk_path", False) else 1, -pair[0]),
-            )
-        ]
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in ordered_cmds],
-        limit=None if show_all else DEFAULT_STATUS_STALE_COMMANDS_LIMIT,
-    )
+    # 6. STALE TESTS (case-level outcomes from test_parsers plugins, default max 10).
     if report.staleness.stale_tests:
         _append_section_lines(
             lines,
@@ -411,7 +392,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         hints.append("Run `pf sync` to merge unsynced peer updates")
     if not report.is_fresh:
         hints.append("Run `pf impact <path>` to inspect downstream dependencies")
-        hints.append("Re-run the stale command directly to refresh lineage")
+        hints.append("Rebuild stale artifacts or re-run stale tests directly to refresh lineage")
     if recent_de:
         hints.append("Run `pf show <dN>` to inspect a dead-end diff and failed output")
     hints = hints[:DEFAULT_STATUS_HELP_LIMIT]
@@ -427,18 +408,13 @@ def format_impact_text(report: ImpactReport) -> str:
     lines: list[str] = []
     targets_label = ", ".join(report.target_paths) if report.target_paths else "(workspace)"
     lines.append(
-        f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_commands: {len(report.stale_commands)}"
+        f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_tests: {len(report.stale_tests)}"
     )
     ordered_stale = sorted(report.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
         lines,
         "STALE ARTIFACTS",
         [a.format_compact() for a in ordered_stale],
-    )
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in report.stale_commands],
     )
     if report.stale_tests:
         _append_section_lines(
@@ -451,12 +427,6 @@ def format_impact_text(report: ImpactReport) -> str:
             lines,
             "FRESH ARTIFACTS",
             [a.format_compact() for a in report.fresh_artifacts],
-        )
-    if report.fresh_commands:
-        _append_section_lines(
-            lines,
-            "FRESH COMMANDS",
-            [c.format_compact() for c in report.fresh_commands],
         )
     if report.fresh_tests:
         _append_section_lines(
@@ -472,18 +442,13 @@ def format_check_text(report: Any) -> str:
     scope = ", ".join(report.target_paths) if report.target_paths else "all"
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
     lines: list[str] = [
-        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_commands: {len(report.staleness.stale_commands)}",
+        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_tests: {len(report.staleness.stale_tests)}",
     ]
     ordered_stale = sorted(report.staleness.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
         lines,
         "STALE ARTIFACTS",
         [a.format_compact() for a in ordered_stale],
-    )
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in report.staleness.stale_commands],
     )
     if report.staleness.stale_tests:
         _append_section_lines(

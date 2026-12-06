@@ -9,9 +9,7 @@ Covers:
    Priority 6 Tier 2 artifact causal upstream updates.
 4. Channel 3 `in_flight`: same-path passive touch, 30-minute active window (`max_idle_sec = 1800`),
    and zero-hardcoding Tier A vs Tier B classification & collapsing.
-5. `STALE COMMANDS`: `_strip_leading_timeout()` + `mkdir -p <dir> &&` normalization, and Pass 3 skipping
-   non-zero `exit_code` and deleted directly-invoked script files (unless surviving outputs exist).
-6. `pf status` reordered layout & caps/priorities, plus non-blocking trailing `STALE ARTIFACTS` on
+5. `pf status` reordered layout & caps/priorities, plus non-blocking trailing `STALE ARTIFACTS` on
    successful `pf sync` and `pf publish` (text & `--json`).
 """
 
@@ -32,21 +30,20 @@ from pf_core.cli_format import (
     DEFAULT_STATUS_IN_FLIGHT_LIMIT,
     DEFAULT_STATUS_PEER_UPDATES_LIMIT,
     DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
-    DEFAULT_STATUS_STALE_COMMANDS_LIMIT,
+    DEFAULT_STATUS_STALE_TESTS_LIMIT,
     format_status_text,
 )
 from pf_core.contracts import STORE_REQUIRED_TABLES, PassiveNoticeKind, Tier
 from pf_core.dead_ends import discard
 from pf_core.observer import CommandObservation
+from pf_core.plugin_api import TestCaseStatus
 from pf_core.publication import publish, sync
 from pf_core.queries import DEFAULT_IN_FLIGHT_MAX_IDLE_SEC, FileQueries
 from pf_core.staleness import (
     InputDrift,
     StaleArtifactDetail,
-    StaleCommandRecord,
-    StalenessEngine,
     StalenessReport,
-    normalize_command_key,
+    StaleTestRecord,
 )
 from pf_core.store import Store
 from pf_core.validation import DraftEntry, StatusReport, ValidationRunner
@@ -503,99 +500,7 @@ def test_peer_overlapping_updates_includes_live_artifact_upstream_reads(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# 5. `STALE COMMANDS`: timeout/mkdir normalization & Pass 3 filtering
-# ---------------------------------------------------------------------------
-
-
-def test_normalize_command_key_strips_timeout_and_mkdir_p_prefixes() -> None:
-    expected = ("cd /app && python submission/jump_gen.py configs/visible.json results", ".")
-    variants = [
-        "cd /app && timeout 600 python submission/jump_gen.py configs/visible.json results",
-        "cd /app && timeout -s KILL 1200 python submission/jump_gen.py configs/visible.json results 2>&1 | tail -10",
-        "cd /app && timeout --signal=TERM 300 python submission/jump_gen.py configs/visible.json results",
-        "cd /app && time timeout -k 10s --foreground 600 python submission/jump_gen.py configs/visible.json results",
-        "cd /app && mkdir -p results && timeout 600 python submission/jump_gen.py configs/visible.json results",
-        "mkdir -p results/tmp && cd /app && timeout -- 90s python submission/jump_gen.py configs/visible.json results",
-    ]
-    for raw in variants:
-        assert normalize_command_key(raw, ".") == expected, f"failed on {raw!r}"
-
-    # Standalone `timeout`, non-`-p` `mkdir`, and quoted strings are preserved safely.
-    assert normalize_command_key("timeout 600", ".") == ("timeout 600", ".")
-    assert normalize_command_key("mkdir results && python gen.py", ".") == ("mkdir results && python gen.py", ".")
-    assert normalize_command_key("python gen.py --msg 'timeout 600 foo'", ".") == (
-        "python gen.py --msg 'timeout 600 foo'",
-        ".",
-    )
-
-
-def test_staleness_pass3_skips_nonzero_exit_and_deleted_invoked_scripts(tmp_path: Path) -> None:
-    store, _ = _make_store(
-        tmp_path,
-        {
-            "submission/core.py": "K = 1\n",
-            "submission/verify.py": "V = 1\n",
-            "work/tmp_probe.py": "P = 1\n",
-            "work/tmp_builder.py": "B = 1\n",
-        },
-    )
-    try:
-        store.dispatch("w1", worker_id="w1")
-        v1 = View(store, "w1")
-        rec = ActivityRecorder(store, "w1", boundary=v1)
-        eng = StalenessEngine(store, "w1")
-
-        # a1: failed command (`exit_code=1`) reading core.py -> MUST be skipped in STALE COMMANDS!
-        s1 = rec.begin_activity("python submission/verify.py --fail", ".")
-        rec.finish_activity(
-            s1,
-            observation=CommandObservation(read_paths=("submission/verify.py", "submission/core.py"), exit_code=1),
-        )
-
-        # a2: succeeded command invoking `work/tmp_probe.py` with NO surviving outputs -> deleted later -> SKIPPED!
-        s2 = rec.begin_activity("timeout 300 python work/tmp_probe.py", ".")
-        rec.finish_activity(
-            s2,
-            observation=CommandObservation(read_paths=("work/tmp_probe.py", "submission/core.py"), exit_code=0),
-        )
-
-        # a3: succeeded command invoking `work/tmp_builder.py` that produced surviving `results/out.npz` -> KEPT!
-        s3 = rec.begin_activity("python work/tmp_builder.py", ".")
-        _write_via_view(v1, "results/out.npz", b"PK\x03\x04\x00" + b"OUT" * 32)
-        rec.finish_activity(
-            s3,
-            observation=CommandObservation(
-                read_paths=("work/tmp_builder.py", "submission/core.py"),
-                write_paths=("results/out.npz",),
-                exit_code=0,
-            ),
-        )
-
-        # a4: clean succeeded command with live script `submission/verify.py` -> KEPT!
-        s4 = rec.begin_activity("python submission/verify.py", ".")
-        rec.finish_activity(
-            s4,
-            observation=CommandObservation(read_paths=("submission/verify.py", "submission/core.py"), exit_code=0),
-        )
-
-        # Delete both temporary scripts and mutate core.py.
-        v1.unlink("work/tmp_probe.py", pid=os.getpid())
-        v1.unlink("work/tmp_builder.py", pid=os.getpid())
-        _write_via_view(v1, "submission/core.py", "K = 2\n")
-
-        rep = eng.analyze()
-        assert [c.act_id for c in rep.stale_commands] == ["a3", "a4"]
-        assert all(c.reads_trunk_path is True for c in rep.stale_commands)
-
-        imp = eng.impact(["submission/core.py"])
-        assert [c.act_id for c in imp.stale_commands] == ["a3", "a4"]
-        assert imp.fresh_commands == ()
-    finally:
-        store.close()
-
-
-# ---------------------------------------------------------------------------
-# 6. `pf status` layout & `pf sync`/`publish` trailing `STALE ARTIFACTS`
+# 5. `pf status` layout & `pf sync`/`publish` trailing `STALE ARTIFACTS`
 # ---------------------------------------------------------------------------
 
 
@@ -604,7 +509,7 @@ def test_pf_status_reordered_layout_caps_and_prioritization() -> None:
     assert DEFAULT_STATUS_PEER_UPDATES_LIMIT == 5
     assert DEFAULT_STATUS_IN_FLIGHT_LIMIT == 5
     assert DEFAULT_STATUS_DRAFTS_LIMIT == 8
-    assert DEFAULT_STATUS_STALE_COMMANDS_LIMIT == 3
+    assert DEFAULT_STATUS_STALE_TESTS_LIMIT == 10
     assert DEFAULT_STATUS_DEAD_ENDS_LIMIT == 3
     assert DEFAULT_STATUS_HELP_LIMIT == 2
 
@@ -623,62 +528,16 @@ def test_pf_status_reordered_layout_caps_and_prioritization() -> None:
         )
         for i in range(1, 8)
     )
-    stale_commands = (
-        StaleCommandRecord(
-            act_id="a1",
-            session_id="w1",
-            cmd="python trunk_check_1.py",
-            cwd=".",
-            exit_code=0,
-            duration_ms=10,
+    stale_tests = tuple(
+        StaleTestRecord(
+            act_id="a10",
+            framework="pytest",
+            nodeid=f"tests/test_core.py::test_case_{i:02d}",
+            last_status=TestCaseStatus.PASS,
             direct_drifts=(drift,),
             root_drifts=(drift,),
-            reads_trunk_path=True,
-        ),
-        StaleCommandRecord(
-            act_id="a2",
-            session_id="w1",
-            cmd="python trunk_check_2.py",
-            cwd=".",
-            exit_code=0,
-            duration_ms=10,
-            direct_drifts=(drift,),
-            root_drifts=(drift,),
-            reads_trunk_path=True,
-        ),
-        StaleCommandRecord(
-            act_id="a3",
-            session_id="w1",
-            cmd="python priv_probe_3.py",
-            cwd=".",
-            exit_code=0,
-            duration_ms=10,
-            direct_drifts=(drift,),
-            root_drifts=(drift,),
-            reads_trunk_path=False,
-        ),
-        StaleCommandRecord(
-            act_id="a4",
-            session_id="w1",
-            cmd="python priv_probe_4.py",
-            cwd=".",
-            exit_code=0,
-            duration_ms=10,
-            direct_drifts=(drift,),
-            root_drifts=(drift,),
-            reads_trunk_path=False,
-        ),
-        StaleCommandRecord(
-            act_id="a5",
-            session_id="w1",
-            cmd="python priv_probe_5.py",
-            cwd=".",
-            exit_code=0,
-            duration_ms=10,
-            direct_drifts=(drift,),
-            root_drifts=(drift,),
-            reads_trunk_path=False,
-        ),
+        )
+        for i in range(1, 4)
     )
     # 10 drafts: 7 in private dirs + 1 existing trunk file + 1 Tier 2 artifact + 1 new file in trunk dir.
     drafts = (
@@ -701,7 +560,7 @@ def test_pf_status_reordered_layout_caps_and_prioritization() -> None:
         staleness=StalenessReport(
             session_id="w2",
             stale_artifacts=stale_artifacts,
-            stale_commands=stale_commands,
+            stale_tests=stale_tests,
         ),
         conflicts=(
             {
@@ -743,6 +602,8 @@ def test_pf_status_reordered_layout_caps_and_prioritization() -> None:
     )
 
     txt = format_status_text(report, show_all=False)
+    assert "STALE COMMANDS" not in txt
+    assert "stale_commands" not in txt
     # Strict section order:
     order = [
         "CONFLICTS:",
@@ -750,7 +611,7 @@ def test_pf_status_reordered_layout_caps_and_prioritization() -> None:
         "PEER UPDATES (2):",
         "IN-FLIGHT (2):",
         "DRAFTS (10):",
-        "STALE COMMANDS (5):",
+        "STALE TESTS (3):",
         "RECENT DEAD-ENDS (5):",
         "help:",
     ]
@@ -762,16 +623,10 @@ def test_pf_status_reordered_layout_caps_and_prioritization() -> None:
     assert "+2 other unsynced peer file(s); run pf log" in txt
     assert "+1 unpublished peer draft(s) outside trunk dirs (pf status --all)" in txt
     # Top drafts MUST include existing trunk file, Tier 2 artifact, and new file in trunk dir!
-    drafts_block = txt.split("DRAFTS (10):", 1)[1].split("STALE COMMANDS", 1)[0]
+    drafts_block = txt.split("DRAFTS (10):", 1)[1].split("STALE TESTS", 1)[0]
     assert "submission/core.py@v2" in drafts_block
     assert "results/walk.npz@v1" in drafts_block
     assert "submission/new_helper.py@v1" in drafts_block
-    # STALE COMMANDS (max 3) MUST prioritize trunk-reading a2 & a1 ahead of newer private-only a3/a4!
-    cmds_block = txt.split("STALE COMMANDS (5):", 1)[1].split("RECENT DEAD-ENDS", 1)[0]
-    assert "a2: python trunk_check_2.py" in cmds_block
-    assert "a1: python trunk_check_1.py" in cmds_block
-    assert "a5: python priv_probe_5.py" in cmds_block
-    assert "a3: python priv_probe_3.py" not in cmds_block
     # RECENT DEAD-ENDS capped at 3:
     de_block = txt.split("RECENT DEAD-ENDS (5):", 1)[1].split("help:", 1)[0]
     assert "d3 " in de_block

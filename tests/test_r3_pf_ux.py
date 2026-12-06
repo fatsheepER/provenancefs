@@ -387,7 +387,7 @@ def test_format_status_text_compact_in_flight_cap_and_tier_b_collapse(tmp_path: 
         assert "work/src_01.py" not in default_txt
         assert "bin_01.npy" not in default_txt
         assert "STALE ARTIFACTS: none" in default_txt
-        assert "STALE COMMANDS: none" in default_txt
+        assert "STALE COMMANDS" not in default_txt
         assert len(default_txt.splitlines()) <= 20
 
         all_txt = format_status_text(report, show_all=True)
@@ -431,8 +431,7 @@ def test_readonly_pf005_store_w2_status_and_w3_pf_log_dot(tmp_path: Path) -> Non
         assert "proto_corr.npy" not in txt_w2
         assert "proto_q.npy" not in txt_w2
         assert "STALE ARTIFACTS" in txt_w2
-        assert "STALE COMMANDS" in txt_w2
-        assert "a86:" in txt_w2
+        assert "STALE COMMANDS" not in txt_w2
         assert "help:" in txt_w2
         assert len(txt_w2.splitlines()) <= 25
 

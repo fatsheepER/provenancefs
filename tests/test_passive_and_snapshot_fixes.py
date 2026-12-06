@@ -374,7 +374,7 @@ def test_pf_runtime_compaction_snapshot_thread_safety_bounding_and_tier2_end_to_
         big_report.in_flight_peers = ()
         big_report.recent_dead_ends = ()
         big_report.draft_evolution = {}
-        big_report.staleness = MagicMock(stale_artifacts=(), stale_commands=(), stale_tests=())
+        big_report.staleness = MagicMock(stale_artifacts=(), stale_tests=())
         big_report.recent_activities = ()
         big_runner.status.return_value = big_report
         pf_rt._workers["w1"].rpc_runner = big_runner
