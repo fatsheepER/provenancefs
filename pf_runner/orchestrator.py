@@ -169,21 +169,75 @@ class _WorkerContainerDeadError(RuntimeError):
     """Internal signal raised when a worker's Docker container is no longer running."""
 
 
+@dataclass(frozen=True, slots=True)
+class RepoMetadata:
+    """Startup repository provenance snapshot (best-effort, never raises or blocks)."""
+
+    repo_root: str
+    git_commit_short: str
+    git_dirty: bool
+
+
 def current_git_commit_short(repo_root: Path = REPO_ROOT) -> str:
     """Return the 7-char HEAD commit hash of `repo_root` (or `'unknown'` if unavailable)."""
-    proc = subprocess.run(
-        ["git", "rev-parse", "--short=7", "HEAD"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=5.0,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
     if proc.returncode == 0:
         val = proc.stdout.strip()
         if val:
             return val[:7]
     return "unknown"
+
+
+def current_git_dirty(repo_root: Path = REPO_ROOT) -> bool:
+    """Return True if `repo_root` has uncommitted or untracked changes (False if clean or unavailable)."""
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    return bool(proc.stdout.strip())
+
+
+def collect_repo_metadata(repo_root: Path = REPO_ROOT) -> RepoMetadata:
+    """Collect `(repo_root, git_commit_short, git_dirty)` with graceful fallback outside Git."""
+    resolved = Path(repo_root).expanduser().resolve()
+    effective_root = str(resolved)
+    try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(resolved),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if top.returncode == 0 and top.stdout.strip():
+            effective_root = str(Path(top.stdout.strip()).resolve())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return RepoMetadata(
+        repo_root=effective_root,
+        git_commit_short=current_git_commit_short(resolved),
+        git_dirty=current_git_dirty(resolved),
+    )
 
 
 def resolve_task_dir(task_ref: str | Path, *, tasks_root: Path = DEFAULT_TASKS_ROOT) -> Path:
@@ -661,7 +715,9 @@ class RunConfig:
     hold_reminder_cooldown_sec: float = DEFAULT_HOLD_REMINDER_COOLDOWN_SEC
     offboard_bash_threshold: int = DEFAULT_OFFBOARD_BASH_THRESHOLD
     offboard_reminder_cooldown_sec: float = DEFAULT_OFFBOARD_REMINDER_COOLDOWN_SEC
+    repo_root: str | Path | None = None
     git_commit_short: str | None = None
+    git_dirty: bool | None = None
     # Injectable hooks for deterministic unit & Mock Provider E2E testing.
     transport: Callable[..., dict[str, Any]] = send
     transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
@@ -690,7 +746,30 @@ class MultiWorkerOrchestrator:
         self.adapter = adapter or HarborAdapter()
         self.spec: HarborTaskSpec = self.adapter.load_task(config.task_dir)
         self.worker_ids: tuple[str, ...] = tuple(f"w{i}" for i in range(1, config.workers_count + 1))
-        self.git_commit_short = config.git_commit_short or current_git_commit_short()
+        needs_meta = (
+            config.repo_root is None
+            or config.git_commit_short is None
+            or config.git_dirty is None
+        )
+        repo_meta: RepoMetadata | None = None
+        if needs_meta:
+            probe_root = Path(config.repo_root) if config.repo_root is not None else REPO_ROOT
+            repo_meta = collect_repo_metadata(probe_root)
+        self.repo_root: str = (
+            str(Path(config.repo_root).expanduser().resolve())
+            if config.repo_root is not None
+            else (repo_meta.repo_root if repo_meta is not None else str(REPO_ROOT.resolve()))
+        )
+        self.git_commit_short: str = (
+            config.git_commit_short
+            if config.git_commit_short is not None
+            else (repo_meta.git_commit_short if repo_meta is not None else "unknown")
+        )
+        self.git_dirty: bool = (
+            bool(config.git_dirty)
+            if config.git_dirty is not None
+            else (repo_meta.git_dirty if repo_meta is not None else False)
+        )
 
         self._lock = threading.RLock()
         self._stop_event: threading.Event = _SignalSafeEvent()
@@ -759,6 +838,18 @@ class MultiWorkerOrchestrator:
                     actual=self.config.run_id,
                 )
             )
+        if self.git_dirty:
+            warnings.append(
+                IntegrityWarning(
+                    code="git_dirty",
+                    message=(
+                        f"Repository {self.repo_root} has uncommitted changes (git_dirty=true); "
+                        "proceeding under operator sovereignty."
+                    ),
+                    expected="clean",
+                    actual="dirty",
+                )
+            )
 
         if self.config.resume:
             state_path = self.run_dir / RUN_STATE_FILENAME
@@ -813,6 +904,19 @@ class MultiWorkerOrchestrator:
                     self._original_wall_timeout_sec = raw_orig_wall
                 if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
                     self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
+                saved_repo_root = saved_cfg.get("repo_root")
+                if isinstance(saved_repo_root, str) and saved_repo_root and saved_repo_root != self.repo_root:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="repo_root_drift",
+                            message=(
+                                "Repository root changed since saved run_config.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=saved_repo_root,
+                            actual=self.repo_root,
+                        )
+                    )
 
             # Checksum verification on run_state.json (warn-only!).
             if saved_cfg is not None and saved_state_raw is not None:
@@ -975,7 +1079,9 @@ class MultiWorkerOrchestrator:
             "reasoning_summary": self.config.provider.reasoning_summary,
             "api_key_env": self.config.provider.api_key_env,
             "max_request_seconds": self.config.provider.max_request_seconds,
+            "repo_root": self.repo_root,
             "git_commit_short": self.git_commit_short,
+            "git_dirty": self.git_dirty,
             "wall_timeout_sec": persisted_wall_timeout,
             "max_total_tokens": self.config.max_total_tokens,
             "compact_threshold_tokens": self.config.compact_threshold_tokens,
@@ -2477,9 +2583,12 @@ __all__ = [
     "DEFAULT_TASKS_ROOT",
     "RUN_CONFIG_FILENAME",
     "MultiWorkerOrchestrator",
+    "RepoMetadata",
     "RunConfig",
     "RunResult",
+    "collect_repo_metadata",
     "current_git_commit_short",
+    "current_git_dirty",
     "default_run_id",
     "load_saved_run_metadata",
     "resolve_task_dir",

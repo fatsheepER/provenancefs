@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -32,6 +33,7 @@ from pf_runner.fork_protocol import resume_fork, run_silent_prefix
 from pf_runner.host_loop import DEFAULT_HOST_NATIVE_BIN_DIR
 from pf_runner.host_provider import (
     DEFAULT_MAX_REQUEST_SECONDS,
+    DEFAULT_RESPONSES_REASONING_SUMMARY,
     VALID_REASONING_EFFORTS,
     VALID_REASONING_SUMMARIES,
     Provider,
@@ -39,7 +41,9 @@ from pf_runner.host_provider import (
 from pf_runner.orchestrator import (
     DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC,
     DEFAULT_TASKS_ROOT,
+    RepoMetadata,
     RunConfig,
+    collect_repo_metadata,
     default_run_id,
     load_saved_run_metadata,
     resolve_task_dir,
@@ -50,6 +54,28 @@ logger = logging.getLogger(__name__)
 
 _UNSET: Any = object()
 _CLI_REASONING_SUMMARY_CHOICES = (*VALID_REASONING_SUMMARIES, "none")
+
+
+def format_startup_repo_line(meta: RepoMetadata) -> str:
+    """Format the single-line startup provenance banner."""
+    return (
+        f"pf-runner startup: repo_root={meta.repo_root} "
+        f"git_commit_short={meta.git_commit_short} "
+        f"git_dirty={str(bool(meta.git_dirty)).lower()}"
+    )
+
+
+def _emit_startup_repo_metadata(meta: RepoMetadata, *, json_stdout: bool) -> str:
+    """Print and log startup repo metadata (warn-only on dirty/unknown; never blocks)."""
+    line = format_startup_repo_line(meta)
+    print(line, file=sys.stderr if json_stdout else sys.stdout, flush=True)
+    if meta.git_dirty:
+        logger.warning("%s (working tree has uncommitted changes; continuing under operator sovereignty)", line)
+    elif meta.git_commit_short == "unknown":
+        logger.warning("%s (git metadata unavailable; continuing under operator sovereignty)", line)
+    else:
+        logger.info("%s", line)
+    return line
 
 
 def _normalize_cli_reasoning_summary(value: Any) -> Any:
@@ -139,7 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--reasoning-summary",
         choices=_CLI_REASONING_SUMMARY_CHOICES,
         default=None,
-        help="Override Responses API reasoning summary (auto, concise, detailed, or none; preset default: auto for gpt-6.2-sol)",
+        help=(
+            "Override Responses API reasoning summary (auto, concise, detailed, or none; "
+            f"preset default: {DEFAULT_RESPONSES_REASONING_SUMMARY} for gpt-6.2-sol)"
+        ),
     )
     parser.add_argument(
         "--max-request-seconds",
@@ -232,6 +261,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
+    is_track_b = (
+        args.resume_fork is not None
+        or args.mode in (str(RunMode.RESUME_FORK), str(RunMode.SILENT_PREFIX))
+    )
+    repo_meta = collect_repo_metadata()
+    _emit_startup_repo_metadata(repo_meta, json_stdout=bool(args.json or is_track_b))
 
     # Track B mode routing (`--mode silent-prefix` or `--resume-fork <dir>`).
     if args.resume_fork is not None or args.mode == str(RunMode.RESUME_FORK):
@@ -461,6 +497,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         cold_start_barrier_timeout_sec=args.cold_start_barrier_timeout_sec,
         resume=is_resume,
         skip_verifier=args.skip_verifier,
+        repo_root=repo_meta.repo_root,
+        git_commit_short=repo_meta.git_commit_short,
+        git_dirty=repo_meta.git_dirty,
     )
     result = run_multi_worker(cfg)
 
@@ -472,6 +511,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "pause_reason": str(result.run_state.pause_reason) if result.run_state.pause_reason else None,
         "reward": result.summary.outcome.reward,
         "cap_reached": result.summary.outcome.cap_reached,
+        "repo_root": repo_meta.repo_root,
+        "git_commit_short": repo_meta.git_commit_short,
+        "git_dirty": repo_meta.git_dirty,
         "run_dir": str(result.run_dir),
         "summary_path": str(result.summary_path),
         "warnings_count": len(result.warnings),
