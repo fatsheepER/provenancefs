@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本仓库（`~/codes/provenancefs`）是 ProvenanceFS v2 的独立主仓库，承接「PF 通用底座 + C11 静态工具链 + 生态与基准插件层 + 对称多 Agent 实验执行器」。动手前请先阅读根目录 [VISION.md](./VISION.md)。
+本仓库是 ProvenanceFS v2 的独立主仓库，承接 “PF 通用底座 + C11 静态工具链 + 生态与基准插件层 + 对称多 Agent 实验执行器”。动手前请先阅读根目录 [VISION.md](./VISION.md)。
 
 ## 仓库分层与只读边界
 
@@ -14,8 +14,8 @@
 ## 实验文档与实施进度拆分
 
 实验规划、进度与复盘文档统一维护在 Notion “ProvenanceFS 研究” 项目下：
-- 权威计划：[Terminal-Bench 4.0 第一轮实验计划](https://app.notion.com/p/42a2b646455381de91e0d615c12acfed)（`NOTE-419`）
-- 权威进度：[Terminal-Bench 4.0 第一轮实施进度](https://app.notion.com/p/42a2b64645538139bde4f62ea5116850)（`NOTE-420`）
+- 权威计划文档：Terminal-Bench 4.0 第一轮实验计划（NOTE-419）
+- 权威进度文档：Terminal-Bench 4.0 第一轮实施进度（NOTE-420）
 
 维护与推进实施进度时，除极短的单元测试或局部冒烟外，**长时运行实验必须与事后轨迹分析、工程演练及代码修改拆分为独立条目**：
 - **纯实验运行条目**：交由 `swe-watch` + Hermes Agent 负责启动、低 Token 监控、异常止血 / 续跑与完结汇报，不占用 coding agent 挂机盯跑；
@@ -26,7 +26,7 @@
 ## Git 工作流
 
 - `dev` 用于日常集成；`main` 保持为最近通过阶段验收的可运行冻结版本。
-- 按实施进度中的直接依赖派工。可并行任务**在创建任何本地或远端 Git 分支前，必须获得用户明确授权**，授权后各自从 `dev` 创建任务分支与 worktree；依赖任务从已合入并验收前置改动的 `dev` 开工。
+- 按实施进度中的直接依赖派工。用户要求并行任务时，各 agent 创建 worktree，完成后合入 `dev`；依赖任务从已合入并验收前置改动的 `dev` 开工。
 - 任务串行合入 `dev`。合入者在合并结果上执行任务验收与受影响回归（涉及 FUSE / C11 / `ptrace` / Docker 权限等真实组件时必须跑对应真实专项），通过后更新 `dev`；若 `dev` 前进，重新合并并复验。
 - 阶段验收时固定一个 `dev` 提交，跑端到端联调通过后合入 `main`。同一正式配对的 Git 与 PF 双臂必须使用同一个已验收 `main` 提交。
 - 所有 commit 如无明确要求只要单行 title（如 `feat:`、`fix:`、`docs:`、`chore:` 前缀），不要冗长 body。
@@ -41,7 +41,7 @@
 
 ## 实验监控套件与跨仓契约联动
 
-- **权威监控方案文档**：当前 `Hermes Agent + swe-watch` 实验监控与值守体系的完整架构、本机路径、告警分级处置与运维约定，统一维护在 Notion 文档 [SWE-Milestone 实验监控方案](https://app.notion.com/p/4232b646455381849365fc1827587c12)（`NOTE-385`，页面 ID `4232b646-4553-8184-9365-fc1827587c12`）。
+- **权威监控方案文档**：当前 `Hermes Agent + swe-watch` 实验监控与值守体系的完整架构、本机路径、告警分级处置与运维约定，统一维护在 Notion 文档 SWE-Milestone 实验监控方案（NOTE-385）。
 - **独立监控仓库**：监控代码保持独立在 `~/codes/swe-milestone-watch`（零第三方依赖，运行于系统 `/usr/bin/python3`，只读巡检落盘状态并按需唤醒 Hermes，故障域与本仓库完全隔离）。
 - **跨仓契约联动义务**：凡修改 `pf_core/contracts.py`、`pf_runner/contracts.py` 中的持久化 SQLite 表结构、运行目录布局、`run_state.json` / 暂停原因枚举、核心进程名、Docker 容器标签、FUSE 挂点约定或 `tb4-r1-*` systemd unit 命名，合并前必须同步核验 `~/codes/swe-milestone-watch/contracts.py` 是否需要更新。
 

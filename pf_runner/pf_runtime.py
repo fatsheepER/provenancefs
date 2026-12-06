@@ -1,0 +1,1176 @@
+"""Symmetric ProvenanceFS v2 multi-worker runtime for TB 4.0 evaluation.
+
+Implements the PF experimental arm with strict physical and protocol symmetry to
+`pf_runner.git_runtime`:
+- Host-managed `Store` (`pf-state/store.sqlite3`) + Btrfs `FICLONE` CAS
+  (`pf-state/cas/sha256/...`) seeded from the Harbor task agent image's `WORKDIR`.
+- Per-worker real `libfuse3` `MountedSession` bind-mounted at the task's native
+  `WORKDIR` (e.g. `/app`) inside each worker's isolated Docker container:
+  * When `/etc/fuse.conf` enables `user_allow_other` (and `host_user_fallback=False`),
+    mounts with `allow_other=True` (strict `0700` parent dir) and runs containers
+    under their image-native `USER`.
+  * Otherwise, starts each container first with `--user <host_uid>:<host_gid>` and
+    `bind-propagation=rslave`, then mounts `MountedSession(allow_other=False)` so
+    the private FUSE view propagates cleanly into container `WORKDIR`.
+- Dedicated per-worker `Store` connections for tool execution vs RPC dispatch to
+  prevent cross-thread SQLite sharing or nested `bash("pf ...")` lock deadlocks.
+- High-SNR passive `pf_context` reminder injection (`FileQueries.before_tool` /
+  `after_tool`) on file tools (`read_file`, `edit_file`, `write_file`, `search_files`)
+  and traced `bash` tool calls via persisted `pf_activity_reads`/`pf_activity_writes`.
+- Clean trunk materialization (`export_trunk`) from the latest PF publication for
+  separate Harbor verification and lossless `--resume` reattachment.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import posixpath
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from pf_core.cli import PFCliDispatcher
+from pf_core.cli_format import format_cli_error, format_status_text
+from pf_core.contracts import (
+    BOARD_RPC_DIR,
+    BOARD_RPC_SOCK,
+    BOARD_RPC_SOCK_ENV,
+    CONTAINER_BIN_DIR,
+    CONTAINER_FSOP_BIN,
+    CONTAINER_TRACE_BIN,
+    PF_RPC_DIR,
+    PF_RPC_SOCK,
+    PF_RPC_SOCK_ENV,
+    PF_SESSION_ENV,
+    PF_TRACE_DIR,
+    PF_WORKSPACE_ROOT_ENV,
+    STORE_DB_FILENAME,
+    RpcRequestFrame,
+    RpcResponseFrame,
+)
+from pf_core.mount import MountedSession, ensure_private_mount_parent, is_user_allow_other_enabled
+from pf_core.queries import FileQueries
+from pf_core.rpc import PFRpcServer
+from pf_core.snapshot_view import MountedSnapshot
+from pf_core.store import Store
+from pf_core.validation import ValidationRunner
+from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
+from pf_plugins.harbor.docker import AgentContainer, MountSpec
+from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_runner.board import BoardService, dispatch_board_cli
+from pf_runner.compaction import build_pf_workspace_snapshot, truncate_head_tail
+from pf_runner.contracts import PF_STATE_DIRNAME, WORKERS_DIRNAME, Arm
+from pf_runner.git_runtime import (
+    _DEFAULT_CONTAINER_PATH,
+    _chown_container_paths_best_effort,
+    inspect_image_default_path,
+    is_container_running,
+)
+from pf_runner.host_loop import (
+    DEFAULT_BASH_TIMEOUT_SEC,
+    DEFAULT_FSOP_TIMEOUT_SEC,
+    DEFAULT_HOST_NATIVE_BIN_DIR,
+    ContainerToolWorkspace,
+)
+
+logger = logging.getLogger(__name__)
+
+_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
+_PF_WRITE_SUBCOMMANDS = frozenset({"publish", "sync", "discard", "note", "run"})
+
+
+def _detect_pf_subcommand(argv: Sequence[str]) -> tuple[str, bool, bool]:
+    """Return `(subcommand, json_mode, is_help)` skipping global PF flags."""
+    json_mode = False
+    i = 0
+    tokens = [str(t) for t in argv]
+    while i < len(tokens) and tokens[i].startswith("-"):
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-h", "--help", "-v", "-V", "--version"):
+            return "", json_mode, True
+        if tok == "--json":
+            json_mode = True
+            i += 1
+        elif tok == "--cwd" and i + 1 < len(tokens):
+            i += 2
+        elif tok.startswith("--cwd="):
+            i += 1
+        else:
+            return "", json_mode, False
+    if i >= len(tokens):
+        return "status", json_mode, False
+    subcmd = tokens[i]
+    is_help = False
+    for tok in tokens[i + 1 :]:
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            is_help = True
+        elif tok == "--json":
+            json_mode = True
+    return subcmd, json_mode, is_help
+
+
+def build_pf_workspace_prompt() -> str:
+    """Concise workspace synchronization reference for the PF arm (symmetric with Git)."""
+    return (
+        "Workspace synchronization (PF):\n"
+        "- Publish edits/artifacts to trunk via `pf` (sync before conflicts/`[INTEGRATION]`); "
+        "never paste file contents into `board note`.\n"
+        "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
+        "`pf discard [paths...] -m \"<lesson>\"` "
+        "(`pf log [path[@vN]]`, `pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, `pf run --at-base`).\n"
+        "- Optional: `pf note <path> \"<caveat>\"` pins file invariants/contracts/gotchas—"
+        "unlike `board note` (scrolls off), PF auto-pushes it inline on peer read/edit."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _AtBaseExecResult:
+    """Container execution result returned by `PFRuntime` `at_base_runner`."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    duration_ms: int
+    timed_out: bool = False
+    cancelled: bool = False
+
+
+def _at_base_container_name(run_id: str, worker_id: str) -> str:
+    """Build a Docker-safe ephemeral `--at-base` container name (`tb4-r1-*`, <= 63 chars)."""
+    prefix = "tb4-r1-pf-"
+    uid8 = uuid.uuid4().hex[:8]
+    wid_clean = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in worker_id.lower()).strip("-") or "w"
+    suffix = f"-{wid_clean}-atbase-{uid8}"
+    run_clean = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in run_id.lower()).strip("-")
+    max_run_len = max(1, 63 - len(prefix) - len(suffix))
+    run_part = run_clean[:max_run_len].rstrip("-")
+    raw = f"{prefix}{run_part}{suffix}" if run_part else f"{prefix}run{suffix}"
+    return raw[:63].strip("-")
+
+
+def _drain_pipe_chunks(stream: Any, chunks: list[bytes]) -> None:
+    try:
+        while True:
+            data = stream.read(65536)
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
+def _exec_in_ephemeral_container(
+    ctr: AgentContainer,
+    argv: Sequence[str],
+    *,
+    container_cwd: str,
+    effective_user: str | None,
+    effective_home: str | None,
+    extra_env: Mapping[str, str] | None,
+    stdin_bytes: bytes | None,
+    timeout: float | None,
+    cancel_event: threading.Event | None,
+    docker_bin: str = "docker",
+) -> _AtBaseExecResult:
+    """Execute `argv` inside an ephemeral container with bounded stdin, timeout, and cancellation."""
+    t0 = time.monotonic()
+    if cancel_event is not None and cancel_event.is_set():
+        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+    assert ctr.container_id is not None
+    docker_cmd: list[str] = [docker_bin, "exec"]
+    if stdin_bytes is not None:
+        docker_cmd.append("-i")
+    docker_cmd.extend(["-w", container_cwd])
+    if effective_user is not None:
+        docker_cmd.extend(["--user", effective_user])
+    merged_exec_env: dict[str, str] = {}
+    if effective_home is not None:
+        merged_exec_env["HOME"] = effective_home
+    if extra_env:
+        merged_exec_env.update({str(k): str(v) for k, v in extra_env.items()})
+    for key, value in sorted(merged_exec_env.items()):
+        docker_cmd.extend(["-e", f"{key}={value}"])
+    docker_cmd.append(ctr.container_id)
+    docker_cmd.extend(str(part) for part in argv)
+
+    proc = subprocess.Popen(
+        docker_cmd,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    t_out = threading.Thread(target=_drain_pipe_chunks, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_pipe_chunks, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    t_in: threading.Thread | None = None
+    if stdin_bytes is not None and proc.stdin is not None:
+        def _feed_stdin(pipe: Any, payload: bytes) -> None:
+            try:
+                pipe.write(payload)
+                pipe.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
+        t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_bytes), daemon=True)
+        t_in.start()
+
+    deadline = (t0 + float(timeout)) if timeout is not None else None
+    timed_out = False
+    cancelled = False
+
+    def _abort_exec() -> None:
+        # Remove the ephemeral container first so all in-container processes die immediately.
+        with contextlib.suppress(Exception):
+            ctr.remove(force=True)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _abort_exec()
+                break
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                timed_out = True
+                _abort_exec()
+                break
+            step = 0.05
+            if deadline is not None:
+                step = min(step, max(0.005, deadline - now))
+            try:
+                proc.wait(timeout=step)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            _abort_exec()
+        raise
+    finally:
+        if t_in is not None:
+            t_in.join(timeout=1.0)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    duration_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+    if cancelled:
+        rc = 143
+    elif timed_out:
+        rc = 124
+    else:
+        rc = int(proc.returncode if proc.returncode is not None else -1)
+    return _AtBaseExecResult(
+        returncode=rc,
+        stdout=b"".join(out_chunks),
+        stderr=b"".join(err_chunks),
+        duration_ms=duration_ms,
+        timed_out=timed_out,
+        cancelled=cancelled,
+    )
+
+
+def _short_control_sock_path(preferred: Path) -> tuple[Path, Path | None]:
+    """Ensure Linux AF_UNIX control socket paths stay under 96 bytes."""
+    if len(os.fsencode(str(preferred))) < 96:
+        preferred.parent.mkdir(parents=True, exist_ok=True)
+        return preferred, None
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pf-ctl-"))
+    os.chmod(tmp_dir, 0o700)
+    return tmp_dir / "ctl.sock", tmp_dir
+
+
+def _prepare_pf_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
+    """Populate read-only container bin dir for PF arm (`pf`, `board`, `pf-fsop`, `pf-trace`)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("pf", "board", "pf-fsop", "pf-trace"):
+        src = native_bin_dir / name
+        if not src.is_file():
+            raise FileNotFoundError(f"Required C11 static binary missing: {src}. Run `make -C native all` first.")
+        dst = target_dir / name
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+
+
+class _LockedDispatcher:
+    """Serialize RPC requests targeting a single worker's dedicated `Store` connection."""
+
+    def __init__(
+        self,
+        dispatcher: PFCliDispatcher,
+        *,
+        lock: threading.RLock | None = None,
+        frozen_event: threading.Event | None = None,
+        freeze_reason_fn: Callable[[], str] | None = None,
+    ) -> None:
+        self._dispatcher = dispatcher
+        self.lock = lock if lock is not None else threading.RLock()
+        self._frozen_event = frozen_event
+        self._freeze_reason_fn = freeze_reason_fn
+
+    def dispatch_request(
+        self,
+        req: RpcRequestFrame,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> RpcResponseFrame:
+        with self.lock:
+            if self._frozen_event is not None and self._frozen_event.is_set():
+                subcmd, json_mode, is_help = _detect_pf_subcommand(req.argv)
+                if subcmd in _PF_WRITE_SUBCOMMANDS and not is_help:
+                    reason = (
+                        self._freeze_reason_fn()
+                        if self._freeze_reason_fn is not None
+                        else "trunk_frozen"
+                    ) or "trunk_frozen"
+                    msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
+                    if json_mode:
+                        return RpcResponseFrame(
+                            exit_code=1,
+                            stdout=format_cli_error(msg, json_mode=True),
+                        )
+                    return RpcResponseFrame(
+                        exit_code=1,
+                        stderr=f"{msg}\n",
+                    )
+            return self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
+
+
+class PFAnnotatedToolWorkspace:
+    """Thin wrapper injecting gated `pf_context` passive reminders on PF file tools and traced `bash` calls."""
+
+    def __init__(
+        self,
+        inner: ContainerToolWorkspace,
+        store: Store,
+        session_id: str,
+        workdir: str,
+    ) -> None:
+        self._inner = inner
+        self._store = store
+        self._session_id = session_id
+        self._workdir = workdir
+        self._queries = FileQueries(store, session_id)
+        self.identity = {**inner.identity, "arm": "pf", "pf_session_id": session_id}
+
+    def compaction_status(self) -> str:
+        return self._inner.compaction_status()
+
+    def configure_cancellation(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        wall_deadline: float | None = None,
+    ) -> None:
+        if callable(getattr(self._inner, "configure_cancellation", None)):
+            self._inner.configure_cancellation(cancel_event=cancel_event, wall_deadline=wall_deadline)
+
+    def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        touch = None
+        try:
+            touch = self._queries.before_tool(name, arguments, root=self._workdir)
+        except Exception:
+            logger.debug("PF before_tool hook failed for %s", name, exc_info=True)
+        receipt = self._inner.call(name, arguments)
+        if isinstance(receipt, dict):
+            try:
+                receipt = self._queries.after_tool(touch, receipt)
+            except Exception:
+                logger.debug("PF after_tool hook failed for %s", name, exc_info=True)
+        return receipt
+
+
+@dataclass
+class PFWorkerHandle:
+    """Live runtime handle for one PF-arm worker container, FUSE mount, and Store connections."""
+
+    worker_id: str
+    session_id: str
+    mountpoint: Path
+    mounted: MountedSession
+    container: AgentContainer
+    container_name: str
+    workspace: PFAnnotatedToolWorkspace
+    compaction_snapshot: Callable[[], str]
+    tool_store: Store
+    rpc_store: Store
+    rpc_runner: ValidationRunner
+    ctl_sock_tmp_dir: Path | None = None
+    docker_bin: str = "docker"
+    runs_as_root: bool = False
+    rpc_lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def is_container_alive(self) -> bool:
+        return is_container_running(self.container.container_id or self.container_name, docker_bin=self.docker_bin)
+
+
+def materialize_pf_trunk(store_db_path: Path, dest_dir: Path, *, publication: int | None = None) -> Path:
+    """Materialize the authoritative PF trunk publication cleanly to a host directory."""
+    target = Path(dest_dir).resolve()
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+    if not store_db_path.is_file():
+        return target
+
+    with Store(store_db_path) as store:
+        if publication is None:
+            row = store.db.execute("SELECT MAX(id) FROM publications").fetchone()
+            if row is None or row[0] is None:
+                return target
+            pub_id = int(row[0])
+        else:
+            pub_id = int(publication)
+
+        entries = store.publication_snapshot(pub_id)
+        dir_modes: list[tuple[Path, int]] = []
+        for entry in entries:
+            rel = str(entry["path"]).lstrip("/")
+            if not rel:
+                continue
+            dst = target / rel
+            mode = int(entry["mode"])
+            if stat.S_ISDIR(mode):
+                dst.mkdir(parents=True, exist_ok=True)
+                dir_modes.append((dst, stat.S_IMODE(mode)))
+            elif stat.S_ISLNK(mode):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                link_target = store.read_version_bytes(entry).decode("utf-8", errors="surrogateescape")
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                os.symlink(link_target, dst)
+            elif stat.S_ISREG(mode):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                store.copy_version_to_file(entry, dst, writable=True)
+
+        for dpath, dmode in sorted(dir_modes, key=lambda item: len(item[0].parts), reverse=True):
+            with contextlib.suppress(OSError):
+                os.chmod(dpath, dmode | 0o700)
+
+    return target
+
+
+class PFRuntime:
+    """Symmetric ProvenanceFS v2 arm runtime managing Store, FUSE views, containers, and PFRpcServer."""
+
+    arm: Arm = Arm.PF
+
+    def __init__(
+        self,
+        *,
+        run_dir: Path,
+        run_id: str,
+        spec: HarborTaskSpec,
+        adapter: HarborAdapter,
+        board: BoardService,
+        board_rpc_dir: Path,
+        allow_internet: bool = False,
+        host_user_fallback: bool | None = None,
+        host_task_policy_path: Path | str | None = None,
+        native_bin_dir: Path = DEFAULT_HOST_NATIVE_BIN_DIR,
+        bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
+        fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
+        agent_image: str | None = None,
+    ) -> None:
+        self.run_dir = Path(run_dir).resolve()
+        self.run_id = run_id
+        self.spec = spec
+        self.adapter = adapter
+        self.board = board
+        self.board_rpc_dir = Path(board_rpc_dir).resolve()
+        self.allow_internet = bool(allow_internet)
+        allow_other_avail = is_user_allow_other_enabled()
+        self.host_user_fallback = (not allow_other_avail) if host_user_fallback is None else bool(host_user_fallback)
+        self.effective_allow_other = allow_other_avail and (not self.host_user_fallback)
+        self.host_task_policy_path = Path(host_task_policy_path).resolve() if host_task_policy_path else None
+        self.native_bin_dir = Path(native_bin_dir).resolve()
+        self.bash_timeout_sec = float(bash_timeout_sec)
+        self.fsop_timeout_sec = float(fsop_timeout_sec)
+
+        self.pf_state_dir = self.run_dir / PF_STATE_DIRNAME
+        self.store_db_path = self.pf_state_dir / STORE_DB_FILENAME
+        self.seed_dir = self.pf_state_dir / "seed"
+        self.mounts_dir = self.pf_state_dir / "mounts"
+
+        self.runtime_dir = self.run_dir / "runtime"
+        self.bin_dir = self.runtime_dir / "bin"
+        self.pf_rpc_dir = self.runtime_dir / "pf-rpc"
+        self.pf_rpc_sock = self.pf_rpc_dir / "pf.sock"
+
+        self._agent_image: str | None = agent_image
+        self._image_path: str = _DEFAULT_CONTAINER_PATH
+        self._seed_info: SeedWorkspaceInfo | None = None
+        self._rpc_server: PFRpcServer | None = None
+        self._lock = threading.RLock()
+        self._freeze_lock = threading.Lock()
+        self._trunk_frozen = threading.Event()
+        self._freeze_reason: str = ""
+        self._closed = False
+        self._workers: dict[str, PFWorkerHandle] = {}
+        self._at_base_containers: set[AgentContainer] = set()
+
+    def freeze_trunk(self, reason: str = "frozen") -> None:
+        """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
+        with self._freeze_lock:
+            if not self._trunk_frozen.is_set():
+                self._freeze_reason = str(reason or "frozen")
+                self._trunk_frozen.set()
+
+    @property
+    def is_trunk_frozen(self) -> bool:
+        return self._trunk_frozen.is_set()
+
+    @property
+    def freeze_reason(self) -> str:
+        with self._freeze_lock:
+            return self._freeze_reason
+
+    def workspace_prompt(self) -> str:
+        return build_pf_workspace_prompt()
+
+    def _init_store(self, worker_ids: Sequence[str]) -> None:
+        self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.mounts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.mounts_dir, 0o700)
+
+        if self._agent_image is None:
+            self._agent_image = self.adapter.ensure_agent_image(self.spec)
+        self._image_path = inspect_image_default_path(self._agent_image, docker_bin=self.adapter.docker_bin)
+
+        if not self.store_db_path.is_file():
+            if not self.seed_dir.exists():
+                self._seed_info = self.adapter.extract_seed_workspace(
+                    self.spec, self.seed_dir, image=self._agent_image
+                )
+            else:
+                runtime_info = self.adapter.inspect_agent_runtime(self._agent_image, workdir=self.spec.workdir)
+                ac_mounts = self.adapter.prepare_anti_cheat_mounts(runtime_info)
+                self._seed_info = SeedWorkspaceInfo(
+                    dest_dir=self.seed_dir,
+                    image=self._agent_image,
+                    workdir=self.spec.workdir,
+                    runtime_info=runtime_info,
+                    extracted_entries=0,
+                    skipped_protected_relpaths=(),
+                    anti_cheat_mounts=ac_mounts,
+                )
+            store = Store.initialize(
+                self.store_db_path,
+                self.seed_dir,
+                origin=f"tb4:{self.spec.slug}",
+                host_task_policy=self.host_task_policy_path,
+            )
+            try:
+                for wid in worker_ids:
+                    store.dispatch(wid, worker_id=wid)
+            finally:
+                store.close()
+        else:
+            runtime_info = self.adapter.inspect_agent_runtime(self._agent_image, workdir=self.spec.workdir)
+            ac_mounts = self.adapter.prepare_anti_cheat_mounts(runtime_info)
+            self._seed_info = SeedWorkspaceInfo(
+                dest_dir=self.seed_dir,
+                image=self._agent_image,
+                workdir=self.spec.workdir,
+                runtime_info=runtime_info,
+                extracted_entries=0,
+                skipped_protected_relpaths=(),
+                anti_cheat_mounts=ac_mounts,
+            )
+            # Re-open existing Store on `--resume`; ensure all requested worker sessions exist.
+            with Store(self.store_db_path, host_task_policy=self.host_task_policy_path) as store:
+                for wid in worker_ids:
+                    exists = store.db.execute("SELECT 1 FROM sessions WHERE id = ?", (wid,)).fetchone()
+                    if exists is None:
+                        store.dispatch(wid, worker_id=wid)
+
+    def prepare(self, worker_ids: Sequence[str]) -> None:
+        """Initialize or reattach PF Store, bin dir, and `PFRpcServer`."""
+        with self._lock:
+            self._closed = False
+            self._init_store(worker_ids)
+            _prepare_pf_bin_dir(self.bin_dir, self.native_bin_dir)
+            if self._rpc_server is None:
+                # Allow non-root container UIDs to reach pf.sock when needed.
+                sock_mode = 0o666 if self.effective_allow_other else 0o600
+                dir_mode = 0o755 if self.effective_allow_other else 0o700
+                self._rpc_server = PFRpcServer(
+                    self.pf_rpc_sock,
+                    session_dispatchers={},
+                    sock_mode=sock_mode,
+                    dir_mode=dir_mode,
+                ).start()
+
+    def compaction_snapshot(self, worker_id: str) -> str:
+        """Return symmetric PF arm compaction snapshot (`pf status` recovery panel + `board list`)."""
+        with self._lock:
+            handle = self._workers.get(worker_id)
+
+        def _pf_status() -> str:
+            if handle is None:
+                return ""
+            with handle.rpc_lock:
+                raw = format_status_text(handle.rpc_runner.status()).strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        def _board_list() -> str:
+            board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
+            raw = board_resp.stdout.strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        return build_pf_workspace_snapshot(_pf_status, board_list_fn=_board_list)
+
+    def _make_at_base_runner(
+        self,
+        *,
+        worker_id: str,
+        session_id: str,
+        fuse_uid: int,
+        fuse_gid: int,
+        effective_user: str | None,
+        effective_home: str | None,
+        ac_mounts: tuple[MountSpec, ...],
+    ) -> Callable[..., _AtBaseExecResult]:
+        """Return a container-side `at_base_runner` for `ValidationRunner.run_at_base()`."""
+
+        def _runner(
+            *,
+            store: Store,
+            publication: int,
+            argv: Sequence[str],
+            command: str,
+            cwd: str,
+            extra_env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+            stdin_bytes: bytes | None = None,
+            cancel_event: threading.Event | None = None,
+        ) -> _AtBaseExecResult:
+            del command  # `argv` is executed directly without extra shell wrapping.
+            assert self._agent_image is not None
+            if cancel_event is not None and cancel_event.is_set():
+                return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+            snap_parent = self.pf_state_dir / "snapshots-tmp"
+            snap_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(snap_parent, 0o700)
+            snap_root = Path(tempfile.mkdtemp(prefix=f"atbase-p{publication}-", dir=snap_parent))
+            os.chmod(snap_root, 0o700)
+            snap_mp = snap_root / "mnt"
+            snap_mp.mkdir(mode=0o755)
+
+            snap = MountedSnapshot(
+                store.path,
+                publication,
+                snap_mp,
+                uid=fuse_uid,
+                gid=fuse_gid,
+                allow_other=self.effective_allow_other,
+                fallback_to_private=True,
+                upper_root=snap_root,
+            )
+
+            ctr_env: dict[str, str] = {
+                PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
+            }
+            if effective_home is not None:
+                ctr_env["HOME"] = effective_home
+
+            cfg = self.adapter.build_agent_container_config(
+                self.spec,
+                snap_mp,
+                image=self._agent_image,
+                container_name=_at_base_container_name(self.run_id, worker_id),
+                allow_internet=self.allow_internet,
+                host_user_fallback=not self.effective_allow_other,
+                run_id=self.run_id,
+                arm=Arm.PF,
+                worker_id=None,
+                session_id=session_id,
+                extra_env=ctr_env,
+                anti_cheat_mounts=ac_mounts,
+                workspace_bind_propagation=None if self.effective_allow_other else "rslave",
+            )
+            cfg = replace(
+                cfg,
+                extra_labels={
+                    "org.provenancefs.role": "at-base",
+                    "org.provenancefs.parent-worker-id": worker_id,
+                },
+            )
+
+            ctr: AgentContainer | None = None
+            snap_started = False
+            try:
+                if self.effective_allow_other:
+                    snap.start()
+                    snap_started = True
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+                    exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
+                    try:
+                        if not exec_cwd_host.is_dir():
+                            raise FileNotFoundError(
+                                f"directory does not exist in publication #{publication}: {cwd}"
+                            )
+                    except PermissionError:
+                        # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
+                        pass
+                    ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
+                    with self._lock:
+                        self._at_base_containers.add(ctr)
+                    ctr.start()
+                else:
+                    ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
+                    with self._lock:
+                        self._at_base_containers.add(ctr)
+                    ctr.start()
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+                    snap.start()
+                    snap_started = True
+                    exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
+                    try:
+                        if not exec_cwd_host.is_dir():
+                            raise FileNotFoundError(
+                                f"directory does not exist in publication #{publication}: {cwd}"
+                            )
+                    except PermissionError:
+                        # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
+                        pass
+
+                if cancel_event is not None and cancel_event.is_set():
+                    return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+                container_cwd = (
+                    self.spec.workdir if cwd == "." else posixpath.join(self.spec.workdir, cwd)
+                )
+                return _exec_in_ephemeral_container(
+                    ctr,
+                    argv,
+                    container_cwd=container_cwd,
+                    effective_user=effective_user,
+                    effective_home=effective_home,
+                    extra_env=extra_env,
+                    stdin_bytes=stdin_bytes,
+                    timeout=timeout,
+                    cancel_event=cancel_event,
+                    docker_bin=self.adapter.docker_bin,
+                )
+            finally:
+                # Always remove container BEFORE unmounting FUSE (critical for rslave mounts!).
+                if ctr is not None:
+                    with contextlib.suppress(Exception):
+                        ctr.remove(force=True)
+                    with self._lock:
+                        self._at_base_containers.discard(ctr)
+                if snap_started:
+                    with contextlib.suppress(Exception):
+                        snap.stop()
+                shutil.rmtree(snap_root, ignore_errors=True)
+
+        return _runner
+
+    def start_worker(self, worker_id: str) -> PFWorkerHandle:
+        """Start real `libfuse3` FUSE view + isolated Docker container for `worker_id`."""
+        with self._lock:
+            if worker_id in self._workers:
+                return self._workers[worker_id]
+            assert self._agent_image is not None
+            assert self._rpc_server is not None
+
+            session_id = worker_id
+            mountpoint = self.mounts_dir / worker_id
+            ensure_private_mount_parent(mountpoint)
+            mountpoint.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+            worker_dir = self.run_dir / WORKERS_DIRNAME / worker_id
+            trace_dir = worker_dir / "pf-trace"
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(trace_dir, 0o777 if self.effective_allow_other else 0o755)
+
+            ctl_sock, ctl_tmp_dir = _short_control_sock_path(
+                self.pf_state_dir / "sessions" / session_id / "mount-ctl.sock"
+            )
+
+            # Determine UID/GID reported by FUSE and container runtime user.
+            if self.effective_allow_other and self._seed_info is not None:
+                fuse_uid = self._seed_info.runtime_info.uid
+                fuse_gid = self._seed_info.runtime_info.gid
+                effective_user = None
+                effective_home = None
+            else:
+                fuse_uid = os.getuid()
+                fuse_gid = os.getgid()
+                effective_user = f"{fuse_uid}:{fuse_gid}"
+                effective_home = "/tmp"
+            runs_as_root = effective_user is None and fuse_uid == 0
+
+            mounted = MountedSession(
+                self.store_db_path,
+                session_id,
+                mountpoint,
+                uid=fuse_uid,
+                gid=fuse_gid,
+                allow_other=self.effective_allow_other,
+                fallback_to_private=True,
+                host_task_policy_path=self.host_task_policy_path,
+                control_sock=ctl_sock,
+            )
+
+            extra_mounts = (
+                MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
+                MountSpec(source=str(self.pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
+                MountSpec(source=str(self.board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
+                MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+            )
+            extra_env: dict[str, str] = {
+                "PATH": f"{CONTAINER_BIN_DIR}:{self._image_path}",
+                "PF_WORKER_ID": worker_id,
+                PF_SESSION_ENV: session_id,
+                PF_RPC_SOCK_ENV: PF_RPC_SOCK,
+                BOARD_RPC_SOCK_ENV: BOARD_RPC_SOCK,
+                PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
+            }
+            if effective_home is not None:
+                extra_env["HOME"] = effective_home
+
+            ac_mounts = self._seed_info.anti_cheat_mounts if self._seed_info is not None else ()
+            cname = f"tb4-r1-pf-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
+            cname = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in cname)[:63].strip("-")
+
+            ctr: AgentContainer | None = None
+            tool_store: Store | None = None
+            rpc_store: Store | None = None
+            try:
+                if self.effective_allow_other:
+                    # Mount FUSE first (allow_other=True), then start container with native USER.
+                    mounted.start()
+                    ctr = self.adapter.start_agent_container(
+                        self.spec,
+                        mountpoint,
+                        container_name=cname,
+                        allow_internet=self.allow_internet,
+                        host_user_fallback=False,
+                        run_id=self.run_id,
+                        arm=Arm.PF,
+                        worker_id=worker_id,
+                        session_id=session_id,
+                        extra_mounts=extra_mounts,
+                        extra_env=extra_env,
+                        protect_anti_cheat=bool(ac_mounts),
+                        image=self._agent_image,
+                        runtime_info=self._seed_info.runtime_info if self._seed_info is not None else None,
+                        cap_add=("SYS_PTRACE",),
+                        security_opt=("seccomp=unconfined",),
+                    )
+                else:
+                    # Start container FIRST over empty mountpoint with rslave propagation, then mount FUSE!
+                    ctr = self.adapter.start_agent_container(
+                        self.spec,
+                        mountpoint,
+                        container_name=cname,
+                        allow_internet=self.allow_internet,
+                        host_user_fallback=True,
+                        run_id=self.run_id,
+                        arm=Arm.PF,
+                        worker_id=worker_id,
+                        session_id=session_id,
+                        extra_mounts=extra_mounts,
+                        extra_env=extra_env,
+                        protect_anti_cheat=bool(ac_mounts),
+                        image=self._agent_image,
+                        runtime_info=self._seed_info.runtime_info if self._seed_info is not None else None,
+                        cap_add=("SYS_PTRACE",),
+                        security_opt=("seccomp=unconfined",),
+                        workspace_bind_propagation="rslave",
+                    )
+                    mounted.start()
+
+                assert ctr.container_id is not None
+
+                # Dedicated Store connections: one for worker tool thread, one for RPC server thread.
+                tool_store = Store(self.store_db_path, host_task_policy=self.host_task_policy_path)
+                rpc_store = Store(self.store_db_path, host_task_policy=self.host_task_policy_path)
+
+                exec_prefix: list[str] = ["docker", "exec", "-i"]
+                if effective_user is not None:
+                    exec_prefix.extend(["--user", effective_user])
+                if effective_home is not None:
+                    exec_prefix.extend(["-e", f"HOME={effective_home}"])
+                exec_prefix.extend(["-w", self.spec.workdir, ctr.container_id])
+
+                at_base_runner = self._make_at_base_runner(
+                    worker_id=worker_id,
+                    session_id=session_id,
+                    fuse_uid=fuse_uid,
+                    fuse_gid=fuse_gid,
+                    effective_user=effective_user,
+                    effective_home=effective_home,
+                    ac_mounts=ac_mounts,
+                )
+
+                rpc_runner = ValidationRunner(
+                    rpc_store,
+                    session_id,
+                    self.spec.workdir,
+                    boundary=mounted,
+                    trace_bin=CONTAINER_TRACE_BIN,
+                    trace_dir=trace_dir,
+                    container_trace_dir=PF_TRACE_DIR,
+                    exec_prefix=exec_prefix,
+                    at_base_runner=at_base_runner,
+                    allow_other_snapshots=self.effective_allow_other,
+                )
+                tool_runner = ValidationRunner(
+                    tool_store,
+                    session_id,
+                    self.spec.workdir,
+                    boundary=mounted,
+                    trace_bin=CONTAINER_TRACE_BIN,
+                    trace_dir=trace_dir,
+                    container_trace_dir=PF_TRACE_DIR,
+                    exec_prefix=exec_prefix,
+                    at_base_runner=at_base_runner,
+                    allow_other_snapshots=self.effective_allow_other,
+                )
+
+                dispatcher = _LockedDispatcher(
+                    PFCliDispatcher(rpc_runner),
+                    frozen_event=self._trunk_frozen,
+                    freeze_reason_fn=lambda: self.freeze_reason,
+                )
+                self._rpc_server.register_session(session_id, dispatcher)
+
+                def _snap_cb(wid: str = worker_id) -> str:
+                    return self.compaction_snapshot(wid)
+
+                base_ws = ContainerToolWorkspace(
+                    ctr.container_id,
+                    workdir=self.spec.workdir,
+                    user=effective_user,
+                    home=effective_home,
+                    fsop_bin=CONTAINER_FSOP_BIN,
+                    trace_bin=CONTAINER_TRACE_BIN,
+                    trace_enabled=True,
+                    host_trace_dir=trace_dir,
+                    container_trace_dir=PF_TRACE_DIR,
+                    bash_timeout_sec=self.bash_timeout_sec,
+                    fsop_timeout_sec=self.fsop_timeout_sec,
+                    activity_recorder=tool_runner.recorder,
+                    boundary=mounted,
+                    snapshot_callback=_snap_cb,
+                    expose_act_id=True,
+                    allowed_bind_mounts=tuple(m.target for m in ac_mounts),
+                )
+                annotated_ws = PFAnnotatedToolWorkspace(
+                    base_ws,
+                    tool_store,
+                    session_id,
+                    self.spec.workdir,
+                )
+
+                handle = PFWorkerHandle(
+                    worker_id=worker_id,
+                    session_id=session_id,
+                    mountpoint=mountpoint,
+                    mounted=mounted,
+                    container=ctr,
+                    container_name=cname,
+                    workspace=annotated_ws,
+                    compaction_snapshot=_snap_cb,
+                    tool_store=tool_store,
+                    rpc_store=rpc_store,
+                    rpc_runner=rpc_runner,
+                    ctl_sock_tmp_dir=ctl_tmp_dir,
+                    docker_bin=self.adapter.docker_bin,
+                    runs_as_root=runs_as_root,
+                    rpc_lock=dispatcher.lock,
+                )
+                self._workers[worker_id] = handle
+                return handle
+            except Exception:
+                if self._rpc_server is not None:
+                    self._rpc_server.unregister_session(session_id)
+                if ctr is not None:
+                    _chown_container_paths_best_effort(
+                        ctr,
+                        (PF_TRACE_DIR,),
+                        runs_as_root=runs_as_root,
+                    )
+                    with contextlib.suppress(Exception):
+                        ctr.remove(force=True)
+                with contextlib.suppress(Exception):
+                    mounted.stop()
+                if tool_store is not None:
+                    with contextlib.suppress(Exception):
+                        tool_store.close()
+                if rpc_store is not None:
+                    with contextlib.suppress(Exception):
+                        rpc_store.close()
+                if ctl_tmp_dir is not None:
+                    shutil.rmtree(ctl_tmp_dir, ignore_errors=True)
+                raise
+
+    def stop_worker_containers(self, worker_ids: Sequence[str]) -> None:
+        """Force-stop only live containers for `worker_ids` while keeping FUSE mounts & Stores alive.
+
+        CRITICAL: Never unmount PF FUSE mounts or close `tool_store`/`rpc_store`/`board` here so
+        exiting worker threads can cleanly complete `finish_activity()` and SQLite writes.
+        """
+        for wid in worker_ids:
+            with self._lock:
+                handle = self._workers.get(wid)
+            if handle is None or getattr(handle, "_container_stopped", False):
+                continue
+            if handle.is_container_alive():
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (PF_TRACE_DIR,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+                with contextlib.suppress(Exception):
+                    handle.container.remove(force=True)
+                handle._container_stopped = True  # type: ignore[attr-defined]
+
+    def stop_worker(self, worker_id: str, *, isolated: bool = False) -> None:
+        """Stop a single worker's container FIRST, then unmount FUSE and close its Store handles."""
+        with self._lock:
+            handle = self._workers.pop(worker_id, None)
+            rpc_srv = self._rpc_server
+
+        if handle is None:
+            return
+
+        if rpc_srv is not None:
+            rpc_srv.unregister_session(handle.session_id)
+
+        if not getattr(handle, "_container_stopped", False):
+            # Best-effort reclaim ownership of root-created trace files before removing container.
+            _chown_container_paths_best_effort(
+                handle.container,
+                (PF_TRACE_DIR,),
+                runs_as_root=handle.runs_as_root,
+                timeout_sec=3.0,
+            )
+
+            # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
+            with contextlib.suppress(Exception):
+                handle.container.remove(force=True)
+            handle._container_stopped = True  # type: ignore[attr-defined]
+        with contextlib.suppress(Exception):
+            handle.mounted.stop()
+
+        if isolated:
+            with contextlib.suppress(Exception):
+                handle.tool_store.set_session_status(handle.session_id, "superseded", run_gc=True)
+
+        with contextlib.suppress(Exception):
+            handle.tool_store.close()
+        with handle.rpc_lock, contextlib.suppress(Exception):
+            handle.rpc_store.close()
+        if handle.ctl_sock_tmp_dir is not None:
+            shutil.rmtree(handle.ctl_sock_tmp_dir, ignore_errors=True)
+
+    def export_trunk(self, dest_dir: Path) -> Path:
+        """Materialize the latest PF trunk publication into `dest_dir`."""
+        return materialize_pf_trunk(self.store_db_path, dest_dir)
+
+    def checkpoint_state(self) -> None:
+        """Flush WAL frames on `store.sqlite3` cleanly for durable freeze / `--resume`."""
+        if not self.store_db_path.is_file():
+            return
+        with contextlib.suppress(sqlite3.Error):
+            conn = sqlite3.connect(str(self.store_db_path), timeout=15.0)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+
+    def close(self) -> None:
+        """Idempotently tear down RPC server first, then all containers, then FUSE mounts, stores, and WAL."""
+        # Phase 1: Freeze trunk writes and stop PFRpcServer (close socket + drain in-flight threads).
+        self.freeze_trunk("runtime_closing")
+        with self._lock:
+            srv = self._rpc_server
+            self._rpc_server = None
+            handles = list(self._workers.values())
+            self._workers.clear()
+            already_closed = self._closed
+
+        if srv is not None:
+            with contextlib.suppress(Exception):
+                srv.stop()
+
+        with self._lock:
+            at_base_ctrs = list(self._at_base_containers)
+            self._at_base_containers.clear()
+        for ab_ctr in at_base_ctrs:
+            with contextlib.suppress(Exception):
+                ab_ctr.remove(force=True)
+
+        # Phase 2: Short-timeout chown + unconditional docker rm -f for all worker containers.
+        for handle in handles:
+            if not getattr(handle, "_container_stopped", False):
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (PF_TRACE_DIR,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+            with contextlib.suppress(Exception):
+                handle.container.remove(force=True)
+            handle._container_stopped = True  # type: ignore[attr-defined]
+
+        # Phase 3: Unmount all FUSE mounts, close tool/rpc stores, clean temp dirs, WAL checkpoint.
+        for handle in handles:
+            with contextlib.suppress(Exception):
+                handle.mounted.stop()
+            with contextlib.suppress(Exception):
+                handle.tool_store.close()
+            with handle.rpc_lock, contextlib.suppress(Exception):
+                handle.rpc_store.close()
+            if handle.ctl_sock_tmp_dir is not None:
+                shutil.rmtree(handle.ctl_sock_tmp_dir, ignore_errors=True)
+
+        if srv is not None or handles or not already_closed:
+            self.checkpoint_state()
+        with self._lock:
+            self._closed = True

@@ -1,0 +1,1400 @@
+"""Symmetric Git worktree multi-worker runtime for ProvenanceFS v2 evaluation.
+
+Implements the Git control arm with strict physical and protocol symmetry to
+`pf_runner.pf_runtime`:
+- Host-managed center bare repository (`git-state/bare.git`, trunk branch `main`)
+  seeded from the Harbor task agent image's `WORKDIR`.
+- Shared host worktree repository (`git-state/worktrees.git`) holding one private
+  `git worktree` per worker (`git-state/worktrees/<worker_id>` on branch
+  `worker/<worker_id>` tracking `origin/main`), bind-mounted at the task's native
+  `WORKDIR` (e.g. `/app`) inside each worker's isolated Docker container.
+- Host AF_UNIX `GitRpcServer` backed by the static C11 RPC client so `git` works
+  identically even in slim / zero-git Docker images (`biped-contact-dynamics`,
+  `wal-recovery-ordering`, `busybox`, etc.) with zero `.git` absolute-path issues,
+  and logs every `pull`/`merge`/`push`/conflict event to `git-state/events.jsonl`.
+- Clean trunk export (`export_trunk`) from `bare.git:main` for separate Harbor
+  verification and lossless `--resume` reattachment.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import posixpath
+import shutil
+import socket
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from pf_core.contracts import (
+    BOARD_RPC_DIR,
+    BOARD_RPC_SOCK,
+    BOARD_RPC_SOCK_ENV,
+    CONTAINER_BIN_DIR,
+    CONTAINER_FSOP_BIN,
+    CONTAINER_TRACE_BIN,
+    MAX_RPC_REQUEST_BYTES,
+    PF_SESSION_ENV,
+    RpcCancelFrame,
+    RpcRequestFrame,
+    RpcResponseFrame,
+    parse_rpc_client_frame,
+)
+from pf_core.mount import is_user_allow_other_enabled
+from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
+from pf_plugins.harbor.docker import AgentContainer, MountSpec
+from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_runner.board import BoardService, dispatch_board_cli
+from pf_runner.compaction import build_git_workspace_snapshot, truncate_head_tail
+from pf_runner.contracts import Arm, utc_now_iso
+from pf_runner.host_loop import (
+    DEFAULT_BASH_TIMEOUT_SEC,
+    DEFAULT_FSOP_TIMEOUT_SEC,
+    DEFAULT_HOST_NATIVE_BIN_DIR,
+    ContainerToolWorkspace,
+)
+
+logger = logging.getLogger(__name__)
+
+GIT_STATE_DIRNAME = "git-state"
+GIT_EVENTS_FILENAME = "events.jsonl"
+GIT_RPC_DIR = "/e2e_workspace/git-rpc"
+GIT_RPC_SOCK = f"{GIT_RPC_DIR}/git.sock"
+GIT_SHIM_MARKER = "__pf_git__"
+_DEFAULT_CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
+_MUTATING_GIT_SUBCOMMANDS = frozenset(
+    {
+        "fetch",
+        "pull",
+        "push",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "checkout",
+        "switch",
+        "branch",
+        "reset",
+        "worktree",
+        "tag",
+        "send-pack",
+        "receive-pack",
+        "update-ref",
+        "symbolic-ref",
+    }
+)
+_FROZEN_REJECTED_GIT_SUBCOMMANDS = frozenset(
+    {
+        "push",
+        "send-pack",
+        "receive-pack",
+        "update-ref",
+        "symbolic-ref",
+        "commit",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "pull",
+        "fetch",
+        "reset",
+        "revert",
+        "checkout",
+        "switch",
+        "branch",
+        "tag",
+        "worktree",
+        "am",
+        "notes",
+        "replace",
+    }
+)
+_WORKTREE_RECLAIM_GIT_SUBCOMMANDS = frozenset(
+    {
+        "pull",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "checkout",
+        "switch",
+        "reset",
+        "restore",
+        "stash",
+        "clean",
+        "revert",
+        "am",
+        "apply",
+        "add",
+        "rm",
+        "mv",
+    }
+)
+_CONFLICT_GIT_SUBCOMMANDS = frozenset({"pull", "merge", "rebase", "cherry-pick"})
+_SYNC_FACT_GIT_SUBCOMMANDS = frozenset({"pull", "merge", "rebase", "cherry-pick", "fetch"})
+
+
+def _rev_parse_ref(cwd: Path, ref: str, *, env: dict[str, str]) -> str | None:
+    """Resolve a Git ref via `git rev-parse --verify` (returns None when unborn/missing)."""
+    proc = _run_host_git(
+        ["rev-parse", "--verify", ref],
+        cwd=cwd,
+        env=env,
+        timeout_sec=15.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return val or None
+
+
+def _rev_parse_bare_ref(bare_repo_dir: Path, ref: str, *, env: dict[str, str]) -> str | None:
+    """Resolve a Git ref inside a bare repo via `--git-dir` (returns None when unborn/missing)."""
+    proc = _run_host_git(
+        ["--git-dir", str(bare_repo_dir), "rev-parse", "--verify", ref],
+        cwd=bare_repo_dir,
+        env=env,
+        timeout_sec=15.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip()
+    return val or None
+
+
+def _git_argv_has_flag(git_argv: Sequence[str], flags: frozenset[str]) -> bool:
+    for tok in git_argv:
+        if tok == "--":
+            break
+        if tok in flags:
+            return True
+    return False
+
+
+def inspect_image_default_path(image: str, *, docker_bin: str = "docker") -> str:
+    """Read the default `PATH` environment variable declared in a Docker image."""
+    proc = subprocess.run(
+        [docker_bin, "image", "inspect", image],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15.0,
+        check=False,
+    )
+    if proc.returncode == 0:
+        try:
+            data = json.loads(proc.stdout)
+            if isinstance(data, list) and data:
+                for entry in (data[0].get("Config") or {}).get("Env") or []:
+                    if isinstance(entry, str) and entry.startswith("PATH="):
+                        val = entry.split("=", 1)[1].strip()
+                        if val:
+                            return val
+        except ValueError:
+            pass
+    return _DEFAULT_CONTAINER_PATH
+
+
+def is_container_running(container_ref: str | None, *, docker_bin: str = "docker") -> bool:
+    """Return True iff the given Docker container exists and is currently running."""
+    if not container_ref:
+        return False
+    proc = subprocess.run(
+        [docker_bin, "inspect", "-f", "{{.State.Running}}", container_ref],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10.0,
+        check=False,
+    )
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+
+def build_git_workspace_prompt() -> str:
+    """Concise workspace synchronization reference for the Git arm (symmetric with PF)."""
+    return (
+        "Workspace synchronization (Git):\n"
+        "- Share all source edits and generated artifacts through Git on trunk `main`; "
+        "never paste file contents into `board note`.\n"
+        "- Commands: `git status`, `git add <paths> && git commit -m \"<msg>\"`, "
+        "`git pull`, `git push` (and `git diff` / `git log`).\n"
+        "- Pull before resolving conflicts or running `[INTEGRATION]` checks, and push "
+        "verified work so peers and final verification see it on `main`."
+    )
+
+
+def _bind_unix_socket(sock: socket.socket, path: Path) -> None:
+    raw = os.fsencode(str(path))
+    if len(raw) <= 104:
+        sock.bind(str(path))
+        return
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        sock.bind(f"/proc/self/fd/{dfd}/{path.name}")
+    finally:
+        os.close(dfd)
+
+
+def _read_jsonl_line(conn: socket.socket, *, max_bytes: int = MAX_RPC_REQUEST_BYTES) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return bytes(buf)
+        buf.extend(chunk)
+        nl = buf.find(b"\n")
+        if nl >= 0:
+            if nl + 1 > max_bytes:
+                raise ValueError(f"RPC request frame exceeds {max_bytes} bytes")
+            return bytes(buf[: nl + 1])
+        if len(buf) > max_bytes:
+            raise ValueError(f"RPC request frame exceeds {max_bytes} bytes")
+
+
+def _run_host_git(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout_sec: float = 120.0,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "LANGUAGE": "C",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_EDITOR": "true",
+        **(env or {}),
+    }
+    raw_proc = subprocess.run(
+        ["git", *argv],
+        cwd=str(cwd),
+        env=merged_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=timeout_sec,
+        check=False,
+    )
+    proc = subprocess.CompletedProcess(
+        args=raw_proc.args,
+        returncode=raw_proc.returncode,
+        stdout=(raw_proc.stdout or b"").decode("utf-8", errors="replace"),
+        stderr=(raw_proc.stderr or b"").decode("utf-8", errors="replace"),
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(argv)} failed in {cwd} (rc={proc.returncode}): "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    return proc
+
+
+def _worker_git_env(worker_id: str) -> dict[str, str]:
+    name = f"worker-{worker_id}"
+    email = f"{worker_id}@provenancefs.local"
+    return {
+        "GIT_AUTHOR_NAME": name,
+        "GIT_AUTHOR_EMAIL": email,
+        "GIT_COMMITTER_NAME": name,
+        "GIT_COMMITTER_EMAIL": email,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_EDITOR": "true",
+    }
+
+
+def _copy_seed_without_git(src: Path, dst: Path) -> None:
+    """Copy a seed directory tree into `dst` excluding any nested `.git` metadata."""
+    src_root = src.resolve()
+    dst_root = dst.resolve()
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        filenames.sort()
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(src_root)
+        target_dir = dst_root if rel_dir == Path(".") else (dst_root / rel_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for dname in list(dirnames):
+            sp = cur / dname
+            dp = target_dir / dname
+            if sp.is_symlink():
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink()
+                os.symlink(os.readlink(sp), dp)
+                dirnames.remove(dname)
+            else:
+                dp.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            if fname == ".git":
+                continue
+            sp = cur / fname
+            dp = target_dir / fname
+            st = os.lstat(sp)
+            if stat.S_ISLNK(st.st_mode):
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink()
+                os.symlink(os.readlink(sp), dp)
+            elif stat.S_ISREG(st.st_mode):
+                shutil.copyfile(sp, dp)
+                with contextlib.suppress(OSError):
+                    os.chmod(dp, stat.S_IMODE(st.st_mode) | 0o600)
+
+
+_GIT_GLOBAL_OPTS_WITH_ARG = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+_GIT_PUSH_OPTS_WITH_ARG = frozenset(
+    {"-o", "--push-option", "--repo", "--receive-pack", "--exec", "--recurse-submodules"}
+)
+_GIT_PUSH_SKIP_REWRITE_FLAGS = frozenset(
+    {"-d", "--delete", "--tags", "--all", "--branches", "--mirror", "-h", "--help"}
+)
+_TRUNK_MAIN_REFS = frozenset({"main", "refs/heads/main"})
+
+
+def _find_git_subcommand(git_argv: Sequence[str]) -> tuple[int, str]:
+    """Return `(index, subcommand)` skipping leading Git global options, or `(-1, "")`."""
+    i = 0
+    n = len(git_argv)
+    while i < n:
+        tok = git_argv[i]
+        if tok in _GIT_GLOBAL_OPTS_WITH_ARG:
+            i += 2
+            continue
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i, tok
+    return -1, ""
+
+
+def _rewrite_push_main_refspec(git_argv: Sequence[str], *, worker_id: str | None = None) -> list[str]:
+    """Normalize trunk-intended `git push` refspecs to `HEAD:main` for single-trunk worktrees.
+
+    Each worker's private worktree sits on local isolation branch `worker/<id>`, while
+    `bare.git` `refs/heads/main` is the sole shared trunk. Explicit single-ref pushes to
+    `origin` naming `main`, `HEAD`, `@`, or that worker's own `worker/<id>` branch are
+    rewritten to `HEAD:main` (preserving optional leading `+`), while explicit non-main
+    `src:dst` refspecs, `-d`/`--delete`, `--tags`, `--all`/`--branches`/`--mirror`, and
+    non-`origin` remotes are left untouched.
+    """
+    out = list(git_argv)
+    subcmd_idx, subcmd = _find_git_subcommand(out)
+    if subcmd != "push":
+        return out
+
+    positional_indices: list[int] = []
+    after_double_dash = False
+    i = subcmd_idx + 1
+    n = len(out)
+    while i < n:
+        tok = out[i]
+        if not after_double_dash:
+            if tok == "--":
+                after_double_dash = True
+                i += 1
+                continue
+            if tok in _GIT_PUSH_OPTS_WITH_ARG:
+                i += 2
+                continue
+            if tok in _GIT_PUSH_SKIP_REWRITE_FLAGS:
+                return out
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                short_flags = tok[1:]
+                for j, ch in enumerate(short_flags):
+                    if ch in ("d", "h"):
+                        return out
+                    if ch == "o":
+                        # `-o` consumes the rest of this token or the next argv token.
+                        if j == len(short_flags) - 1:
+                            i += 1
+                        break
+                i += 1
+                continue
+        positional_indices.append(i)
+        i += 1
+
+    if len(positional_indices) < 2:
+        return out
+    if out[positional_indices[0]] != "origin":
+        return out
+
+    trunk_sources = {"main", "refs/heads/main", "HEAD", "@"}
+    if worker_id:
+        trunk_sources.add(f"worker/{worker_id}")
+        trunk_sources.add(f"refs/heads/worker/{worker_id}")
+
+    for idx in positional_indices[1:]:
+        spec = out[idx]
+        force_prefix = "+" if spec.startswith("+") else ""
+        bare_spec = spec[1:] if force_prefix else spec
+        if ":" in bare_spec:
+            src, dst = bare_spec.split(":", 1)
+            if src in _TRUNK_MAIN_REFS and dst in _TRUNK_MAIN_REFS:
+                out[idx] = f"{force_prefix}HEAD:{dst}"
+            continue
+        if bare_spec in trunk_sources:
+            out[idx] = f"{force_prefix}HEAD:main"
+    return out
+
+
+def _detect_git_subcommand(git_argv: Sequence[str]) -> str:
+    return _find_git_subcommand(git_argv)[1]
+
+
+class GitRpcServer:
+    """Host AF_UNIX RPC server executing real host `git` inside each worker's worktree."""
+
+    def __init__(
+        self,
+        sock_path: Path | str,
+        *,
+        container_workdir: str,
+        events_log_path: Path,
+        bare_repo_dir: Path | str | None = None,
+        socket_mode: int = 0o666,
+    ) -> None:
+        self.sock_path = Path(sock_path)
+        self.container_workdir = posixpath.normpath(container_workdir)
+        self.events_log_path = Path(events_log_path)
+        self.bare_repo_dir: Path | None = Path(bare_repo_dir).resolve() if bare_repo_dir is not None else None
+        self.socket_mode = socket_mode
+
+        self._worktrees: dict[str, Path] = {}
+        self._reclaim_callbacks: dict[str, Callable[[Sequence[str]], bool]] = {}
+        self._registry_lock = threading.RLock()
+        self._git_repo_lock = threading.Lock()
+        self._events_lock = threading.Lock()
+        self._freeze_lock = threading.Lock()
+        self._trunk_frozen = threading.Event()
+        self._freeze_reason: str = ""
+
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._conn_lock = threading.Lock()
+        self._conn_threads: set[threading.Thread] = set()
+
+    def freeze_trunk(self, reason: str = "frozen") -> None:
+        """Immediately reject all further Git push and mutating ref write ops."""
+        with self._freeze_lock:
+            if not self._trunk_frozen.is_set():
+                self._freeze_reason = str(reason or "frozen")
+                self._trunk_frozen.set()
+
+    @property
+    def is_trunk_frozen(self) -> bool:
+        return self._trunk_frozen.is_set()
+
+    @property
+    def freeze_reason(self) -> str:
+        with self._freeze_lock:
+            return self._freeze_reason
+
+    def register_worker(
+        self,
+        worker_id: str,
+        worktree_dir: Path,
+        *,
+        reclaim_ownership: Callable[[Sequence[str]], bool] | None = None,
+    ) -> None:
+        with self._registry_lock:
+            self._worktrees[worker_id] = worktree_dir.resolve()
+            if reclaim_ownership is not None:
+                self._reclaim_callbacks[worker_id] = reclaim_ownership
+            else:
+                self._reclaim_callbacks.pop(worker_id, None)
+
+    def unregister_worker(self, worker_id: str) -> None:
+        with self._registry_lock:
+            self._worktrees.pop(worker_id, None)
+            self._reclaim_callbacks.pop(worker_id, None)
+
+    def start(self) -> GitRpcServer:
+        if self._sock is not None:
+            return self
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.sock_path.unlink(missing_ok=True)
+        self.events_log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            _bind_unix_socket(sock, self.sock_path)
+            os.chmod(self.sock_path, self.socket_mode)
+            sock.listen(64)
+            sock.settimeout(0.1)
+        except Exception:
+            sock.close()
+            raise
+
+        self._stop.clear()
+        self._sock = sock
+        self._accept_thread = threading.Thread(target=self._accept_loop, name="pf-git-rpc-accept", daemon=True)
+        self._accept_thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop.set()
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+        self.sock_path.unlink(missing_ok=True)
+        accept_thread = self._accept_thread
+        self._accept_thread = None
+        if accept_thread is not None and accept_thread is not threading.current_thread():
+            accept_thread.join(timeout=3.0)
+        with self._conn_lock:
+            threads = list(self._conn_threads)
+        cur = threading.current_thread()
+        for t in threads:
+            if t is not cur:
+                t.join(timeout=5.0)
+
+    def _accept_loop(self) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        while not self._stop.is_set():
+            try:
+                conn, _ = sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(target=self._handle_conn, args=(conn,), name="pf-git-rpc-conn", daemon=True)
+            with self._conn_lock:
+                self._conn_threads.add(worker)
+            worker.start()
+
+    def _resolve_host_cwd(self, worktree_dir: Path, container_cwd: str) -> Path:
+        if not container_cwd:
+            return worktree_dir
+        norm_cwd = posixpath.normpath(container_cwd)
+        root_p = PurePosixPath(self.container_workdir)
+        cwd_p = PurePosixPath(norm_cwd)
+        if cwd_p == root_p:
+            return worktree_dir
+        if cwd_p.is_relative_to(root_p):
+            rel = cwd_p.relative_to(root_p).as_posix()
+            candidate = (worktree_dir / rel).resolve()
+            if candidate.is_relative_to(worktree_dir) and candidate.is_dir():
+                return candidate
+        return worktree_dir
+
+    def _resolve_bare_repo_dir(self, worktree_dir: Path, *, env: dict[str, str]) -> Path | None:
+        """Resolve the authoritative `bare.git` directory for trunk-head telemetry."""
+        if self.bare_repo_dir is not None and self.bare_repo_dir.is_dir():
+            return self.bare_repo_dir
+        sibling_bare = self.events_log_path.parent / "bare.git"
+        if sibling_bare.is_dir():
+            return sibling_bare
+        proc = _run_host_git(
+            ["config", "--get", "remote.origin.url"],
+            cwd=worktree_dir,
+            env=env,
+            timeout_sec=15.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            url = proc.stdout.strip()
+            if url:
+                candidate = Path(url)
+                if not candidate.is_absolute():
+                    candidate = (worktree_dir / candidate).resolve()
+                if candidate.is_dir():
+                    return candidate
+        return None
+
+    def _append_event(self, record: dict[str, Any]) -> None:
+        line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
+        with self._events_lock, self.events_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+
+    def _execute_git(self, frame: RpcRequestFrame) -> RpcResponseFrame:
+        worker_id = frame.worker_id or frame.session_id
+        if not worker_id:
+            return RpcResponseFrame(exit_code=2, stderr="git-rpc: missing PF_WORKER_ID\n")
+        with self._registry_lock:
+            worktree_dir = self._worktrees.get(worker_id)
+            reclaim_cb = self._reclaim_callbacks.get(worker_id)
+        if worktree_dir is None or not worktree_dir.is_dir():
+            return RpcResponseFrame(exit_code=1, stderr=f"git-rpc: unknown worktree for worker {worker_id!r}\n")
+
+        raw_argv = list(frame.argv)
+        if raw_argv and raw_argv[0] == GIT_SHIM_MARKER:
+            raw_argv = raw_argv[1:]
+        git_argv = _rewrite_push_main_refspec(raw_argv, worker_id=worker_id)
+        subcmd = _detect_git_subcommand(git_argv)
+        host_cwd = self._resolve_host_cwd(worktree_dir, frame.cwd)
+
+        is_help_flag = _git_argv_has_flag(git_argv, frozenset({"-h", "--help"}))
+        is_abort_flag = _git_argv_has_flag(git_argv, frozenset({"--abort"}))
+        is_frozen_write = (subcmd in _FROZEN_REJECTED_GIT_SUBCOMMANDS) and (not is_help_flag)
+
+        host_uid = os.getuid()
+        if (
+            reclaim_cb is not None
+            and host_uid != 0
+            and subcmd in _WORKTREE_RECLAIM_GIT_SUBCOMMANDS
+            and not (self._trunk_frozen.is_set() and is_frozen_write)
+        ):
+            foreign_rels = _find_foreign_owned_relpaths(worktree_dir, host_uid)
+            if foreign_rels:
+                target_paths: Sequence[str] = (
+                    (self.container_workdir,)
+                    if len(foreign_rels) > 64
+                    else tuple(posixpath.join(self.container_workdir, r) for r in foreign_rels)
+                )
+                with contextlib.suppress(Exception):
+                    reclaim_cb(target_paths)
+
+        t0 = time.monotonic()
+        env = _worker_git_env(worker_id)
+        needs_repo_lock = subcmd in _MUTATING_GIT_SUBCOMMANDS or is_frozen_write
+        lock_ctx: Any = self._git_repo_lock if needs_repo_lock else contextlib.nullcontext()
+        conflict_detected = False
+        track_sync_facts = subcmd in _SYNC_FACT_GIT_SUBCOMMANDS
+        track_push_facts = subcmd == "push"
+        head_changed = False
+        refs_changed = False
+        effective_sync = False
+        trunk_head_changed = False
+        effective_publish = False
+        try:
+            with lock_ctx:
+                if self._trunk_frozen.is_set() and is_frozen_write:
+                    reason = self.freeze_reason or "trunk_frozen"
+                    msg = f"git {subcmd}: rejected because trunk is frozen ({reason})\n"
+                    dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+                    reject_record: dict[str, Any] = {
+                        "ts": utc_now_iso(),
+                        "worker_id": worker_id,
+                        "subcommand": subcmd,
+                        "argv": git_argv,
+                        "exit_code": 1,
+                        "conflict_detected": False,
+                        "duration_ms": dur_ms,
+                        "frozen_rejected": True,
+                        "freeze_reason": reason,
+                    }
+                    if track_sync_facts:
+                        reject_record["head_changed"] = False
+                        reject_record["refs_changed"] = False
+                        reject_record["effective_sync"] = False
+                    if track_push_facts:
+                        reject_record["trunk_head_changed"] = False
+                        reject_record["effective_publish"] = False
+                    self._append_event(reject_record)
+                    return RpcResponseFrame(exit_code=1, stderr=msg)
+                head_before: str | None = None
+                origin_main_before: str | None = None
+                bare_repo: Path | None = None
+                trunk_head_before: str | None = None
+                if track_sync_facts:
+                    head_before = _rev_parse_ref(worktree_dir, "HEAD", env=env)
+                    if subcmd == "fetch":
+                        origin_main_before = _rev_parse_ref(worktree_dir, "refs/remotes/origin/main", env=env)
+                if track_push_facts:
+                    bare_repo = self._resolve_bare_repo_dir(worktree_dir, env=env)
+                    if bare_repo is not None:
+                        trunk_head_before = _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
+
+                proc = _run_host_git(git_argv, cwd=host_cwd, env=env, timeout_sec=120.0, check=False)
+
+                if subcmd in _CONFLICT_GIT_SUBCOMMANDS and not is_help_flag:
+                    combined = proc.stdout + "\n" + proc.stderr
+                    if "CONFLICT" in combined or "Automatic merge failed" in combined:
+                        conflict_detected = True
+                    elif proc.returncode != 0:
+                        unmerged = _run_host_git(
+                            ["diff", "--name-only", "--diff-filter=U"],
+                            cwd=worktree_dir,
+                            env=env,
+                            timeout_sec=15.0,
+                            check=False,
+                        )
+                        conflict_detected = bool(unmerged.stdout.strip())
+
+                if track_sync_facts:
+                    head_after = _rev_parse_ref(worktree_dir, "HEAD", env=env)
+                    head_changed = head_before != head_after
+                    if subcmd == "fetch":
+                        origin_main_after = _rev_parse_ref(worktree_dir, "refs/remotes/origin/main", env=env)
+                        refs_changed = head_changed or (origin_main_before != origin_main_after)
+                    else:
+                        refs_changed = head_changed
+                    effective_sync = bool(
+                        subcmd in _CONFLICT_GIT_SUBCOMMANDS
+                        and not is_help_flag
+                        and not is_abort_flag
+                        and (head_changed or conflict_detected)
+                    )
+
+                if track_push_facts:
+                    trunk_head_after = (
+                        _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
+                        if bare_repo is not None
+                        else None
+                    )
+                    trunk_head_changed = trunk_head_before != trunk_head_after
+                    effective_publish = bool(
+                        proc.returncode == 0
+                        and not is_help_flag
+                        and trunk_head_after is not None
+                        and trunk_head_changed
+                    )
+        except subprocess.TimeoutExpired:
+            dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+            timeout_record: dict[str, Any] = {
+                "ts": utc_now_iso(),
+                "worker_id": worker_id,
+                "subcommand": subcmd,
+                "argv": git_argv,
+                "exit_code": 124,
+                "conflict_detected": False,
+                "duration_ms": dur_ms,
+                "timed_out": True,
+            }
+            if track_sync_facts:
+                timeout_record["head_changed"] = False
+                timeout_record["refs_changed"] = False
+                timeout_record["effective_sync"] = False
+            if track_push_facts:
+                timeout_record["trunk_head_changed"] = False
+                timeout_record["effective_publish"] = False
+            self._append_event(timeout_record)
+            return RpcResponseFrame(exit_code=124, stderr="git: command timed out\n")
+
+        dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+        record: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "worker_id": worker_id,
+            "subcommand": subcmd,
+            "argv": git_argv,
+            "exit_code": int(proc.returncode),
+            "conflict_detected": conflict_detected,
+            "duration_ms": dur_ms,
+        }
+        if track_sync_facts:
+            record["head_changed"] = head_changed
+            record["refs_changed"] = refs_changed
+            record["effective_sync"] = effective_sync
+        if track_push_facts:
+            record["trunk_head_changed"] = trunk_head_changed
+            record["effective_publish"] = effective_publish
+        self._append_event(record)
+        return RpcResponseFrame(
+            exit_code=int(proc.returncode),
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+        )
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        cur = threading.current_thread()
+        try:
+            with conn:
+                conn.settimeout(5.0)
+                try:
+                    raw_line = _read_jsonl_line(conn)
+                except (TimeoutError, OSError, ValueError):
+                    return
+                if not raw_line:
+                    return
+                try:
+                    frame = parse_rpc_client_frame(raw_line)
+                except ValueError as exc:
+                    resp = RpcResponseFrame(exit_code=2, stderr=f"git-rpc: invalid request: {exc}\n")
+                    with contextlib.suppress(OSError):
+                        conn.sendall(resp.to_jsonl())
+                    return
+                if isinstance(frame, RpcCancelFrame):
+                    resp = RpcResponseFrame(exit_code=130, cancelled=True)
+                else:
+                    assert isinstance(frame, RpcRequestFrame)
+                    try:
+                        resp = self._execute_git(frame)
+                    except Exception as exc:
+                        logger.exception("Unhandled error in git-rpc execution for argv=%r", frame.argv)
+                        resp = RpcResponseFrame(exit_code=1, stderr=f"git-rpc: internal error: {exc}\n")
+                try:
+                    payload = resp.to_jsonl()
+                except Exception as exc:
+                    logger.exception("Failed to serialize git-rpc response")
+                    payload = RpcResponseFrame(
+                        exit_code=1,
+                        stderr=f"git-rpc: response serialization error: {exc}\n",
+                    ).to_jsonl()
+                with contextlib.suppress(OSError):
+                    conn.sendall(payload)
+        finally:
+            with self._conn_lock:
+                self._conn_threads.discard(cur)
+
+
+def _find_foreign_owned_relpaths(root: Path, host_uid: int) -> list[str]:
+    """Return top-most workspace-relative paths under `root` not owned by `host_uid`."""
+    foreign: list[str] = []
+
+    def _scan(cur: Path, rel_prefix: str) -> None:
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            if rel_prefix:
+                foreign.append(rel_prefix)
+            return
+        for entry in entries:
+            if entry.name == ".git" and not rel_prefix:
+                continue
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                foreign.append(rel)
+                continue
+            if st.st_uid != host_uid:
+                foreign.append(rel)
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                _scan(Path(entry.path), rel)
+
+    _scan(root, "")
+    return foreign
+
+
+def _chown_container_paths_best_effort(
+    container: AgentContainer,
+    paths: Sequence[str],
+    *,
+    runs_as_root: bool,
+    host_uid: int | None = None,
+    host_gid: int | None = None,
+    timeout_sec: float = 5.0,
+) -> bool:
+    """Best-effort chown writable bind-mounted paths to host uid:gid before container teardown."""
+    if not runs_as_root or not paths:
+        return False
+    uid = os.getuid() if host_uid is None else int(host_uid)
+    gid = os.getgid() if host_gid is None else int(host_gid)
+    if uid == 0:
+        return False
+    clean_paths = [
+        posixpath.normpath(p)
+        for p in paths
+        if p and posixpath.normpath(p) not in ("/", ".")
+    ]
+    if not clean_paths:
+        return False
+    target_owner = f"{uid}:{gid}"
+    with contextlib.suppress(Exception):
+        res = container.exec(
+            ["chown", "-Rh", target_owner, *clean_paths],
+            user="0:0",
+            timeout_sec=timeout_sec,
+        )
+        return res.exit_code == 0 and not res.timed_out
+    return False
+
+
+@dataclass
+class GitWorkerHandle:
+    """Live runtime handle for one Git-arm worker container and its private worktree."""
+
+    worker_id: str
+    session_id: str
+    worktree_dir: Path
+    container: AgentContainer
+    container_name: str
+    workspace: ContainerToolWorkspace
+    compaction_snapshot: Callable[[], str]
+    docker_bin: str = "docker"
+    runs_as_root: bool = False
+
+    def is_container_alive(self) -> bool:
+        return is_container_running(self.container.container_id or self.container_name, docker_bin=self.docker_bin)
+
+
+def _prepare_git_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
+    """Populate read-only container bin dir for Git arm (board, pf-fsop, pf-trace, git shim; NO pf)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("board", "pf-fsop", "pf-trace"):
+        src = native_bin_dir / name
+        if not src.is_file():
+            raise FileNotFoundError(f"Required C11 static binary missing: {src}. Run `make -C native all` first.")
+        dst = target_dir / name
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+
+    # Copy static C11 RPC client as hidden `.git-rpc` and install tiny POSIX `git` shim.
+    pf_src = native_bin_dir / "pf"
+    if not pf_src.is_file():
+        raise FileNotFoundError(f"Required C11 static RPC binary missing: {pf_src}. Run `make -C native all` first.")
+    git_rpc_dst = target_dir / ".git-rpc"
+    shutil.copy2(pf_src, git_rpc_dst)
+    os.chmod(git_rpc_dst, 0o755)
+
+    # Strictly ensure `pf` is NOT exposed in Git arm.
+    pf_dst = target_dir / "pf"
+    if pf_dst.exists():
+        pf_dst.unlink()
+
+    git_shim = target_dir / "git"
+    git_shim.write_text(
+        "#!/bin/sh\n"
+        f'exec env PF_RPC_SOCK="{GIT_RPC_SOCK}" "{CONTAINER_BIN_DIR}/.git-rpc" "{GIT_SHIM_MARKER}" "$@"\n',
+        encoding="utf-8",
+    )
+    os.chmod(git_shim, 0o755)
+
+
+class GitRuntime:
+    """Symmetric Git worktree arm runtime managing bare repo, worktrees, containers, and GitRpcServer."""
+
+    arm: Arm = Arm.GIT
+
+    def __init__(
+        self,
+        *,
+        run_dir: Path,
+        run_id: str,
+        spec: HarborTaskSpec,
+        adapter: HarborAdapter,
+        board: BoardService,
+        board_rpc_dir: Path,
+        allow_internet: bool = False,
+        host_user_fallback: bool | None = None,
+        native_bin_dir: Path = DEFAULT_HOST_NATIVE_BIN_DIR,
+        bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
+        fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
+        agent_image: str | None = None,
+    ) -> None:
+        self.run_dir = Path(run_dir).resolve()
+        self.run_id = run_id
+        self.spec = spec
+        self.adapter = adapter
+        self.board = board
+        self.board_rpc_dir = Path(board_rpc_dir).resolve()
+        self.allow_internet = bool(allow_internet)
+        # Keep Git and PF user fallback symmetric when host lacks user_allow_other.
+        self.host_user_fallback = (
+            (not is_user_allow_other_enabled()) if host_user_fallback is None else bool(host_user_fallback)
+        )
+        self.native_bin_dir = Path(native_bin_dir).resolve()
+        self.bash_timeout_sec = float(bash_timeout_sec)
+        self.fsop_timeout_sec = float(fsop_timeout_sec)
+
+        self.git_state_dir = self.run_dir / GIT_STATE_DIRNAME
+        self.bare_repo_dir = self.git_state_dir / "bare.git"
+        self.worktrees_repo_dir = self.git_state_dir / "worktrees.git"
+        self.worktrees_root = self.git_state_dir / "worktrees"
+        self.seed_dir = self.git_state_dir / "seed"
+        self.events_log_path = self.git_state_dir / GIT_EVENTS_FILENAME
+
+        self.runtime_dir = self.run_dir / "runtime"
+        self.bin_dir = self.runtime_dir / "bin"
+        self.git_rpc_dir = self.runtime_dir / "git-rpc"
+        self.git_rpc_sock = self.git_rpc_dir / "git.sock"
+
+        self._agent_image: str | None = agent_image
+        self._image_path: str = _DEFAULT_CONTAINER_PATH
+        self._seed_info: SeedWorkspaceInfo | None = None
+        self._rpc_server: GitRpcServer | None = None
+        self._lock = threading.RLock()
+        self._freeze_lock = threading.Lock()
+        self._trunk_frozen = threading.Event()
+        self._freeze_reason: str = ""
+        self._closed = False
+        self._workers: dict[str, GitWorkerHandle] = {}
+
+    def freeze_trunk(self, reason: str = "frozen") -> None:
+        """Immediately reject all further Git push and mutating ref write ops."""
+        with self._freeze_lock:
+            if not self._trunk_frozen.is_set():
+                self._freeze_reason = str(reason or "frozen")
+                self._trunk_frozen.set()
+        srv = self._rpc_server
+        if srv is not None:
+            srv.freeze_trunk(reason)
+
+    @property
+    def is_trunk_frozen(self) -> bool:
+        return self._trunk_frozen.is_set()
+
+    @property
+    def freeze_reason(self) -> str:
+        with self._freeze_lock:
+            return self._freeze_reason
+
+    def workspace_prompt(self) -> str:
+        return build_git_workspace_prompt()
+
+    def _init_bare_and_worktrees_repo(self) -> None:
+        """Idempotently initialize `bare.git` (trunk `main`) and `worktrees.git` from seed workspace."""
+        self.git_state_dir.mkdir(parents=True, exist_ok=True)
+        self.worktrees_root.mkdir(parents=True, exist_ok=True)
+
+        if self._agent_image is None:
+            self._agent_image = self.adapter.ensure_agent_image(self.spec)
+        self._image_path = inspect_image_default_path(self._agent_image, docker_bin=self.adapter.docker_bin)
+
+        if not self.bare_repo_dir.exists():
+            if not self.seed_dir.exists():
+                self._seed_info = self.adapter.extract_seed_workspace(
+                    self.spec, self.seed_dir, image=self._agent_image
+                )
+            else:
+                runtime_info = self.adapter.inspect_agent_runtime(self._agent_image, workdir=self.spec.workdir)
+                ac_mounts = self.adapter.prepare_anti_cheat_mounts(runtime_info)
+                self._seed_info = SeedWorkspaceInfo(
+                    dest_dir=self.seed_dir,
+                    image=self._agent_image,
+                    workdir=self.spec.workdir,
+                    runtime_info=runtime_info,
+                    extracted_entries=0,
+                    skipped_protected_relpaths=(),
+                    anti_cheat_mounts=ac_mounts,
+                )
+
+            # 1. Create authoritative center bare repo (`main`).
+            _run_host_git(["init", "--quiet", "--bare", "--initial-branch=main", str(self.bare_repo_dir)], cwd=self.git_state_dir)
+
+            # 2. Seed initial commit on `main` via temporary working directory and push to `bare.git`.
+            with tempfile.TemporaryDirectory(prefix="pf-git-seed-", dir=self.git_state_dir) as tmp:
+                tmp_dir = Path(tmp)
+                _run_host_git(["init", "--quiet", "--initial-branch=main"], cwd=tmp_dir)
+                _copy_seed_without_git(self.seed_dir, tmp_dir)
+                _run_host_git(["add", "-A"], cwd=tmp_dir, env=_worker_git_env("seed"))
+                _run_host_git(
+                    ["commit", "--quiet", "--allow-empty", "-m", f"seed: initialize {self.spec.slug}"],
+                    cwd=tmp_dir,
+                    env=_worker_git_env("seed"),
+                )
+                _run_host_git(["remote", "add", "origin", str(self.bare_repo_dir)], cwd=tmp_dir)
+                _run_host_git(["push", "--quiet", "-u", "origin", "main"], cwd=tmp_dir, env=_worker_git_env("seed"))
+        else:
+            runtime_info = self.adapter.inspect_agent_runtime(self._agent_image, workdir=self.spec.workdir)
+            ac_mounts = self.adapter.prepare_anti_cheat_mounts(runtime_info)
+            self._seed_info = SeedWorkspaceInfo(
+                dest_dir=self.seed_dir,
+                image=self._agent_image,
+                workdir=self.spec.workdir,
+                runtime_info=runtime_info,
+                extracted_entries=0,
+                skipped_protected_relpaths=(),
+                anti_cheat_mounts=ac_mounts,
+            )
+
+        if not self.worktrees_repo_dir.exists():
+            _run_host_git(
+                ["clone", "--quiet", "--bare", str(self.bare_repo_dir), str(self.worktrees_repo_dir)],
+                cwd=self.git_state_dir,
+            )
+            # Configure origin fetch refspec so `origin/main` tracks `bare.git` `refs/heads/main`.
+            _run_host_git(
+                ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=self.worktrees_repo_dir,
+            )
+            # Remove local `main` branch in `worktrees.git` so `bare.git` is the single trunk authority,
+            # while keeping HEAD under `refs/heads/` as required by `git worktree add`.
+            _run_host_git(["fetch", "--quiet", "origin"], cwd=self.worktrees_repo_dir)
+            _run_host_git(["branch", "-f", "_worktree_base", "origin/main"], cwd=self.worktrees_repo_dir)
+            _run_host_git(["symbolic-ref", "HEAD", "refs/heads/_worktree_base"], cwd=self.worktrees_repo_dir)
+            _run_host_git(["branch", "-D", "main"], cwd=self.worktrees_repo_dir, check=False)
+            _run_host_git(["config", "pull.rebase", "false"], cwd=self.worktrees_repo_dir)
+            _run_host_git(["config", "push.default", "upstream"], cwd=self.worktrees_repo_dir)
+
+    def _ensure_worker_worktree(self, worker_id: str) -> Path:
+        wt_dir = self.worktrees_root / worker_id
+        branch_name = f"worker/{worker_id}"
+        if wt_dir.is_dir() and (wt_dir / ".git").exists():
+            # Preserve existing worktree on `--resume`!
+            return wt_dir
+
+        _run_host_git(["worktree", "prune"], cwd=self.worktrees_repo_dir, check=False)
+        _run_host_git(["fetch", "--quiet", "origin"], cwd=self.worktrees_repo_dir)
+        branch_exists = (
+            _run_host_git(
+                ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+                cwd=self.worktrees_repo_dir,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if branch_exists:
+            _run_host_git(["worktree", "add", "--quiet", str(wt_dir), branch_name], cwd=self.worktrees_repo_dir)
+        else:
+            _run_host_git(
+                ["worktree", "add", "--quiet", "-b", branch_name, str(wt_dir), "origin/main"],
+                cwd=self.worktrees_repo_dir,
+            )
+        _run_host_git(["config", f"branch.{branch_name}.remote", "origin"], cwd=wt_dir)
+        _run_host_git(["config", f"branch.{branch_name}.merge", "refs/heads/main"], cwd=wt_dir)
+        _run_host_git(["config", "pull.rebase", "false"], cwd=wt_dir)
+        _run_host_git(["config", "push.default", "upstream"], cwd=wt_dir)
+        return wt_dir
+
+    def prepare(self, worker_ids: Sequence[str]) -> None:
+        """Initialize or reattach Git bare repo, worktrees, bin dir, and `GitRpcServer`."""
+        with self._lock:
+            self._closed = False
+            self._init_bare_and_worktrees_repo()
+            _prepare_git_bin_dir(self.bin_dir, self.native_bin_dir)
+            if self._rpc_server is None:
+                self._rpc_server = GitRpcServer(
+                    self.git_rpc_sock,
+                    container_workdir=self.spec.workdir,
+                    events_log_path=self.events_log_path,
+                    bare_repo_dir=self.bare_repo_dir,
+                    socket_mode=0o666,
+                ).start()
+                if self._trunk_frozen.is_set():
+                    self._rpc_server.freeze_trunk(self.freeze_reason)
+            for wid in worker_ids:
+                wt = self._ensure_worker_worktree(wid)
+                self._rpc_server.register_worker(wid, wt)
+
+    def compaction_snapshot(self, worker_id: str) -> str:
+        """Return symmetric Git arm compaction snapshot (`git status -s` + `board list`)."""
+        wt = self.worktrees_root / worker_id
+
+        def _git_status() -> str:
+            if not wt.is_dir():
+                return ""
+            proc = _run_host_git(["status", "--short", "--branch"], cwd=wt, timeout_sec=15.0, check=False)
+            raw = (proc.stdout or proc.stderr).strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        def _board_list() -> str:
+            board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
+            raw = board_resp.stdout.strip()
+            bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+            return bounded
+
+        return build_git_workspace_snapshot(_git_status, board_list_fn=_board_list)
+
+    def start_worker(self, worker_id: str) -> GitWorkerHandle:
+        """Start an isolated Docker container mounted onto `worker_id`'s private `git worktree`."""
+        with self._lock:
+            if worker_id in self._workers:
+                return self._workers[worker_id]
+            assert self._agent_image is not None
+            assert self._rpc_server is not None
+            wt_dir = self._ensure_worker_worktree(worker_id)
+            self._rpc_server.register_worker(worker_id, wt_dir)
+
+            session_id = worker_id
+            effective_user = f"{os.getuid()}:{os.getgid()}" if self.host_user_fallback else None
+            effective_home = "/tmp" if self.host_user_fallback else None
+            if self.host_user_fallback:
+                runs_as_root = os.getuid() == 0
+            elif self._seed_info is not None:
+                runs_as_root = self._seed_info.runtime_info.uid == 0
+            else:
+                runs_as_root = True
+
+            extra_mounts = (
+                MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
+                MountSpec(source=str(self.git_rpc_dir), target=GIT_RPC_DIR, read_only=False),
+                MountSpec(source=str(self.board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
+            )
+            extra_env: dict[str, str] = {
+                "PATH": f"{CONTAINER_BIN_DIR}:{self._image_path}",
+                "PF_WORKER_ID": worker_id,
+                PF_SESSION_ENV: session_id,
+                BOARD_RPC_SOCK_ENV: BOARD_RPC_SOCK,
+            }
+            if effective_home is not None:
+                extra_env["HOME"] = effective_home
+
+            ac_mounts = self._seed_info.anti_cheat_mounts if self._seed_info is not None else ()
+            cname = f"tb4-r1-git-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
+            # Sanitize docker container name length/chars.
+            cname = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in cname)[:63].strip("-")
+
+            ctr = self.adapter.start_agent_container(
+                self.spec,
+                wt_dir,
+                container_name=cname,
+                allow_internet=self.allow_internet,
+                host_user_fallback=self.host_user_fallback,
+                run_id=self.run_id,
+                arm=Arm.GIT,
+                worker_id=worker_id,
+                session_id=session_id,
+                extra_mounts=extra_mounts,
+                extra_env=extra_env,
+                protect_anti_cheat=bool(ac_mounts),
+                image=self._agent_image,
+                runtime_info=self._seed_info.runtime_info if self._seed_info is not None else None,
+            )
+            assert ctr.container_id is not None
+
+            if runs_as_root:
+
+                def _reclaim_cb(
+                    container_paths: Sequence[str],
+                    _ctr: AgentContainer = ctr,
+                ) -> bool:
+                    return _chown_container_paths_best_effort(
+                        _ctr,
+                        container_paths,
+                        runs_as_root=True,
+                    )
+
+                self._rpc_server.register_worker(worker_id, wt_dir, reclaim_ownership=_reclaim_cb)
+
+            def _snap_cb(wid: str = worker_id) -> str:
+                return self.compaction_snapshot(wid)
+
+            workspace = ContainerToolWorkspace(
+                ctr.container_id,
+                workdir=self.spec.workdir,
+                user=effective_user,
+                home=effective_home,
+                fsop_bin=CONTAINER_FSOP_BIN,
+                trace_bin=CONTAINER_TRACE_BIN,
+                trace_enabled=False,
+                bash_timeout_sec=self.bash_timeout_sec,
+                fsop_timeout_sec=self.fsop_timeout_sec,
+                snapshot_callback=_snap_cb,
+                allowed_bind_mounts=tuple(m.target for m in ac_mounts),
+            )
+            handle = GitWorkerHandle(
+                worker_id=worker_id,
+                session_id=session_id,
+                worktree_dir=wt_dir,
+                container=ctr,
+                container_name=cname,
+                workspace=workspace,
+                compaction_snapshot=_snap_cb,
+                docker_bin=self.adapter.docker_bin,
+                runs_as_root=runs_as_root,
+            )
+            self._workers[worker_id] = handle
+            return handle
+
+    def stop_worker_containers(self, worker_ids: Sequence[str]) -> None:
+        """Force-stop only live containers for `worker_ids` without closing worktrees or GitRpcServer."""
+        for wid in worker_ids:
+            with self._lock:
+                handle = self._workers.get(wid)
+            if handle is None or getattr(handle, "_container_stopped", False):
+                continue
+            if handle.is_container_alive():
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (self.spec.workdir,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+                with contextlib.suppress(Exception):
+                    handle.container.remove(force=True)
+                handle._container_stopped = True  # type: ignore[attr-defined]
+
+    def stop_worker(self, worker_id: str, *, isolated: bool = False) -> None:
+        """Stop and remove a single worker's Docker container while preserving its worktree."""
+        _ = isolated
+        with self._lock:
+            handle = self._workers.pop(worker_id, None)
+            rpc_srv = self._rpc_server
+        if handle is not None:
+            if not getattr(handle, "_container_stopped", False):
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (self.spec.workdir,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+            if rpc_srv is not None:
+                rpc_srv.register_worker(worker_id, handle.worktree_dir, reclaim_ownership=None)
+            if not getattr(handle, "_container_stopped", False):
+                with contextlib.suppress(Exception):
+                    handle.container.remove(force=True)
+                handle._container_stopped = True  # type: ignore[attr-defined]
+
+    def export_trunk(self, dest_dir: Path) -> Path:
+        """Export authoritative `bare.git` `refs/heads/main` cleanly into `dest_dir`."""
+        target = Path(dest_dir).resolve()
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True, exist_ok=True)
+        if not self.bare_repo_dir.exists():
+            return target
+
+        with tempfile.TemporaryFile() as archive_fh:
+            proc = subprocess.run(
+                ["git", f"--git-dir={self.bare_repo_dir}", "archive", "--format=tar", "main"],
+                env={
+                    **os.environ,
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                    "LANGUAGE": "C",
+                },
+                stdout=archive_fh,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to export Git trunk from {self.bare_repo_dir}: "
+                    f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+                )
+            archive_fh.seek(0)
+            with tarfile.open(fileobj=archive_fh, mode="r:") as tf:
+                tf.extractall(target, filter="tar")
+        return target
+
+    def checkpoint_state(self) -> None:
+        """Ensure all host Git metadata is safely flushed (no-op beyond git atomic refs)."""
+        return None
+
+    def close(self) -> None:
+        """Idempotently tear down `GitRpcServer` first, then all worker containers cleanly."""
+        # Phase 1: Freeze trunk writes and stop GitRpcServer (close socket + drain in-flight threads).
+        self.freeze_trunk("runtime_closing")
+        with self._lock:
+            srv = self._rpc_server
+            self._rpc_server = None
+            handles = list(self._workers.values())
+            self._workers.clear()
+
+        if srv is not None:
+            with contextlib.suppress(Exception):
+                srv.close()
+
+        # Phase 2: Short-timeout chown + unconditional docker rm -f for all worker containers.
+        for handle in handles:
+            if not getattr(handle, "_container_stopped", False):
+                _chown_container_paths_best_effort(
+                    handle.container,
+                    (self.spec.workdir,),
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+            with contextlib.suppress(Exception):
+                handle.container.remove(force=True)
+            handle._container_stopped = True  # type: ignore[attr-defined]
+
+        with self._lock:
+            self._closed = True

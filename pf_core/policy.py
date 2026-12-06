@@ -1,0 +1,671 @@
+"""Three-tier file classification and `pf.toml` policy engine for ProvenanceFS v2.
+
+Layer precedence (lowest to highest):
+    PolicySource.BUILTIN < PolicySource.HOST_TASK < PolicySource.REPO_PF_TOML
+
+Tier conflict resolution:
+    Tier.SCRATCH (Tier 3 ignore) > Tier.ARTIFACT (Tier 2 include) > Tier.SOURCE (Tier 1 text)
+
+Content safety valve:
+    Any regular file not matched by Tier 3 ignore or explicit Tier 2 include is
+    checked for size <= `max_text_bytes` (default 2 MiB), absence of NUL bytes,
+    and valid UTF-8. Files failing this check are automatically classified as
+    Tier.ARTIFACT (Tier 2), never discarded.
+"""
+
+from __future__ import annotations
+
+import codecs
+import os
+import stat
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO
+
+import pathspec
+
+from .contracts import DEFAULT_MAX_TEXT_BYTES, PolicySource, Tier, normalize_relpath
+
+DEFAULT_SAMPLE_BYTES = 8192
+REPO_POLICY_RELPATH = "pf.toml"
+
+# Built-in Tier 3 (Scratch / Ignored) patterns: ephemeral caches, VCS internals,
+# editor swap files, and intermediate compiler object files.
+# Intentionally avoids blanket-ignoring `build/` or `target/` so compiled final
+# outputs (e.g. `.so`, executables) can remain first-class Tier 2 artifacts.
+BUILTIN_TIER3_IGNORE: tuple[str, ...] = (
+    # VCS & generic caches
+    ".git/",
+    ".cache/",
+    ".tmp/",
+    "coverage/",
+    "htmlcov/",
+    # Python caches & packaging junk
+    "__pycache__/",
+    "*.pyc",
+    "*.pyo",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    ".tox/",
+    ".nox/",
+    ".venv/",
+    "venv/",
+    ".eggs/",
+    "*.egg-info/",
+    # JS / TS / Node caches
+    "node_modules/",
+    ".npm/",
+    ".yarn/",
+    ".next/",
+    ".nuxt/",
+    ".vite/",
+    ".turbo/",
+    ".parcel-cache/",
+    ".eslintcache",
+    ".jest-cache/",
+    "*.tsbuildinfo",
+    # Native / Rust / Java intermediate build caches
+    "build/**/*.o",
+    "build/**/*.obj",
+    "build/**/*.d",
+    "build/**/*.lo",
+    "build/**/*.la",
+    "CMakeFiles/",
+    "target/debug/deps/",
+    "target/debug/incremental/",
+    "target/release/deps/",
+    "target/release/incremental/",
+    "target/tmp/",
+    ".gradle/",
+    # Editor swap / backup noise
+    "*.swp",
+    "*.swo",
+    "*~",
+    ".DS_Store",
+)
+
+# Built-in Tier 2 (Artifact) patterns: derived scientific, ML, compiled, and binary outputs.
+BUILTIN_TIER2_INCLUDE: tuple[str, ...] = (
+    # Scientific / ML / tabular artifacts
+    "*.npz",
+    "*.npy",
+    "*.pt",
+    "*.pth",
+    "*.ckpt",
+    "*.onnx",
+    "*.safetensors",
+    "*.h5",
+    "*.hdf5",
+    "*.parquet",
+    "*.feather",
+    "*.arrow",
+    # Compiled libraries / binaries / CAD
+    "*.so",
+    "*.so.*",
+    "*.dylib",
+    "*.dll",
+    "*.a",
+    "*.lib",
+    "*.wasm",
+    "*.elf",
+    "*.bin",
+    "*.exe",
+    "*.FCStd",
+    # Archives / media / databases
+    "*.whl",
+    "*.jar",
+    "*.class",
+    "*.zip",
+    "*.tar",
+    "*.gz",
+    "*.tgz",
+    "*.bz2",
+    "*.xz",
+    "*.zst",
+    "*.pdf",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.webp",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.db",
+)
+
+BUILTIN_TIER1_INCLUDE: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyLayer:
+    """Parsed policy rules originating from one precedence layer."""
+
+    source: PolicySource
+    tier3_ignore: tuple[str, ...] = ()
+    tier2_include: tuple[str, ...] = ()
+    tier1_include: tuple[str, ...] = ()
+    max_text_bytes: int | None = None
+    sample_bytes: int | None = None
+    replace_tier3_ignore: bool = False
+    replace_tier2_include: bool = False
+    origin_label: str = ""
+
+    def __post_init__(self) -> None:
+        if self.max_text_bytes is not None and self.max_text_bytes < 0:
+            raise ValueError(f"max_text_bytes must be >= 0: {self.max_text_bytes}")
+        if self.sample_bytes is not None and self.sample_bytes <= 0:
+            raise ValueError(f"sample_bytes must be > 0: {self.sample_bytes}")
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyDecision:
+    """Result of classifying a path (and optionally its content) into a Tier."""
+
+    tier: Tier
+    source: PolicySource
+    reason: str
+    needs_content_check: bool = False
+
+
+def _extract_str_tuple(raw: object, *, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"pf.toml field {field_name!r} must be a list of strings")
+    return tuple(item.strip() for item in raw if item.strip())
+
+
+def _extract_optional_int(raw: object, *, field_name: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"pf.toml field {field_name!r} must be an integer")
+    return raw
+
+
+def _extract_bool(raw: object, *, field_name: str) -> bool:
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise ValueError(f"pf.toml field {field_name!r} must be a boolean")
+    return raw
+
+
+def parse_pf_toml(
+    raw: str | bytes,
+    *,
+    source: PolicySource,
+    origin_label: str = "",
+) -> PolicyLayer:
+    """Parse a `pf.toml` document into a `PolicyLayer`.
+
+    Supported schema (all sections optional):
+        [limits]
+        max_text_bytes = 2097152
+        sample_bytes = 8192
+
+        [tier1]
+        include = ["*.py", "Makefile"]
+
+        [tier2]
+        include = ["results/*.npz", "*.so"]
+        replace = false
+
+        [tier3]
+        ignore = ["__pycache__/**", "*.swp"]
+        replace = false
+
+    Also accepts convenient aliases:
+      - top-level `max_text_bytes`, `sample_bytes`, `tier1_include`, `tier2_include`, `tier3_ignore`
+      - `[artifacts] include = [...]` (alias for `[tier2]`)
+      - `[scratch] ignore = [...]` or `[ignore] patterns = [...]` (alias for `[tier3]`)
+    """
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    data = tomllib.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("pf.toml root must be a TOML table")
+
+    limits = data.get("limits") or {}
+    if not isinstance(limits, dict):
+        raise ValueError("pf.toml [limits] must be a table")
+    tier1_tbl = data.get("tier1") or {}
+    if not isinstance(tier1_tbl, dict):
+        raise ValueError("pf.toml [tier1] must be a table")
+    tier2_tbl = data.get("tier2") or {}
+    if not isinstance(tier2_tbl, dict):
+        raise ValueError("pf.toml [tier2] must be a table")
+    artifacts_tbl = data.get("artifacts") or {}
+    if not isinstance(artifacts_tbl, dict):
+        raise ValueError("pf.toml [artifacts] must be a table")
+    tier3_tbl = data.get("tier3") or {}
+    if not isinstance(tier3_tbl, dict):
+        raise ValueError("pf.toml [tier3] must be a table")
+    scratch_tbl = data.get("scratch") or {}
+    if not isinstance(scratch_tbl, dict):
+        raise ValueError("pf.toml [scratch] must be a table")
+    ignore_tbl = data.get("ignore") or {}
+    if not isinstance(ignore_tbl, dict):
+        raise ValueError("pf.toml [ignore] must be a table")
+
+    max_text_bytes = _extract_optional_int(
+        limits.get("max_text_bytes", data.get("max_text_bytes")),
+        field_name="limits.max_text_bytes",
+    )
+    sample_bytes = _extract_optional_int(
+        limits.get("sample_bytes", data.get("sample_bytes")),
+        field_name="limits.sample_bytes",
+    )
+
+    tier1_include = (
+        *_extract_str_tuple(data.get("tier1_include"), field_name="tier1_include"),
+        *_extract_str_tuple(tier1_tbl.get("include"), field_name="tier1.include"),
+    )
+    tier2_include = (
+        *_extract_str_tuple(data.get("tier2_include"), field_name="tier2_include"),
+        *_extract_str_tuple(tier2_tbl.get("include"), field_name="tier2.include"),
+        *_extract_str_tuple(artifacts_tbl.get("include"), field_name="artifacts.include"),
+    )
+    tier3_ignore = (
+        *_extract_str_tuple(data.get("tier3_ignore"), field_name="tier3_ignore"),
+        *_extract_str_tuple(tier3_tbl.get("ignore"), field_name="tier3.ignore"),
+        *_extract_str_tuple(tier3_tbl.get("patterns"), field_name="tier3.patterns"),
+        *_extract_str_tuple(scratch_tbl.get("ignore"), field_name="scratch.ignore"),
+        *_extract_str_tuple(ignore_tbl.get("patterns"), field_name="ignore.patterns"),
+    )
+
+    replace_tier2 = _extract_bool(
+        tier2_tbl.get("replace", artifacts_tbl.get("replace")),
+        field_name="tier2.replace",
+    )
+    replace_tier3 = _extract_bool(
+        tier3_tbl.get("replace", scratch_tbl.get("replace")),
+        field_name="tier3.replace",
+    )
+
+    return PolicyLayer(
+        source=source,
+        tier3_ignore=tier3_ignore,
+        tier2_include=tier2_include,
+        tier1_include=tier1_include,
+        max_text_bytes=max_text_bytes,
+        sample_bytes=sample_bytes,
+        replace_tier3_ignore=replace_tier3,
+        replace_tier2_include=replace_tier2,
+        origin_label=origin_label,
+    )
+
+
+def load_pf_toml_file(path: str | Path, *, source: PolicySource) -> PolicyLayer:
+    """Load and parse a `pf.toml` file from the host filesystem."""
+    file_path = Path(path)
+    return parse_pf_toml(file_path.read_bytes(), source=source, origin_label=str(file_path))
+
+
+def builtin_policy_layer() -> PolicyLayer:
+    """Return the built-in default `PolicyLayer` (lowest precedence)."""
+    return PolicyLayer(
+        source=PolicySource.BUILTIN,
+        tier3_ignore=BUILTIN_TIER3_IGNORE,
+        tier2_include=BUILTIN_TIER2_INCLUDE,
+        tier1_include=BUILTIN_TIER1_INCLUDE,
+        max_text_bytes=DEFAULT_MAX_TEXT_BYTES,
+        sample_bytes=DEFAULT_SAMPLE_BYTES,
+        origin_label="builtin",
+    )
+
+
+def passes_text_safety_valve(
+    data_or_stream: bytes | bytearray | memoryview | BinaryIO,
+    *,
+    size: int | None = None,
+    max_text_bytes: int = DEFAULT_MAX_TEXT_BYTES,
+    sample_bytes: int = DEFAULT_SAMPLE_BYTES,
+) -> bool:
+    """Return True iff content is <= `max_text_bytes`, NUL-free, and valid UTF-8.
+
+    Files failing this check are NOT discarded — they are automatically
+    classified as Tier 2 Artifact (first-class binary/derived object in CAS).
+    """
+    if isinstance(data_or_stream, (bytes, bytearray, memoryview)):
+        raw = bytes(data_or_stream)
+        if len(raw) > max_text_bytes:
+            return False
+        if b"\x00" in raw[:sample_bytes] or b"\x00" in raw:
+            return False
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return True
+
+    stream = data_or_stream
+    orig_pos = stream.tell()
+    try:
+        if size is None:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+        if size > max_text_bytes:
+            return False
+        stream.seek(0)
+        first = stream.read(sample_bytes)
+        if b"\x00" in first:
+            return False
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        try:
+            decoder.decode(first, final=False)
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if b"\x00" in chunk:
+                    return False
+                decoder.decode(chunk, final=False)
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            return False
+        return True
+    finally:
+        stream.seek(orig_pos)
+
+
+def _compile_spec(patterns: tuple[str, ...]) -> pathspec.GitIgnoreSpec | None:
+    if not patterns:
+        return None
+    return pathspec.GitIgnoreSpec.from_lines(patterns)
+
+
+def _match_path_with_ancestors(
+    spec: pathspec.GitIgnoreSpec | None,
+    relpath: str,
+    *,
+    is_dir: bool,
+) -> bool:
+    if spec is None:
+        return False
+    parts = relpath.split("/")
+    # Check ancestor directories first (if an ancestor dir is matched, descendants inherit it).
+    for depth in range(1, len(parts)):
+        anc = "/".join(parts[:depth]) + "/"
+        res = spec.check_file(anc)
+        if res.include is True:
+            return True
+    target = relpath + ("/" if is_dir else "")
+    res = spec.check_file(target)
+    return bool(res.include)
+
+
+def _match_path_direct(
+    spec: pathspec.GitIgnoreSpec | None,
+    relpath: str,
+    *,
+    is_dir: bool,
+) -> bool:
+    if spec is None:
+        return False
+    target = relpath + ("/" if is_dir else "")
+    res = spec.check_file(target)
+    return bool(res.include)
+
+
+class PolicyEngine:
+    """Effective 3-tier classifier merging BUILTIN < HOST_TASK < REPO_PF_TOML layers.
+
+    Resolution order:
+      1. Scalar settings (`max_text_bytes`, `sample_bytes`): highest layer wins.
+      2. Pattern lists per tier: accumulated in precedence order
+         (`BUILTIN` -> `HOST_TASK` -> `REPO_PF_TOML`), so later layers can add
+         rules or negate earlier rules with `!pattern` (or set `replace = true`).
+      3. Tier conflict resolution:
+         `Tier 3 ignore > Tier 2 include > Tier 1 default text`.
+      4. Content safety valve for regular files provisionally in Tier 1:
+         `> max_text_bytes` OR contains NUL OR invalid UTF-8 -> `Tier.ARTIFACT` (Tier 2).
+    """
+
+    def __init__(
+        self,
+        *,
+        builtin: PolicyLayer | None = None,
+        host_task: PolicyLayer | None = None,
+        repo_pf_toml: PolicyLayer | None = None,
+    ) -> None:
+        self._builtin = builtin if builtin is not None else builtin_policy_layer()
+        self._host_task = host_task
+        self._repo_pf_toml = repo_pf_toml
+
+        self._max_text_bytes = DEFAULT_MAX_TEXT_BYTES
+        self._sample_bytes = DEFAULT_SAMPLE_BYTES
+        self._tier3_patterns: tuple[str, ...] = ()
+        self._tier2_patterns: tuple[str, ...] = ()
+        self._tier1_patterns: tuple[str, ...] = ()
+        self._tier3_spec: pathspec.GitIgnoreSpec | None = None
+        self._tier2_spec: pathspec.GitIgnoreSpec | None = None
+        self._tier1_spec: pathspec.GitIgnoreSpec | None = None
+        # Keep per-layer specs for attribution of which layer triggered a rule.
+        self._layer_specs: list[tuple[PolicySource, pathspec.GitIgnoreSpec | None, pathspec.GitIgnoreSpec | None]] = []
+        self._rebuild()
+
+    def _active_layers(self) -> tuple[PolicyLayer, ...]:
+        layers: list[PolicyLayer] = [self._builtin]
+        if self._host_task is not None:
+            layers.append(self._host_task)
+        if self._repo_pf_toml is not None:
+            layers.append(self._repo_pf_toml)
+        return tuple(layers)
+
+    def _rebuild(self) -> None:
+        max_text = DEFAULT_MAX_TEXT_BYTES
+        sample = DEFAULT_SAMPLE_BYTES
+        t3: list[str] = []
+        t2: list[str] = []
+        t1: list[str] = []
+        layer_specs: list[tuple[PolicySource, pathspec.GitIgnoreSpec | None, pathspec.GitIgnoreSpec | None]] = []
+
+        for layer in self._active_layers():
+            if layer.max_text_bytes is not None:
+                max_text = layer.max_text_bytes
+            if layer.sample_bytes is not None:
+                sample = layer.sample_bytes
+            if layer.replace_tier3_ignore:
+                t3.clear()
+            if layer.replace_tier2_include:
+                t2.clear()
+            t3.extend(layer.tier3_ignore)
+            t2.extend(layer.tier2_include)
+            t1.extend(layer.tier1_include)
+            layer_specs.append(
+                (layer.source, _compile_spec(layer.tier3_ignore), _compile_spec(layer.tier2_include))
+            )
+
+        self._max_text_bytes = max_text
+        self._sample_bytes = sample
+        self._tier3_patterns = tuple(t3)
+        self._tier2_patterns = tuple(t2)
+        self._tier1_patterns = tuple(t1)
+        self._tier3_spec = _compile_spec(self._tier3_patterns)
+        self._tier2_spec = _compile_spec(self._tier2_patterns)
+        self._tier1_spec = _compile_spec(self._tier1_patterns)
+        self._layer_specs = layer_specs
+
+    @property
+    def max_text_bytes(self) -> int:
+        return self._max_text_bytes
+
+    @property
+    def sample_bytes(self) -> int:
+        return self._sample_bytes
+
+    @property
+    def host_task_layer(self) -> PolicyLayer | None:
+        return self._host_task
+
+    @property
+    def repo_layer(self) -> PolicyLayer | None:
+        return self._repo_pf_toml
+
+    @classmethod
+    def from_sources(
+        cls,
+        *,
+        host_task_path: str | Path | None = None,
+        host_task_toml: str | bytes | None = None,
+        repo_toml_bytes: str | bytes | None = None,
+        repo_root: str | Path | None = None,
+    ) -> PolicyEngine:
+        """Build a PolicyEngine from optional host-injected and repo-native `pf.toml` sources."""
+        if host_task_path is not None and host_task_toml is not None:
+            raise ValueError("specify at most one of host_task_path and host_task_toml")
+        host_layer: PolicyLayer | None = None
+        if host_task_path is not None:
+            host_layer = load_pf_toml_file(host_task_path, source=PolicySource.HOST_TASK)
+        elif host_task_toml is not None:
+            host_layer = parse_pf_toml(host_task_toml, source=PolicySource.HOST_TASK, origin_label="host_task")
+
+        repo_layer: PolicyLayer | None = None
+        if repo_toml_bytes is not None:
+            repo_layer = parse_pf_toml(repo_toml_bytes, source=PolicySource.REPO_PF_TOML, origin_label="pf.toml")
+        elif repo_root is not None:
+            candidate = Path(repo_root) / REPO_POLICY_RELPATH
+            if candidate.is_file() and not candidate.is_symlink():
+                repo_layer = load_pf_toml_file(candidate, source=PolicySource.REPO_PF_TOML)
+
+        return cls(host_task=host_layer, repo_pf_toml=repo_layer)
+
+    def with_repo_toml(self, raw: str | bytes | None) -> PolicyEngine:
+        """Return a new PolicyEngine keeping BUILTIN and HOST_TASK layers with updated repo `pf.toml`."""
+        repo_layer = (
+            parse_pf_toml(raw, source=PolicySource.REPO_PF_TOML, origin_label="pf.toml")
+            if raw is not None
+            else None
+        )
+        return PolicyEngine(
+            builtin=self._builtin,
+            host_task=self._host_task,
+            repo_pf_toml=repo_layer,
+        )
+
+    def _attribute_source(self, relpath: str, *, tier: Tier, is_dir: bool) -> PolicySource:
+        for source, t3_spec, t2_spec in reversed(self._layer_specs):
+            if tier == Tier.SCRATCH and _match_path_with_ancestors(t3_spec, relpath, is_dir=is_dir):
+                return source
+            if tier == Tier.ARTIFACT and _match_path_direct(t2_spec, relpath, is_dir=is_dir):
+                return source
+        return PolicySource.BUILTIN
+
+    def classify_path(self, path: str, *, mode: int = stat.S_IFREG | 0o644) -> PolicyDecision:
+        """Classify a workspace path before inspecting file content.
+
+        Accepts either relative paths (`"results/walk.npz"`) or leading-slash
+        paths (`"/results/walk.npz"`). Root directory `"/"` is always Tier 1.
+        """
+        if path == "/":
+            return PolicyDecision(tier=Tier.SOURCE, source=PolicySource.BUILTIN, reason="workspace_root")
+
+        rel = normalize_relpath(path)
+        is_dir = stat.S_ISDIR(mode)
+        is_reg = stat.S_ISREG(mode)
+
+        # Repo-native `pf.toml` itself is always Tier 1 config source.
+        if rel == REPO_POLICY_RELPATH and is_reg:
+            return PolicyDecision(
+                tier=Tier.SOURCE,
+                source=PolicySource.BUILTIN,
+                reason="pf_toml_config",
+                needs_content_check=False,
+            )
+
+        # Conflict rule #1: Tier 3 ignore beats everything (including Tier 2 include).
+        if _match_path_with_ancestors(self._tier3_spec, rel, is_dir=is_dir):
+            src = self._attribute_source(rel, tier=Tier.SCRATCH, is_dir=is_dir)
+            return PolicyDecision(
+                tier=Tier.SCRATCH,
+                source=src,
+                reason="tier3_ignore",
+                needs_content_check=False,
+            )
+
+        # Directories and symlinks that are not Tier 3 stay Tier 1 tree metadata.
+        if not is_reg:
+            return PolicyDecision(
+                tier=Tier.SOURCE,
+                source=PolicySource.BUILTIN,
+                reason="non_regular_metadata",
+                needs_content_check=False,
+            )
+
+        # Conflict rule #2: Tier 2 include beats Tier 1 default/include.
+        if _match_path_direct(self._tier2_spec, rel, is_dir=False):
+            src = self._attribute_source(rel, tier=Tier.ARTIFACT, is_dir=False)
+            return PolicyDecision(
+                tier=Tier.ARTIFACT,
+                source=src,
+                reason="tier2_include",
+                needs_content_check=False,
+            )
+
+        # Otherwise provisionally Tier 1, pending content safety valve.
+        return PolicyDecision(
+            tier=Tier.SOURCE,
+            source=PolicySource.BUILTIN,
+            reason="default_text_candidate",
+            needs_content_check=True,
+        )
+
+    def classify_content(
+        self,
+        path: str,
+        data_or_stream: bytes | bytearray | memoryview | BinaryIO,
+        *,
+        mode: int = stat.S_IFREG | 0o644,
+        size: int | None = None,
+    ) -> PolicyDecision:
+        """Classify a path together with its byte payload or binary stream."""
+        decision = self.classify_path(path, mode=mode)
+        if not decision.needs_content_check:
+            return decision
+        if passes_text_safety_valve(
+            data_or_stream,
+            size=size,
+            max_text_bytes=self._max_text_bytes,
+            sample_bytes=self._sample_bytes,
+        ):
+            return PolicyDecision(
+                tier=Tier.SOURCE,
+                source=decision.source,
+                reason="utf8_text",
+                needs_content_check=False,
+            )
+        return PolicyDecision(
+            tier=Tier.ARTIFACT,
+            source=PolicySource.BUILTIN,
+            reason="content_safety_valve_demotion",
+            needs_content_check=False,
+        )
+
+    def classify_file(
+        self,
+        path: str,
+        host_file: str | Path,
+        *,
+        mode: int = stat.S_IFREG | 0o644,
+    ) -> PolicyDecision:
+        """Classify a workspace path backed by a host regular file on disk."""
+        decision = self.classify_path(path, mode=mode)
+        if not decision.needs_content_check:
+            return decision
+        file_path = Path(host_file)
+        file_size = file_path.stat().st_size
+        if file_size > self._max_text_bytes:
+            return PolicyDecision(
+                tier=Tier.ARTIFACT,
+                source=PolicySource.BUILTIN,
+                reason="exceeds_max_text_bytes",
+                needs_content_check=False,
+            )
+        with file_path.open("rb") as fh:
+            return self.classify_content(path, fh, mode=mode, size=file_size)
+
+    def is_scratch(self, path: str, *, mode: int = stat.S_IFREG | 0o644) -> bool:
+        """Convenience predicate returning True iff `path` is classified as Tier 3 Scratch."""
+        return self.classify_path(path, mode=mode).tier == Tier.SCRATCH

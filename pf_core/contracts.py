@@ -49,6 +49,9 @@ PF_RPC_SOCK_ENV = "PF_RPC_SOCK"
 BOARD_RPC_SOCK_ENV = "PF_BOARD_SOCK"
 PF_ATTEMPT_ENV = "PF_ATTEMPT_ID"
 PF_SESSION_ENV = "PF_SESSION_ID"
+PF_EXEC_TOKEN_ENV = "PF_EXEC_TOKEN"
+PF_TRACE_ACTIVE_ENV = "PF_TRACE_ACTIVE"
+PF_WORKSPACE_ROOT_ENV = "PF_WORKSPACE_ROOT"
 
 DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024  # 2 MiB Tier 1 vs Tier 2 boundary
 MAX_AT_BASE_STDIN_BYTES = 512 * 1024  # 512 KiB bounded stdin for `pf run --at-base`
@@ -66,6 +69,13 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
     "activities": frozenset({"act_id", "session_id", "cmd", "cwd", "exit_code", "duration_ms"}),
     "pf_dead_ends": frozenset({"dead_end_id", "session_id", "base_pub", "note", "created_at"}),
 }
+
+# Incremental v2 satellite tables (not in STORE_REQUIRED_TABLES to keep older stores and
+# swe-milestone-watch backward-compatible):
+# - pf_sync_events(id, session_id, from_basis, to_basis, pulled_count, merged_count,
+#   conflict_count, state, created_at)
+# - pf_conflict_events(id, session_id, op, from_basis, head_pub, conflict_count,
+#   paths_json, kinds_json, created_at)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")

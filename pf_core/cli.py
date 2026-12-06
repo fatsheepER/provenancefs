@@ -1,0 +1,1079 @@
+"""Complete AXI CLI command dispatcher for ProvenanceFS v2 (`pf`).
+
+Supports:
+- `pf` / `pf status [--all] [--json]`
+- `pf publish [paths...] -m "<note>" [--note PATH TEXT]... [--ours] [--resolve PATH]... [--json]`
+- `pf sync [--ours] [--resolve PATH]... [--json]`
+- `pf discard [paths...] [-m "<lesson>"] [--json]`
+- `pf note <path>[@vN] "<note>"` / `pf note <path>[@vN] -m "<note>" [--json]`
+- `pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]`
+- `pf show <dN | aN | path@vN> [--json]`
+- `pf diff [paths... | vA vB] [--stat] [--json]`
+- `pf cat <path>[@vN] [--json]`
+- `pf impact [paths...] [--json]`
+- `pf check [paths...] [--json]`
+- `pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>`
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import posixpath
+import threading
+from collections.abc import Sequence
+from pathlib import PurePosixPath
+from typing import Any
+
+from .cli_format import (
+    PF_CLI_VERSION,
+    format_check_text,
+    format_cli_error,
+    format_diff_drafts_text,
+    format_diff_versions_text,
+    format_discard_text,
+    format_impact_text,
+    format_log_text,
+    format_note_text,
+    format_publish_text,
+    format_show_activity_text,
+    format_show_dead_end_text,
+    format_show_version_text,
+    format_status_text,
+    format_sync_text,
+    format_trunk_log_text,
+    format_usage_error,
+)
+from .contracts import RpcRequestFrame, RpcResponseFrame
+from .dead_ends import discard
+from .observer import DEFAULT_COMMAND_TIMEOUT_SEC
+from .publication import normalize_workspace_path, publish, sync
+from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries
+from .staleness import StalenessEngine
+
+VALID_COMMANDS = (
+    "status",
+    "publish",
+    "sync",
+    "discard",
+    "note",
+    "log",
+    "show",
+    "diff",
+    "cat",
+    "impact",
+    "check",
+    "run",
+)
+
+_VALID_COMMANDS_CSV = ", ".join(VALID_COMMANDS)
+_GLOBAL_FLAGS_HINT = (
+    f"valid global flags: --json, --cwd DIR, --version, --help; "
+    f"commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
+)
+_UNKNOWN_COMMAND_HINT = (
+    f"valid commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
+)
+_BOARD_MISUSE_ERROR = (
+    "unknown command 'board' (board is a standalone CLI, not a pf subcommand)"
+)
+_BOARD_MISUSE_HINT = (
+    'run \'board <subcmd>\' directly (e.g. \'board list\', \'board note "..."\'); '
+    "run 'pf --help' for pf commands"
+)
+
+_TOP_HELP = """\
+usage: pf [--json] [--cwd DIR] <command> [args...]
+
+commands:
+  status                  Recovery panel: drafts, peer updates, staleness, dead-ends (default)
+  publish [paths...] -m   Atomically publish drafts (or file group) with 3-way merge
+  sync                    Pull trunk updates into session with 3-way merge
+  discard [paths...] [-m] Revert drafts to baseline and record dead-end (dN)
+  note <path> "<note>"    Attach an explicit per-file note for peer sessions
+  log [path] [--dead-ends] Show recent trunk publications or a file's version chain
+  show <dN|aN|path@vN>    Show full dead-end diff + failed output, activity, or version
+  diff [paths...|vA vB]   Show draft diff or compare two versions
+  cat <path>[@vN]         Print raw contents of a file version
+  impact [paths...]       Show artifacts, commands, and tests affected by paths
+  check [paths...]        Non-blocking freshness & activity health summary
+  run [opts] [--] <cmd>   Run at baseline/snapshot (--at-base / --at PUB); normal bash is already traced
+
+examples:
+  pf status
+  pf publish solve.py -m "Switch integrator to RK4"
+  pf discard solve.py -m "Euler diverged at dt=0.05"
+  pf log
+  pf log solve.py --dead-ends
+  pf show d1
+  pf run --at-base -- python3 solve.py
+"""
+
+_SUB_HELP: dict[str, str] = {
+    "status": (
+        "usage: pf status [--all] [--json]\n"
+        "Show compact recovery panel: drafts, peer updates, in-flight peers, staleness, and recent dead-ends.\n"
+        "flags: --all, --json, --help\n"
+    ),
+    "publish": (
+        "usage: pf publish [paths...] -m <note> [--note PATH TEXT]... [--ours] [--resolve PATH]... [--json]\n"
+        "Atomically publish all session drafts (or specified file group) to trunk with 3-way merge.\n"
+        "flags: -m/--message, --note PATH TEXT, --ours, --resolve PATH, --json, --help\n"
+    ),
+    "sync": (
+        "usage: pf sync [--ours] [--resolve PATH]... [--json]\n"
+        "Pull trunk publications into this session and 3-way merge non-overlapping drafts.\n"
+        "flags: --ours, --resolve PATH, --json, --help\n"
+    ),
+    "discard": (
+        "usage: pf discard [paths...] [-m <lesson>] [--json]\n"
+        "Revert specified draft paths (or all drafts) to baseline and persist in pf_dead_ends (dN).\n"
+        "Only explicit -m lessons enter passive reminders; silent discards stay query-only.\n"
+        "flags: -m/--message, --json, --help\n"
+    ),
+    "note": (
+        "usage: pf note <path>[@vN] <note> [--json]\n"
+        "       pf note <path>[@vN] -m <note> [--json]\n"
+        "Attach an explicit per-file note delivered once to peer sessions touching this file.\n"
+        "flags: -m/--message, --json, --help\n"
+    ),
+    "log": (
+        "usage: pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]\n"
+        "Without <path> (or with `.`), show recent trunk publications (default limit 10).\n"
+        "With <path>[@vN], show single-file version history with symbol deltas, merge parents, and discarded attempts.\n"
+        "flags: --dead-ends, --all, --limit N, --json, --help\n"
+    ),
+    "show": (
+        "usage: pf show <dN | aN | path@vN> [--json]\n"
+        "Inspect a dead-end record (full diff + failed command output), activity, or file version.\n"
+        "flags: --json, --help\n"
+    ),
+    "diff": (
+        "usage: pf diff [paths... | vA vB] [--stat] [--json]\n"
+        "Show unified diff of current drafts or compare two file versions.\n"
+        "flags: --stat, --json, --help\n"
+    ),
+    "cat": (
+        "usage: pf cat <path>[@vN] [--json]\n"
+        "Print the contents of a file or historical version.\n"
+        "flags: --json, --help\n"
+    ),
+    "impact": (
+        "usage: pf impact [--json] [paths...]\n"
+        "Show stale and fresh artifacts/commands/tests impacted by paths (defaults to session drafts).\n"
+        "flags: --json, --help\n"
+    ),
+    "check": (
+        "usage: pf check [--json] [paths...]\n"
+        "Non-blocking freshness and recent command activity check (always exits 0).\n"
+        "flags: --json, --help\n"
+    ),
+    "run": (
+        "usage: pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
+        "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
+        "Use `--at-base` or `--at PUB` to run non-destructively against a baseline/publication snapshot.\n"
+        "examples:\n"
+        "  pf run --at-base -- pytest tests/\n"
+        "  pf run --at 2 -- python3 solve.py\n"
+        "flags: --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
+    ),
+}
+
+
+def _relative_cwd(value: str | None) -> str:
+    if value is None:
+        return "."
+    raw = str(value).strip()
+    if not raw or raw == ".":
+        return "."
+    p = PurePosixPath(posixpath.normpath(raw))
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"cwd must stay within workspace root: {value!r}")
+    return str(p)
+
+
+def _cwd_relative_to_root(raw_cwd: str | None, workspace_root: str) -> str:
+    if not raw_cwd:
+        return "."
+    root_norm = posixpath.normpath(os.fspath(workspace_root))
+    cwd_norm = posixpath.normpath(raw_cwd)
+    if not cwd_norm.startswith("/"):
+        return _relative_cwd(cwd_norm)
+    root_p = PurePosixPath(root_norm)
+    cwd_p = PurePosixPath(cwd_norm)
+    if cwd_p == root_p:
+        return "."
+    if cwd_p.is_relative_to(root_p):
+        return cwd_p.relative_to(root_p).as_posix()
+    return "."
+
+
+def _resolves_to_workspace_root(
+    raw_path: str,
+    *,
+    rel_cwd: str = ".",
+    workspace_root: str | None = None,
+) -> bool:
+    """Return True iff `raw_path` (without `@vN`) resolves to the workspace root."""
+    text = raw_path.strip()
+    if not text or "\x00" in text:
+        return False
+    if text.startswith("/"):
+        if workspace_root:
+            root_norm = posixpath.normpath(os.fspath(workspace_root))
+            if root_norm != "/" and ".." not in PurePosixPath(text).parts and posixpath.normpath(text) == root_norm:
+                return True
+        stripped = text.lstrip("/")
+        if not stripped:
+            return True
+        parts: list[str] = []
+        for part in PurePosixPath(stripped).parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    return False
+                parts.pop()
+            else:
+                parts.append(part)
+        return len(parts) == 0
+
+    clean_cwd = (rel_cwd or ".").strip()
+    combined = text if clean_cwd in ("", ".") else posixpath.join(clean_cwd.lstrip("/"), text)
+    parts = []
+    for part in PurePosixPath(combined).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return False
+            parts.pop()
+        else:
+            parts.append(part)
+    return len(parts) == 0
+
+
+def _normalize_workspace_scope_paths(
+    paths: Sequence[str],
+    *,
+    rel_cwd: str = ".",
+    workspace_root: str | None = None,
+) -> list[str]:
+    """Normalize workspace-root path args (`.`, `./`, `/`, `..` from subdir) to workspace-wide (`[]`).
+
+    Non-root paths are still validated via `normalize_workspace_path` so invalid or escaping
+    paths fail loudly rather than being silently ignored.
+    """
+    if not paths:
+        return []
+    has_root = False
+    kept: list[str] = []
+    for raw in paths:
+        if _resolves_to_workspace_root(raw, rel_cwd=rel_cwd, workspace_root=workspace_root):
+            has_root = True
+        else:
+            normalize_workspace_path(raw, cwd=rel_cwd)
+            kept.append(raw)
+    return [] if has_root else kept
+
+
+def _has_json_flag_before_dd(tokens: Sequence[str]) -> bool:
+    for tok in tokens:
+        if tok == "--":
+            return False
+        if tok == "--json":
+            return True
+    return False
+
+
+def _compact_subcmd_usage(subcmd: str) -> str:
+    """Return concise usage + flags lines (<= 3 lines) for subcommand errors."""
+    full = _SUB_HELP.get(subcmd)
+    if not full:
+        return f"hint: {_UNKNOWN_COMMAND_HINT}"
+    kept: list[str] = []
+    in_usage = False
+    for line in full.splitlines():
+        if line.startswith("usage:"):
+            in_usage = True
+            kept.append(line)
+        elif in_usage and line.startswith("       "):
+            kept.append(line)
+        else:
+            in_usage = False
+            if line.startswith("flags:"):
+                kept.append(line)
+    return "\n".join(kept) + "\n" if kept else full
+
+
+def _usage(msg: str, help_text: str, *, json_mode: bool) -> RpcResponseFrame:
+    return RpcResponseFrame(exit_code=2, stdout=format_usage_error(msg, help_text, json_mode=json_mode))
+
+
+def _usage_hint(msg: str, hint: str, *, json_mode: bool) -> RpcResponseFrame:
+    help_text = hint if json_mode else f"hint: {hint}"
+    return _usage(msg, help_text, json_mode=json_mode)
+
+
+def _subcmd_usage(subcmd: str, msg: str, *, json_mode: bool) -> RpcResponseFrame:
+    return _usage(msg, _compact_subcmd_usage(subcmd), json_mode=json_mode)
+
+
+def _unknown_command_error(subcmd: str, *, json_mode: bool) -> RpcResponseFrame:
+    if subcmd == "board":
+        return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode)
+    return _usage_hint(f"unknown command {subcmd!r}", _UNKNOWN_COMMAND_HINT, json_mode=json_mode)
+
+
+def _consume_value(tokens: list[str], idx: int, flag: str, subcmd: str, *, json_mode: bool) -> tuple[str | None, int, RpcResponseFrame | None]:
+    tok = tokens[idx]
+    if "=" in tok:
+        return tok.split("=", 1)[1], idx + 1, None
+    if idx + 1 >= len(tokens):
+        return None, idx + 1, _subcmd_usage(subcmd, f"{flag} requires a value", json_mode=json_mode)
+    return tokens[idx + 1], idx + 2, None
+
+
+class PFCliDispatcher:
+    """Full ProvenanceFS v2 AXI command dispatcher wired to `ValidationRunner`, `publication`, `dead_ends`, and `queries`."""
+
+    def __init__(self, runner: Any) -> None:
+        self.runner = runner
+
+    @property
+    def store(self) -> Any:
+        return self.runner.store
+
+    @property
+    def session(self) -> str:
+        return str(self.runner.session)
+
+    @property
+    def boundary(self) -> Any:
+        return getattr(self.runner, "boundary", None)
+
+    def _queries(self) -> FileQueries:
+        return FileQueries(self.store, self.session)
+
+    def dispatch(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str = ".",
+        stdin_bytes: bytes | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RpcResponseFrame:
+        tokens = [str(t) for t in argv]
+        if len(tokens) == 1 and tokens[0] in ("-v", "-V", "--version"):
+            return RpcResponseFrame(exit_code=0, stdout=f"{PF_CLI_VERSION}\n")
+
+        json_mode = False
+        cwd_override: str | None = None
+
+        i = 0
+        while i < len(tokens) and tokens[i].startswith("-"):
+            tok = tokens[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in ("-h", "--help"):
+                return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
+            if tok in ("-v", "-V", "--version"):
+                return RpcResponseFrame(exit_code=0, stdout=f"{PF_CLI_VERSION}\n")
+            if tok == "--json":
+                json_mode = True
+                i += 1
+            elif tok == "--cwd":
+                if i + 1 >= len(tokens):
+                    return _usage_hint(
+                        "--cwd requires a value",
+                        _GLOBAL_FLAGS_HINT,
+                        json_mode=json_mode,
+                    )
+                cwd_override = tokens[i + 1]
+                i += 2
+            elif tok.startswith("--cwd="):
+                cwd_override = tok.split("=", 1)[1]
+                i += 1
+            else:
+                eff_json = json_mode or _has_json_flag_before_dd(tokens[i + 1 :])
+                return _usage_hint(
+                    f"unknown flag {tok!r}",
+                    _GLOBAL_FLAGS_HINT,
+                    json_mode=eff_json,
+                )
+
+        # AXI §8 Content-first: bare `pf` runs live `status`.
+        if i >= len(tokens):
+            subcmd = "status"
+            rest: list[str] = []
+        else:
+            subcmd = tokens[i]
+            rest = tokens[i + 1 :]
+
+        if subcmd == "help":
+            return self._handle_help(rest, json_mode=json_mode)
+
+        try:
+            rel_cwd = (
+                _relative_cwd(cwd_override)
+                if cwd_override is not None
+                else _cwd_relative_to_root(cwd, self.runner.workspace_root)
+            )
+            if subcmd == "status":
+                return self._handle_status(rest, json_mode=json_mode)
+            if subcmd == "publish":
+                return self._handle_publish(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "sync":
+                return self._handle_sync(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "discard":
+                return self._handle_discard(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "note":
+                return self._handle_note(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "log":
+                return self._handle_log(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "show":
+                return self._handle_show(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "diff":
+                return self._handle_diff(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "cat":
+                return self._handle_cat(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "impact":
+                return self._handle_impact(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "check":
+                return self._handle_check(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+            if subcmd == "run":
+                return self._handle_run(
+                    rest,
+                    rel_cwd=rel_cwd,
+                    json_mode=json_mode,
+                    stdin_bytes=stdin_bytes,
+                    cancel_event=cancel_event,
+                )
+            eff_json = json_mode or _has_json_flag_before_dd(rest)
+            return _unknown_command_error(subcmd, json_mode=eff_json)
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            return RpcResponseFrame(exit_code=1, stdout=format_cli_error(str(exc), json_mode=json_mode))
+
+    def dispatch_request(
+        self,
+        req: RpcRequestFrame,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> RpcResponseFrame:
+        return self.dispatch(
+            req.argv,
+            cwd=req.cwd,
+            stdin_bytes=req.decode_stdin(),
+            cancel_event=cancel_event,
+        )
+
+    # ------------------------------------------------------------------
+    # Subcommand handlers
+    # ------------------------------------------------------------------
+
+    def _handle_help(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
+        pos: list[str] = []
+        end_opts = False
+        for idx, tok in enumerate(rest):
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                if tok in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
+                if tok == "--json":
+                    json_mode = True
+                    continue
+                eff_json = json_mode or _has_json_flag_before_dd(rest[idx + 1 :])
+                return _usage_hint(
+                    f"unknown flag {tok!r} for `help`",
+                    "usage: pf help [<command>] (run 'pf --help' for all commands)",
+                    json_mode=eff_json,
+                )
+            pos.append(tok)
+
+        if not pos:
+            return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
+        if len(pos) > 1:
+            return _usage_hint(
+                "help accepts at most one <command> argument",
+                f"usage: pf help [<command>]; {_UNKNOWN_COMMAND_HINT}",
+                json_mode=json_mode,
+            )
+        target = pos[0]
+        if target == "help":
+            return RpcResponseFrame(exit_code=0, stdout=_TOP_HELP)
+        if target in _SUB_HELP:
+            return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP[target])
+        return _unknown_command_error(target, json_mode=json_mode)
+
+    def _handle_status(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
+        show_all = False
+        for tok in rest:
+            if tok in ("-h", "--help"):
+                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["status"])
+            if tok == "--json":
+                json_mode = True
+            elif tok == "--all":
+                show_all = True
+            else:
+                return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
+
+        report = self.runner.status()
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=format_status_text(report, show_all=show_all))
+
+    def _handle_publish(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        reason: str | None = None
+        paths: list[str] = []
+        notes: dict[str, str] = {}
+        resolved: list[str] = []
+        ours = False
+        end_opts = False
+
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if not end_opts and tok == "--":
+                end_opts = True
+                i += 1
+                continue
+            if not end_opts and tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["publish"])
+                if flag == "--json":
+                    json_mode = True
+                    i += 1
+                elif flag == "--ours":
+                    ours = True
+                    i += 1
+                elif flag in ("-m", "--message"):
+                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode)
+                    if err is not None:
+                        return err
+                    reason = val
+                elif flag == "--resolve":
+                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode)
+                    if err is not None:
+                        return err
+                    assert val is not None
+                    resolved.append(val)
+                elif flag == "--note":
+                    if "=" in tok or i + 2 >= len(rest):
+                        return _subcmd_usage("publish", "--note requires two arguments: PATH TEXT", json_mode=json_mode)
+                    notes[rest[i + 1]] = rest[i + 2]
+                    i += 3
+                else:
+                    return _subcmd_usage("publish", f"unknown flag {flag!r} for `publish`", json_mode=json_mode)
+            else:
+                paths.append(tok)
+                i += 1
+
+        if reason is None or not reason.strip():
+            return _subcmd_usage("publish", "-m/--message is required for `publish`", json_mode=json_mode)
+
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        res = publish(
+            self.store,
+            self.session,
+            reason,
+            scope_paths,
+            notes=notes,
+            ours=ours,
+            resolved=resolved,
+            cwd=rel_cwd,
+            boundary=self.boundary,
+        )
+        stale_artifacts: tuple[Any, ...] = ()
+        if res.state == "published":
+            try:
+                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+            except Exception:
+                stale_artifacts = ()
+        exit_code = 1 if res.state == "conflict" else 0
+        if json_mode:
+            payload = res.to_dict()
+            if res.state == "published":
+                payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(
+            exit_code=exit_code,
+            stdout=format_publish_text(res, stale_artifacts=stale_artifacts),
+        )
+
+    def _handle_sync(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        resolved: list[str] = []
+        ours = False
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            flag = tok.split("=", 1)[0]
+            if flag in ("-h", "--help"):
+                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["sync"])
+            if flag == "--json":
+                json_mode = True
+                i += 1
+            elif flag == "--ours":
+                ours = True
+                i += 1
+            elif flag == "--resolve":
+                val, i, err = _consume_value(rest, i, flag, "sync", json_mode=json_mode)
+                if err is not None:
+                    return err
+                assert val is not None
+                resolved.append(val)
+            else:
+                return _subcmd_usage("sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode)
+
+        res = sync(
+            self.store,
+            self.session,
+            ours=ours,
+            resolved=resolved,
+            cwd=rel_cwd,
+            boundary=self.boundary,
+        )
+        stale_artifacts: tuple[Any, ...] = ()
+        if res.state == "synced" and (res.pulled or res.merged):
+            try:
+                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+            except Exception:
+                stale_artifacts = ()
+        exit_code = 1 if res.state == "conflict" else 0
+        if json_mode:
+            payload = res.to_dict()
+            if res.state == "synced":
+                payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(
+            exit_code=exit_code,
+            stdout=format_sync_text(res, stale_artifacts=stale_artifacts),
+        )
+
+    def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        note = ""
+        paths: list[str] = []
+        end_opts = False
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if not end_opts and tok == "--":
+                end_opts = True
+                i += 1
+                continue
+            if not end_opts and tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["discard"])
+                if flag == "--json":
+                    json_mode = True
+                    i += 1
+                elif flag in ("-m", "--message"):
+                    val, i, err = _consume_value(rest, i, flag, "discard", json_mode=json_mode)
+                    if err is not None:
+                        return err
+                    assert val is not None
+                    note = val
+                else:
+                    return _subcmd_usage("discard", f"unknown flag {flag!r} for `discard`", json_mode=json_mode)
+            else:
+                paths.append(tok)
+                i += 1
+
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        res = discard(
+            self.store,
+            self.session,
+            scope_paths,
+            note=note,
+            cwd=rel_cwd,
+            boundary=self.boundary,
+        )
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=format_discard_text(res))
+
+    def _handle_note(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        msg_flag: str | None = None
+        pos: list[str] = []
+        end_opts = False
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if not end_opts and tok == "--":
+                end_opts = True
+                i += 1
+                continue
+            if not end_opts and tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["note"])
+                if flag == "--json":
+                    json_mode = True
+                    i += 1
+                elif flag in ("-m", "--message"):
+                    val, i, err = _consume_value(rest, i, flag, "note", json_mode=json_mode)
+                    if err is not None:
+                        return err
+                    msg_flag = val
+                else:
+                    return _subcmd_usage("note", f"unknown flag {flag!r} for `note`", json_mode=json_mode)
+            else:
+                pos.append(tok)
+                i += 1
+
+        if msg_flag is not None:
+            if len(pos) != 1:
+                return _subcmd_usage("note", "note with -m requires exactly one <path> argument", json_mode=json_mode)
+            ref, message = pos[0], msg_flag
+        else:
+            if len(pos) != 2:
+                return _subcmd_usage("note", 'note requires <path> "<note>" (or <path> -m "<note>")', json_mode=json_mode)
+            ref, message = pos[0], pos[1]
+
+        res = self._queries().note(ref, message, cwd=rel_cwd)
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=format_note_text(res))
+
+    def _handle_log(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        dead_ends = False
+        show_all = False
+        limit: int | None = None
+        pos: list[str] = []
+        end_opts = False
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if not end_opts and tok == "--":
+                end_opts = True
+                i += 1
+                continue
+            if not end_opts and tok.startswith("-"):
+                flag = tok.split("=", 1)[0]
+                if flag in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["log"])
+                if flag == "--json":
+                    json_mode = True
+                    i += 1
+                elif flag == "--dead-ends":
+                    dead_ends = True
+                    i += 1
+                elif flag == "--all":
+                    show_all = True
+                    i += 1
+                elif flag == "--limit":
+                    val, i, err = _consume_value(rest, i, flag, "log", json_mode=json_mode)
+                    if err is not None:
+                        return err
+                    assert val is not None
+                    try:
+                        limit = int(val)
+                        if limit <= 0:
+                            raise ValueError
+                    except ValueError:
+                        return _subcmd_usage("log", f"--limit must be a positive integer (got {val!r})", json_mode=json_mode)
+                else:
+                    return _subcmd_usage("log", f"unknown flag {flag!r} for `log`", json_mode=json_mode)
+            else:
+                pos.append(tok)
+                i += 1
+
+        if len(pos) > 1:
+            return _subcmd_usage("log", "log accepts at most one <path>[@vN] argument", json_mode=json_mode)
+
+        if not pos or _resolves_to_workspace_root(
+            pos[0], rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        ):
+            trunk_res = self._queries().trunk_log(
+                dead_ends=dead_ends,
+                show_all=show_all,
+                limit=TRUNK_LOG_DEFAULT_LIMIT if limit is None else limit,
+            )
+            if json_mode:
+                return RpcResponseFrame(exit_code=0, stdout=json.dumps(trunk_res.to_dict(), ensure_ascii=False) + "\n")
+            return RpcResponseFrame(exit_code=0, stdout=format_trunk_log_text(trunk_res))
+
+        res = self._queries().log(
+            pos[0],
+            dead_ends=dead_ends,
+            show_all=show_all,
+            limit=LOG_DEFAULT_LIMIT if limit is None else limit,
+            cwd=rel_cwd,
+        )
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=format_log_text(res))
+
+    def _handle_show(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        pos: list[str] = []
+        end_opts = False
+        for tok in rest:
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                if tok in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["show"])
+                if tok == "--json":
+                    json_mode = True
+                    continue
+                return _subcmd_usage("show", f"unknown flag {tok!r} for `show`", json_mode=json_mode)
+            pos.append(tok)
+
+        if len(pos) != 1:
+            return _subcmd_usage("show", "show requires exactly one handle (<dN>, <aN>, or <path>[@vN])", json_mode=json_mode)
+
+        kind, payload = self._queries().show(pos[0], cwd=rel_cwd)
+        if json_mode:
+            data = payload.to_dict() if hasattr(payload, "to_dict") else payload
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps({"kind": kind, **data}, ensure_ascii=False) + "\n")
+        if kind == "dead_end":
+            return RpcResponseFrame(exit_code=0, stdout=format_show_dead_end_text(payload))
+        if kind == "activity":
+            return RpcResponseFrame(exit_code=0, stdout=format_show_activity_text(payload))
+        return RpcResponseFrame(exit_code=0, stdout=format_show_version_text(payload))
+
+    def _handle_diff(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        stat_only = False
+        pos: list[str] = []
+        end_opts = False
+        for tok in rest:
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                if tok in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["diff"])
+                if tok == "--json":
+                    json_mode = True
+                    continue
+                if tok == "--stat":
+                    stat_only = True
+                    continue
+                return _subcmd_usage("diff", f"unknown flag {tok!r} for `diff`", json_mode=json_mode)
+            pos.append(tok)
+
+        q = self._queries()
+        if len(pos) == 2 and ("@v" in pos[0] or "@v" in pos[1]):
+            res = q.diff_versions(pos[0], pos[1], stat_only=stat_only, cwd=rel_cwd)
+            if json_mode:
+                return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(exit_code=0, stdout=format_diff_versions_text(res, stat_only=stat_only))
+
+        scope_paths = _normalize_workspace_scope_paths(
+            pos, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        res = q.diff_drafts(scope_paths, stat_only=stat_only, cwd=rel_cwd)
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=format_diff_drafts_text(res, stat_only=stat_only))
+
+    def _handle_cat(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        pos: list[str] = []
+        end_opts = False
+        for tok in rest:
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                if tok in ("-h", "--help"):
+                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["cat"])
+                if tok == "--json":
+                    json_mode = True
+                    continue
+                return _subcmd_usage("cat", f"unknown flag {tok!r} for `cat`", json_mode=json_mode)
+            pos.append(tok)
+
+        if len(pos) != 1:
+            return _subcmd_usage("cat", "cat requires exactly one <path>[@vN] argument", json_mode=json_mode)
+
+        content = self._queries().cat(pos[0], cwd=rel_cwd)
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps({"ref": pos[0], "content": content}, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=content)
+
+    def _handle_impact(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        paths: list[str] = []
+        end_opts = False
+        for tok in rest:
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok in ("-h", "--help"):
+                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["impact"])
+            if not end_opts and tok == "--json":
+                json_mode = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                return _subcmd_usage("impact", f"unknown flag {tok!r} for `impact`", json_mode=json_mode)
+            paths.append(tok)
+
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        report = self.runner.impact(scope_paths, cwd=rel_cwd)
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=format_impact_text(report))
+
+    def _handle_check(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+        paths: list[str] = []
+        end_opts = False
+        for tok in rest:
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok in ("-h", "--help"):
+                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["check"])
+            if not end_opts and tok == "--json":
+                json_mode = True
+                continue
+            if not end_opts and tok.startswith("-"):
+                return _subcmd_usage("check", f"unknown flag {tok!r} for `check`", json_mode=json_mode)
+            paths.append(tok)
+
+        scope_paths = _normalize_workspace_scope_paths(
+            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+        )
+        report = self.runner.check(scope_paths, cwd=rel_cwd)
+        if json_mode:
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=format_check_text(report))
+
+    def _handle_run(
+        self,
+        rest: list[str],
+        *,
+        rel_cwd: str,
+        json_mode: bool,
+        stdin_bytes: bytes | None,
+        cancel_event: threading.Event | None,
+    ) -> RpcResponseFrame:
+        at_base = False
+        publication: int | None = None
+        timeout: float | None = DEFAULT_COMMAND_TIMEOUT_SEC
+        run_cwd = rel_cwd
+
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--":
+                i += 1
+                break
+            if not tok.startswith("-"):
+                break
+            if tok in ("-h", "--help"):
+                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["run"])
+            if tok == "--json":
+                json_mode = True
+                i += 1
+            elif tok == "--at-base":
+                at_base = True
+                i += 1
+            elif tok == "--at":
+                if i + 1 >= len(rest):
+                    return _subcmd_usage("run", "--at requires a value", json_mode=json_mode)
+                at_base = True
+                try:
+                    publication = int(rest[i + 1])
+                except ValueError:
+                    return _subcmd_usage("run", f"invalid --at publication: {rest[i + 1]!r}", json_mode=json_mode)
+                i += 2
+            elif tok.startswith("--at="):
+                at_base = True
+                raw_pub = tok.split("=", 1)[1]
+                try:
+                    publication = int(raw_pub)
+                except ValueError:
+                    return _subcmd_usage("run", f"invalid --at publication: {raw_pub!r}", json_mode=json_mode)
+                i += 1
+            elif tok == "--cwd":
+                if i + 1 >= len(rest):
+                    return _subcmd_usage("run", "--cwd requires a value", json_mode=json_mode)
+                run_cwd = _relative_cwd(rest[i + 1])
+                i += 2
+            elif tok.startswith("--cwd="):
+                run_cwd = _relative_cwd(tok.split("=", 1)[1])
+                i += 1
+            elif tok == "--timeout":
+                if i + 1 >= len(rest):
+                    return _subcmd_usage("run", "--timeout requires a value", json_mode=json_mode)
+                try:
+                    timeout = float(rest[i + 1])
+                except ValueError:
+                    return _subcmd_usage("run", f"invalid --timeout value: {rest[i + 1]!r}", json_mode=json_mode)
+                i += 2
+            elif tok.startswith("--timeout="):
+                raw_t = tok.split("=", 1)[1]
+                try:
+                    timeout = float(raw_t)
+                except ValueError:
+                    return _subcmd_usage("run", f"invalid --timeout value: {raw_t!r}", json_mode=json_mode)
+                i += 1
+            else:
+                return _subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=json_mode)
+
+        cmd_argv = rest[i:]
+        if not cmd_argv:
+            return _subcmd_usage("run", "missing command to execute", json_mode=json_mode)
+
+        try:
+            if at_base:
+                res = self.runner.run_at_base(
+                    cmd_argv,
+                    cwd=run_cwd,
+                    publication=publication,
+                    timeout=timeout,
+                    stdin_bytes=stdin_bytes,
+                    cancel_event=cancel_event,
+                )
+                if json_mode:
+                    return RpcResponseFrame(
+                        exit_code=res.returncode,
+                        stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
+                        cancelled=res.cancelled,
+                    )
+                return RpcResponseFrame(
+                    exit_code=res.returncode,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    cancelled=res.cancelled,
+                )
+
+            res = self.runner.run(
+                cmd_argv,
+                cwd=run_cwd,
+                timeout=timeout,
+                stdin_bytes=stdin_bytes,
+                cancel_event=cancel_event,
+            )
+            if json_mode:
+                return RpcResponseFrame(
+                    exit_code=res.returncode,
+                    stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
+                    cancelled=res.cancelled,
+                )
+            return RpcResponseFrame(
+                exit_code=res.returncode,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                cancelled=res.cancelled,
+            )
+        except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
+            hint = (
+                "run the command directly without `pf run`, or use `pf run --at-base -- <cmd>`"
+                if "command window already active" in str(exc).lower()
+                else None
+            )
+            return RpcResponseFrame(
+                exit_code=1,
+                stdout=format_cli_error(str(exc), hint=hint, json_mode=json_mode),
+            )
