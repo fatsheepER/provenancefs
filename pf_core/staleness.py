@@ -364,26 +364,39 @@ class _ActivityInfo:
     writes: dict[str, tuple[int, int, Tier]]  # path -> (version_id, version_num, tier)
     read_first_ns: dict[str, int | None] = field(default_factory=dict)
     write_done_ns: dict[str, int | None] = field(default_factory=dict)
+    exact_artifact_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
 
 
-def _causal_reads_for_artifact(act: _ActivityInfo, artifact_path: str) -> list[str]:
-    """Return sorted read paths of `act` that causally precede `artifact_path`.
+def _causal_read_items_for_artifact(
+    act: _ActivityInfo,
+    artifact_path: str,
+) -> list[tuple[str, tuple[int, int, Tier]]]:
+    """Return sorted `(input_path, (version_id, version_num, tier))` causal inputs for `artifact_path`.
 
-    When either `first_read_ns` or `write_done_ns` is missing (`None`, e.g. legacy
-    stores or synthetic activities without `pf-trace`), conservatively treat the read
-    as a causal input so zero true lineage dependencies are dropped.
+    Prefers exact per-artifact causal edges persisted in `pf_artifact_inputs`
+    (distinguishing an explicitly empty exact input set from missing metadata),
+    falling back seamlessly to `pf_activity_reads` filtered by `first_read_ns <= write_done_ns`
+    on legacy stores or synthetic activities without `pf-trace` causal graphs.
     """
+    exact = act.exact_artifact_inputs.get(artifact_path)
+    if exact is not None:
+        return [(in_path, exact[in_path]) for in_path in sorted(exact) if in_path != artifact_path]
     write_ns = act.write_done_ns.get(artifact_path)
-    causal: list[str] = []
+    items: list[tuple[str, tuple[int, int, Tier]]] = []
     for in_path in sorted(act.reads):
         if in_path == artifact_path:
             continue
         read_ns = act.read_first_ns.get(in_path)
         if read_ns is None or write_ns is None or read_ns <= write_ns:
-            causal.append(in_path)
-    return causal
+            items.append((in_path, act.reads[in_path]))
+    return items
+
+
+def _causal_reads_for_artifact(act: _ActivityInfo, artifact_path: str) -> list[str]:
+    """Return sorted read paths of `act` that causally precede `artifact_path`."""
+    return [in_path for in_path, _ in _causal_read_items_for_artifact(act, artifact_path)]
 
 
 def _dedupe_drifts(drifts: Sequence[InputDrift]) -> tuple[InputDrift, ...]:
@@ -591,7 +604,7 @@ class StalenessEngine:
             in_flight_read_ns: dict[str, int | None] = {}
 
             if prior_prod is not None:
-                for in_path in _causal_reads_for_artifact(prior_prod, art_path):
+                for in_path, prior_ver_tuple in _causal_read_items_for_artifact(prior_prod, art_path):
                     post_ev = self.store.db.execute(
                         """
                         SELECT id, op, version, basis, ts_ns
@@ -637,11 +650,14 @@ class StalenessEngine:
                             in_live,
                             post_ev,
                             post_pub,
-                            prior_prod.reads[in_path],
+                            prior_ver_tuple,
                         )
                         in_flight_read_ns[in_path] = iw.ts_ns
 
             live_art = live[art_path]
+            in_flight_exact: dict[str, dict[str, tuple[int, int, Tier]]] = {}
+            if prior_prod is not None and art_path in prior_prod.exact_artifact_inputs:
+                in_flight_exact[art_path] = dict(in_flight_reads)
             producers[art_path] = _ActivityInfo(
                 act_id=iw.act_id,
                 session_id=iw.session_id,
@@ -656,6 +672,7 @@ class StalenessEngine:
                 writes={art_path: (live_art.version_id, live_art.version, live_art.tier)},
                 read_first_ns=in_flight_read_ns,
                 write_done_ns={art_path: iw.ts_ns},
+                exact_artifact_inputs=in_flight_exact,
             )
 
     def _load_graph_state(
@@ -799,9 +816,11 @@ class StalenessEngine:
                     for r in self.store.db.execute("PRAGMA table_info(pf_activity_writes)").fetchall()
                 }
                 write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
+                exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
                 write_rows = self.store.db.execute(
                     f"""
-                    SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier, {write_ts_select}
+                    SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier,
+                           {write_ts_select}, {exact_select}
                     FROM pf_activity_writes w
                     JOIN versions v ON v.id = w.version
                     """
@@ -818,6 +837,35 @@ class StalenessEngine:
                         info.write_done_ns[wpath] = (
                             int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
                         )
+                        if wr["exact_causal"]:
+                            info.exact_artifact_inputs.setdefault(wpath, {})
+
+                try:
+                    ai_rows = self.store.db.execute(
+                        """
+                        SELECT ai.act_id, ai.artifact_path, ai.artifact_version,
+                               ai.input_path, v.id AS input_version_id,
+                               v.version AS input_version_num, v.tier AS input_tier
+                        FROM pf_artifact_inputs ai
+                        JOIN versions v ON v.id = ai.input_version
+                        """
+                    ).fetchall()
+                    for air in ai_rows:
+                        info = activities.get(str(air["act_id"]))
+                        if info is None:
+                            continue
+                        apath = str(air["artifact_path"])
+                        avid = int(air["artifact_version"])
+                        w_entry = info.writes.get(apath)
+                        if w_entry is not None and w_entry[0] != avid:
+                            continue
+                        info.exact_artifact_inputs.setdefault(apath, {})[str(air["input_path"])] = (
+                            int(air["input_version_id"]),
+                            int(air["input_version_num"]),
+                            Tier(int(air["input_tier"])),
+                        )
+                except sqlite3.OperationalError:
+                    pass
 
                 try:
                     case_rows = self.store.db.execute(
@@ -849,6 +897,8 @@ class StalenessEngine:
                 if act.session_id == self.session:
                     known_paths.update(act.reads)
                     known_paths.update(act.writes)
+                    for exact_map in act.exact_artifact_inputs.values():
+                        known_paths.update(exact_map)
 
             # 3. For each live Tier-2 derived artifact, identify the latest producer activity
             #    that wrote its current version_id. Prefer activities from this session when
@@ -923,10 +973,16 @@ class StalenessEngine:
         max_read_ns: int | None = None,
     ) -> list[InputDrift]:
         drifts: list[InputDrift] = []
-        for in_path, (read_vid, read_vnum, _) in sorted(act.reads.items()):
+        exact_inputs = (
+            act.exact_artifact_inputs.get(exclude_self_path)
+            if exclude_self_path is not None
+            else None
+        )
+        input_items = sorted(exact_inputs.items()) if exact_inputs is not None else sorted(act.reads.items())
+        for in_path, (read_vid, read_vnum, _) in input_items:
             if exclude_self_path is not None and in_path == exclude_self_path:
                 continue
-            if max_read_ns is not None:
+            if exact_inputs is None and max_read_ns is not None:
                 read_ns = act.read_first_ns.get(in_path)
                 if read_ns is not None and read_ns > max_read_ns:
                     continue

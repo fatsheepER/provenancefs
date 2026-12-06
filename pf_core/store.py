@@ -185,9 +185,21 @@ CREATE TABLE pf_activity_writes(
     path TEXT NOT NULL,
     version INTEGER NOT NULL REFERENCES versions(id),
     write_done_ns INTEGER,
+    exact_causal INTEGER,
     PRIMARY KEY(act_id, path, version)
 );
 CREATE INDEX pf_activity_writes_path ON pf_activity_writes(path, version);
+
+CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    artifact_path TEXT NOT NULL,
+    artifact_version INTEGER NOT NULL REFERENCES versions(id),
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, artifact_path, artifact_version, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
+    ON pf_artifact_inputs(input_path, input_version);
 
 CREATE TABLE pf_dead_ends(
     dead_end_id TEXT PRIMARY KEY,
@@ -396,6 +408,19 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
+"""
+
+LINEAGE_SATELLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    artifact_path TEXT NOT NULL,
+    artifact_version INTEGER NOT NULL REFERENCES versions(id),
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, artifact_path, artifact_version, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
+    ON pf_artifact_inputs(input_path, input_version);
 """
 
 
@@ -641,12 +666,14 @@ class Store:
                         )
 
     def ensure_lineage_columns(self) -> None:
-        """Idempotently add nullable happens-before timestamp columns on writable v2 stores."""
+        """Idempotently add nullable lineage columns and satellite table on writable v2 stores."""
         if self._read_only:
             return
+        self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column in (
             ("pf_activity_reads", "first_read_ns"),
             ("pf_activity_writes", "write_done_ns"),
+            ("pf_activity_writes", "exact_causal"),
         ):
             cols = {
                 str(row["name"])
