@@ -138,7 +138,7 @@ def test_provider_presets_chat_completions_and_responses() -> None:
     assert oa_body["store"] is False
     assert oa_body["include"] == ["reasoning.encrypted_content"]
     assert oa_body["input"][0] == {"role": "developer", "content": "sys"}
-    assert oa_body["reasoning"] == {"effort": "medium", "summary": "auto"}
+    assert oa_body["reasoning"] == {"effort": "medium", "summary": "concise"}
     # Responses strict tools make optional fields nullable and required
     rtools = responses_tools(TOOLS)
     assert all(t["strict"] is True for t in rtools)

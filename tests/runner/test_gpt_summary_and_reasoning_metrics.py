@@ -47,7 +47,7 @@ def test_provider_reasoning_summary_validation_and_presets() -> None:
     gpt_default = Provider.openai_gpt_62_sol()
     assert gpt_default.protocol == "responses"
     assert gpt_default.reasoning_effort == "medium"
-    assert gpt_default.reasoning_summary == "auto"
+    assert gpt_default.reasoning_summary == "concise"
 
     for mode in ("auto", "concise", "detailed", None):
         p = Provider.openai_gpt_62_sol(reasoning_summary=mode)
@@ -219,9 +219,9 @@ def _make_fake_run_result(cfg: RunConfig) -> RunResult:
 
 
 def test_resolve_provider_unset_sentinel_and_yaml(tmp_path: Path) -> None:
-    # Omitted -> preserves gpt-6.2-sol preset default ("auto")
+    # Omitted -> preserves gpt-6.2-sol preset default ("concise")
     p_default = cli_mod.resolve_provider(model="gpt-6.2-sol")
-    assert p_default.reasoning_summary == "auto"
+    assert p_default.reasoning_summary == "concise"
 
     # Explicit "none" or None -> forces None
     assert cli_mod.resolve_provider(model="gpt-6.2-sol", reasoning_summary="none").reasoning_summary is None
@@ -278,7 +278,7 @@ def test_cli_reasoning_summary_fresh_and_resume_restoration(
 
     monkeypatch.setattr(cli_mod, "run_multi_worker", _fake_run)
 
-    # Fresh run: omitted keeps preset "auto", explicit "none" forces None
+    # Fresh run: omitted keeps preset "concise", explicit "none" forces None
     assert (
         cli_mod.main(
             [
@@ -295,7 +295,7 @@ def test_cli_reasoning_summary_fresh_and_resume_restoration(
         )
         == 0
     )
-    assert captured[-1].provider.reasoning_summary == "auto"
+    assert captured[-1].provider.reasoning_summary == "concise"
 
     assert (
         cli_mod.main(
@@ -357,7 +357,7 @@ def test_cli_reasoning_summary_fresh_and_resume_restoration(
     assert cli_mod.main(["--resume", str(run_dir), "--reasoning-summary", "concise", "--json"]) == 0
     assert captured[-1].provider.reasoning_summary == "concise"
 
-    # Resume 4: legacy run_config.json without "reasoning_summary" key preserves preset default ("auto")
+    # Resume 4: legacy run_config.json without "reasoning_summary" key preserves preset default ("concise")
     (run_dir / RUN_CONFIG_FILENAME).write_text(
         json.dumps(
             {
@@ -372,7 +372,7 @@ def test_cli_reasoning_summary_fresh_and_resume_restoration(
         encoding="utf-8",
     )
     assert cli_mod.main(["--resume", str(run_dir), "--json"]) == 0
-    assert captured[-1].provider.reasoning_summary == "auto"
+    assert captured[-1].provider.reasoning_summary == "concise"
 
 
 def test_cli_resume_cross_model_and_config_reasoning_summary_sovereignty(
@@ -424,7 +424,7 @@ def test_cli_resume_cross_model_and_config_reasoning_summary_sovereignty(
             ]
         )
 
-    # 2. Resuming a saved DeepSeek run with --model gpt-6.2-sol gets GPT's "auto" default (not DeepSeek's null)
+    # 2. Resuming a saved DeepSeek run with --model gpt-6.2-sol gets GPT's "concise" default (not DeepSeek's null)
     ds_run = tmp_path / "TB4-R1-4.2-PF-102"
     ds_run.mkdir(parents=True)
     (ds_run / RUN_CONFIG_FILENAME).write_text(
@@ -444,7 +444,7 @@ def test_cli_resume_cross_model_and_config_reasoning_summary_sovereignty(
     )
     assert cli_mod.main(["--resume", str(ds_run), "--model", "gpt-6.2-sol", "--json"]) == 0
     assert captured[-1].provider.protocol == "responses"
-    assert captured[-1].provider.reasoning_summary == "auto"
+    assert captured[-1].provider.reasoning_summary == "concise"
 
     # 3. Resuming with --config <responses.yaml> preserves YAML's reasoning_summary without clobbering
     resp_yaml = tmp_path / "responses.yaml"

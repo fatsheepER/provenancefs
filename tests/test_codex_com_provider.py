@@ -409,14 +409,14 @@ def test_https_send_uses_30s_connect_and_300s_response_timeout_for_gpt_62_sol(
     assert ("wrap_socket", 30.0) in history
     assert ("do_handshake", 30.0) in history
 
-    # Immediately after TLS handshake, socket timeout switches to response_timeout (300.0s)
+    # Immediately after TLS handshake, socket timeout switches to response_timeout (480.0s)
     # before sending request bytes or reading response headers (makefile / getresponse).
     handshake_idx = history.index(("do_handshake", 30.0))
-    set_300_idx = history.index(("settimeout", 300.0))
-    makefile_idx = history.index(("makefile", 300.0))
-    send_events = [i for i, (op, val) in enumerate(history) if op in ("send", "sendall") and val == 300.0]
-    assert handshake_idx < set_300_idx < makefile_idx
-    assert send_events and all(set_300_idx < i < makefile_idx for i in send_events)
+    set_resp_idx = history.index(("settimeout", 480.0))
+    makefile_idx = history.index(("makefile", 480.0))
+    send_events = [i for i, (op, val) in enumerate(history) if op in ("send", "sendall") and val == 480.0]
+    assert handshake_idx < set_resp_idx < makefile_idx
+    assert send_events and all(set_resp_idx < i < makefile_idx for i in send_events)
 
 
 @pytest.mark.parametrize("cancellable", [False, True])
@@ -521,7 +521,7 @@ def test_provider_preset_idle_timeouts() -> None:
     assert DEFAULT_IDLE_TIMEOUT_SECONDS == 180.0
 
     gpt = Provider.openai_gpt_62_sol()
-    assert gpt.timeout_seconds == 300.0
+    assert gpt.timeout_seconds == 480.0
     assert gpt.connect_timeout_seconds == 30.0
 
     gpt_custom = Provider.openai_gpt_62_sol(timeout_seconds=450.0)
