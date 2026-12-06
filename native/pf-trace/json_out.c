@@ -241,7 +241,7 @@ static int jbuf_flush_line(jbuf_t *b, int fd) {
 }
 
 static void jbuf_begin_frame(jbuf_t *b, const char *kind, int64_t ts_ns,
-                             pid_t pid, pid_t ppid, const char *attempt_id) {
+                             pid_t pid, pid_t ppid, pid_t tgid, const char *attempt_id) {
     jbuf_init(b, 512);
     jbuf_append_cstr(b, "{\"schema_version\":\"" PF_TRACE_SCHEMA_VERSION "\",\"kind\":");
     jbuf_append_json_str(b, kind);
@@ -249,6 +249,9 @@ static void jbuf_begin_frame(jbuf_t *b, const char *kind, int64_t ts_ns,
     jbuf_kv_i64(b, "pid", (int64_t)pid);
     if (ppid > 0) {
         jbuf_kv_i64(b, "ppid", (int64_t)ppid);
+    }
+    if (tgid > 0) {
+        jbuf_kv_i64(b, "tgid", (int64_t)tgid);
     }
     if (attempt_id && attempt_id[0] != '\0') {
         jbuf_kv_str(b, "attempt_id", attempt_id);
@@ -299,10 +302,10 @@ bool is_valid_identifier(const char *s) {
     return true;
 }
 
-int emit_cmd_start(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_cmd_start(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                    const char *attempt_id, const char *cmd, const char *cwd) {
     jbuf_t b;
-    jbuf_begin_frame(&b, "cmd_start", ts_ns, pid, ppid, attempt_id);
+    jbuf_begin_frame(&b, "cmd_start", ts_ns, pid, ppid, tgid, attempt_id);
     jbuf_kv_str(&b, "cmd", cmd);
     if (cwd && cwd[0] != '\0') {
         jbuf_kv_str(&b, "cwd", cwd);
@@ -310,11 +313,11 @@ int emit_cmd_start(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
     return jbuf_flush_line(&b, fd);
 }
 
-int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     const char *attempt_id, const char *syscall_name,
                     const char *path, const char *mode, uint64_t flags) {
     jbuf_t b;
-    jbuf_begin_frame(&b, "open", ts_ns, pid, ppid, attempt_id);
+    jbuf_begin_frame(&b, "open", ts_ns, pid, ppid, tgid, attempt_id);
     jbuf_kv_str(&b, "syscall", syscall_name);
     jbuf_kv_str(&b, "path", path);
     if (mode) {
@@ -324,12 +327,12 @@ int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
     return jbuf_flush_line(&b, fd);
 }
 
-int emit_rename_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_rename_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                       const char *attempt_id, const char *syscall_name,
                       const char *src_path, const char *dst_path,
                       bool has_flags, uint64_t flags) {
     jbuf_t b;
-    jbuf_begin_frame(&b, "rename", ts_ns, pid, ppid, attempt_id);
+    jbuf_begin_frame(&b, "rename", ts_ns, pid, ppid, tgid, attempt_id);
     jbuf_kv_str(&b, "syscall", syscall_name);
     jbuf_kv_str(&b, "path", src_path);
     jbuf_kv_str(&b, "dst_path", dst_path);
@@ -339,11 +342,11 @@ int emit_rename_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
     return jbuf_flush_line(&b, fd);
 }
 
-int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                       const char *attempt_id, const char *syscall_name,
                       const char *path, bool has_flags, uint64_t flags) {
     jbuf_t b;
-    jbuf_begin_frame(&b, "unlink", ts_ns, pid, ppid, attempt_id);
+    jbuf_begin_frame(&b, "unlink", ts_ns, pid, ppid, tgid, attempt_id);
     jbuf_kv_str(&b, "syscall", syscall_name);
     jbuf_kv_str(&b, "path", path);
     if (has_flags) {
@@ -352,26 +355,38 @@ int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
     return jbuf_flush_line(&b, fd);
 }
 
-int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
-                    const char *attempt_id, const char *syscall_name,
+int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
+                    int64_t spawn_ns, const char *attempt_id, const char *syscall_name,
                     const char *path, const char *cwd) {
     jbuf_t b;
-    jbuf_begin_frame(&b, "exec", ts_ns, pid, ppid, attempt_id);
+    jbuf_begin_frame(&b, "exec", ts_ns, pid, ppid, tgid, attempt_id);
     jbuf_kv_str(&b, "syscall", syscall_name);
     jbuf_kv_str(&b, "path", path);
     jbuf_kv_str(&b, "mode", "x");
     if (cwd && cwd[0] != '\0') {
         jbuf_kv_str(&b, "cwd", cwd);
     }
+    if (spawn_ns > 0) {
+        jbuf_append_cstr(&b, ",\"extra\":{\"spawn_ns\":");
+        jbuf_append_printf(&b, "%" PRId64, spawn_ns);
+        jbuf_append_char(&b, '}');
+    }
     return jbuf_flush_line(&b, fd);
 }
 
-int emit_truncated_event(int fd, int64_t ts_ns, pid_t pid,
+int emit_proc_exit(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
+                   const char *attempt_id) {
+    jbuf_t b;
+    jbuf_begin_frame(&b, "proc_exit", ts_ns, pid, ppid, tgid, attempt_id);
+    return jbuf_flush_line(&b, fd);
+}
+
+int emit_truncated_event(int fd, int64_t ts_ns, pid_t pid, pid_t tgid,
                          const char *attempt_id, int64_t duration_ms,
                          int sig, const char *reason,
                          int64_t timeout_ms, int64_t kill_grace_ms) {
     jbuf_t b;
-    jbuf_begin_frame(&b, "truncated", ts_ns, pid, 0, attempt_id);
+    jbuf_begin_frame(&b, "truncated", ts_ns, pid, 0, tgid, attempt_id);
     if (sig > 0) {
         jbuf_kv_i64(&b, "signal", (int64_t)sig);
     }
@@ -386,11 +401,11 @@ int emit_truncated_event(int fd, int64_t ts_ns, pid_t pid,
     return jbuf_flush_line(&b, fd);
 }
 
-int emit_cmd_end(int fd, int64_t ts_ns, pid_t pid, const char *attempt_id,
+int emit_cmd_end(int fd, int64_t ts_ns, pid_t pid, pid_t tgid, const char *attempt_id,
                  bool has_exit_code, int exit_code,
                  bool has_signal, int sig, int64_t duration_ms) {
     jbuf_t b;
-    jbuf_begin_frame(&b, "cmd_end", ts_ns, pid, 0, attempt_id);
+    jbuf_begin_frame(&b, "cmd_end", ts_ns, pid, 0, tgid, attempt_id);
     if (has_exit_code) {
         jbuf_kv_i64(&b, "exit_code", (int64_t)exit_code);
     }

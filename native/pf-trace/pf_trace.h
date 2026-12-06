@@ -38,8 +38,12 @@ typedef struct {
 typedef struct tracee {
     pid_t tid;
     pid_t ppid;
+    pid_t tgid;
+    int64_t spawn_ns;
     bool early_stop;
     bool in_syscall; /* Fallback toggle if PTRACE_GET_SYSCALL_INFO is unavailable */
+    bool clone_flags_known;
+    bool clone_is_thread;
     pending_syscall_t pending;
     struct tracee *next;
 } tracee_t;
@@ -54,26 +58,28 @@ typedef struct {
 int64_t monotonic_ms(void);
 int64_t realtime_ns(void);
 bool is_valid_identifier(const char *s);
-int emit_cmd_start(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_cmd_start(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                    const char *attempt_id, const char *cmd, const char *cwd);
-int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     const char *attempt_id, const char *syscall_name,
                     const char *path, const char *mode, uint64_t flags);
-int emit_rename_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_rename_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                       const char *attempt_id, const char *syscall_name,
                       const char *src_path, const char *dst_path,
                       bool has_flags, uint64_t flags);
-int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
+int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                       const char *attempt_id, const char *syscall_name,
                       const char *path, bool has_flags, uint64_t flags);
-int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid,
-                    const char *attempt_id, const char *syscall_name,
+int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
+                    int64_t spawn_ns, const char *attempt_id, const char *syscall_name,
                     const char *path, const char *cwd);
-int emit_truncated_event(int fd, int64_t ts_ns, pid_t pid,
+int emit_proc_exit(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
+                   const char *attempt_id);
+int emit_truncated_event(int fd, int64_t ts_ns, pid_t pid, pid_t tgid,
                          const char *attempt_id, int64_t duration_ms,
                          int sig, const char *reason,
                          int64_t timeout_ms, int64_t kill_grace_ms);
-int emit_cmd_end(int fd, int64_t ts_ns, pid_t pid, const char *attempt_id,
+int emit_cmd_end(int fd, int64_t ts_ns, pid_t pid, pid_t tgid, const char *attempt_id,
                  bool has_exit_code, int exit_code,
                  bool has_signal, int sig, int64_t duration_ms);
 
