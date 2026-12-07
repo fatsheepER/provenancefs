@@ -39,7 +39,7 @@ from ._cmd_utils import (
     is_python_interpreter,
     make_case,
     normalize_case_file_path,
-    split_command_tokens,
+    split_command_segments,
     strip_ansi,
     strip_python_flags,
 )
@@ -283,22 +283,28 @@ class PytestParserPlugin(BaseTestParserPlugin):
     name = "pytest"
 
     def matches(self, ctx: TestParseContext) -> bool:
-        toks = split_command_tokens(ctx.cmd)
-        if not toks:
-            return False
-        exe_name = PurePosixPath(toks[0]).name.lower()
-        args = toks[1:]
-        if is_python_interpreter(exe_name):
-            stripped = strip_python_flags(args)
-            if len(stripped) >= 2 and stripped[0] == "-m" and stripped[1] == "pytest":
-                runner_args = stripped[2:]
-                return not PYTEST_INFO_ARGS.intersection(runner_args)
-            if stripped and PurePosixPath(stripped[0]).name.lower() in ("pytest", "py.test"):
-                runner_args = stripped[1:]
-                return not PYTEST_INFO_ARGS.intersection(runner_args)
-            return False
-        if exe_name in ("pytest", "py.test"):
-            return not PYTEST_INFO_ARGS.intersection(args)
+        for toks in split_command_segments(ctx.cmd):
+            if not toks:
+                continue
+            exe_name = PurePosixPath(toks[0]).name.lower()
+            args = toks[1:]
+            if is_python_interpreter(exe_name):
+                stripped = strip_python_flags(args)
+                if (
+                    len(stripped) >= 2
+                    and stripped[0] == "-m"
+                    and stripped[1] == "pytest"
+                    and not PYTEST_INFO_ARGS.intersection(stripped[2:])
+                ):
+                    return True
+                if (
+                    stripped
+                    and PurePosixPath(stripped[0]).name.lower() in ("pytest", "py.test")
+                    and not PYTEST_INFO_ARGS.intersection(stripped[1:])
+                ):
+                    return True
+            elif exe_name in ("pytest", "py.test") and not PYTEST_INFO_ARGS.intersection(args):
+                return True
         return False
 
     def resolve_read_paths(
@@ -469,15 +475,20 @@ class UnittestParserPlugin(BaseTestParserPlugin):
     name = "unittest"
 
     def matches(self, ctx: TestParseContext) -> bool:
-        toks = split_command_tokens(ctx.cmd)
-        if not toks:
-            return False
-        exe_name = PurePosixPath(toks[0]).name.lower()
-        if not is_python_interpreter(exe_name):
-            return False
-        stripped = strip_python_flags(toks[1:])
-        if len(stripped) >= 2 and stripped[0] == "-m" and stripped[1] == "unittest":
-            return not COMMON_INFO_ARGS.intersection(stripped[2:])
+        for toks in split_command_segments(ctx.cmd):
+            if not toks:
+                continue
+            exe_name = PurePosixPath(toks[0]).name.lower()
+            if not is_python_interpreter(exe_name):
+                continue
+            stripped = strip_python_flags(toks[1:])
+            if (
+                len(stripped) >= 2
+                and stripped[0] == "-m"
+                and stripped[1] == "unittest"
+                and not COMMON_INFO_ARGS.intersection(stripped[2:])
+            ):
+                return True
         return False
 
     def resolve_read_paths(

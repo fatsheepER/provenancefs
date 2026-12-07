@@ -19,7 +19,7 @@ from ._cmd_utils import (
     fold_test_cases,
     make_case,
     parse_duration_ms,
-    split_command_tokens,
+    split_command_segments,
     strip_ansi,
 )
 
@@ -87,14 +87,16 @@ class GoTestParserPlugin(BaseTestParserPlugin):
     name = "go_test"
 
     def matches(self, ctx: TestParseContext) -> bool:
-        toks = split_command_tokens(ctx.cmd)
-        if len(toks) < 2:
-            return False
-        base = PurePosixPath(toks[0]).name.lower()
-        if base != "go" or toks[1] != "test":
-            return False
-        rest = toks[2:]
-        return all(not (tok in _GO_SKIP_FLAGS or tok.startswith("-list=")) for tok in rest)
+        for toks in split_command_segments(ctx.cmd):
+            if len(toks) < 2:
+                continue
+            base = PurePosixPath(toks[0]).name.lower()
+            if base != "go" or toks[1] != "test":
+                continue
+            rest = toks[2:]
+            if all(not (tok in _GO_SKIP_FLAGS or tok.startswith("-list=")) for tok in rest):
+                return True
+        return False
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
