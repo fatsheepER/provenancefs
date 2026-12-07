@@ -37,6 +37,7 @@ typedef enum {
     PENDING_WRITE,
     PENDING_WRITEV,
     PENDING_FD_DUP,
+    PENDING_FD_INV,
 } pending_kind_t;
 
 typedef struct {
@@ -54,6 +55,7 @@ typedef struct {
     size_t exec_argc;
     bool has_exec_argv;
     uint8_t stdio_fd;
+    uint8_t stdio_inv_mask; /* bit 0 = stdout (fd 1), bit 1 = stderr (fd 2) */
     uintptr_t stdio_ptr;
     size_t stdio_count;
 } pending_syscall_t;

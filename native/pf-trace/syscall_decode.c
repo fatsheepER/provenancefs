@@ -477,7 +477,9 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
         if (ctx->stdio_fd >= 0) {
             int newfd = (int)args[1];
             if (newfd == 1 || newfd == 2) {
-                invalidate_stdio_cache(ctx, t, newfd == 1, newfd == 2);
+                t->pending.active = true;
+                t->pending.kind = PENDING_FD_INV;
+                t->pending.stdio_inv_mask = (newfd == 1) ? 1u : 2u;
             }
         }
         break;
@@ -486,7 +488,9 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
         if (ctx->stdio_fd >= 0) {
             int fd = (int)args[0];
             if (fd == 1 || fd == 2) {
-                invalidate_stdio_cache(ctx, t, fd == 1, fd == 2);
+                t->pending.active = true;
+                t->pending.kind = PENDING_FD_INV;
+                t->pending.stdio_inv_mask = (fd == 1) ? 1u : 2u;
             }
         }
         break;
@@ -495,10 +499,17 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
         if (ctx->stdio_fd >= 0) {
             uint32_t first = (uint32_t)args[0];
             uint32_t last = (uint32_t)args[1];
-            bool inv_out = (first <= 1u && last >= 1u);
-            bool inv_err = (first <= 2u && last >= 2u);
-            if (inv_out || inv_err) {
-                invalidate_stdio_cache(ctx, t, inv_out, inv_err);
+            uint8_t mask = 0;
+            if (first <= 1u && last >= 1u) {
+                mask |= 1u;
+            }
+            if (first <= 2u && last >= 2u) {
+                mask |= 2u;
+            }
+            if (mask != 0) {
+                t->pending.active = true;
+                t->pending.kind = PENDING_FD_INV;
+                t->pending.stdio_inv_mask = mask;
             }
         }
         break;
@@ -875,6 +886,11 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
         if (new_fd == 1 || new_fd == 2) {
             invalidate_stdio_cache(ctx, t, new_fd == 1, new_fd == 2);
         }
+        break;
+    }
+    case PENDING_FD_INV: {
+        uint8_t mask = t->pending.stdio_inv_mask;
+        invalidate_stdio_cache(ctx, t, (mask & 1u) != 0, (mask & 2u) != 0);
         break;
     }
     case PENDING_OPEN: {

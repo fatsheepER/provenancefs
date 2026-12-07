@@ -575,6 +575,71 @@ int main(int argc, char **argv) {
     assert b"STILL_TEXT_OK\n" in all_data
 
 
+def test_stdio_multithreaded_dup2_exit_invalidation(built_pf_trace: Path, tmp_path: Path) -> None:
+    target = tmp_path / "mt_redir.txt"
+    src = tmp_path / "mt_dup2.c"
+    exe = tmp_path / "mt_dup2"
+    src.write_text(
+        """
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+
+static pthread_barrier_t g_bar1;
+static pthread_barrier_t g_bar2;
+
+static void *writer_thread(void *vp) {
+    (void)vp;
+    /* Populate writer thread's stdout (dev, ino) cache before main calls dup2. */
+    (void)write(1, "MT_BEFORE\\n", 10);
+    pthread_barrier_wait(&g_bar1);
+    /* Wait until main completes dup2(fd, 1) and exits syscall. */
+    pthread_barrier_wait(&g_bar2);
+    (void)write(1, "MT_AFTER\\n", 9);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    pthread_barrier_init(&g_bar1, NULL, 2);
+    pthread_barrier_init(&g_bar2, NULL, 2);
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, writer_thread, NULL) != 0) return 3;
+
+    pthread_barrier_wait(&g_bar1);
+    int fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 4;
+    if (dup2(fd, 1) < 0) return 5;
+    close(fd);
+    pthread_barrier_wait(&g_bar2);
+
+    pthread_join(th, NULL);
+    pthread_barrier_destroy(&g_bar1);
+    pthread_barrier_destroy(&g_bar2);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gcc", "-O2", "-pthread", str(src), "-o", str(exe)], check=True)
+
+    res = run_observed_command(
+        [str(exe), str(target)],
+        host_trace_path=tmp_path / "mt_dup2.jsonl",
+        trace_bin=built_pf_trace,
+        workspace_root=tmp_path,
+    )
+    assert res.returncode == 0
+    by_data = {f.data: f for f in res.stdio_frames if f.fd == 1}
+    assert b"MT_BEFORE\n" in by_data
+    assert b"MT_AFTER\n" in by_data
+    st = target.stat()
+    assert (by_data[b"MT_BEFORE\n"].dev, by_data[b"MT_BEFORE\n"].ino) != (st.st_dev, st.st_ino)
+    assert (by_data[b"MT_AFTER\n"].dev, by_data[b"MT_AFTER\n"].ino) == (st.st_dev, st.st_ino)
+
+
 def test_stdio_per_unit_512k_and_total_2m_caps(built_pf_trace: Path, tmp_path: Path) -> None:
     burst_src = tmp_path / "burst.c"
     burst_exe = tmp_path / "burst"
