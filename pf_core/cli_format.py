@@ -384,6 +384,13 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             limit=None if show_all else DEFAULT_STATUS_DEAD_ENDS_LIMIT,
         )
 
+    # 7b. Objective note when enclosing in-flight activity lacks live trace overlay.
+    enclosing_act_id = getattr(report, "enclosing_in_flight_act_id", None) or getattr(
+        getattr(report, "staleness", None), "enclosing_in_flight_act_id", None
+    )
+    if enclosing_act_id:
+        lines.append(f"note: enclosing activity {enclosing_act_id} is still running")
+
     # 8. Contextual next-step hints (AXI §9, max 2 lines).
     hints: list[str] = []
     if conflicts:
@@ -466,6 +473,11 @@ def format_check_text(report: Any) -> str:
             for a in report.recent_activities[:5]
         ]
         _append_section_lines(lines, "RECENT ACTIVITIES", act_items)
+    enclosing_act_id = getattr(report, "enclosing_in_flight_act_id", None) or getattr(
+        getattr(report, "staleness", None), "enclosing_in_flight_act_id", None
+    )
+    if enclosing_act_id:
+        lines.append(f"note: enclosing activity {enclosing_act_id} is still running")
     return "\n".join(lines) + "\n"
 
 
