@@ -16,10 +16,13 @@ Responsibilities:
 from __future__ import annotations
 
 import errno
+import logging
 import os
+import shutil
 import stat
 import threading
 import time
+import tomllib
 import uuid
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -41,6 +44,8 @@ from .store import (
     parent_path,
     path_key,
 )
+
+logger = logging.getLogger(__name__)
 
 SPILL_THRESHOLD = 256 * 1024  # 256 KiB before spilling provisional Tier 1 writes to staging disk
 SCRATCH_INODE_BASE = 1 << 48
@@ -1281,17 +1286,40 @@ class View:
                 effective_policy = self._policy
                 pf_entry = cmd.entries.get(REPO_POLICY_RELPATH)
                 if pf_entry is not None:
-                    if pf_entry.mode == 0:
+                    if pf_entry.mode == 0 or not stat.S_ISREG(pf_entry.mode):
                         effective_policy = PolicyEngine(host_task=self.store.host_task_layer)
-                    elif stat.S_ISREG(pf_entry.mode):
-                        effective_policy = PolicyEngine(host_task=self.store.host_task_layer).with_repo_toml(
-                            self._cmd_entry_bytes(pf_entry)
-                        )
+                    else:
+                        try:
+                            effective_policy = PolicyEngine(host_task=self.store.host_task_layer).with_repo_toml(
+                                self._cmd_entry_bytes(pf_entry)
+                            )
+                        except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
+                            logger.warning(
+                                "Invalid repo %s in command %s (session=%s): %s; falling back to BUILTIN + HOST_TASK policy",
+                                REPO_POLICY_RELPATH,
+                                cmd.command_id,
+                                self.session,
+                                exc,
+                            )
+                            effective_policy = PolicyEngine(host_task=self.store.host_task_layer)
 
-                # Step 2: Pre-ingest Tier 2 files into host CAS outside the SQLite write lock (single-pass SHA + FICLONE).
+                # Step 2: Pre-ingest Tier 2 files into host CAS outside the SQLite write lock (single-pass SHA + FICLONE),
+                # and route newly created entries (`pre is None`) matching updated `pf.toml` Tier 3 rules straight to scratch.
                 # Map path -> (tier, sha256, size, mode, mtime_ns, tier1_source)
                 prepared_live: dict[str, tuple[Tier, str | None, int, int, int, _CmdEntry]] = {}
                 deleted_paths: list[str] = []
+                scratch_routed: list[tuple[str, _CmdEntry]] = []
+
+                blocked_scratch_paths: set[str] = set()
+                if pf_entry is not None and self._handles:
+                    open_cmd_inodes = {h.inode for h in self._handles.values() if not h.is_scratch}
+                    if open_cmd_inodes:
+                        for p_open, e_open in cmd.entries.items():
+                            if e_open.mode != 0 and e_open.inode in open_cmd_inodes:
+                                cur_anc: str | None = p_open
+                                while cur_anc is not None and cur_anc != "/":
+                                    blocked_scratch_paths.add(cur_anc)
+                                    cur_anc = parent_path(cur_anc)
 
                 for p, entry in sorted(cmd.entries.items()):
                     pre = cmd.pre.get(p)
@@ -1300,6 +1328,15 @@ class View:
                             ephemeral_pruned.append(p)
                         else:
                             deleted_paths.append(p)
+                        continue
+
+                    if (
+                        pf_entry is not None
+                        and pre is None
+                        and p not in blocked_scratch_paths
+                        and effective_policy.classify_path(p, mode=entry.mode).tier == Tier.SCRATCH
+                    ):
+                        scratch_routed.append((p, entry))
                         continue
 
                     if stat.S_ISDIR(entry.mode):
@@ -1400,6 +1437,75 @@ class View:
                                 _unlink_force(stg)
                         else:
                             prepared_live[p] = (final_tier, src_sha, src_size, entry.mode, entry.mtime_ns, entry)
+
+                # Materialize same-command scratch entries directly under `sessions/<session>/scratch/`
+                # (directories shallow->deep first, then files/symlinks), leaving 0 rows in SQLite/CAS.
+                if scratch_routed:
+                    ordered_scratch = sorted(
+                        scratch_routed,
+                        key=lambda item: (0 if stat.S_ISDIR(item[1].mode) else 1, item[0].count("/"), item[0]),
+                    )
+                    scratch_dirs_to_finalize: list[tuple[Path, _CmdEntry]] = []
+                    for p, entry in ordered_scratch:
+                        dst_host = self._scratch_host_path(p)
+                        _ensure_parent_dirs(dst_host)
+                        if stat.S_ISDIR(entry.mode):
+                            if dst_host.is_symlink() or (dst_host.exists() and not dst_host.is_dir()):
+                                _unlink_force(dst_host)
+                            dst_host.mkdir(mode=0o755, parents=True, exist_ok=True)
+                            with suppress(OSError):
+                                os.chmod(dst_host, (stat.S_IMODE(entry.mode) or 0o755) | 0o700)
+                            scratch_dirs_to_finalize.append((dst_host, entry))
+                            continue
+
+                        if dst_host.exists() or dst_host.is_symlink():
+                            if dst_host.is_dir() and not dst_host.is_symlink():
+                                _rmtree_force(dst_host)
+                            else:
+                                _unlink_force(dst_host)
+
+                        if stat.S_ISLNK(entry.mode):
+                            raw_target = (
+                                entry.symlink_target
+                                if entry.symlink_target is not None
+                                else self.store.read_version_bytes(int(entry.clean_source["id"]))  # type: ignore[index]
+                            )
+                            os.symlink(os.fsdecode(raw_target), dst_host)
+                            with suppress(OSError):
+                                os.utime(dst_host, ns=(entry.mtime_ns, entry.mtime_ns), follow_symlinks=False)
+                            continue
+
+                        if entry.content_dirty:
+                            if entry.staging_fp is not None:
+                                assert entry.staging_path is not None
+                                entry.staging_fp.flush()
+                                entry.staging_fp.close()
+                                entry.staging_fp = None
+                                try:
+                                    os.replace(entry.staging_path, dst_host)
+                                    entry.staging_path = None
+                                except OSError as exc:
+                                    if exc.errno != errno.EXDEV:
+                                        raise
+                                    shutil.copyfile(entry.staging_path, dst_host)
+                            else:
+                                assert entry.buf is not None
+                                dst_host.write_bytes(bytes(entry.buf))
+                        elif entry.clean_source is not None:
+                            self.store.copy_version_to_file(entry.clean_source, dst_host, writable=True)
+                        else:
+                            dst_host.write_bytes(b"")
+
+                        with suppress(OSError):
+                            os.chmod(dst_host, stat.S_IMODE(entry.mode) or 0o644)
+                        with suppress(OSError):
+                            os.utime(dst_host, ns=(entry.mtime_ns, entry.mtime_ns))
+
+                    for dst_host, entry in reversed(scratch_dirs_to_finalize):
+                        with suppress(OSError):
+                            os.utime(dst_host, ns=(entry.mtime_ns, entry.mtime_ns))
+                        with suppress(OSError):
+                            os.chmod(dst_host, stat.S_IMODE(entry.mode) or 0o755)
 
                 # Step 3: Commit all folded net changes in a single atomic SQLite transaction.
                 # Order: live directories shallow->deep, live files/symlinks, deletions deep->shallow.

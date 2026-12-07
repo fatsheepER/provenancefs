@@ -107,6 +107,9 @@ examples:
   pf log src/app.py --dead-ends
   pf show d1
   pf run --at-base -- pytest tests/
+
+config:
+  pf.toml (repo root)     Ignore scratch paths like .gitignore: [scratch] ignore = ["..."]
 """
 
 _SUB_HELP: dict[str, str] = {
@@ -335,6 +338,17 @@ def _consume_value(tokens: list[str], idx: int, flag: str, subcmd: str, *, json_
     return tokens[idx + 1], idx + 2, None
 
 
+def _with_policy_warning_line(rendered: str, warning: str) -> str:
+    """Insert a compact 1-line repo `pf.toml` warning directly after the header line(s)."""
+    warn_line = f"WARNING: {warning} (using fallback policy)"
+    lines = rendered.splitlines()
+    if not lines:
+        return warn_line + "\n"
+    insert_at = 2 if (len(lines) >= 2 and lines[0].startswith("session:") and lines[1].startswith("drafts:")) else 1
+    lines.insert(insert_at, warn_line)
+    return "\n".join(lines) + "\n"
+
+
 class PFCliDispatcher:
     """Full ProvenanceFS v2 AXI command dispatcher wired to `ValidationRunner`, `publication`, `dead_ends`, and `queries`."""
 
@@ -355,6 +369,12 @@ class PFCliDispatcher:
 
     def _queries(self) -> FileQueries:
         return FileQueries(self.store, self.session)
+
+    def _policy_warning(self) -> str | None:
+        validator = getattr(self.store, "validate_repo_policy", None)
+        if not callable(validator):
+            return None
+        return validator(self.session)
 
     def dispatch(
         self,
@@ -522,9 +542,16 @@ class PFCliDispatcher:
                 return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
 
         report = self.runner.status()
+        policy_warning = self._policy_warning()
         if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_status_text(report, show_all=show_all))
+            payload = report.to_dict()
+            if policy_warning is not None:
+                payload["policy_warning"] = policy_warning
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+        out = format_status_text(report, show_all=show_all)
+        if policy_warning is not None:
+            out = _with_policy_warning_line(out, policy_warning)
+        return RpcResponseFrame(exit_code=0, stdout=out)
 
     def _handle_publish(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
         reason: str | None = None
@@ -973,9 +1000,16 @@ class PFCliDispatcher:
             paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
         )
         report = self.runner.check(scope_paths, cwd=rel_cwd)
+        policy_warning = self._policy_warning()
         if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_check_text(report))
+            payload = report.to_dict()
+            if policy_warning is not None:
+                payload["policy_warning"] = policy_warning
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+        out = format_check_text(report)
+        if policy_warning is not None:
+            out = _with_policy_warning_line(out, policy_warning)
+        return RpcResponseFrame(exit_code=0, stdout=out)
 
     def _handle_run(
         self,

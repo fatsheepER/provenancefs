@@ -19,11 +19,13 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import stat
 import tempfile
+import tomllib
 import zlib
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
@@ -51,7 +53,9 @@ from .plugin_api import (
     TestParseResult,
     get_default_registry,
 )
-from .policy import REPO_POLICY_RELPATH, PolicyEngine, PolicyLayer, load_pf_toml_file
+from .policy import REPO_POLICY_RELPATH, PolicyEngine, PolicyLayer, load_pf_toml_file, parse_pf_toml
+
+logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB chunking for Tier 1 blobs
 COMPRESSION_RAW = 0
@@ -991,7 +995,16 @@ class Store:
         repo_layer: PolicyLayer | None = None
         repo_pf_toml = src_root / REPO_POLICY_RELPATH
         if repo_pf_toml.is_file() and not repo_pf_toml.is_symlink():
-            repo_layer = load_pf_toml_file(repo_pf_toml, source=PolicySource.REPO_PF_TOML)
+            try:
+                repo_layer = load_pf_toml_file(repo_pf_toml, source=PolicySource.REPO_PF_TOML)
+            except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    "Invalid repo %s during Store.initialize(%s): %s; falling back to BUILTIN + HOST_TASK policy",
+                    REPO_POLICY_RELPATH,
+                    src_root,
+                    exc,
+                )
+                repo_layer = None
         policy = PolicyEngine(host_task=host_layer, repo_pf_toml=repo_layer)
 
         fd, tmp_db = tempfile.mkstemp(prefix=".pf-seed-", dir=db_path.parent)
@@ -1736,9 +1749,7 @@ class Store:
     # Policy resolution (BUILTIN < HOST_TASK < live repo pf.toml)
     # ------------------------------------------------------------------
 
-    def resolve_policy(self, session: str | None = None) -> PolicyEngine:
-        """Build effective PolicyEngine merging BUILTIN < HOST_TASK < live `pf.toml`."""
-        repo_bytes: bytes | None = None
+    def _read_repo_policy_bytes(self, session: str | None = None) -> bytes | None:
         if session is not None:
             row = self.db.execute(
                 """
@@ -1748,21 +1759,47 @@ class Store:
                 (session, REPO_POLICY_RELPATH),
             ).fetchone()
             if row is not None and stat.S_ISREG(int(row["mode"])):
-                repo_bytes = self.read_version_bytes(int(row["id"]))
-        else:
-            row = self.db.execute(
-                """
-                SELECT v.id, v.mode FROM history h JOIN versions v ON v.id = h.version
-                WHERE h.path = ? ORDER BY h.publication DESC LIMIT 1
-                """,
-                (REPO_POLICY_RELPATH,),
-            ).fetchone()
-            if row is not None and stat.S_ISREG(int(row["mode"])):
-                repo_bytes = self.read_version_bytes(int(row["id"]))
+                return self.read_version_bytes(int(row["id"]))
+            return None
+        row = self.db.execute(
+            """
+            SELECT v.id, v.mode FROM history h JOIN versions v ON v.id = h.version
+            WHERE h.path = ? ORDER BY h.publication DESC LIMIT 1
+            """,
+            (REPO_POLICY_RELPATH,),
+        ).fetchone()
+        if row is not None and stat.S_ISREG(int(row["mode"])):
+            return self.read_version_bytes(int(row["id"]))
+        return None
 
+    def validate_repo_policy(self, session: str | None = None) -> str | None:
+        """Return a short human-readable error message iff the live repo `pf.toml` is invalid, else `None`."""
+        repo_bytes = self._read_repo_policy_bytes(session)
+        if repo_bytes is None:
+            return None
+        try:
+            parse_pf_toml(repo_bytes, source=PolicySource.REPO_PF_TOML, origin_label=REPO_POLICY_RELPATH)
+        except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
+            detail = " ".join(str(exc).split())
+            if len(detail) > 160:
+                detail = detail[:157] + "..."
+            return f"invalid {REPO_POLICY_RELPATH}: {detail}"
+        return None
+
+    def resolve_policy(self, session: str | None = None) -> PolicyEngine:
+        """Build effective PolicyEngine merging BUILTIN < HOST_TASK < live `pf.toml`."""
+        repo_bytes = self._read_repo_policy_bytes(session)
         engine = PolicyEngine(host_task=self._host_task_layer)
         if repo_bytes is not None:
-            return engine.with_repo_toml(repo_bytes)
+            try:
+                return engine.with_repo_toml(repo_bytes)
+            except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    "Invalid repo %s for session=%r: %s; falling back to BUILTIN + HOST_TASK policy",
+                    REPO_POLICY_RELPATH,
+                    session,
+                    exc,
+                )
         return engine
 
     # ------------------------------------------------------------------
