@@ -48,6 +48,7 @@ DEFAULT_KILL_GRACE_MS = 1000
 DEFAULT_HOST_TIMEOUT_BUFFER_SEC = 15.0
 DEFAULT_REAP_TIMEOUT_SEC = 3.0
 DEFAULT_MAX_WARNINGS = 64
+MAX_PF_TRACE_SKIP_PREFIXES = 32
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0o2000000)
 _PSEUDO_FS_PREFIXES = ("/dev/", "/proc/", "/sys/")
@@ -217,6 +218,33 @@ class ObservedCommandResult:
     cancelled: bool = False
 
 
+def normalize_skip_prefixes(skip_prefixes: Sequence[str | Path] | None) -> tuple[str, ...]:
+    """Validate, normalize, and deduplicate absolute POSIX `--skip-prefix` directories."""
+    if skip_prefixes is None:
+        return ()
+    if isinstance(skip_prefixes, (str, bytes, os.PathLike)):
+        raise TypeError("skip_prefixes must be a sequence of path strings, not a single path")
+    seen: dict[str, None] = {}
+    for raw in skip_prefixes:
+        if isinstance(raw, bytes):
+            raise TypeError(f"skip_prefix must be str or Path, not bytes: {raw!r}")
+        text = os.fspath(raw)
+        if not isinstance(text, str):
+            raise TypeError(f"skip_prefix must be str or Path, got {type(text).__name__}")
+        if not text or "\x00" in text or not text.startswith("/"):
+            raise ValueError(f"skip_prefix must be an absolute POSIX path: {raw!r}")
+        norm = posixpath.normpath(text)
+        if norm.startswith("//"):
+            norm = posixpath.normpath("/" + norm.lstrip("/"))
+        seen.setdefault(norm, None)
+    result = tuple(seen)
+    if len(result) > MAX_PF_TRACE_SKIP_PREFIXES:
+        raise ValueError(
+            f"at most {MAX_PF_TRACE_SKIP_PREFIXES} skip prefixes are supported, got {len(result)}"
+        )
+    return result
+
+
 def build_pf_trace_argv(
     cmd: Sequence[str],
     *,
@@ -228,6 +256,7 @@ def build_pf_trace_argv(
     timeout_ms: int | None = None,
     kill_grace_ms: int | None = None,
     cmd_label: str | None = None,
+    skip_prefixes: Sequence[str | Path] = (),
 ) -> list[str]:
     """Construct a safe `pf-trace` argv vector for host or container execution."""
     if not cmd:
@@ -259,6 +288,8 @@ def build_pf_trace_argv(
         argv.extend(["--kill-grace-ms", str(int(kill_grace_ms))])
     if cmd_label is not None and cmd_label != "":
         argv.extend(["--cmd-label", cmd_label])
+    for prefix in normalize_skip_prefixes(skip_prefixes):
+        argv.extend(["--skip-prefix", prefix])
 
     argv.append("--")
     argv.extend(str(part) for part in cmd)
@@ -1286,6 +1317,7 @@ def run_observed_command(
     cancel_event: threading.Event | None = None,
     reap_fn: Callable[[], None] | None = None,
     fsop_bin: str = CONTAINER_FSOP_BIN,
+    skip_prefixes: Sequence[str | Path] = (),
 ) -> ObservedCommandResult:
     """Execute a command under `pf-trace` with unified two-layer timeout & cancellation.
 
@@ -1340,6 +1372,7 @@ def run_observed_command(
         timeout_ms=effective_budget.command_timeout_ms,
         kill_grace_ms=effective_budget.kill_grace_ms,
         cmd_label=cmd_label,
+        skip_prefixes=skip_prefixes,
     )
     full_argv = [*effective_exec_prefix, *trace_argv]
 

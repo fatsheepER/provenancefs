@@ -317,6 +317,7 @@ static void print_help(void) {
         "  --timeout-sec <sec>     Command timeout in seconds (float allowed, 0 = no timeout)\n"
         "  --kill-grace-ms <ms>    SIGTERM -> SIGKILL grace window (default: 1000)\n"
         "  --cmd-label <str>       Command label recorded in cmd_start\n"
+        "  --skip-prefix <dir>     Skip open/unlink/internal-rename under <dir> (repeatable, max 32)\n"
         "  -V, --version           Print version and exit\n"
         "  -h, --help              Show this help and exit\n",
         stdout
@@ -384,6 +385,41 @@ static int ensure_dir_exists(const char *dir) {
     return -1;
 }
 
+static char g_skip_prefix_bufs[PF_MAX_SKIP_PREFIXES][PF_MAX_PATH];
+
+static int add_skip_prefix(const char *raw,
+                           const char *prefixes[PF_MAX_SKIP_PREFIXES],
+                           size_t lens[PF_MAX_SKIP_PREFIXES],
+                           size_t *count) {
+    if (!raw || raw[0] != '/') {
+        fprintf(stderr, "pf-trace: --skip-prefix requires an absolute directory path: %s\n",
+                raw ? raw : "");
+        return -1;
+    }
+    char norm[PF_MAX_PATH];
+    if (normalize_abs_path(raw, norm, sizeof(norm)) != 0) {
+        fprintf(stderr, "pf-trace: invalid or too-long --skip-prefix path: %s\n", raw);
+        return -1;
+    }
+    size_t norm_len = strlen(norm);
+    for (size_t k = 0; k < *count; k++) {
+        if (lens[k] == norm_len && strcmp(prefixes[k], norm) == 0) {
+            return 0;
+        }
+    }
+    if (*count >= PF_MAX_SKIP_PREFIXES) {
+        fprintf(stderr, "pf-trace: too many --skip-prefix options (max %d)\n",
+                PF_MAX_SKIP_PREFIXES);
+        return -1;
+    }
+    size_t idx = *count;
+    memcpy(g_skip_prefix_bufs[idx], norm, norm_len + 1);
+    prefixes[idx] = g_skip_prefix_bufs[idx];
+    lens[idx] = norm_len;
+    *count = idx + 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *out_path = NULL;
     const char *trace_dir = NULL;
@@ -392,6 +428,11 @@ int main(int argc, char **argv) {
     int out_fd_arg = -1;
     int64_t timeout_ms = 0;
     int64_t kill_grace_ms = PF_DEFAULT_KILL_GRACE_MS;
+    const char *skip_prefixes[PF_MAX_SKIP_PREFIXES];
+    size_t skip_prefix_lens[PF_MAX_SKIP_PREFIXES];
+    size_t skip_prefix_count = 0;
+    memset(skip_prefixes, 0, sizeof(skip_prefixes));
+    memset(skip_prefix_lens, 0, sizeof(skip_prefix_lens));
 
     int cmd_idx = -1;
     for (int i = 1; i < argc; i++) {
@@ -460,6 +501,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cmd_label = argv[i];
+        } else if (strcmp(arg, "--skip-prefix") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "pf-trace: --skip-prefix requires an absolute directory path\n");
+                return 2;
+            }
+            if (add_skip_prefix(argv[i], skip_prefixes, skip_prefix_lens, &skip_prefix_count) != 0) {
+                return 2;
+            }
         } else if (arg[0] == '-') {
             fprintf(stderr, "pf-trace: unknown option: %s\n", arg);
             return 2;
@@ -714,7 +763,12 @@ int main(int argc, char **argv) {
         .out_fd = out_fd,
         .attempt_id = attempt_id,
         .use_syscall_info = true,
+        .skip_prefix_count = skip_prefix_count,
     };
+    for (size_t i = 0; i < skip_prefix_count; i++) {
+        ctx.skip_prefixes[i] = skip_prefixes[i];
+        ctx.skip_prefix_lens[i] = skip_prefix_lens[i];
+    }
 
     tracee_table_t tbl;
     memset(&tbl, 0, sizeof(tbl));
