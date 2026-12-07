@@ -136,7 +136,8 @@ def build_pf_workspace_prompt() -> str:
         "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
         "`pf discard [paths...] -m \"<lesson>\"`, `pf log [path[@vN]]`, "
         "`pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, `pf run --at-base`.\n"
-        "- Optional: `pf note <path> \"<caveat>\"` attaches a per-file note shown on peer read/edit."
+        "- Optional: `pf note <path> \"<caveat>\"` attaches a per-file note shown on peer read/edit; "
+        "root `pf.toml` (`[scratch] ignore = [...]`) ignores scratch."
     )
 
 

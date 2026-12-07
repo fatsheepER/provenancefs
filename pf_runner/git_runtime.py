@@ -231,7 +231,8 @@ def build_git_workspace_prompt() -> str:
         "- Commands: `git status`, `git add <paths> && git commit -m \"<msg>\"`, "
         "`git pull`, `git push` (and `git diff` / `git log`).\n"
         "- Pull before resolving conflicts or running `[INTEGRATION]` checks, and push "
-        "verified work so peers and final verification see it on `main`."
+        "verified work so peers and final verification see it on `main` "
+        "(use root `.gitignore` to ignore local scratch)."
     )
 
 
