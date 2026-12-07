@@ -19,7 +19,9 @@ import codecs
 import os
 import stat
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import _CacheInfo, lru_cache
 from pathlib import Path
 from typing import BinaryIO
 
@@ -28,6 +30,7 @@ import pathspec
 from .contracts import DEFAULT_MAX_TEXT_BYTES, PolicySource, Tier, normalize_relpath
 
 DEFAULT_SAMPLE_BYTES = 8192
+CLASSIFY_PATH_CACHE_MAXSIZE = 8192
 REPO_POLICY_RELPATH = "pf.toml"
 
 # Built-in Tier 3 (Scratch / Ignored) patterns: ephemeral caches, VCS internals,
@@ -176,6 +179,25 @@ class PolicyDecision:
     needs_content_check: bool = False
     explicit_tier1: bool = False
     is_derived: bool = False
+
+
+_WORKSPACE_ROOT_DECISION = PolicyDecision(
+    tier=Tier.SOURCE,
+    source=PolicySource.BUILTIN,
+    reason="workspace_root",
+)
+_PF_TOML_DECISION = PolicyDecision(
+    tier=Tier.SOURCE,
+    source=PolicySource.BUILTIN,
+    reason="pf_toml_config",
+    needs_content_check=False,
+)
+_NON_REGULAR_METADATA_DECISION = PolicyDecision(
+    tier=Tier.SOURCE,
+    source=PolicySource.BUILTIN,
+    reason="non_regular_metadata",
+    needs_content_check=False,
+)
 
 
 def _extract_str_tuple(raw: object, *, field_name: str) -> tuple[str, ...]:
@@ -436,6 +458,50 @@ def _match_path_direct(
     return bool(res.include)
 
 
+def _match_path_with_ancestors_source(
+    spec: pathspec.GitIgnoreSpec | None,
+    pattern_sources: tuple[PolicySource, ...],
+    relpath: str,
+    *,
+    is_dir: bool,
+) -> PolicySource | None:
+    if spec is None:
+        return None
+    parts = relpath.split("/")
+    for depth in range(1, len(parts)):
+        anc = "/".join(parts[:depth]) + "/"
+        res = spec.check_file(anc)
+        if res.include is True:
+            if res.index is not None and 0 <= res.index < len(pattern_sources):
+                return pattern_sources[res.index]
+            return PolicySource.BUILTIN
+    target = relpath + ("/" if is_dir else "")
+    res = spec.check_file(target)
+    if res.include is True:
+        if res.index is not None and 0 <= res.index < len(pattern_sources):
+            return pattern_sources[res.index]
+        return PolicySource.BUILTIN
+    return None
+
+
+def _match_path_direct_source(
+    spec: pathspec.GitIgnoreSpec | None,
+    pattern_sources: tuple[PolicySource, ...],
+    relpath: str,
+    *,
+    is_dir: bool,
+) -> PolicySource | None:
+    if spec is None:
+        return None
+    target = relpath + ("/" if is_dir else "")
+    res = spec.check_file(target)
+    if res.include is True:
+        if res.index is not None and 0 <= res.index < len(pattern_sources):
+            return pattern_sources[res.index]
+        return PolicySource.BUILTIN
+    return None
+
+
 class PolicyEngine:
     """Effective 3-tier classifier merging BUILTIN < HOST_TASK < REPO_PF_TOML layers.
 
@@ -471,6 +537,9 @@ class PolicyEngine:
         self._tier2_spec: pathspec.GitIgnoreSpec | None = None
         self._tier1_spec: pathspec.GitIgnoreSpec | None = None
         self._derived_spec: pathspec.GitIgnoreSpec | None = None
+        self._tier3_pattern_sources: tuple[PolicySource, ...] = ()
+        self._tier2_pattern_sources: tuple[PolicySource, ...] = ()
+        self._tier1_pattern_sources: tuple[PolicySource, ...] = ()
         # Keep per-layer specs for attribution of which layer triggered a rule.
         self._layer_specs: list[
             tuple[
@@ -480,6 +549,7 @@ class PolicyEngine:
                 pathspec.GitIgnoreSpec | None,
             ]
         ] = []
+        self._classify_path_cached: Callable[[str, bool, bool], PolicyDecision]
         self._rebuild()
 
     def _active_layers(self) -> tuple[PolicyLayer, ...]:
@@ -497,6 +567,12 @@ class PolicyEngine:
         t2: list[str] = []
         t1: list[str] = []
         derived: list[str] = []
+        t3_compiled: list[pathspec.Pattern] = []
+        t3_sources: list[PolicySource] = []
+        t2_compiled: list[pathspec.Pattern] = []
+        t2_sources: list[PolicySource] = []
+        t1_compiled: list[pathspec.Pattern] = []
+        t1_sources: list[PolicySource] = []
         layer_specs: list[
             tuple[
                 PolicySource,
@@ -513,22 +589,31 @@ class PolicyEngine:
                 sample = layer.sample_bytes
             if layer.replace_tier3_ignore:
                 t3.clear()
+                t3_compiled.clear()
+                t3_sources.clear()
             if layer.replace_tier2_include:
                 t2.clear()
+                t2_compiled.clear()
+                t2_sources.clear()
             if layer.replace_derived_include:
                 derived.clear()
             t3.extend(layer.tier3_ignore)
             t2.extend(layer.tier2_include)
             t1.extend(layer.tier1_include)
             derived.extend(layer.derived_include)
-            layer_specs.append(
-                (
-                    layer.source,
-                    _compile_spec(layer.tier3_ignore),
-                    _compile_spec(layer.tier2_include),
-                    _compile_spec(layer.tier1_include),
-                )
-            )
+            layer_t3 = _compile_spec(layer.tier3_ignore)
+            layer_t2 = _compile_spec(layer.tier2_include)
+            layer_t1 = _compile_spec(layer.tier1_include)
+            if layer_t3 is not None:
+                t3_compiled.extend(layer_t3.patterns)
+                t3_sources.extend([layer.source] * len(layer_t3.patterns))
+            if layer_t2 is not None:
+                t2_compiled.extend(layer_t2.patterns)
+                t2_sources.extend([layer.source] * len(layer_t2.patterns))
+            if layer_t1 is not None:
+                t1_compiled.extend(layer_t1.patterns)
+                t1_sources.extend([layer.source] * len(layer_t1.patterns))
+            layer_specs.append((layer.source, layer_t3, layer_t2, layer_t1))
 
         self._max_text_bytes = max_text
         self._sample_bytes = sample
@@ -536,11 +621,82 @@ class PolicyEngine:
         self._tier2_patterns = tuple(t2)
         self._tier1_patterns = tuple(t1)
         self._derived_patterns = tuple(derived)
-        self._tier3_spec = _compile_spec(self._tier3_patterns)
-        self._tier2_spec = _compile_spec(self._tier2_patterns)
-        self._tier1_spec = _compile_spec(self._tier1_patterns)
+        self._tier3_spec = pathspec.GitIgnoreSpec(t3_compiled) if t3_compiled else None
+        self._tier2_spec = pathspec.GitIgnoreSpec(t2_compiled) if t2_compiled else None
+        self._tier1_spec = pathspec.GitIgnoreSpec(t1_compiled) if t1_compiled else None
         self._derived_spec = _compile_spec(self._derived_patterns)
+        self._tier3_pattern_sources = tuple(t3_sources)
+        self._tier2_pattern_sources = tuple(t2_sources)
+        self._tier1_pattern_sources = tuple(t1_sources)
         self._layer_specs = layer_specs
+
+        tier3_spec = self._tier3_spec
+        tier3_pattern_sources = self._tier3_pattern_sources
+        tier2_spec = self._tier2_spec
+        tier2_pattern_sources = self._tier2_pattern_sources
+        tier1_spec = self._tier1_spec
+        tier1_pattern_sources = self._tier1_pattern_sources
+        derived_spec = self._derived_spec
+
+        @lru_cache(maxsize=CLASSIFY_PATH_CACHE_MAXSIZE)
+        def _classify_cached(rel: str, is_dir: bool, is_reg: bool) -> PolicyDecision:
+            # Repo-native `pf.toml` itself is always Tier 1 config source.
+            if rel == REPO_POLICY_RELPATH and is_reg:
+                return _PF_TOML_DECISION
+
+            # Conflict rule #1: Tier 3 ignore beats everything (including Tier 2 include and [derived]).
+            t3_src = _match_path_with_ancestors_source(tier3_spec, tier3_pattern_sources, rel, is_dir=is_dir)
+            if t3_src is not None:
+                return PolicyDecision(
+                    tier=Tier.SCRATCH,
+                    source=t3_src,
+                    reason="tier3_ignore",
+                    needs_content_check=False,
+                )
+
+            # Directories and symlinks that are not Tier 3 stay Tier 1 tree metadata.
+            if not is_reg:
+                return _NON_REGULAR_METADATA_DECISION
+
+            # Orthogonal `[derived] include`: tracked for staleness regardless of Tier 1 vs Tier 2.
+            derived = _match_path_direct(derived_spec, rel, is_dir=False)
+
+            # Conflict rule #2: Tier 2 include beats Tier 1 default/include.
+            t2_src = _match_path_direct_source(tier2_spec, tier2_pattern_sources, rel, is_dir=False)
+            if t2_src is not None:
+                return PolicyDecision(
+                    tier=Tier.ARTIFACT,
+                    source=t2_src,
+                    reason="tier2_include",
+                    needs_content_check=False,
+                    explicit_tier1=False,
+                    is_derived=derived,
+                )
+
+            # Explicit `[tier1] include`: pins path as explicit Tier 1 while still requiring
+            # the content safety valve (`needs_content_check=True`).
+            t1_src = _match_path_direct_source(tier1_spec, tier1_pattern_sources, rel, is_dir=False)
+            if t1_src is not None:
+                return PolicyDecision(
+                    tier=Tier.SOURCE,
+                    source=t1_src,
+                    reason="tier1_include",
+                    needs_content_check=True,
+                    explicit_tier1=True,
+                    is_derived=derived,
+                )
+
+            # Otherwise provisionally Tier 1, pending content safety valve.
+            return PolicyDecision(
+                tier=Tier.SOURCE,
+                source=PolicySource.BUILTIN,
+                reason="default_text_candidate",
+                needs_content_check=True,
+                explicit_tier1=False,
+                is_derived=derived,
+            )
+
+        self._classify_path_cached = _classify_cached
 
     @property
     def max_text_bytes(self) -> int:
@@ -613,6 +769,10 @@ class PolicyEngine:
                 return source
         return PolicySource.BUILTIN
 
+    def classify_cache_info(self) -> _CacheInfo:
+        """Return cache statistics for this PolicyEngine's bounded `classify_path` cache."""
+        return self._classify_path_cached.cache_info()  # type: ignore[attr-defined]
+
     def classify_path(self, path: str, *, mode: int = stat.S_IFREG | 0o644) -> PolicyDecision:
         """Classify a workspace path before inspecting file content.
 
@@ -620,77 +780,12 @@ class PolicyEngine:
         paths (`"/results/walk.npz"`). Root directory `"/"` is always Tier 1.
         """
         if path == "/":
-            return PolicyDecision(tier=Tier.SOURCE, source=PolicySource.BUILTIN, reason="workspace_root")
+            return _WORKSPACE_ROOT_DECISION
 
         rel = normalize_relpath(path)
         is_dir = stat.S_ISDIR(mode)
         is_reg = stat.S_ISREG(mode)
-
-        # Repo-native `pf.toml` itself is always Tier 1 config source.
-        if rel == REPO_POLICY_RELPATH and is_reg:
-            return PolicyDecision(
-                tier=Tier.SOURCE,
-                source=PolicySource.BUILTIN,
-                reason="pf_toml_config",
-                needs_content_check=False,
-            )
-
-        # Conflict rule #1: Tier 3 ignore beats everything (including Tier 2 include and [derived]).
-        if _match_path_with_ancestors(self._tier3_spec, rel, is_dir=is_dir):
-            src = self._attribute_source(rel, tier=Tier.SCRATCH, is_dir=is_dir)
-            return PolicyDecision(
-                tier=Tier.SCRATCH,
-                source=src,
-                reason="tier3_ignore",
-                needs_content_check=False,
-            )
-
-        # Directories and symlinks that are not Tier 3 stay Tier 1 tree metadata.
-        if not is_reg:
-            return PolicyDecision(
-                tier=Tier.SOURCE,
-                source=PolicySource.BUILTIN,
-                reason="non_regular_metadata",
-                needs_content_check=False,
-            )
-
-        # Orthogonal `[derived] include`: tracked for staleness regardless of Tier 1 vs Tier 2.
-        derived = _match_path_direct(self._derived_spec, rel, is_dir=False)
-
-        # Conflict rule #2: Tier 2 include beats Tier 1 default/include.
-        if _match_path_direct(self._tier2_spec, rel, is_dir=False):
-            src = self._attribute_source(rel, tier=Tier.ARTIFACT, is_dir=False)
-            return PolicyDecision(
-                tier=Tier.ARTIFACT,
-                source=src,
-                reason="tier2_include",
-                needs_content_check=False,
-                explicit_tier1=False,
-                is_derived=derived,
-            )
-
-        # Explicit `[tier1] include`: pins path as explicit Tier 1 while still requiring
-        # the content safety valve (`needs_content_check=True`).
-        if _match_path_direct(self._tier1_spec, rel, is_dir=False):
-            src = self._attribute_source(rel, tier=Tier.SOURCE, is_dir=False)
-            return PolicyDecision(
-                tier=Tier.SOURCE,
-                source=src,
-                reason="tier1_include",
-                needs_content_check=True,
-                explicit_tier1=True,
-                is_derived=derived,
-            )
-
-        # Otherwise provisionally Tier 1, pending content safety valve.
-        return PolicyDecision(
-            tier=Tier.SOURCE,
-            source=PolicySource.BUILTIN,
-            reason="default_text_candidate",
-            needs_content_check=True,
-            explicit_tier1=False,
-            is_derived=derived,
-        )
+        return self._classify_path_cached(rel, is_dir, is_reg)
 
     def classify_content(
         self,
