@@ -32,6 +32,12 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .active_trace import (
+    ACTIVE_TRACE_REGISTRY,
+    ActiveTraceEntry,
+    active_trace_scope,
+    is_concrete_store_path,
+)
 from .activity import ActivityRecord, ActivityRecorder, CommandBoundary, coerce_boundary, list_activities
 from .cli import PFCliDispatcher
 from .cli_format import format_check_text, format_impact_text, format_status_text
@@ -46,6 +52,7 @@ from .mount import MountedSession
 from .observer import (
     DEFAULT_COMMAND_TIMEOUT_SEC,
     TimeoutBudget,
+    derive_stdio_path,
     normalize_skip_prefixes,
     run_observed_command,
 )
@@ -494,50 +501,72 @@ class ValidationRunner:
         if extra_env is not None and not self.exec_prefix:
             proc_env = {**os.environ, **dict(extra_env)}
 
+        trace_ctx: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
+        store_path = getattr(self.store, "path", None)
+        if is_concrete_store_path(store_path):
+            assert store_path is not None
+            trace_ctx = active_trace_scope(
+                ActiveTraceEntry(
+                    store_path=store_path,
+                    session_id=scope.session_id,
+                    act_id=scope.act_id,
+                    cmd=scope.cmd,
+                    cwd=scope.cwd,
+                    host_trace_path=host_trace_path,
+                    host_stdio_path=Path(derive_stdio_path(host_trace_path)),
+                    workspace_root=self.workspace_root,
+                    pre_snapshot=scope.pre_snapshot,
+                    started_ns=scope.started_ns,
+                )
+            )
+
         t0 = time.monotonic()
         observed = None
         stdout_text = ""
         stderr_text = ""
-        try:
-            observed = run_observed_command(
-                run_argv,
-                host_trace_path=host_trace_path,
-                container_trace_path=container_trace_path,
-                trace_bin=self.trace_bin,
-                exec_prefix=self.exec_prefix,
-                attempt_id=scope.act_id,
-                budget=budget,
-                cmd_label=effective_label,
-                cwd=proc_cwd,
-                env=proc_env,
-                stdin_bytes=stdin_bytes,
-                workspace_root=self.workspace_root,
-                cancel_event=cancel_event,
-                skip_prefixes=self.trace_skip_prefixes,
-            )
-            stdout_text = observed.stdout.decode("utf-8", errors="replace")
-            stderr_text = observed.stderr.decode("utf-8", errors="replace")
-        finally:
-            wall_ms = max(0, round((time.monotonic() - t0) * 1000.0))
-            if not scope.finished:
-                if observed is not None:
-                    activity = self.recorder.finish_activity(
-                        scope,
-                        observation=observed.observation,
-                        events=observed.events,
-                        exit_code=observed.returncode,
-                        duration_ms=observed.observation.duration_ms
-                        if observed.observation.duration_ms is not None
-                        else wall_ms,
-                        workspace_root=self.workspace_root,
-                        stdout=stdout_text,
-                        stderr=stderr_text,
-                    )
-                    self.store.record_activity_output(activity.act_id, stdout_text, stderr_text)
-                else:
-                    self.recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
+        activity: ActivityRecord | None = None
+        with trace_ctx:
+            try:
+                observed = run_observed_command(
+                    run_argv,
+                    host_trace_path=host_trace_path,
+                    container_trace_path=container_trace_path,
+                    trace_bin=self.trace_bin,
+                    exec_prefix=self.exec_prefix,
+                    attempt_id=scope.act_id,
+                    budget=budget,
+                    cmd_label=effective_label,
+                    cwd=proc_cwd,
+                    env=proc_env,
+                    stdin_bytes=stdin_bytes,
+                    workspace_root=self.workspace_root,
+                    cancel_event=cancel_event,
+                    skip_prefixes=self.trace_skip_prefixes,
+                )
+                stdout_text = observed.stdout.decode("utf-8", errors="replace")
+                stderr_text = observed.stderr.decode("utf-8", errors="replace")
+            finally:
+                wall_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+                if not scope.finished:
+                    if observed is not None:
+                        activity = self.recorder.finish_activity(
+                            scope,
+                            observation=observed.observation,
+                            events=observed.events,
+                            exit_code=observed.returncode,
+                            duration_ms=observed.observation.duration_ms
+                            if observed.observation.duration_ms is not None
+                            else wall_ms,
+                            workspace_root=self.workspace_root,
+                            stdout=stdout_text,
+                            stderr=stderr_text,
+                        )
+                        self.store.record_activity_output(activity.act_id, stdout_text, stderr_text)
+                    else:
+                        self.recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
 
         assert observed is not None
+        assert activity is not None
         cancelled = bool(cancel_event is not None and cancel_event.is_set())
         timed_out = (not cancelled) and (
             observed.host_timed_out
@@ -704,9 +733,23 @@ class ValidationRunner:
             )
         return tuple(entries)
 
-    def status(self, *, recent_limit: int = 5, dead_ends_limit: int = 5) -> StatusReport:
+    def resolve_active_trace(self, attempt_id: str | None) -> ActiveTraceEntry | None:
+        """Resolve an in-flight `ActiveTraceEntry` for `(self.store.path, self.session, attempt_id)`."""
+        if not attempt_id:
+            return None
+        store_path = getattr(self.store, "path", None)
+        return ACTIVE_TRACE_REGISTRY.get(store_path, self.session, attempt_id)
+
+    def status(
+        self,
+        *,
+        recent_limit: int = 5,
+        dead_ends_limit: int = 5,
+        attempt_id: str | None = None,
+    ) -> StatusReport:
         """Compute compact recovery panel: drafts + symbols, peer updates, in-flight peers, staleness, dead-ends."""
         freeze_boundary_if_possible(self.boundary)
+        self.resolve_active_trace(attempt_id)
         info = self.store.session(self.session)
         basis = int(info["basis"])
         head = int(self.store.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
@@ -739,9 +782,17 @@ class ValidationRunner:
             draft_evolution=draft_evo,
         )
 
-    def check(self, paths: Sequence[str] = (), *, cwd: str = ".", recent_limit: int = 10) -> CheckReport:
+    def check(
+        self,
+        paths: Sequence[str] = (),
+        *,
+        cwd: str = ".",
+        recent_limit: int = 10,
+        attempt_id: str | None = None,
+    ) -> CheckReport:
         """Run a non-blocking objective freshness & lineage check across the workspace or paths."""
         freeze_boundary_if_possible(self.boundary)
+        self.resolve_active_trace(attempt_id)
         info = self.store.session(self.session)
         basis = int(info["basis"])
         head = int(self.store.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
@@ -768,9 +819,16 @@ class ValidationRunner:
             recent_activities=recent,
         )
 
-    def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
+    def impact(
+        self,
+        paths: Sequence[str] = (),
+        *,
+        cwd: str = ".",
+        attempt_id: str | None = None,
+    ) -> ImpactReport:
         """Return impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
         freeze_boundary_if_possible(self.boundary)
+        self.resolve_active_trace(attempt_id)
         return self.staleness.impact(paths, cwd=cwd)
 
 
