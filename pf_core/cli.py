@@ -17,6 +17,7 @@ Supports:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import posixpath
@@ -27,6 +28,7 @@ from typing import Any
 
 from .cli_format import (
     PF_CLI_VERSION,
+    _split_stale_artifacts_by_tier,
     format_check_text,
     format_cli_error,
     format_diff_drafts_text,
@@ -175,7 +177,8 @@ _SUB_HELP: dict[str, str] = {
     "run": (
         "usage: pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
         "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
-        "Use `--at-base` or `--at PUB` to run non-destructively against a baseline/publication snapshot.\n"
+        "Use `--at-base` or `--at PUB` for read-only baseline/publication inspection; "
+        "it does not modify drafts or refresh current session staleness.\n"
         "examples:\n"
         "  pf run --at-base -- pytest tests/\n"
         "  pf run --at 2 -- pytest tests/\n"
@@ -376,6 +379,28 @@ class PFCliDispatcher:
             return None
         return validator(self.session)
 
+    def _record_stale_notice(
+        self,
+        cmd: str,
+        *,
+        attempt_id: str | None,
+        stale_artifacts_count: int,
+        stale_tests_count: int,
+    ) -> None:
+        if stale_artifacts_count <= 0 and stale_tests_count <= 0:
+            return
+        recorder = getattr(self.store, "record_stale_notice_event", None)
+        if not callable(recorder):
+            return
+        with contextlib.suppress(Exception):
+            recorder(
+                self.session,
+                cmd,
+                attempt_id,
+                int(stale_artifacts_count),
+                int(stale_tests_count),
+            )
+
     def dispatch(
         self,
         argv: Sequence[str],
@@ -383,6 +408,7 @@ class PFCliDispatcher:
         cwd: str = ".",
         stdin_bytes: bytes | None = None,
         cancel_event: threading.Event | None = None,
+        attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         tokens = [str(t) for t in argv]
         if len(tokens) == 1 and tokens[0] in ("-v", "-V", "--version"):
@@ -442,11 +468,11 @@ class PFCliDispatcher:
                 else _cwd_relative_to_root(cwd, self.runner.workspace_root)
             )
             if subcmd == "status":
-                return self._handle_status(rest, json_mode=json_mode)
+                return self._handle_status(rest, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "publish":
-                return self._handle_publish(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_publish(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "sync":
-                return self._handle_sync(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_sync(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "discard":
                 return self._handle_discard(rest, rel_cwd=rel_cwd, json_mode=json_mode)
             if subcmd == "note":
@@ -460,9 +486,9 @@ class PFCliDispatcher:
             if subcmd == "cat":
                 return self._handle_cat(rest, rel_cwd=rel_cwd, json_mode=json_mode)
             if subcmd == "impact":
-                return self._handle_impact(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_impact(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "check":
-                return self._handle_check(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_check(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "run":
                 return self._handle_run(
                     rest,
@@ -487,6 +513,7 @@ class PFCliDispatcher:
             cwd=req.cwd,
             stdin_bytes=req.decode_stdin(),
             cancel_event=cancel_event,
+            attempt_id=req.attempt_id,
         )
 
     # ------------------------------------------------------------------
@@ -529,7 +556,13 @@ class PFCliDispatcher:
             return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP[target])
         return _unknown_command_error(target, json_mode=json_mode)
 
-    def _handle_status(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
+    def _handle_status(
+        self,
+        rest: list[str],
+        *,
+        json_mode: bool,
+        attempt_id: str | None = None,
+    ) -> RpcResponseFrame:
         show_all = False
         for tok in rest:
             if tok in ("-h", "--help"):
@@ -542,6 +575,15 @@ class PFCliDispatcher:
                 return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
 
         report = self.runner.status()
+        tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
+        surfaced_art_cnt = len(report.staleness.stale_artifacts) if show_all else len(tier_a_stale)
+        surfaced_test_cnt = len(report.staleness.stale_tests)
+        self._record_stale_notice(
+            "status",
+            attempt_id=attempt_id,
+            stale_artifacts_count=surfaced_art_cnt,
+            stale_tests_count=surfaced_test_cnt,
+        )
         policy_warning = self._policy_warning()
         if json_mode:
             payload = report.to_dict()
@@ -553,7 +595,14 @@ class PFCliDispatcher:
             out = _with_policy_warning_line(out, policy_warning)
         return RpcResponseFrame(exit_code=0, stdout=out)
 
-    def _handle_publish(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_publish(
+        self,
+        rest: list[str],
+        *,
+        rel_cwd: str,
+        json_mode: bool,
+        attempt_id: str | None = None,
+    ) -> RpcResponseFrame:
         reason: str | None = None
         paths: list[str] = []
         notes: dict[str, str] = {}
@@ -623,6 +672,14 @@ class PFCliDispatcher:
                 stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
             except Exception:
                 stale_artifacts = ()
+            if stale_artifacts:
+                tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
+                self._record_stale_notice(
+                    "publish",
+                    attempt_id=attempt_id,
+                    stale_artifacts_count=len(tier_a_stale),
+                    stale_tests_count=0,
+                )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
@@ -634,7 +691,14 @@ class PFCliDispatcher:
             stdout=format_publish_text(res, stale_artifacts=stale_artifacts),
         )
 
-    def _handle_sync(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_sync(
+        self,
+        rest: list[str],
+        *,
+        rel_cwd: str,
+        json_mode: bool,
+        attempt_id: str | None = None,
+    ) -> RpcResponseFrame:
         resolved: list[str] = []
         paths: list[str] = []
         ours = False
@@ -700,6 +764,14 @@ class PFCliDispatcher:
                 stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
             except Exception:
                 stale_artifacts = ()
+            if stale_artifacts:
+                tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
+                self._record_stale_notice(
+                    "sync",
+                    attempt_id=attempt_id,
+                    stale_artifacts_count=len(tier_a_stale),
+                    stale_tests_count=0,
+                )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
@@ -956,7 +1028,14 @@ class PFCliDispatcher:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps({"ref": pos[0], "content": content}, ensure_ascii=False) + "\n")
         return RpcResponseFrame(exit_code=0, stdout=content)
 
-    def _handle_impact(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_impact(
+        self,
+        rest: list[str],
+        *,
+        rel_cwd: str,
+        json_mode: bool,
+        attempt_id: str | None = None,
+    ) -> RpcResponseFrame:
         paths: list[str] = []
         end_opts = False
         for tok in rest:
@@ -976,11 +1055,24 @@ class PFCliDispatcher:
             paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
         )
         report = self.runner.impact(scope_paths, cwd=rel_cwd)
+        self._record_stale_notice(
+            "impact",
+            attempt_id=attempt_id,
+            stale_artifacts_count=len(report.stale_artifacts),
+            stale_tests_count=len(report.stale_tests),
+        )
         if json_mode:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
         return RpcResponseFrame(exit_code=0, stdout=format_impact_text(report))
 
-    def _handle_check(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_check(
+        self,
+        rest: list[str],
+        *,
+        rel_cwd: str,
+        json_mode: bool,
+        attempt_id: str | None = None,
+    ) -> RpcResponseFrame:
         paths: list[str] = []
         end_opts = False
         for tok in rest:
@@ -1000,6 +1092,12 @@ class PFCliDispatcher:
             paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
         )
         report = self.runner.check(scope_paths, cwd=rel_cwd)
+        self._record_stale_notice(
+            "check",
+            attempt_id=attempt_id,
+            stale_artifacts_count=len(report.staleness.stale_artifacts),
+            stale_tests_count=len(report.staleness.stale_tests),
+        )
         policy_warning = self._policy_warning()
         if json_mode:
             payload = report.to_dict()

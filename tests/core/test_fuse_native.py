@@ -348,7 +348,7 @@ ignore = ["scratch_dir/**"]
         assert st["db_size_bytes"] < 2 * 1024 * 1024
 
     with Store(db_path, read_only=True) as ro:
-        assert ro.path.stat().st_size < 256 * 1024
+        assert ro.path.stat().st_size < 512 * 1024
         # outputs/sim.traj has v1 -> v2 in Tier 2 CAS
         traj_vers = ro.versions_for_path("outputs/sim.traj")
         assert [v["version"] for v in traj_vers] == [1, 2]

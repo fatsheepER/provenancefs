@@ -237,6 +237,15 @@ def test_metrics_aggregates_all_five_groups_for_pf_arm(tmp_path: Path) -> None:
                 VALUES('w1', 1, 2, 1, 0, 0, 'synced', '2026-12-03T00:00:07Z')
                 """
             )
+        if store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pf_stale_notice_events'"
+        ).fetchone():
+            store.db.execute(
+                """
+                INSERT INTO pf_stale_notice_events(session_id, cmd, attempt_id, stale_artifacts_count, stale_tests_count, created_at)
+                VALUES('w1', 'status', 'a1', 1, 0, 1764720008.0)
+                """
+            )
     store.close()
 
     # 3. Worker w1 session.sqlite3: attempts (turn + compaction + failed waste), receipts (conflict, stale, pf_context, post-compaction reread/repeat).

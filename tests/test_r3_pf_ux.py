@@ -381,7 +381,7 @@ def test_format_status_text_compact_in_flight_cap_and_tier_b_collapse(tmp_path: 
         assert sum(1 for p in report.in_flight_peers if p["tier"] == "B") == 4
 
         default_txt = format_status_text(report, show_all=False)
-        assert "IN-FLIGHT (11):" in default_txt
+        assert "IN-FLIGHT (7):" in default_txt
         assert "... (+2 more; run `pf status --all`)" in default_txt
         assert "+4 unpublished peer draft(s) outside trunk dirs (pf status --all)" in default_txt
         assert "work/src_01.py" not in default_txt

@@ -563,8 +563,8 @@ def test_symmetric_workspace_prompts_and_red_lines() -> None:
 
     # Symmetric ignore-file exposure.
     assert pf_lines[3] == (
-        '- Optional: `pf note <path> "<caveat>"` attaches a per-file note shown on peer read/edit; '
-        "root `pf.toml` (`[scratch] ignore = [...]`) ignores scratch."
+        '- Optional: `pf note <path> "<caveat>"` (per-file note, peer read/edit); '
+        "`pf.toml` `[scratch] ignore`."
     )
     assert git_lines[3].endswith("(use root `.gitignore` to ignore local scratch).")
 

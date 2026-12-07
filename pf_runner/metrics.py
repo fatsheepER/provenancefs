@@ -47,6 +47,9 @@ from pf_runner.contracts import (
 from pf_runner.git_runtime import GIT_EVENTS_FILENAME, GIT_STATE_DIRNAME
 from pf_runner.host_archive import summarize_session_usage
 
+_PF_CMD_RE = re.compile(
+    r"(?:^|[;&|(\n]\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+|env\s+(?:\S+=\S+\s+)*))*(?:/\S*/)?pf(?=$|\s|[;&|)])"
+)
 _PF_SYNC_RE = re.compile(r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+sync\b")
 _PF_SYNC_HELP_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:/\S*/)?pf\s+sync(?:\s+[^;&|\n]*?)?(?:\s+(?:--help|-h)(?:\s|$|[;&|\n]))"
@@ -69,8 +72,8 @@ _PF_CONFLICT_RECEIPT_RE = re.compile(
     r"|^(?:sync|publish): conflict \(",
     re.MULTILINE,
 )
-_STALE_ARTIFACTS_HEADER_RE = re.compile(r"STALE\s+ARTIFACTS\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
-_STALE_TESTS_HEADER_RE = re.compile(r"STALE\s+TESTS\s*(?:\((\d+)\))?\s*:(.*)", re.IGNORECASE)
+_STALE_ARTIFACTS_HEADER_RE = re.compile(r"^\s*STALE\s+ARTIFACTS\s*(?:\((\d+)\))?\s*:(.*)$", re.IGNORECASE)
+_STALE_TESTS_HEADER_RE = re.compile(r"^\s*STALE\s+TESTS\s*(?:\((\d+)\))?\s*:(.*)$", re.IGNORECASE)
 
 
 def _parse_iso_ts(value: str | None) -> float | None:
@@ -252,25 +255,29 @@ def _load_git_events(run_dir: Path) -> tuple[int, int, int]:
 
 
 def _count_stale_mentions(text: str) -> tuple[int, int]:
-    """Return `(stale_artifacts_hits, stale_tests_hits)` from rendered stale section headers."""
+    """Return `(stale_artifacts_hit, stale_tests_hit)` (0 or 1 each) from line-anchored stale section headers."""
     if not text:
         return 0, 0
-    art_section_hits = 0
-    test_section_hits = 0
+    art_hit = False
+    test_hit = False
     for line in text.splitlines():
-        m_art = _STALE_ARTIFACTS_HEADER_RE.search(line)
-        if m_art:
-            cnt = int(m_art.group(1)) if m_art.group(1) else None
-            rest = (m_art.group(2) or "").strip().lower()
-            if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
-                art_section_hits += 1
-        m_test = _STALE_TESTS_HEADER_RE.search(line)
-        if m_test:
-            cnt = int(m_test.group(1)) if m_test.group(1) else None
-            rest = (m_test.group(2) or "").strip().lower()
-            if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
-                test_section_hits += 1
-    return art_section_hits, test_section_hits
+        if not art_hit:
+            m_art = _STALE_ARTIFACTS_HEADER_RE.match(line)
+            if m_art:
+                cnt = int(m_art.group(1)) if m_art.group(1) else None
+                rest = (m_art.group(2) or "").strip().lower()
+                if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
+                    art_hit = True
+        if not test_hit:
+            m_test = _STALE_TESTS_HEADER_RE.match(line)
+            if m_test:
+                cnt = int(m_test.group(1)) if m_test.group(1) else None
+                rest = (m_test.group(2) or "").strip().lower()
+                if (cnt is not None and cnt > 0) or (cnt is None and rest not in ("none", "(none)", "0", "[]")):
+                    test_hit = True
+        if art_hit and test_hit:
+            break
+    return (1 if art_hit else 0), (1 if test_hit else 0)
 
 
 def _is_effective_pf_sync_receipt(cmd: str, out_txt: str, exit_code: int) -> bool:
@@ -512,12 +519,12 @@ def _analyze_worker_session(
                         stats["pf_syncs"] += 1
                     if _PF_CONFLICT_RECEIPT_RE.search(out_txt):
                         stats["pf_conflicts"] += 1
+                    if _PF_CMD_RE.search(cmd):
+                        art_hits, test_hits = _count_stale_mentions(out_txt)
+                        stats["stale_artifacts_notices"] += art_hits
+                        stats["stale_tests_notices"] += test_hits
                 elif _GIT_CONFLICT_SUBCMD_RE.search(cmd) and _is_git_conflict_output(out_txt):
                     stats["git_conflicts"] += 1
-
-                art_hits, test_hits = _count_stale_mentions(out_txt)
-                stats["stale_artifacts_notices"] += art_hits
-                stats["stale_tests_notices"] += test_hits
     finally:
         conn.close()
 
@@ -615,6 +622,8 @@ def collect_summary_metrics(
         trunk_syncs = git_events_syncs
         trunk_publishes = git_events_publishes
         merge_conflicts = max(git_events_conflicts, git_conflicts_from_receipts)
+        stale_artifacts_notices = 0
+        stale_tests_notices = 0
     else:
         store_conn = _open_ro_sqlite(root / PF_STATE_DIRNAME / STORE_DB_FILENAME)
         has_sync_events_table = False
@@ -624,6 +633,23 @@ def collect_summary_metrics(
         live_pf_conflicts = 0
         if store_conn is not None:
             try:
+                if _has_table(store_conn, "pf_stale_notice_events"):
+                    row = store_conn.execute(
+                        """
+                        SELECT
+                            SUM(CASE WHEN max_art > 0 THEN 1 ELSE 0 END) AS art_cnt,
+                            SUM(CASE WHEN max_test > 0 THEN 1 ELSE 0 END) AS test_cnt
+                        FROM (
+                            SELECT
+                                MAX(stale_artifacts_count) AS max_art,
+                                MAX(stale_tests_count) AS max_test
+                            FROM pf_stale_notice_events
+                            GROUP BY session_id, COALESCE(NULLIF(attempt_id, ''), 'id:' || id)
+                        )
+                        """
+                    ).fetchone()
+                    stale_artifacts_notices = int(row["art_cnt"] or 0) if row is not None else 0
+                    stale_tests_notices = int(row["test_cnt"] or 0) if row is not None else 0
                 if _has_table(store_conn, "pf_sync_events"):
                     has_sync_events_table = True
                     trunk_syncs = int(

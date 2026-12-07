@@ -25,6 +25,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import time
 import tomllib
 import zlib
 from collections import OrderedDict
@@ -317,6 +318,18 @@ CREATE TABLE IF NOT EXISTS pf_conflict_events(
 );
 CREATE INDEX IF NOT EXISTS pf_conflict_events_session ON pf_conflict_events(session_id, id);
 
+CREATE TABLE IF NOT EXISTS pf_stale_notice_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    cmd TEXT NOT NULL,
+    attempt_id TEXT,
+    stale_artifacts_count INTEGER NOT NULL,
+    stale_tests_count INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pf_stale_notice_events_session_attempt
+    ON pf_stale_notice_events(session_id, attempt_id);
+
 PRAGMA user_version = 2;
 """
 
@@ -392,6 +405,18 @@ CREATE TABLE IF NOT EXISTS pf_conflict_events(
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pf_conflict_events_session ON pf_conflict_events(session_id, id);
+
+CREATE TABLE IF NOT EXISTS pf_stale_notice_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    cmd TEXT NOT NULL,
+    attempt_id TEXT,
+    stale_artifacts_count INTEGER NOT NULL,
+    stale_tests_count INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pf_stale_notice_events_session_attempt
+    ON pf_stale_notice_events(session_id, attempt_id);
 """
 
 PLUGIN_SATELLITE_SCHEMA = """
@@ -2084,3 +2109,35 @@ class Store:
         if not row["mode"] or stat.S_ISDIR(row["mode"]):
             raise ValueError(f"{key} has no file content")
         return self.read_version_range(row, 0, int(row["size"]))
+
+    def record_stale_notice_event(
+        self,
+        session_id: str,
+        cmd: str,
+        attempt_id: str | None,
+        stale_artifacts_count: int,
+        stale_tests_count: int,
+    ) -> None:
+        """Persist a deterministic stale-notice display event for metrics ledger aggregation."""
+        if self._read_only:
+            return
+        clean_attempt = str(attempt_id).strip() if attempt_id is not None else None
+        if not clean_attempt:
+            clean_attempt = None
+        with self.transaction(invalidate_meta=False):
+            self.db.execute(
+                """
+                INSERT INTO pf_stale_notice_events(
+                    session_id, cmd, attempt_id,
+                    stale_artifacts_count, stale_tests_count, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(session_id),
+                    str(cmd),
+                    clean_attempt,
+                    int(stale_artifacts_count),
+                    int(stale_tests_count),
+                    time.time(),
+                ),
+            )
