@@ -142,6 +142,35 @@ static void table_clear(tracee_table_t *tbl) {
     tbl->count = 0;
 }
 
+static void table_invalidate_tgid_stdio(void *user, pid_t tgid, bool inv_out, bool inv_err) {
+    tracee_table_t *tbl = (tracee_table_t *)user;
+    if (!tbl || tbl->count <= 1 || tgid <= 0) {
+        return;
+    }
+    for (size_t i = 0; i < TRACEE_BUCKETS; i++) {
+        for (tracee_t *cur = tbl->buckets[i]; cur != NULL; cur = cur->next) {
+            if (cur->tgid == tgid) {
+                if (inv_out) {
+                    cur->stdout_valid = false;
+                }
+                if (inv_err) {
+                    cur->stderr_valid = false;
+                }
+            }
+        }
+    }
+}
+
+static void emit_proc_exit_status(int out_fd, int64_t ts_ns, pid_t tid, pid_t ppid, pid_t tgid,
+                                  const char *attempt_id, bool has_status, int status) {
+    bool has_exit_code = has_status && WIFEXITED(status);
+    int exit_code = has_exit_code ? WEXITSTATUS(status) : 0;
+    bool has_signal = has_status && WIFSIGNALED(status);
+    int sig = has_signal ? WTERMSIG(status) : 0;
+    emit_proc_exit(out_fd, ts_ns, tid, ppid, tgid, attempt_id,
+                   has_exit_code, exit_code, has_signal, sig);
+}
+
 /* Scan /proc to kill any descendants that escaped root_pgid (e.g. via setsid()). */
 typedef struct {
     pid_t pid;
@@ -318,6 +347,8 @@ static void print_help(void) {
         "  --kill-grace-ms <ms>    SIGTERM -> SIGKILL grace window (default: 1000)\n"
         "  --cmd-label <str>       Command label recorded in cmd_start\n"
         "  --skip-prefix <dir>     Skip open/unlink/internal-rename under <dir> (repeatable, max 32)\n"
+        "  --workspace-root <dir>  Filter outside-workspace read-only opens unless dynamically written\n"
+        "  --stdio-out <path>      Capture bounded (dev,ino)-tagged stdout/stderr binary frames to <path>\n"
         "  -V, --version           Print version and exit\n"
         "  -h, --help              Show this help and exit\n",
         stdout
@@ -422,6 +453,8 @@ static int add_skip_prefix(const char *raw,
 
 int main(int argc, char **argv) {
     const char *out_path = NULL;
+    const char *stdio_out_path = NULL;
+    const char *workspace_root_arg = NULL;
     const char *trace_dir = NULL;
     const char *attempt_id = NULL;
     const char *cmd_label = NULL;
@@ -433,6 +466,9 @@ int main(int argc, char **argv) {
     size_t skip_prefix_count = 0;
     memset(skip_prefixes, 0, sizeof(skip_prefixes));
     memset(skip_prefix_lens, 0, sizeof(skip_prefix_lens));
+    char workspace_root_norm[PF_MAX_PATH];
+    const char *workspace_root = NULL;
+    size_t workspace_root_len = 0;
 
     int cmd_idx = -1;
     for (int i = 1; i < argc; i++) {
@@ -509,6 +545,24 @@ int main(int argc, char **argv) {
             if (add_skip_prefix(argv[i], skip_prefixes, skip_prefix_lens, &skip_prefix_count) != 0) {
                 return 2;
             }
+        } else if (strcmp(arg, "--workspace-root") == 0) {
+            if (++i >= argc || argv[i][0] != '/') {
+                fprintf(stderr, "pf-trace: --workspace-root requires an absolute directory path\n");
+                return 2;
+            }
+            workspace_root_arg = argv[i];
+            if (normalize_abs_path(workspace_root_arg, workspace_root_norm, sizeof(workspace_root_norm)) != 0) {
+                fprintf(stderr, "pf-trace: invalid or too-long --workspace-root path: %s\n", workspace_root_arg);
+                return 2;
+            }
+            workspace_root = workspace_root_norm;
+            workspace_root_len = strlen(workspace_root_norm);
+        } else if (strcmp(arg, "--stdio-out") == 0) {
+            if (++i >= argc || argv[i][0] == '\0') {
+                fprintf(stderr, "pf-trace: --stdio-out requires a non-empty path\n");
+                return 2;
+            }
+            stdio_out_path = argv[i];
         } else if (arg[0] == '-') {
             fprintf(stderr, "pf-trace: unknown option: %s\n", arg);
             return 2;
@@ -597,6 +651,34 @@ int main(int argc, char **argv) {
         }
     }
 
+    int stdio_fd = -1;
+    if (stdio_out_path) {
+        int raw_sfd = open(stdio_out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (raw_sfd < 0) {
+            fprintf(stderr, "pf-trace: cannot open --stdio-out %s: %s\n", stdio_out_path, strerror(errno));
+            close(out_fd);
+            return 2;
+        }
+        if (raw_sfd <= 2) {
+            stdio_fd = fcntl(raw_sfd, F_DUPFD_CLOEXEC, 3);
+            close(raw_sfd);
+            if (stdio_fd < 0) {
+                fprintf(stderr, "pf-trace: dup stdio-out fd failed: %s\n", strerror(errno));
+                close(out_fd);
+                return 2;
+            }
+        } else {
+            stdio_fd = raw_sfd;
+        }
+        if (write_all(stdio_fd, PF_STDIO_MAGIC, PF_STDIO_MAGIC_LEN) != 0) {
+            fprintf(stderr, "pf-trace: failed writing stdio header to %s: %s\n",
+                    stdio_out_path, strerror(errno));
+            close(stdio_fd);
+            close(out_fd);
+            return 2;
+        }
+    }
+
     char *joined_cmd = NULL;
     const char *effective_cmd = cmd_label;
     if (!effective_cmd || effective_cmd[0] == '\0') {
@@ -618,6 +700,7 @@ int main(int argc, char **argv) {
     sigaddset(&sigmask, SIGINT);
     sigaddset(&sigmask, SIGCHLD);
     if (sigprocmask(SIG_BLOCK, &sigmask, &oldmask) != 0) {
+        if (stdio_fd >= 0) close(stdio_fd);
         close(out_fd);
         free(joined_cmd);
         return 125;
@@ -626,6 +709,7 @@ int main(int argc, char **argv) {
     int sfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
     if (sfd < 0) {
         sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (stdio_fd >= 0) close(stdio_fd);
         close(out_fd);
         free(joined_cmd);
         return 125;
@@ -638,6 +722,7 @@ int main(int argc, char **argv) {
         if (go_pipe[0] >= 0) { close(go_pipe[0]); close(go_pipe[1]); }
         close(sfd);
         sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (stdio_fd >= 0) close(stdio_fd);
         close(out_fd);
         free(joined_cmd);
         return 125;
@@ -652,6 +737,7 @@ int main(int argc, char **argv) {
         close(go_pipe[0]); close(go_pipe[1]);
         close(sfd);
         sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (stdio_fd >= 0) close(stdio_fd);
         close(out_fd);
         free(joined_cmd);
         return 125;
@@ -660,6 +746,9 @@ int main(int argc, char **argv) {
     if (root_pid == 0) {
         /* Child: place in its own process group, synchronize with parent, then execvp target. */
         (void)setpgid(0, 0);
+        if (stdio_fd >= 0) {
+            close(stdio_fd);
+        }
         close(out_fd);
         close(sfd);
         if (out_fd_arg >= 0 && out_fd_arg > 2) {
@@ -725,6 +814,7 @@ int main(int argc, char **argv) {
         emit_cmd_end(out_fd, realtime_ns(), root_pid, root_pid, attempt_id, true, 125, false, 0,
                      monotonic_ms() - start_mono_ms);
         close(sfd);
+        if (stdio_fd >= 0) close(stdio_fd);
         close(out_fd);
         free(joined_cmd);
         return 125;
@@ -735,6 +825,7 @@ int main(int argc, char **argv) {
     /* Wait for root_pid to enter its initial PTRACE_EVENT_STOP. */
     bool root_ready = false;
     bool root_exited = false;
+    bool have_root_status = false;
     int root_status = 0;
     while (!root_ready && !root_exited) {
         int st = 0;
@@ -748,6 +839,7 @@ int main(int argc, char **argv) {
         }
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
             root_exited = true;
+            have_root_status = true;
             root_status = st;
             break;
         }
@@ -759,19 +851,25 @@ int main(int argc, char **argv) {
 
     emit_cmd_start(out_fd, start_real_ns, root_pid, getpid(), root_pid, attempt_id, effective_cmd, start_cwd);
 
-    trace_ctx_t ctx = {
-        .out_fd = out_fd,
-        .attempt_id = attempt_id,
-        .use_syscall_info = true,
-        .skip_prefix_count = skip_prefix_count,
-    };
+    tracee_table_t tbl;
+    memset(&tbl, 0, sizeof(tbl));
+
+    trace_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.out_fd = out_fd;
+    ctx.stdio_fd = stdio_fd;
+    ctx.attempt_id = attempt_id;
+    ctx.use_syscall_info = true;
+    ctx.next_unit_seq = 1;
+    ctx.skip_prefix_count = skip_prefix_count;
     for (size_t i = 0; i < skip_prefix_count; i++) {
         ctx.skip_prefixes[i] = skip_prefixes[i];
         ctx.skip_prefix_lens[i] = skip_prefix_lens[i];
     }
-
-    tracee_table_t tbl;
-    memset(&tbl, 0, sizeof(tbl));
+    ctx.workspace_root = workspace_root;
+    ctx.workspace_root_len = workspace_root_len;
+    ctx.invalidate_tgid_stdio = table_invalidate_tgid_stdio;
+    ctx.invalidate_user = &tbl;
 
     if (!root_exited) {
         table_insert(&tbl, root_pid, getpid(), root_pid, start_real_ns, false);
@@ -781,7 +879,8 @@ int main(int argc, char **argv) {
         close(go_pipe[1]);
         (void)ptrace(PTRACE_SYSCALL, root_pid, NULL, NULL);
     } else {
-        emit_proc_exit(out_fd, realtime_ns(), root_pid, getpid(), root_pid, attempt_id);
+        emit_proc_exit_status(out_fd, realtime_ns(), root_pid, getpid(), root_pid, attempt_id,
+                              have_root_status, root_status);
         close(go_pipe[1]);
     }
 
@@ -833,10 +932,11 @@ int main(int argc, char **argv) {
                 tracee_t *exiting = table_find(&tbl, tid);
                 pid_t ex_ppid = exiting ? exiting->ppid : (tid == root_pid ? getpid() : 0);
                 pid_t ex_tgid = (exiting && exiting->tgid > 0) ? exiting->tgid : tid;
-                emit_proc_exit(out_fd, realtime_ns(), tid, ex_ppid, ex_tgid, attempt_id);
+                emit_proc_exit_status(out_fd, realtime_ns(), tid, ex_ppid, ex_tgid, attempt_id, true, st);
                 table_remove(&tbl, tid);
                 if (tid == root_pid) {
                     root_exited = true;
+                    have_root_status = true;
                     root_status = st;
                     if (abort_stage == 0 && tbl.count > 0) {
                         drain_deadline_ms = monotonic_ms() + PF_POST_EXIT_DRAIN_MS;
@@ -887,6 +987,9 @@ int main(int argc, char **argv) {
                     if (ct) {
                         ct->ppid = tid;
                         ct->tgid = child_tgid;
+                        if (ct->unit_seq == 0) {
+                            ct->unit_seq = t->unit_seq;
+                        }
                         if (ct->spawn_ns <= 0 || child_spawn_ns < ct->spawn_ns) {
                             ct->spawn_ns = child_spawn_ns;
                         }
@@ -900,7 +1003,10 @@ int main(int argc, char **argv) {
                             }
                         }
                     } else {
-                        table_insert(&tbl, child_tid, tid, child_tgid, child_spawn_ns, false);
+                        ct = table_insert(&tbl, child_tid, tid, child_tgid, child_spawn_ns, false);
+                        if (ct) {
+                            ct->unit_seq = t->unit_seq;
+                        }
                     }
                 }
                 t->clone_flags_known = false;
@@ -1035,7 +1141,7 @@ int main(int argc, char **argv) {
                     tracee_t *exiting = table_find(&tbl, tid);
                     pid_t ex_ppid = exiting ? exiting->ppid : (tid == root_pid ? getpid() : 0);
                     pid_t ex_tgid = (exiting && exiting->tgid > 0) ? exiting->tgid : tid;
-                    emit_proc_exit(out_fd, realtime_ns(), tid, ex_ppid, ex_tgid, attempt_id);
+                    emit_proc_exit_status(out_fd, realtime_ns(), tid, ex_ppid, ex_tgid, attempt_id, true, st);
                     table_remove(&tbl, tid);
                 } else if (WIFSTOPPED(st)) {
                     (void)ptrace(PTRACE_DETACH, tid, NULL, NULL);
@@ -1170,8 +1276,12 @@ int main(int argc, char **argv) {
     emit_cmd_end(out_fd, realtime_ns(), root_pid, root_pid, attempt_id,
                  has_exit_code, exit_code, has_signal, term_sig, total_duration_ms);
 
+    trace_ctx_cleanup(&ctx);
     table_clear(&tbl);
     close(sfd);
+    if (stdio_fd >= 0) {
+        close(stdio_fd);
+    }
     close(out_fd);
     free(joined_cmd);
     return tracer_exit;

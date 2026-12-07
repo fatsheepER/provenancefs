@@ -214,10 +214,11 @@ static void jbuf_kv_u64(jbuf_t *b, const char *key, uint64_t val) {
     jbuf_append_printf(b, ":%" PRIu64, val);
 }
 
-static int write_all(int fd, const char *buf, size_t len) {
+int write_all(int fd, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
     size_t written = 0;
     while (written < len) {
-        ssize_t n = write(fd, buf + written, len - written);
+        ssize_t n = write(fd, p + written, len - written);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -357,7 +358,8 @@ int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
 
 int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     int64_t spawn_ns, const char *attempt_id, const char *syscall_name,
-                    const char *path, const char *cwd) {
+                    const char *path, const char *cwd,
+                    uint32_t unit_seq, bool has_argv, char *const *exec_argv, size_t exec_argc) {
     jbuf_t b;
     jbuf_begin_frame(&b, "exec", ts_ns, pid, ppid, tgid, attempt_id);
     jbuf_kv_str(&b, "syscall", syscall_name);
@@ -366,18 +368,51 @@ int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
     if (cwd && cwd[0] != '\0') {
         jbuf_kv_str(&b, "cwd", cwd);
     }
-    if (spawn_ns > 0) {
-        jbuf_append_cstr(&b, ",\"extra\":{\"spawn_ns\":");
-        jbuf_append_printf(&b, "%" PRId64, spawn_ns);
+    bool has_extra = (unit_seq > 0) || (spawn_ns > 0) || has_argv;
+    if (has_extra) {
+        bool first = true;
+        jbuf_append_cstr(&b, ",\"extra\":{");
+        if (unit_seq > 0) {
+            jbuf_append_printf(&b, "\"unit_seq\":%" PRIu32, unit_seq);
+            first = false;
+        }
+        if (spawn_ns > 0) {
+            if (!first) {
+                jbuf_append_char(&b, ',');
+            }
+            jbuf_append_printf(&b, "\"spawn_ns\":%" PRId64, spawn_ns);
+            first = false;
+        }
+        if (has_argv) {
+            if (!first) {
+                jbuf_append_char(&b, ',');
+            }
+            jbuf_append_cstr(&b, "\"argv\":[");
+            for (size_t i = 0; i < exec_argc; i++) {
+                if (i > 0) {
+                    jbuf_append_char(&b, ',');
+                }
+                jbuf_append_json_str(&b, exec_argv[i] ? exec_argv[i] : "");
+            }
+            jbuf_append_char(&b, ']');
+        }
         jbuf_append_char(&b, '}');
     }
     return jbuf_flush_line(&b, fd);
 }
 
 int emit_proc_exit(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
-                   const char *attempt_id) {
+                   const char *attempt_id,
+                   bool has_exit_code, int exit_code,
+                   bool has_signal, int sig) {
     jbuf_t b;
     jbuf_begin_frame(&b, "proc_exit", ts_ns, pid, ppid, tgid, attempt_id);
+    if (has_exit_code) {
+        jbuf_kv_i64(&b, "exit_code", (int64_t)exit_code);
+    }
+    if (has_signal) {
+        jbuf_kv_i64(&b, "signal", (int64_t)sig);
+    }
     return jbuf_flush_line(&b, fd);
 }
 
