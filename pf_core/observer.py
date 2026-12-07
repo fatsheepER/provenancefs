@@ -122,6 +122,53 @@ class TraceParseResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutionUnitSummary:
+    """Per-`exec` execution unit with exact causal read closure and POSIX `(dev, ino)`-stitched stdio."""
+
+    unit_id: int
+    unit_seq: int | None = None
+    exec_path: str = ""
+    argv: tuple[str, ...] = ()
+    cwd: str | None = None
+    exit_code: int | None = None
+    signal: int | None = None
+    started_ns: int = 0
+    ended_ns: int = 0
+    is_terminal: bool = True
+    causal_read_paths: tuple[str, ...] = ()
+    stdio_stdout: str = ""
+    stdio_stderr: str = ""
+    stdio_combined: str = ""
+
+    @property
+    def effective_exit_code(self) -> int | None:
+        """Return POSIX exit code (`exit_code` or `128 + signal` when killed by signal)."""
+        if self.exit_code is not None:
+            return self.exit_code
+        if self.signal is not None:
+            return 128 + self.signal
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "unit_id": self.unit_id,
+            "unit_seq": self.unit_seq,
+            "exec_path": self.exec_path,
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+            "exit_code": self.exit_code,
+            "signal": self.signal,
+            "effective_exit_code": self.effective_exit_code,
+            "started_ns": self.started_ns,
+            "ended_ns": self.ended_ns,
+            "is_terminal": self.is_terminal,
+            "causal_read_paths": list(self.causal_read_paths),
+            "stdio_stdout": self.stdio_stdout,
+            "stdio_stderr": self.stdio_stderr,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class CommandObservation:
     """Aggregated command execution and filesystem lineage summary from `pf-trace`."""
 
@@ -137,6 +184,8 @@ class CommandObservation:
     read_first_ns: tuple[tuple[str, int], ...] = ()
     write_done_ns: tuple[tuple[str, int], ...] = ()
     artifact_causal_inputs: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    exec_units: tuple[ExecutionUnitSummary, ...] = ()
+    has_stdio_capture: bool = False
     exit_code: int | None = None
     signal: int | None = None
     duration_ms: int | None = None
@@ -197,6 +246,8 @@ class CommandObservation:
             "read_first_ns": dict(self.read_first_ns),
             "write_done_ns": dict(self.write_done_ns),
             "artifact_causal_inputs": {k: list(v) for k, v in self.artifact_causal_inputs},
+            "exec_units": [u.to_dict() for u in self.exec_units],
+            "has_stdio_capture": self.has_stdio_capture,
             "exit_code": self.exit_code,
             "signal": self.signal,
             "effective_exit_code": self.effective_exit_code,
@@ -470,6 +521,21 @@ def _scope_path(path: str, root: PurePosixPath | None) -> str | None:
     return normalize_relpath(rel)
 
 
+def _scope_cwd(raw_cwd: str | None, root: PurePosixPath | None) -> str | None:
+    """Normalize an exec `cwd`, converting paths inside `root` to workspace-relative form."""
+    if not raw_cwd:
+        return None
+    norm = posixpath.normpath(raw_cwd)
+    if root is None or not norm.startswith("/"):
+        return norm
+    candidate = PurePosixPath(norm)
+    if candidate == root:
+        return "."
+    if candidate.is_relative_to(root):
+        return normalize_relpath(candidate.relative_to(root).as_posix())
+    return norm
+
+
 def _compute_causal_timestamps(
     events: Sequence[TraceEventFrame],
     *,
@@ -639,17 +705,21 @@ def _compute_exact_causal_graph(
     root: PurePosixPath | None,
     is_scratch: Callable[[str], bool] | None = None,
     write_mtime_ns: Mapping[str, int] | None = None,
-) -> dict[str, tuple[str, ...]]:
-    """Reconstruct exact OS-level per-artifact causal inputs from `pf-trace` events.
+    stdio_frames: Sequence[StdioWriteFrame] | None = None,
+) -> tuple[dict[str, tuple[str, ...]], tuple[ExecutionUnitSummary, ...]]:
+    """Reconstruct exact OS-level per-artifact causal inputs and per-exec execution units.
 
-    Implements four strict POSIX causality rules:
+    Implements four strict POSIX causality rules plus execution-unit lineage & stdio stitching:
     1. Address-space equivalence groups with `execve` as a strict memory barrier:
+       - Pass 0 builds `tid_to_tgid` across all frames (including `proc_exit`) so forks
+         from worker threads that never opened workspace files attach to the owning tgid unit.
        - Threads sharing `tgid` (`CLONE_THREAD`) share one execution unit.
        - Forked children that have not called `execve` inherit reads from their
          ancestor chain (and a writing parent inherits reads from its non-exec
          worker children, e.g. `multiprocessing.Pool`) bounded by happens-before.
        - Cross-`execve` spawns start a fresh execution unit, strictly cutting
-         parent pre-`execve` memory-read inheritance.
+         parent pre-`execve` memory-read inheritance; same-PID `execve` replacements
+         (shebangs, tail-calls) become siblings with `is_terminal=False` on the replaced unit.
     2. Cross-`execve` non-`O_CLOEXEC` redirection inheritance:
        - Descriptors opened by the same `pid` before `execve` without `O_CLOEXEC`
          (bash, pipelines, tail-call `sh -c`, chained `env`) bind to the post-`execve`
@@ -667,18 +737,31 @@ def _compute_exact_causal_graph(
          generated `gen.c`, atomic `.tmp -> rename`) propagate causal inputs to
          fixed point, resetting on `O_TRUNC` / `rename` overwrites while strictly
          excluding `/dev/*`, `/proc/*`, `/sys/*`, and `Tier.SCRATCH`.
+    5. Per-execution-unit read closure & POSIX `(dev, ino)` stdio stitching:
+       - Emits ordered `ExecutionUnitSummary` objects with exact workspace read closure
+         over `{U} ∪ descendants(U)` plus transitive Rule 4 file producer inputs, and
+         stitches `.stdio` frames matching `U`'s stdout/stderr `(dev, ino)` strictly.
     """
     if not events:
-        return {}
+        return {}, ()
 
     is_scratch_fn = is_scratch if is_scratch is not None else _default_is_scratch
     ordered = [ev for _, ev in sorted(enumerate(events), key=lambda pair: (pair[1].ts_ns, pair[0]))]
+
+    # Pass 0: Build complete tid -> tgid map across ALL frames (including `proc_exit`) so
+    # children forked by worker threads that never touched workspace files attach cleanly.
+    tid_to_tgid: dict[int, int] = {}
+    for ev in ordered:
+        if ev.tgid is not None and ev.tgid > 0:
+            tid_to_tgid[ev.pid] = ev.tgid
 
     next_uid = 1
     pid_unit: dict[int, int] = {}
     tgid_unit: dict[int, int] = {}
     pid_ppid: dict[int, int] = {}
     unit_is_exec: set[int] = set()
+    exec_unit_order: list[int] = []
+    replaced_by_unit: dict[int, int] = {}
     unit_has_syscall: set[int] = set()
     unit_parent_unit: dict[int, int | None] = {}
     unit_no_exec_parent: dict[int, int] = {}
@@ -689,6 +772,18 @@ def _compute_exact_causal_graph(
     unit_last_ns: dict[int, int] = {}
     unit_exit_ns: dict[int, int] = {}
     unit_has_explicit_exit: set[int] = set()
+
+    unit_exec_path: dict[int, str] = {}
+    unit_argv: dict[int, tuple[str, ...]] = {}
+    unit_cwd: dict[int, str | None] = {}
+    unit_seq_by_unit: dict[int, int | None] = {}
+    unit_seq_to_unit: dict[int, int] = {}
+    unit_leader_pid: dict[int, int] = {}
+    unit_leader_exit_ns: dict[int, int] = {}
+    unit_exit_code: dict[int, int | None] = {}
+    unit_signal: dict[int, int | None] = {}
+    unit_fallback_exit_code: dict[int, int | None] = {}
+    unit_fallback_signal: dict[int, int | None] = {}
 
     resolved_unit: dict[int, int] = {}
     extra_read_bindings: dict[int, list[int]] = {}
@@ -710,6 +805,17 @@ def _compute_exact_causal_graph(
         if ts_ns > unit_last_ns[u]:
             unit_last_ns[u] = ts_ns
 
+    def _resolve_parent_unit(ppid: int | None) -> int | None:
+        if ppid is None:
+            return None
+        pu = pid_unit.get(ppid)
+        if pu is not None:
+            return pu
+        parent_tgid = tid_to_tgid.get(ppid)
+        if parent_tgid is not None:
+            return tgid_unit.get(parent_tgid)
+        return None
+
     def _ensure_pid_unit(
         pid: int,
         ppid: int | None,
@@ -720,7 +826,7 @@ def _compute_exact_causal_graph(
     ) -> int:
         if ppid is not None and ppid != pid:
             pid_ppid.setdefault(pid, ppid)
-        eff_tgid = tgid if (tgid is not None and tgid > 0) else pid
+        eff_tgid = tgid if (tgid is not None and tgid > 0) else tid_to_tgid.get(pid, pid)
         existing = pid_unit.get(pid)
         if existing is not None:
             _touch_unit(existing, ts_ns)
@@ -732,8 +838,8 @@ def _compute_exact_causal_graph(
             # Same-process thread (`CLONE_THREAD`): share thread-group execution unit.
             if eff_tgid in tgid_unit:
                 u = tgid_unit[eff_tgid]
-            elif ppid is not None and ppid in pid_unit:
-                u = pid_unit[ppid]
+            elif (pu := _resolve_parent_unit(ppid)) is not None:
+                u = pu
                 tgid_unit[eff_tgid] = u
             else:
                 u = _alloc_unit(ts_ns)
@@ -751,8 +857,8 @@ def _compute_exact_causal_graph(
         tgid_unit[eff_tgid] = u
         unit_members[u].add(pid)
         eff_ppid = ppid if (ppid is not None and ppid != pid) else pid_ppid.get(pid)
-        if eff_ppid is not None and eff_ppid in pid_unit:
-            pu = pid_unit[eff_ppid]
+        pu = _resolve_parent_unit(eff_ppid)
+        if pu is not None:
             unit_parent_unit[u] = pu
             unit_no_exec_parent[u] = pu
             unit_no_exec_children.setdefault(pu, []).append(u)
@@ -782,8 +888,15 @@ def _compute_exact_causal_graph(
             if ppid is not None and ppid != pid:
                 pid_ppid[pid] = ppid
             prev_u = pid_unit.get(pid)
-            if ppid is not None and ppid in pid_unit:
-                parent_u: int | None = pid_unit[ppid]
+            resolved_pu = _resolve_parent_unit(ppid)
+            if prev_u is not None and prev_u in unit_is_exec:
+                # Same-PID exec replacement (shebang `#!/usr/bin/env node` -> `node`, bash tail-call):
+                # `prev_u` and `new_u` are siblings under `ppid`'s unit, NOT parent/child.
+                parent_u: int | None = (
+                    resolved_pu if resolved_pu is not None else unit_parent_unit.get(prev_u)
+                )
+            elif resolved_pu is not None:
+                parent_u = resolved_pu
             elif prev_u is not None:
                 parent_u = prev_u
             else:
@@ -797,7 +910,27 @@ def _compute_exact_causal_graph(
             new_u = _alloc_unit(start_ts)
             _touch_unit(new_u, ev.ts_ns)
             unit_is_exec.add(new_u)
+            exec_unit_order.append(new_u)
             unit_has_syscall.add(new_u)
+            if prev_u is not None and prev_u in unit_is_exec:
+                replaced_by_unit[prev_u] = new_u
+
+            unit_exec_path[new_u] = posixpath.normpath(ev.path) if ev.path else ""
+            raw_argv = ev.extra.get("argv")
+            if isinstance(raw_argv, (list, tuple)):
+                unit_argv[new_u] = tuple(str(item) for item in raw_argv)
+            else:
+                unit_argv[new_u] = ()
+            unit_cwd[new_u] = _scope_cwd(ev.cwd, root)
+            raw_seq = ev.extra.get("unit_seq")
+            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
+                unit_seq_by_unit[new_u] = raw_seq
+                unit_seq_to_unit[raw_seq] = new_u
+            else:
+                unit_seq_by_unit[new_u] = None
+            eff_tgid = ev.tgid if (ev.tgid is not None and ev.tgid > 0) else pid
+            unit_leader_pid[new_u] = eff_tgid
+
             unit_parent_unit[new_u] = parent_u
             if parent_u is not None:
                 unit_exec_children.setdefault(parent_u, []).append(new_u)
@@ -811,7 +944,7 @@ def _compute_exact_causal_graph(
                         kids.remove(prev_u)
 
             pid_unit[pid] = new_u
-            tgid_unit[pid] = new_u
+            tgid_unit[eff_tgid] = new_u
             unit_members[new_u].add(pid)
             resolved_unit[eidx] = new_u
 
@@ -845,6 +978,19 @@ def _compute_exact_causal_graph(
             if prev_ex is None or ev.ts_ns > prev_ex:
                 unit_exit_ns[u] = ev.ts_ns
             unit_has_explicit_exit.add(u)
+            eff_tgid = ev.tgid if (ev.tgid is not None and ev.tgid > 0) else tid_to_tgid.get(ev.pid, ev.pid)
+            is_leader = (ev.pid == eff_tgid) or (unit_leader_pid.get(u) == ev.pid)
+            if is_leader:
+                unit_leader_exit_ns[u] = ev.ts_ns
+                if ev.exit_code is not None:
+                    unit_exit_code[u] = ev.exit_code
+                if ev.signal is not None:
+                    unit_signal[u] = ev.signal
+            else:
+                if ev.exit_code is not None:
+                    unit_fallback_exit_code[u] = ev.exit_code
+                if ev.signal is not None:
+                    unit_fallback_signal[u] = ev.signal
 
     # Finalize lifecycle right endpoints; only apply FUSE mtime fallback when `proc_exit` is absent.
     for u, last_ts in unit_last_ns.items():
@@ -1103,7 +1249,239 @@ def _compute_exact_causal_graph(
         inputs.discard(target_path)
         artifact_causal[target_path] = tuple(sorted(inputs))
 
-    return artifact_causal
+    # Pass 5: Build ordered ExecutionUnitSummary list with per-unit causal read closures
+    # and strict POSIX `(dev, ino)` stdio stitching.
+    frames_by_unit: dict[int, list[tuple[int, StdioWriteFrame]]] = {}
+    all_indexed_frames: list[tuple[int, int | None, StdioWriteFrame]] = []
+    if stdio_frames:
+        sorted_stdio = [
+            frame
+            for _, frame in sorted(enumerate(stdio_frames), key=lambda pair: (pair[1].ts_ns, pair[0]))
+        ]
+        for fidx, frame in enumerate(sorted_stdio):
+            owner_u = unit_seq_to_unit.get(frame.unit_seq)
+            all_indexed_frames.append((fidx, owner_u, frame))
+            if owner_u is not None:
+                frames_by_unit.setdefault(owner_u, []).append((fidx, frame))
+
+    def _stitch_unit_stdio(u: int, desc_set: set[int]) -> tuple[str, str, str]:
+        if not all_indexed_frames:
+            return "", "", ""
+        subtree = {u} | desc_set
+        direct_children = set(all_children.get(u, ()))
+
+        own_frames = frames_by_unit.get(u, ())
+        stdout_key: tuple[int, int] | None = None
+        stderr_key: tuple[int, int] | None = None
+        for _, f in own_frames:
+            if f.fd == 1 and stdout_key is None:
+                stdout_key = (f.dev, f.ino)
+            elif f.fd == 2 and stderr_key is None:
+                stderr_key = (f.dev, f.ino)
+            if stdout_key is not None and stderr_key is not None:
+                break
+
+        # Identify internal pipes proven to differ from U's own stdout/stderr (e.g. `go test -json`
+        # capturing `pkg.test` on a single internal pipe for both fd=1 and fd=2).
+        known_internal: set[tuple[int, int]] = set()
+        if stdout_key is not None or stderr_key is not None:
+            for d in desc_set:
+                for _, f in frames_by_unit.get(d, ()):
+                    key = (f.dev, f.ino)
+                    if (f.fd == 1 and stdout_key is not None and key != stdout_key) or (
+                        f.fd == 2 and stderr_key is not None and key != stderr_key
+                    ):
+                        known_internal.add(key)
+
+        non_subtree_keys: set[tuple[int, int]] | None = None
+
+        def _get_non_subtree_keys() -> set[tuple[int, int]]:
+            nonlocal non_subtree_keys
+            if non_subtree_keys is None:
+                non_subtree_keys = {
+                    (f.dev, f.ino)
+                    for _, owner_u, f in all_indexed_frames
+                    if owner_u not in subtree
+                }
+            return non_subtree_keys
+
+        def _infer_direct_child_key(fd: int, other_own_key: tuple[int, int] | None) -> tuple[int, int] | None:
+            candidates: list[tuple[int, int, tuple[int, int]]] = []
+            for child_u in direct_children:
+                for fidx, f in frames_by_unit.get(child_u, ()):
+                    if f.fd != fd:
+                        continue
+                    key = (f.dev, f.ino)
+                    if key in known_internal:
+                        continue
+                    candidates.append((fidx, child_u, key))
+            if not candidates:
+                return None
+            # 1. Exact 2>&1 match with U's other stream (e.g. `cargo test 2>&1 | tail -8`).
+            if other_own_key is not None and any(k == other_own_key for _, _, k in candidates):
+                return other_own_key
+            # 2. Match any (dev, ino) written outside U's subtree (guaranteed inherited from parent).
+            outer_keys = _get_non_subtree_keys()
+            outer_matches = [(fidx, k) for fidx, _, k in candidates if k in outer_keys]
+            if outer_matches:
+                return max(outer_matches, key=lambda item: item[0])[1]
+            # 3. Prefer the (dev, ino) shared across the most distinct direct children (e.g. multiple
+            #    cargo test binaries inheriting stdout), breaking ties by latest chronological write
+            #    so test binaries win over earlier compiler/probe internal pipes.
+            by_key_children: dict[tuple[int, int], set[int]] = {}
+            by_key_last_idx: dict[tuple[int, int], int] = {}
+            for fidx, child_u, key in candidates:
+                by_key_children.setdefault(key, set()).add(child_u)
+                prev_idx = by_key_last_idx.get(key, -1)
+                if fidx > prev_idx:
+                    by_key_last_idx[key] = fidx
+            return max(by_key_children, key=lambda k: (len(by_key_children[k]), by_key_last_idx[k]))
+
+        if stdout_key is None:
+            stdout_key = _infer_direct_child_key(1, stderr_key)
+        if stderr_key is None:
+            stderr_key = _infer_direct_child_key(2, stdout_key)
+
+        if stdout_key is None and stderr_key is None:
+            return "", "", ""
+
+        subtree_frames: list[tuple[int, StdioWriteFrame]] = []
+        for su in subtree:
+            subtree_frames.extend(frames_by_unit.get(su, ()))
+        if not subtree_frames:
+            return "", "", ""
+        subtree_frames.sort(key=lambda pair: pair[0])
+
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        comb_chunks: list[bytes] = []
+        last_comb_fd: int | None = None
+        for _, f in subtree_frames:
+            key = (f.dev, f.ino)
+            if f.fd == 1 and stdout_key is not None and key == stdout_key:
+                out_chunks.append(f.data)
+                if comb_chunks and last_comb_fd == 2 and not comb_chunks[-1].endswith(b"\n"):
+                    comb_chunks.append(b"\n")
+                comb_chunks.append(f.data)
+                last_comb_fd = 1
+            elif f.fd == 2 and stderr_key is not None and key == stderr_key:
+                err_chunks.append(f.data)
+                if comb_chunks and last_comb_fd == 1 and not comb_chunks[-1].endswith(b"\n"):
+                    comb_chunks.append(b"\n")
+                comb_chunks.append(f.data)
+                last_comb_fd = 2
+
+        return (
+            b"".join(out_chunks).decode("utf-8", errors="replace"),
+            b"".join(err_chunks).decode("utf-8", errors="replace"),
+            b"".join(comb_chunks).decode("utf-8", errors="replace"),
+        )
+
+    def _unit_causal_read_paths(u: int, desc_list: list[int]) -> tuple[str, ...]:
+        u_bounds: dict[int, int] = {}
+        u_downward: set[int] = set()
+        u_pipeline_expanded: set[int] = set()
+        u_worklist: list[tuple[int, int, bool, bool]] = []
+
+        def _enqueue_for_unit(
+            target_u: int,
+            bound_ts: int,
+            allow_down: bool,
+            allow_pipe: bool,
+        ) -> None:
+            prev_b = u_bounds.get(target_u)
+            need_b = prev_b is None or bound_ts > prev_b
+            need_d = allow_down and target_u not in u_downward
+            need_p = allow_pipe and target_u not in u_pipeline_expanded
+            if not need_b and not need_d and not need_p:
+                return
+            eff_b = bound_ts if (prev_b is None or bound_ts > prev_b) else prev_b
+            u_bounds[target_u] = eff_b
+            if allow_down:
+                u_downward.add(target_u)
+            if allow_pipe:
+                u_pipeline_expanded.add(target_u)
+            u_worklist.append((target_u, eff_b, allow_down, allow_pipe))
+
+        _enqueue_for_unit(u, unit_exit_ns[u], True, False)
+        for d in desc_list:
+            _enqueue_for_unit(d, unit_exit_ns[d], True, False)
+
+        while u_worklist:
+            cur_u, cur_bound, allow_down, allow_pipe = u_worklist.pop()
+
+            np = unit_no_exec_parent.get(cur_u)
+            if np is not None:
+                _enqueue_for_unit(np, min(unit_exit_ns[np], cur_bound), False, False)
+
+            if allow_down and cur_u in unit_has_syscall:
+                for nkid in unit_no_exec_children.get(cur_u, ()):
+                    if unit_first_ns[nkid] <= cur_bound:
+                        _enqueue_for_unit(nkid, min(unit_exit_ns[nkid], cur_bound), True, allow_pipe)
+
+            if allow_pipe:
+                peers = pipeline_peers.get(cur_u)
+                if peers:
+                    for peer in peers:
+                        if peer == cur_u:
+                            continue
+                        peer_bound = max(unit_exit_ns[peer], cur_bound)
+                        _enqueue_for_unit(peer, peer_bound, True, True)
+                        for pdesc in _descendants_of(peer):
+                            if unit_first_ns[pdesc] <= peer_bound:
+                                _enqueue_for_unit(pdesc, unit_exit_ns[pdesc], True, True)
+
+            for raw_r, scoped_r, r_ts, r_idx in unit_reads.get(cur_u, ()):
+                if r_ts > cur_bound:
+                    continue
+                if not _is_dataflow_eligible(raw_r, scoped_r, is_scratch_fn):
+                    continue
+                for prod_u, _prod_w_ts in _contributing_writers_of_file(raw_r, r_idx, set()):
+                    prod_bound = min(unit_exit_ns[prod_u], r_ts)
+                    _enqueue_for_unit(prod_u, prod_bound, True, True)
+
+        reads_set: set[str] = set()
+        for member_u, m_bound in u_bounds.items():
+            for _raw_r, scoped_r, r_ts, _r_idx in unit_reads.get(member_u, ()):
+                if scoped_r is not None and r_ts <= m_bound:
+                    reads_set.add(scoped_r)
+        return tuple(sorted(reads_set))
+
+    exec_summaries: list[ExecutionUnitSummary] = []
+    for u in exec_unit_order:
+        is_terminal = u not in replaced_by_unit
+        desc_list = _descendants_of(u)
+        causal_reads = _unit_causal_read_paths(u, desc_list)
+        if is_terminal:
+            s_out, s_err, s_comb = _stitch_unit_stdio(u, set(desc_list))
+        else:
+            s_out, s_err, s_comb = "", "", ""
+        eff_ended = unit_leader_exit_ns.get(u, unit_exit_ns[u])
+        eff_exit = unit_exit_code.get(u)
+        eff_sig = unit_signal.get(u)
+        if eff_exit is None and eff_sig is None:
+            eff_exit = unit_fallback_exit_code.get(u)
+            eff_sig = unit_fallback_signal.get(u)
+        exec_summaries.append(
+            ExecutionUnitSummary(
+                unit_id=u,
+                unit_seq=unit_seq_by_unit.get(u),
+                exec_path=unit_exec_path.get(u, ""),
+                argv=unit_argv.get(u, ()),
+                cwd=unit_cwd.get(u),
+                exit_code=eff_exit,
+                signal=eff_sig,
+                started_ns=unit_first_ns[u],
+                ended_ns=eff_ended,
+                is_terminal=is_terminal,
+                causal_read_paths=causal_reads,
+                stdio_stdout=s_out,
+                stdio_stderr=s_err,
+                stdio_combined=s_comb,
+            )
+        )
+
+    return artifact_causal, tuple(exec_summaries)
 
 
 def summarize_trace(
@@ -1112,6 +1490,7 @@ def summarize_trace(
     workspace_root: str | Path | None = None,
     is_scratch: Callable[[str], bool] | None = None,
     write_mtime_ns: Mapping[str, int] | None = None,
+    stdio_frames: Sequence[StdioWriteFrame] | None = None,
 ) -> CommandObservation:
     """Aggregate parsed `pf-trace` events into a `CommandObservation` summary.
 
@@ -1220,11 +1599,12 @@ def summarize_trace(
         root=root,
         root_pid=root_pid,
     )
-    artifact_causal_map = _compute_exact_causal_graph(
+    artifact_causal_map, exec_units = _compute_exact_causal_graph(
         events,
         root=root,
         is_scratch=is_scratch,
         write_mtime_ns=write_mtime_ns,
+        stdio_frames=stdio_frames,
     )
 
     return CommandObservation(
@@ -1240,6 +1620,8 @@ def summarize_trace(
         read_first_ns=tuple(read_first_map.items()),
         write_done_ns=tuple(write_done_map.items()),
         artifact_causal_inputs=tuple(artifact_causal_map.items()),
+        exec_units=exec_units,
+        has_stdio_capture=bool(stdio_frames),
         exit_code=exit_code,
         signal=sig,
         duration_ms=duration_ms,
@@ -1256,10 +1638,17 @@ def load_command_observation(
     *,
     workspace_root: str | Path | None = None,
     max_warnings: int = DEFAULT_MAX_WARNINGS,
+    stdio_path: str | Path | None = None,
+    stdio_frames: Sequence[StdioWriteFrame] | None = None,
 ) -> CommandObservation:
-    """Parse a `pf-trace` JSONL file and return its aggregated `CommandObservation`."""
+    """Parse a `pf-trace` JSONL file (and optional sibling `.stdio`) into a `CommandObservation`."""
     parsed = parse_trace_file(path, max_warnings=max_warnings)
-    return summarize_trace(parsed, workspace_root=workspace_root)
+    resolved_stdio = stdio_frames
+    if resolved_stdio is None:
+        candidate = Path(stdio_path) if stdio_path is not None else Path(derive_stdio_path(path))
+        if candidate.is_file():
+            resolved_stdio = read_stdio_frames(candidate)
+    return summarize_trace(parsed, workspace_root=workspace_root, stdio_frames=resolved_stdio)
 
 
 def _drain_stream(stream: Any, chunks: list[bytes]) -> None:
@@ -1567,10 +1956,6 @@ def run_observed_command(
                 raise
     else:
         parsed = TraceParseResult(events=(), malformed_lines=0, warnings=("trace file missing",))
-    obs = summarize_trace(parsed, workspace_root=workspace_root)
-    if (not reaped) and (cancelled or host_timed_out or (obs.truncated and obs.truncation_reason == "timeout")):
-        _trigger_reap()
-
     stdio_path: Path | None = None
     stdio_frames: tuple[StdioWriteFrame, ...] = ()
     if host_stdio_path.exists():
@@ -1580,6 +1965,10 @@ def run_observed_command(
         except (OSError, ValueError):
             if not cancelled:
                 raise
+
+    obs = summarize_trace(parsed, workspace_root=workspace_root, stdio_frames=stdio_frames)
+    if (not reaped) and (cancelled or host_timed_out or (obs.truncated and obs.truncation_reason == "timeout")):
+        _trigger_reap()
 
     return ObservedCommandResult(
         returncode=returncode,

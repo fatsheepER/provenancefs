@@ -27,7 +27,7 @@ import stat
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
@@ -41,7 +41,7 @@ from .contracts import (
     validate_identifier,
 )
 from .mount import MountedSession, send_control_request
-from .observer import CommandObservation, summarize_trace
+from .observer import CommandObservation, ExecutionUnitSummary, StdioWriteFrame, summarize_trace
 from .plugin_api import PluginRegistry, TestParseContext, TestParseResult
 from .policy import PolicyEngine
 from .store import Store
@@ -1284,6 +1284,7 @@ class ActivityRecorder:
         stdout: str = "",
         stderr: str = "",
         extra: Mapping[str, Any] | None = None,
+        stdio_frames: Sequence[StdioWriteFrame] | None = None,
     ) -> ActivityRecord:
         """Freeze CPR view, consume `pf-trace` events, apply LogGC, and persist lineage edges."""
         if scope.finished:
@@ -1297,7 +1298,7 @@ class ActivityRecorder:
 
         derived_observation = False
         if observation is None and events:
-            observation = summarize_trace(events, workspace_root=workspace_root)
+            observation = summarize_trace(events, workspace_root=workspace_root, stdio_frames=stdio_frames)
             derived_observation = True
 
         eff_exit_code = exit_code
@@ -1517,12 +1518,15 @@ class ActivityRecorder:
         # (guarding against synthetic tests that attach a partial 1-event fragment alongside manual
         # `CommandObservation(read_paths=..., exec_paths=...)`).
         exact_causal_raw: dict[str, tuple[str, ...]] = {}
+        exec_units: tuple[ExecutionUnitSummary, ...] = ()
+        has_stdio_capture = bool(observation.has_stdio_capture) if observation is not None else False
         if events:
             exact_obs = summarize_trace(
                 events,
                 workspace_root=workspace_root,
                 is_scratch=policy.is_scratch,
                 write_mtime_ns=write_mtime_ns_map if write_mtime_ns_map else None,
+                stdio_frames=stdio_frames,
             )
             ev_inputs = {
                 rel
@@ -1531,8 +1535,33 @@ class ActivityRecorder:
             }
             if not ((obs_reads | obs_execs) - ev_inputs):
                 exact_causal_raw = dict(exact_obs.artifact_causal_inputs)
-        elif observation is not None and observation.artifact_causal_inputs:
-            exact_causal_raw = dict(observation.artifact_causal_inputs)
+            exec_units = exact_obs.exec_units
+            if stdio_frames is not None:
+                has_stdio_capture = exact_obs.has_stdio_capture
+            elif observation is not None and observation.exec_units:
+                obs_by_seq = {u.unit_seq: u for u in observation.exec_units if u.unit_seq is not None}
+                obs_by_id = {u.unit_id: u for u in observation.exec_units}
+                merged_units: list[ExecutionUnitSummary] = []
+                for u in exec_units:
+                    src_u = obs_by_seq.get(u.unit_seq) if u.unit_seq is not None else None
+                    if src_u is None:
+                        src_u = obs_by_id.get(u.unit_id)
+                    if src_u is not None and (src_u.stdio_stdout or src_u.stdio_stderr or src_u.stdio_combined):
+                        merged_units.append(
+                            replace(
+                                u,
+                                stdio_stdout=src_u.stdio_stdout,
+                                stdio_stderr=src_u.stdio_stderr,
+                                stdio_combined=src_u.stdio_combined,
+                            )
+                        )
+                    else:
+                        merged_units.append(u)
+                exec_units = tuple(merged_units)
+        elif observation is not None:
+            if observation.artifact_causal_inputs:
+                exact_causal_raw = dict(observation.artifact_causal_inputs)
+            exec_units = observation.exec_units
 
         exact_causal_by_art: dict[str, set[str]] = {}
         for raw_art, raw_inputs in exact_causal_raw.items():
@@ -1733,6 +1762,8 @@ class ActivityRecorder:
                 write_paths=tuple(w.path for w in write_refs),
                 exec_paths=tuple(sorted(obs_execs)),
                 extra=extra or {},
+                exec_units=exec_units,
+                has_stdio_capture=has_stdio_capture,
             )
             parsed_test = self.plugins.parse_test_activity(parse_ctx)
             if parsed_test is not None and parsed_test.cases:
@@ -1744,6 +1775,54 @@ class ActivityRecorder:
                         resolved_reads=tuple(sorted(resolved_read_targets)),
                     )
                 self.store.record_activity_test_cases(scope.act_id, parsed_test)
+
+                unit_by_group = {f"u{u.unit_id}": u for u in exec_units}
+                seen_groups: dict[str, None] = {}
+                for case in parsed_test.cases:
+                    if case.test_group and case.test_group in unit_by_group:
+                        seen_groups.setdefault(case.test_group, None)
+
+                test_input_rows: list[tuple[str, str, str, int]] = []
+                for group in seen_groups:
+                    unit = unit_by_group[group]
+                    unit_end_ns = unit.ended_ns if unit.ended_ns > 0 else None
+                    unit_inputs: set[str] = set()
+                    for raw_in in unit.causal_read_paths:
+                        in_rel = _safe_relpath(raw_in)
+                        if not in_rel:
+                            continue
+                        unit_inputs.add(in_rel)
+                        for mapped_target in resolved_read_map.get(in_rel, ()):
+                            unit_inputs.add(mapped_target)
+
+                    for in_rel in sorted(unit_inputs):
+                        if in_rel in excluded_scratch or in_rel in pruned_ephemeral:
+                            continue
+                        in_vid = read_vid_by_path.get(in_rel)
+                        if in_vid is None:
+                            continue
+                        in_trs = transitions_by_path.get(in_rel)
+                        if in_trs and trace_uses_wall_clock and unit_end_ns is not None:
+                            in_ts_list = read_ts_by_path.get(in_rel, ())
+                            causal_ts = [t for t in in_ts_list if t <= unit_end_ns]
+                            eff_ts = causal_ts[-1] if causal_ts else unit_end_ns
+                            unit_in_node, _ = self._resolve_read_node_and_ts(
+                                rel=in_rel,
+                                pre_node=scope.pre_snapshot.get(in_rel),
+                                post_node=post_snapshot.get(in_rel),
+                                transitions=in_trs,
+                                read_ts_list=(eff_ts,),
+                                raw_first_read_ns=eff_ts,
+                                cmd_write_anchors=cmd_write_anchors,
+                                effective_write_done_ns={},
+                                pre_basis=scope.pre_basis,
+                                externally_introduced=(in_rel in externally_introduced_paths),
+                            )
+                            if unit_in_node is not None and _is_file_mode(int(unit_in_node["mode"])):
+                                in_vid = int(unit_in_node["version_id"])
+                        test_input_rows.append((scope.act_id, group, in_rel, in_vid))
+                if test_input_rows:
+                    self.store.record_test_inputs(test_input_rows)
 
         return ActivityRecord(
             act_id=scope.act_id,

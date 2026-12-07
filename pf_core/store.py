@@ -29,7 +29,7 @@ import time
 import tomllib
 import zlib
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -210,6 +210,16 @@ CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
 CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
     ON pf_artifact_inputs(input_path, input_version);
 
+CREATE TABLE IF NOT EXISTS pf_test_inputs(
+    act_id TEXT NOT NULL,
+    test_group TEXT NOT NULL,
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL,
+    PRIMARY KEY(act_id, test_group, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_test_inputs_input
+    ON pf_test_inputs(input_path, input_version);
+
 CREATE TABLE pf_dead_ends(
     dead_end_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -242,6 +252,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     duration_ms INTEGER,
     message_head TEXT,
     file_path TEXT,
+    test_group TEXT,
+    test_ended_ns INTEGER,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -438,6 +450,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     duration_ms INTEGER,
     message_head TEXT,
     file_path TEXT,
+    test_group TEXT,
+    test_ended_ns INTEGER,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -454,6 +468,16 @@ CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
     ON pf_artifact_inputs(input_path, input_version);
+
+CREATE TABLE IF NOT EXISTS pf_test_inputs(
+    act_id TEXT NOT NULL,
+    test_group TEXT NOT NULL,
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL,
+    PRIMARY KEY(act_id, test_group, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_test_inputs_input
+    ON pf_test_inputs(input_path, input_version);
 """
 
 
@@ -826,21 +850,23 @@ class Store:
                         )
 
     def ensure_lineage_columns(self) -> None:
-        """Idempotently add nullable lineage columns and satellite table on writable v2 stores."""
+        """Idempotently add nullable lineage columns and satellite tables on writable v2 stores."""
         if self._read_only:
             return
         self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
-        for table, column in (
-            ("pf_activity_reads", "first_read_ns"),
-            ("pf_activity_writes", "write_done_ns"),
-            ("pf_activity_writes", "exact_causal"),
+        for table, column, col_type in (
+            ("pf_activity_reads", "first_read_ns", "INTEGER"),
+            ("pf_activity_writes", "write_done_ns", "INTEGER"),
+            ("pf_activity_writes", "exact_causal", "INTEGER"),
+            ("pf_activity_test_cases", "test_group", "TEXT"),
+            ("pf_activity_test_cases", "test_ended_ns", "INTEGER"),
         ):
             cols = {
                 str(row["name"])
                 for row in self.db.execute(f"PRAGMA table_info({table})").fetchall()
             }
             if cols and column not in cols:
-                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
     def close(self) -> None:
         if not self._closed:
@@ -1530,26 +1556,31 @@ class Store:
         rows = [
             (
                 act_id,
-                result.framework,
+                case.framework or result.framework,
                 case.nodeid,
                 str(case.status),
                 case.duration_ms,
                 case.message_head,
                 case.file_path,
+                case.test_group,
+                case.test_ended_ns,
             )
             for case in result.cases
         ]
         sql = """
             INSERT INTO pf_activity_test_cases(
-                act_id, framework, nodeid, status, duration_ms, message_head, file_path
+                act_id, framework, nodeid, status, duration_ms, message_head, file_path,
+                test_group, test_ended_ns
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(act_id, nodeid) DO UPDATE SET
                 framework=excluded.framework,
                 status=excluded.status,
                 duration_ms=excluded.duration_ms,
                 message_head=excluded.message_head,
-                file_path=excluded.file_path
+                file_path=excluded.file_path,
+                test_group=excluded.test_group,
+                test_ended_ns=excluded.test_ended_ns
         """
         if self.db.in_transaction:
             self.db.executemany(sql, rows)
@@ -1560,9 +1591,18 @@ class Store:
     def get_activity_test_cases(self, act_id: str) -> TestParseResult | None:
         """Load persisted test-case outcomes bound to `act_id`, or `None` if absent."""
         try:
+            cols = {
+                str(r["name"])
+                for r in self.db.execute("PRAGMA table_info(pf_activity_test_cases)").fetchall()
+            }
+            if not cols:
+                return None
+            tg_select = "test_group" if "test_group" in cols else "NULL AS test_group"
+            te_select = "test_ended_ns" if "test_ended_ns" in cols else "NULL AS test_ended_ns"
             rows = self.db.execute(
-                """
-                SELECT framework, nodeid, status, duration_ms, message_head, file_path
+                f"""
+                SELECT framework, nodeid, status, duration_ms, message_head, file_path,
+                       {tg_select}, {te_select}
                 FROM pf_activity_test_cases
                 WHERE act_id = ?
                 ORDER BY rowid ASC
@@ -1581,10 +1621,47 @@ class Store:
                 duration_ms=int(r["duration_ms"]) if r["duration_ms"] is not None else None,
                 message_head=r["message_head"],
                 file_path=r["file_path"],
+                test_group=str(r["test_group"]) if r["test_group"] is not None else None,
+                test_ended_ns=int(r["test_ended_ns"]) if r["test_ended_ns"] is not None else None,
+                framework=str(r["framework"]),
             )
             for r in rows
         )
         return TestParseResult(framework=framework, act_id=act_id, cases=cases)
+
+    def record_test_inputs(self, rows: Sequence[tuple[str, str, str, int]]) -> None:
+        """Persist exact per-(act_id, test_group) causal input versions to `pf_test_inputs`."""
+        if not rows or self._read_only:
+            return
+        sql = """
+            INSERT OR IGNORE INTO pf_test_inputs(
+                act_id, test_group, input_path, input_version
+            ) VALUES(?, ?, ?, ?)
+        """
+        if self.db.in_transaction:
+            self.db.executemany(sql, rows)
+        else:
+            with self.transaction(invalidate_meta=False):
+                self.db.executemany(sql, rows)
+
+    def get_test_inputs(self, act_id: str) -> dict[str, dict[str, int]]:
+        """Load `pf_test_inputs` for `act_id` as `{test_group: {input_path: input_version_id}}`."""
+        try:
+            rows = self.db.execute(
+                """
+                SELECT test_group, input_path, input_version
+                FROM pf_test_inputs
+                WHERE act_id = ?
+                ORDER BY test_group ASC, input_path ASC
+                """,
+                (act_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        out: dict[str, dict[str, int]] = {}
+        for r in rows:
+            out.setdefault(str(r["test_group"]), {})[str(r["input_path"])] = int(r["input_version"])
+        return out
 
     def record_activity_output(
         self,

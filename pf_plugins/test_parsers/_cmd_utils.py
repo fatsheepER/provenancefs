@@ -337,6 +337,9 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
                 duration_ms=case.duration_ms if case.duration_ms is not None else prev_case.duration_ms,
                 message_head=case.message_head or prev_case.message_head,
                 file_path=case.file_path or prev_case.file_path,
+                test_group=case.test_group or prev_case.test_group,
+                test_ended_ns=case.test_ended_ns if case.test_ended_ns is not None else prev_case.test_ended_ns,
+                framework=case.framework or prev_case.framework,
             )
             best[case.nodeid] = (rank, merged)
         elif rank == prev_rank:
@@ -347,6 +350,11 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
                 duration_ms=prev_case.duration_ms if prev_case.duration_ms is not None else case.duration_ms,
                 message_head=prev_case.message_head or case.message_head,
                 file_path=prev_case.file_path or case.file_path,
+                test_group=prev_case.test_group or case.test_group,
+                test_ended_ns=(
+                    prev_case.test_ended_ns if prev_case.test_ended_ns is not None else case.test_ended_ns
+                ),
+                framework=prev_case.framework or case.framework,
             )
             best[case.nodeid] = (prev_rank, merged)
     return tuple(best[nid][1] for nid in order)
