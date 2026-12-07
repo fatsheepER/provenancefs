@@ -19,7 +19,7 @@ from ._cmd_utils import (
     make_case,
     normalize_case_file_path,
     parse_duration_ms,
-    split_command_tokens,
+    split_command_segments,
     strip_ansi,
 )
 
@@ -75,20 +75,22 @@ class CargoTestParserPlugin(BaseTestParserPlugin):
     name = "cargo_test"
 
     def matches(self, ctx: TestParseContext) -> bool:
-        toks = split_command_tokens(ctx.cmd)
-        if len(toks) < 2:
-            return False
-        base = PurePosixPath(toks[0]).name.lower()
-        if base != "cargo":
-            return False
-        idx = 1
-        # Allow optional `+nightly` / `+stable` toolchain selector.
-        if idx < len(toks) and toks[idx].startswith("+"):
-            idx += 1
-        if idx >= len(toks) or toks[idx] != "test":
-            return False
-        rest = toks[idx + 1 :]
-        return not _CARGO_SKIP_FLAGS.intersection(rest)
+        for toks in split_command_segments(ctx.cmd):
+            if len(toks) < 2:
+                continue
+            base = PurePosixPath(toks[0]).name.lower()
+            if base != "cargo":
+                continue
+            idx = 1
+            # Allow optional `+nightly` / `+stable` toolchain selector.
+            if idx < len(toks) and toks[idx].startswith("+"):
+                idx += 1
+            if idx >= len(toks) or toks[idx] != "test":
+                continue
+            rest = toks[idx + 1 :]
+            if not _CARGO_SKIP_FLAGS.intersection(rest):
+                return True
+        return False
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):

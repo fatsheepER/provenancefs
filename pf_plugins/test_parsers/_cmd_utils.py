@@ -10,12 +10,19 @@ from pathlib import PurePosixPath
 
 from pf_core.contracts import normalize_relpath
 from pf_core.plugin_api import TestCaseOutcome, TestCaseStatus, clean_message_head
+from pf_core.queries import parse_shell_command
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _PYTHON_EXE_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?$")
 _PYTHON_BOOL_FLAGS = frozenset({"B", "u", "I", "E", "s", "O", "S", "i", "q", "v", "b", "d", "P"})
 _PYTHON_VAL_FLAGS = frozenset({"W", "X"})
+_SHELL_BASENAMES = frozenset({"sh", "bash", "dash", "zsh"})
+_SHELL_SHORT_FLAGS = frozenset({"c", "l", "e", "x", "u", "v"})
+_MAX_SHELL_EXPAND_DEPTH = 4
+_FALLBACK_SEG_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||\|&|;|\||\n)\s*")
+_FALLBACK_REDIRECT_OP_RE = re.compile(r"^\d*(?:>>?|<<?|>&|<&|&>>?)$")
+_FALLBACK_INLINE_REDIRECT_RE = re.compile(r"^\d*(?:>&\d+|>&-|&>>?|[<>]{1,2})\S*$")
 
 COMMON_INFO_ARGS = frozenset(
     {
@@ -80,25 +87,12 @@ def strip_python_flags(args: Sequence[str]) -> list[str]:
     return list(args[i:])
 
 
-def split_command_tokens(cmd: str) -> list[str]:
-    """Tokenize a shell command string and unwrap simple `sh -c`, `env`, and `uv run` wrappers."""
-    raw = (cmd or "").strip()
-    if not raw:
-        return []
-    try:
-        tokens = shlex.split(raw)
-    except ValueError:
-        tokens = raw.split()
-    return unwrap_command_tokens(tokens)
-
-
-def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
-    """Unwrap shell/env/launcher prefixes to expose the actual runner invocation tokens."""
+def _unwrap_non_shell_wrappers(tokens: Sequence[str]) -> list[str]:
+    """Strip leading env assignments and non-shell wrappers (`env`, `exec`, `timeout`, `uv/poetry/pipenv/pdm run`)."""
     toks = list(tokens)
-    for _ in range(6):
+    for _ in range(8):
         if not toks:
             return []
-        # Strip leading FOO=bar assignments.
         while toks and _ENV_ASSIGN_RE.match(toks[0]):
             toks = toks[1:]
         if not toks:
@@ -109,7 +103,7 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
         if base == "env":
             i = 1
             while i < len(toks):
-                if toks[i] in ("-u", "-C", "--chdir") and i + 1 < len(toks):
+                if toks[i] in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") and i + 1 < len(toks):
                     i += 2
                 elif toks[i].startswith("-") or _ENV_ASSIGN_RE.match(toks[i]):
                     i += 1
@@ -118,37 +112,6 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
             toks = toks[i:]
             continue
 
-        # Unwrap `sh -c "..."`, `bash -lc "..."`, `dash -c "..."` (simple single-command strings).
-        if base in ("sh", "bash", "dash", "zsh") and len(toks) >= 3 and toks[1] in ("-c", "-lc", "-ec"):
-            inner = toks[2].strip()
-            # For compound commands joined by && / ; / ||, keep the last non-empty segment if simple,
-            # or split cleanly.
-            if inner:
-                try:
-                    inner_toks = shlex.split(inner)
-                except ValueError:
-                    inner_toks = inner.split()
-                # If command has `cd dir && exec ...` or `cd dir && pytest ...`, advance past leading `cd`.
-                if "&&" in inner_toks:
-                    parts: list[list[str]] = []
-                    cur: list[str] = []
-                    for t in inner_toks:
-                        if t == "&&":
-                            if cur:
-                                parts.append(cur)
-                                cur = []
-                        else:
-                            cur.append(t)
-                    if cur:
-                        parts.append(cur)
-                    if parts:
-                        # Prefer the last non-cd segment (typical for `cd sub && pytest ...`).
-                        chosen = parts[-1]
-                        toks = chosen
-                        continue
-                toks = inner_toks
-                continue
-
         if base == "exec" and len(toks) > 1:
             toks = toks[1:]
             continue
@@ -156,6 +119,9 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
         if base == "timeout" and len(toks) > 2:
             i = 1
             while i < len(toks) and toks[i].startswith("-"):
+                if toks[i] == "--":
+                    i += 1
+                    break
                 i += 2 if toks[i] in ("-k", "-s", "--kill-after", "--signal") else 1
             if i + 1 < len(toks):
                 toks = toks[i + 1 :]
@@ -180,6 +146,150 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
         if base in ("poetry", "pipenv", "pdm") and len(toks) >= 3 and toks[1] == "run":
             toks = toks[2:]
             continue
+
+        break
+    return toks
+
+
+def _extract_shell_c_script(tokens: Sequence[str]) -> str | None:
+    """Return the inline command string for `sh/bash/dash/zsh -c/-lc/-ec ...`, else None."""
+    if len(tokens) < 3:
+        return None
+    base = PurePosixPath(tokens[0]).name.lower()
+    if base not in _SHELL_BASENAMES:
+        return None
+    i = 1
+    while i < len(tokens):
+        arg = tokens[i]
+        if arg in ("-", "--") or not arg.startswith("-"):
+            return None
+        if arg == "-o" and i + 1 < len(tokens):
+            i += 2
+            continue
+        body = arg[1:]
+        if body and set(body) <= _SHELL_SHORT_FLAGS:
+            if "c" in body:
+                return tokens[i + 1] if i + 1 < len(tokens) else None
+            i += 1
+            continue
+        return None
+    return None
+
+
+def _strip_fallback_redirects(tokens: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if _FALLBACK_REDIRECT_OP_RE.fullmatch(tok):
+            i += 2 if i + 1 < n else 1
+            continue
+        if _FALLBACK_INLINE_REDIRECT_RE.fullmatch(tok):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _fallback_split_segments(raw: str) -> list[list[str]]:
+    """Best-effort segment splitting when POSIX `shlex` hits an unbalanced quote."""
+    segments: list[list[str]] = []
+    for chunk in _FALLBACK_SEG_SPLIT_RE.split(raw):
+        piece = chunk.strip()
+        if not piece:
+            continue
+        try:
+            toks = shlex.split(piece)
+        except ValueError:
+            toks = piece.split()
+        cleaned = _strip_fallback_redirects(toks)
+        if cleaned:
+            segments.append(cleaned)
+    return segments
+
+
+def split_command_segments(cmd: str, *, _depth: int = 0) -> list[list[str]]:
+    """Split a (possibly compound) shell command into unwrapped command token lists.
+
+    Reuses `pf_core.queries.parse_shell_command()` so quotes, heredocs, comments,
+    pipes/operators (`;`, `&&`, `||`, `|`, `|&`, newlines), and redirections are
+    handled deterministically without false positives inside quoted strings (e.g.,
+    `board post/note` or `echo`). Recursively expands `sh`/`bash`/`dash`/`zsh`
+    `-c`/`-lc`/`-ec` wrappers up to depth 4, and falls back safely on parse errors.
+    """
+    raw = (cmd or "").strip()
+    if not raw:
+        return []
+
+    parsed = parse_shell_command(raw)
+    if parsed.parse_error:
+        raw_segments = _fallback_split_segments(raw)
+    else:
+        raw_segments = [[seg.cmd_name, *seg.args] for seg in parsed.segments if seg.cmd_name]
+
+    results: list[list[str]] = []
+    for seg_toks in raw_segments:
+        unwrapped = _unwrap_non_shell_wrappers(seg_toks)
+        if not unwrapped:
+            continue
+        inner = _extract_shell_c_script(unwrapped)
+        if inner is not None and _depth < _MAX_SHELL_EXPAND_DEPTH:
+            inner_stripped = inner.strip()
+            if inner_stripped:
+                results.extend(split_command_segments(inner_stripped, _depth=_depth + 1))
+            continue
+        results.append(unwrapped)
+    return results
+
+
+def split_command_tokens(cmd: str) -> list[str]:
+    """Tokenize a shell command string and unwrap simple `sh -c`, `env`, and `uv run` wrappers."""
+    raw = (cmd or "").strip()
+    if not raw:
+        return []
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    return unwrap_command_tokens(tokens)
+
+
+def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
+    """Unwrap shell/env/launcher prefixes to expose the actual runner invocation tokens."""
+    toks = list(tokens)
+    for _ in range(6):
+        toks = _unwrap_non_shell_wrappers(toks)
+        if not toks:
+            return []
+
+        # Unwrap `sh -c "..."`, `bash -lc "..."`, `dash -ec "..."` (simple single-command strings).
+        inner = _extract_shell_c_script(toks)
+        if inner is not None:
+            inner_stripped = inner.strip()
+            if inner_stripped:
+                try:
+                    inner_toks = shlex.split(inner_stripped)
+                except ValueError:
+                    inner_toks = inner_stripped.split()
+                if "&&" in inner_toks:
+                    parts: list[list[str]] = []
+                    cur: list[str] = []
+                    for t in inner_toks:
+                        if t == "&&":
+                            if cur:
+                                parts.append(cur)
+                                cur = []
+                        else:
+                            cur.append(t)
+                    if cur:
+                        parts.append(cur)
+                    if parts:
+                        toks = parts[-1]
+                        continue
+                toks = inner_toks
+                continue
 
         break
     return toks

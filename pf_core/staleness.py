@@ -1138,6 +1138,32 @@ class StalenessEngine:
         for act in ordered:
             fw = act.test_framework or "unknown"
             for case in act.test_cases:
+                fp = case.file_path
+                if fp and case.nodeid == fp and case.status == TestCaseStatus.PASS:
+                    # A later file-level PASS supersedes earlier case-level records for the same (framework, file_path).
+                    to_drop = [
+                        key
+                        for key, (old_act, old_case) in latest.items()
+                        if key[0] == fw
+                        and old_act.act_id != act.act_id
+                        and "::" in key[1]
+                        and (old_case.file_path == fp or key[1].split("::", 1)[0] == fp)
+                    ]
+                    for key in to_drop:
+                        del latest[key]
+                elif "::" in case.nodeid:
+                    # A later case-level result supersedes any earlier file-level record (PASS/FAIL/ERROR) for that file.
+                    case_fp = fp or case.nodeid.split("::", 1)[0]
+                    if case_fp:
+                        file_key = (fw, case_fp)
+                        prev = latest.get(file_key)
+                        if (
+                            prev is not None
+                            and prev[0].act_id != act.act_id
+                            and prev[1].file_path == case_fp
+                            and prev[1].nodeid == prev[1].file_path
+                        ):
+                            del latest[file_key]
                 latest[(fw, case.nodeid)] = (act, case)
         return latest
 
