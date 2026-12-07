@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Sequence
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
 
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
@@ -16,6 +17,9 @@ from pf_core.plugin_api import (
     clean_message_head,
     normalize_test_status,
 )
+
+if TYPE_CHECKING:
+    from pf_core.observer import ExecutionUnitSummary
 
 from ._cmd_utils import (
     fold_test_cases,
@@ -44,6 +48,95 @@ _JS_INFO_ARGS = frozenset(
         "--init",
     }
 )
+
+
+_NODE_VALUE_FLAGS = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-C",
+        "--conditions",
+        "--env-file",
+        "--env-file-if-exists",
+        "--input-type",
+        "--title",
+        "--redirect-warnings",
+        "--diagnostic-dir",
+        "--heapsnapshot-signal",
+    }
+)
+
+_PKG_MGR_TOP_VALUE_FLAGS = frozenset({"--prefix", "-C", "--dir", "--cwd", "-w", "--workspace"})
+_PKG_MGR_SUB_VALUE_FLAGS = frozenset(
+    {"-p", "--package", "--prefix", "-w", "--workspace", "-c", "--call", "--dir", "--cwd", "-C"}
+)
+
+
+def _extract_node_script_and_args(args: Sequence[str]) -> tuple[str | None, list[str]]:
+    """Skip Node interpreter flags and return `(script_path, script_args)`."""
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok in ("-e", "--eval", "-p", "--print", "-c", "--check"):
+            return None, []
+        if tok == "--":
+            i += 1
+            break
+        if tok in _NODE_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= n:
+        return None, []
+    return args[i], list(args[i + 1 :])
+
+
+def _classify_js_node_script(script_path: str) -> str | None:
+    """Return `'jest'` or `'vitest'` iff `script_path` is a real CLI entrypoint (not a worker)."""
+    norm = script_path.replace("\\", "/").lower()
+    if "/workers/" in norm or "/worker/" in norm or "processchild" in norm:
+        return None
+    script_base = PurePosixPath(norm).name
+    if script_base in ("vitest", "vitest.mjs", "vitest.js", "vitest.cjs"):
+        return "vitest"
+    if "/vitest/" in norm and ("/bin/" in norm or script_base.startswith("cli.")):
+        return "vitest"
+    if script_base in ("jest", "jest.js", "jest.mjs", "jest.cjs"):
+        return "jest"
+    if ("/jest/" in norm or "/jest-cli/" in norm) and "/bin/" in norm:
+        return "jest"
+    return None
+
+
+def _match_js_exec_unit(unit: ExecutionUnitSummary, target_kind: str) -> bool:
+    """Match an OS-level terminal execution unit for `jest` or `vitest` (never launchers/workers)."""
+    if not unit.exec_path:
+        return False
+    base = PurePosixPath(unit.exec_path).name.lower()
+    args = list(unit.argv[1:]) if unit.argv else []
+
+    if base == target_kind:
+        return not _JS_INFO_ARGS.intersection(args)
+
+    if base in ("node", "nodejs"):
+        script, rest = _extract_node_script_and_args(args)
+        if script is None:
+            return False
+        kind = _classify_js_node_script(script)
+        if kind != target_kind:
+            return False
+        if _JS_INFO_ARGS.intersection(rest):
+            return False
+        return not (target_kind == "vitest" and rest and rest[0] == "list")
+
+    return False
 
 
 def _extract_js_runner_invocation_from_tokens(toks: Sequence[str]) -> tuple[str | None, list[str]]:
@@ -75,36 +168,45 @@ def _extract_js_runner_invocation_from_tokens(toks: Sequence[str]) -> tuple[str 
     if base in ("npm", "pnpm", "yarn", "bun"):
         if not args:
             return None, []
-        sub = args[0].lower()
+        k = 0
+        while k < len(args) and args[k].startswith("-"):
+            if args[k] in _PKG_MGR_TOP_VALUE_FLAGS and k + 1 < len(args):
+                k += 2
+            else:
+                k += 1
+        if k >= len(args):
+            return None, []
+        sub = args[k].lower()
+        rest = args[k + 1 :]
         if sub in ("jest", "vitest"):
-            return sub, args[1:]
+            return sub, rest
         if sub in ("test", "t", "tst"):
-            return "npm_test", args[1:]
-        if sub in ("exec", "dlx", "run") and len(args) >= 2:
-            j = 1
-            if sub == "run":
-                while j < len(args) and args[j] in ("-s", "--silent", "--if-present"):
+            return "npm_test", rest
+        if sub in ("exec", "dlx", "run", "x") and rest:
+            j = 0
+            while j < len(rest) and rest[j].startswith("-"):
+                tok = rest[j]
+                if tok == "--":
                     j += 1
-            if j < len(args):
-                target = PurePosixPath(args[j]).name.lower()
+                    break
+                if tok in _PKG_MGR_SUB_VALUE_FLAGS and j + 1 < len(rest):
+                    j += 2
+                else:
+                    j += 1
+            if j < len(rest):
+                target = PurePosixPath(rest[j]).name.lower()
                 if target in ("jest", "vitest"):
-                    return target, args[j + 1 :]
+                    return target, rest[j + 1 :]
                 if sub == "run" and target == "test":
-                    return "npm_test", args[j + 1 :]
+                    return "npm_test", rest[j + 1 :]
         return None, []
 
     if base in ("node", "nodejs"):
-        for idx, tok in enumerate(args):
-            if tok in ("-e", "--eval", "-p", "--print"):
-                break
-            if tok.startswith("-"):
-                continue
-            norm = tok.replace("\\", "/").lower()
-            if "/jest" in norm or norm.endswith("jest.js") or norm.endswith("jest.mjs"):
-                return "jest", args[idx + 1 :]
-            if "/vitest" in norm or norm.endswith("vitest.mjs") or norm.endswith("vitest.js"):
-                return "vitest", args[idx + 1 :]
-            break
+        script, rest = _extract_node_script_and_args(args)
+        if script is not None:
+            kind = _classify_js_node_script(script)
+            if kind is not None:
+                return kind, rest
 
     return None, []
 
@@ -228,10 +330,20 @@ class JestParserPlugin(BaseTestParserPlugin):
             )
         return False
 
+    def match_unit(self, unit: ExecutionUnitSummary) -> bool:
+        return _match_js_exec_unit(unit, "jest")
+
+    def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
+        if not self.match_unit(unit):
+            return None
+        return self._parse_body(ctx)
+
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
+        return self._parse_body(ctx)
 
+    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
         text = strip_ansi(ctx.combined_output)
         json_cases = _parse_jest_json(text, cwd=ctx.cwd)
         if json_cases:
@@ -408,10 +520,20 @@ class VitestParserPlugin(BaseTestParserPlugin):
             )
         return False
 
+    def match_unit(self, unit: ExecutionUnitSummary) -> bool:
+        return _match_js_exec_unit(unit, "vitest")
+
+    def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
+        if not self.match_unit(unit):
+            return None
+        return self._parse_body(ctx)
+
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
+        return self._parse_body(ctx)
 
+    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
         text = strip_ansi(ctx.combined_output)
         # Vitest `--reporter=json` uses the same Jest-compatible JSON structure.
         json_cases = _parse_jest_json(text, cwd=ctx.cwd)

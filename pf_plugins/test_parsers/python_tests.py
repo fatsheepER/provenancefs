@@ -21,6 +21,7 @@ import re
 from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
 
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
@@ -31,6 +32,9 @@ from pf_core.plugin_api import (
     clean_message_head,
     normalize_test_status,
 )
+
+if TYPE_CHECKING:
+    from pf_core.observer import ExecutionUnitSummary
 
 from ._cmd_utils import (
     COMMON_INFO_ARGS,
@@ -307,6 +311,27 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 return True
         return False
 
+    def match_unit(self, unit: ExecutionUnitSummary) -> bool:
+        if not unit.exec_path:
+            return False
+        exe_name = PurePosixPath(unit.exec_path).name.lower()
+        args = list(unit.argv[1:]) if unit.argv else []
+        if is_python_interpreter(exe_name):
+            stripped = strip_python_flags(args)
+            if (
+                len(stripped) >= 2
+                and stripped[0] == "-m"
+                and stripped[1] == "pytest"
+                and not PYTEST_INFO_ARGS.intersection(stripped[2:])
+            ):
+                return True
+            return bool(
+                stripped
+                and PurePosixPath(stripped[0]).name.lower() in ("pytest", "py.test")
+                and not PYTEST_INFO_ARGS.intersection(stripped[1:])
+            )
+        return exe_name in ("pytest", "py.test") and not PYTEST_INFO_ARGS.intersection(args)
+
     def resolve_read_paths(
         self,
         observed_paths: Iterable[str],
@@ -314,10 +339,17 @@ class PytestParserPlugin(BaseTestParserPlugin):
     ) -> dict[str, tuple[str, ...]]:
         return resolve_python_artifact_reads(observed_paths, known_paths)
 
+    def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
+        if not self.match_unit(unit):
+            return None
+        return self._parse_body(ctx)
+
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
+        return self._parse_body(ctx)
 
+    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
         cases: list[TestCaseOutcome] = []
 
         # Optional structured sideband inputs (e.g., CTRF JSON or hook JSONL in ctx.extra).
@@ -491,6 +523,21 @@ class UnittestParserPlugin(BaseTestParserPlugin):
                 return True
         return False
 
+    def match_unit(self, unit: ExecutionUnitSummary) -> bool:
+        if not unit.exec_path:
+            return False
+        exe_name = PurePosixPath(unit.exec_path).name.lower()
+        if not is_python_interpreter(exe_name):
+            return False
+        args = list(unit.argv[1:]) if unit.argv else []
+        stripped = strip_python_flags(args)
+        return (
+            len(stripped) >= 2
+            and stripped[0] == "-m"
+            and stripped[1] == "unittest"
+            and not COMMON_INFO_ARGS.intersection(stripped[2:])
+        )
+
     def resolve_read_paths(
         self,
         observed_paths: Iterable[str],
@@ -498,10 +545,17 @@ class UnittestParserPlugin(BaseTestParserPlugin):
     ) -> dict[str, tuple[str, ...]]:
         return resolve_python_artifact_reads(observed_paths, known_paths)
 
+    def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
+        if not self.match_unit(unit):
+            return None
+        return self._parse_body(ctx)
+
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
+        return self._parse_body(ctx)
 
+    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
         text = strip_ansi(ctx.combined_output)
         failure_blocks = _parse_unittest_failure_blocks(text)
         cases: list[TestCaseOutcome] = []

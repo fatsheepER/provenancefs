@@ -16,7 +16,7 @@ from __future__ import annotations
 import posixpath
 import sqlite3
 import stat
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -366,6 +366,7 @@ class _ActivityInfo:
     read_first_ns: dict[str, int | None] = field(default_factory=dict)
     write_done_ns: dict[str, int | None] = field(default_factory=dict)
     exact_artifact_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
+    test_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
 
@@ -875,9 +876,38 @@ class StalenessEngine:
                     pass
 
                 try:
-                    case_rows = self.store.db.execute(
+                    ti_rows = self.store.db.execute(
                         """
-                        SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path
+                        SELECT ti.act_id, ti.test_group, ti.input_path,
+                               v.id AS input_version_id, v.version AS input_version_num,
+                               v.tier AS input_tier
+                        FROM pf_test_inputs ti
+                        JOIN versions v ON v.id = ti.input_version
+                        """
+                    ).fetchall()
+                    for tir in ti_rows:
+                        info = activities.get(str(tir["act_id"]))
+                        if info is None:
+                            continue
+                        info.test_inputs.setdefault(str(tir["test_group"]), {})[str(tir["input_path"])] = (
+                            int(tir["input_version_id"]),
+                            int(tir["input_version_num"]),
+                            Tier(int(tir["input_tier"])),
+                        )
+                except sqlite3.OperationalError:
+                    pass
+
+                try:
+                    tc_cols = {
+                        str(r["name"])
+                        for r in self.store.db.execute("PRAGMA table_info(pf_activity_test_cases)").fetchall()
+                    }
+                    tg_select = "test_group" if "test_group" in tc_cols else "NULL AS test_group"
+                    te_select = "test_ended_ns" if "test_ended_ns" in tc_cols else "NULL AS test_ended_ns"
+                    case_rows = self.store.db.execute(
+                        f"""
+                        SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
+                               {tg_select}, {te_select}
                         FROM pf_activity_test_cases
                         ORDER BY rowid ASC
                         """
@@ -885,8 +915,9 @@ class StalenessEngine:
                     for cr in case_rows:
                         info = activities.get(str(cr["act_id"]))
                         if info is not None:
+                            fw = str(cr["framework"])
                             if info.test_framework is None:
-                                info.test_framework = str(cr["framework"])
+                                info.test_framework = fw
                             info.test_cases.append(
                                 TestCaseOutcome(
                                     nodeid=str(cr["nodeid"]),
@@ -894,6 +925,9 @@ class StalenessEngine:
                                     duration_ms=int(cr["duration_ms"]) if cr["duration_ms"] is not None else None,
                                     message_head=cr["message_head"],
                                     file_path=cr["file_path"],
+                                    test_group=str(cr["test_group"]) if cr["test_group"] is not None else None,
+                                    test_ended_ns=int(cr["test_ended_ns"]) if cr["test_ended_ns"] is not None else None,
+                                    framework=fw,
                                 )
                             )
                 except sqlite3.OperationalError:
@@ -906,6 +940,8 @@ class StalenessEngine:
                     known_paths.update(act.writes)
                     for exact_map in act.exact_artifact_inputs.values():
                         known_paths.update(exact_map)
+                    for test_in_map in act.test_inputs.values():
+                        known_paths.update(test_in_map)
 
             # 3. For each live tracked artifact (Tier 2 or orthogonal `[derived]`), identify
             #    the latest producer activity that wrote its current version_id. Prefer
@@ -981,13 +1017,15 @@ class StalenessEngine:
         exclude_self_path: str | None = None,
         known_paths: set[str] | None = None,
         max_read_ns: int | None = None,
+        input_override: Mapping[str, tuple[int, int, Tier]] | None = None,
     ) -> list[InputDrift]:
         drifts: list[InputDrift] = []
-        exact_inputs = (
-            act.exact_artifact_inputs.get(exclude_self_path)
-            if exclude_self_path is not None
-            else None
-        )
+        if input_override is not None:
+            exact_inputs: Mapping[str, tuple[int, int, Tier]] | None = input_override
+        elif exclude_self_path is not None:
+            exact_inputs = act.exact_artifact_inputs.get(exclude_self_path)
+        else:
+            exact_inputs = None
         input_items = sorted(exact_inputs.items()) if exact_inputs is not None else sorted(act.reads.items())
         for in_path, (read_vid, read_vnum, _) in input_items:
             if exclude_self_path is not None and in_path == exclude_self_path:
@@ -1136,8 +1174,8 @@ class StalenessEngine:
             ),
         )
         for act in ordered:
-            fw = act.test_framework or "unknown"
             for case in act.test_cases:
+                fw = case.framework or act.test_framework or "unknown"
                 fp = case.file_path
                 if fp and case.nodeid == fp and case.status == TestCaseStatus.PASS:
                     # A later file-level PASS supersedes earlier case-level records for the same (framework, file_path).
@@ -1145,7 +1183,7 @@ class StalenessEngine:
                         key
                         for key, (old_act, old_case) in latest.items()
                         if key[0] == fw
-                        and old_act.act_id != act.act_id
+                        and (old_act.act_id, old_case.test_group) != (act.act_id, case.test_group)
                         and "::" in key[1]
                         and (old_case.file_path == fp or key[1].split("::", 1)[0] == fp)
                     ]
@@ -1159,7 +1197,7 @@ class StalenessEngine:
                         prev = latest.get(file_key)
                         if (
                             prev is not None
-                            and prev[0].act_id != act.act_id
+                            and (prev[0].act_id, prev[1].test_group) != (act.act_id, case.test_group)
                             and prev[1].file_path == case_fp
                             and prev[1].nodeid == prev[1].file_path
                         ):
@@ -1173,15 +1211,32 @@ class StalenessEngine:
         live: dict[str, LiveFileNode],
         stale_artifacts: dict[str, StaleArtifactDetail],
         known_paths: set[str] | None = None,
+        *,
+        test_group: str | None = None,
+        test_ended_ns: int | None = None,
     ) -> tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]:
-        if not act.reads:
+        group_inputs = act.test_inputs.get(test_group) if test_group is not None else None
+        active_inputs = group_inputs if group_inputs is not None else act.reads
+        if not active_inputs:
             return (), (), ()
-        direct = self._direct_drifts_for_activity(act, live, known_paths=known_paths)
+        direct = self._direct_drifts_for_activity(
+            act,
+            live,
+            known_paths=known_paths,
+            max_read_ns=test_ended_ns,
+            input_override=group_inputs,
+        )
         via: list[str] = []
         roots: list[InputDrift] = list(direct)
-        for in_path in sorted(act.reads):
-            if in_path in act.writes and live.get(in_path) is not None and live[in_path].version_id == act.writes[in_path][0]:
-                continue
+        for in_path in sorted(active_inputs):
+            if (
+                in_path in act.writes
+                and live.get(in_path) is not None
+                and live[in_path].version_id == act.writes[in_path][0]
+            ):
+                in_write_ns = act.write_done_ns.get(in_path)
+                if test_ended_ns is None or in_write_ns is None or in_write_ns <= test_ended_ns:
+                    continue
             upstream = stale_artifacts.get(in_path)
             if upstream is not None:
                 via.append(in_path)
@@ -1189,22 +1244,33 @@ class StalenessEngine:
         return _dedupe_drifts(direct), tuple(sorted(set(via))), _dedupe_drifts(roots)
 
     @staticmethod
-    def _sibling_case_files(act: _ActivityInfo, case: TestCaseOutcome) -> set[str]:
-        """Return other test files executed in the same multi-file activity."""
+    def _group_cases(act: _ActivityInfo, case: TestCaseOutcome) -> list[TestCaseOutcome]:
+        if case.test_group is None:
+            return [c for c in act.test_cases if c.test_group is None]
+        return [c for c in act.test_cases if c.test_group == case.test_group]
+
+    @classmethod
+    def _sibling_case_files(cls, act: _ActivityInfo, case: TestCaseOutcome) -> set[str]:
+        """Return other test files executed in the same `(act_id, test_group)`."""
         if not case.file_path:
             return set()
-        return {c.file_path for c in act.test_cases if c.file_path and c.file_path != case.file_path}
+        return {
+            c.file_path
+            for c in cls._group_cases(act, case)
+            if c.file_path and c.file_path != case.file_path
+        }
 
-    @staticmethod
+    @classmethod
     def _case_matches_paths(
+        cls,
         act: _ActivityInfo,
         case: TestCaseOutcome,
         paths: set[str],
     ) -> bool:
-        """Precision filter: if ONLY specific test file(s) changed, pinpoint only their cases."""
+        """Precision filter: if ONLY specific test file(s) in this group changed, pinpoint only their cases."""
         if not paths:
             return False
-        known_case_files = {c.file_path for c in act.test_cases if c.file_path}
+        known_case_files = {c.file_path for c in cls._group_cases(act, case) if c.file_path}
         if known_case_files and paths.issubset(known_case_files):
             return case.file_path in paths
         return True
@@ -1219,16 +1285,22 @@ class StalenessEngine:
     ) -> list[StaleTestRecord]:
         latest_cases = self._latest_test_cases(activities, producers)
         stale_tests: list[StaleTestRecord] = []
-        act_cache: dict[str, tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]] = {}
+        act_cache: dict[
+            tuple[str, str | None],
+            tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]],
+        ] = {}
         for (framework, _nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-            if act.act_id not in act_cache:
-                act_cache[act.act_id] = self._activity_staleness_detail(
+            cache_key = (act.act_id, case.test_group)
+            if cache_key not in act_cache:
+                act_cache[cache_key] = self._activity_staleness_detail(
                     act,
                     live,
                     stale_artifacts,
                     known_paths=known_paths,
+                    test_group=case.test_group,
+                    test_ended_ns=case.test_ended_ns,
                 )
-            direct, via, roots = act_cache[act.act_id]
+            direct, via, roots = act_cache[cache_key]
             if not direct and not via:
                 continue
             drift_paths = {d.input_path for d in (direct if direct else roots)}
@@ -1391,7 +1463,12 @@ class StalenessEngine:
         impacted_fresh_tests: list[DependentTest] = []
 
         for (framework, nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-            matched_reads = sorted(p for p in act.reads if p in closure_paths)
+            case_inputs = (
+                act.test_inputs[case.test_group]
+                if case.test_group is not None and case.test_group in act.test_inputs
+                else act.reads
+            )
+            matched_reads = sorted(p for p in case_inputs if p in closure_paths)
             if not matched_reads:
                 continue
             if not self._case_matches_paths(act, case, set(matched_reads)):
