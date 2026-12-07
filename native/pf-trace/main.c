@@ -349,6 +349,12 @@ static void print_help(void) {
         "  --skip-prefix <dir>     Skip open/unlink/internal-rename under <dir> (repeatable, max 32)\n"
         "  --workspace-root <dir>  Filter outside-workspace read-only opens unless dynamically written\n"
         "  --stdio-out <path>      Capture bounded (dev,ino)-tagged stdout/stderr binary frames to <path>\n"
+        "  --stdio-soft-total-bytes <n>\n"
+        "                          Soft global stdio cap in bytes before per-unit floor applies (default: 16777216)\n"
+        "  --stdio-unit-floor-bytes <n>\n"
+        "                          Guaranteed per-unit stdio floor in bytes after soft cap (default: 131072, max: 524288)\n"
+        "  --stdio-hard-total-bytes <n>\n"
+        "                          Hard global stdio cap ceiling in bytes (default: 67108864)\n"
         "  -V, --version           Print version and exit\n"
         "  -h, --help              Show this help and exit\n",
         stdout
@@ -366,6 +372,20 @@ static bool parse_nonneg_i64(const char *s, int64_t *out) {
         return false;
     }
     *out = (int64_t)v;
+    return true;
+}
+
+static bool parse_pos_size(const char *s, size_t *out) {
+    if (!s || !isdigit((unsigned char)s[0])) {
+        return false;
+    }
+    errno = 0;
+    char *endp = NULL;
+    unsigned long long v = strtoull(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || v == 0 || v > (unsigned long long)SIZE_MAX) {
+        return false;
+    }
+    *out = (size_t)v;
     return true;
 }
 
@@ -461,6 +481,12 @@ int main(int argc, char **argv) {
     int out_fd_arg = -1;
     int64_t timeout_ms = 0;
     int64_t kill_grace_ms = PF_DEFAULT_KILL_GRACE_MS;
+    size_t stdio_soft_total_bytes = PF_STDIO_SOFT_TOTAL_BYTES;
+    size_t stdio_unit_floor_bytes = PF_STDIO_UNIT_FLOOR_BYTES;
+    size_t stdio_hard_total_bytes = PF_STDIO_HARD_TOTAL_BYTES;
+    bool stdio_soft_total_set = false;
+    bool stdio_unit_floor_set = false;
+    bool stdio_hard_total_set = false;
     const char *skip_prefixes[PF_MAX_SKIP_PREFIXES];
     size_t skip_prefix_lens[PF_MAX_SKIP_PREFIXES];
     size_t skip_prefix_count = 0;
@@ -563,6 +589,26 @@ int main(int argc, char **argv) {
                 return 2;
             }
             stdio_out_path = argv[i];
+        } else if (strcmp(arg, "--stdio-soft-total-bytes") == 0) {
+            if (++i >= argc || !parse_pos_size(argv[i], &stdio_soft_total_bytes)) {
+                fprintf(stderr, "pf-trace: --stdio-soft-total-bytes requires a positive integer\n");
+                return 2;
+            }
+            stdio_soft_total_set = true;
+        } else if (strcmp(arg, "--stdio-unit-floor-bytes") == 0) {
+            if (++i >= argc || !parse_pos_size(argv[i], &stdio_unit_floor_bytes) ||
+                stdio_unit_floor_bytes > PF_STDIO_MAX_UNIT_BYTES) {
+                fprintf(stderr, "pf-trace: --stdio-unit-floor-bytes requires a positive integer (1..%u)\n",
+                        PF_STDIO_MAX_UNIT_BYTES);
+                return 2;
+            }
+            stdio_unit_floor_set = true;
+        } else if (strcmp(arg, "--stdio-hard-total-bytes") == 0) {
+            if (++i >= argc || !parse_pos_size(argv[i], &stdio_hard_total_bytes)) {
+                fprintf(stderr, "pf-trace: --stdio-hard-total-bytes requires a positive integer\n");
+                return 2;
+            }
+            stdio_hard_total_set = true;
         } else if (arg[0] == '-') {
             fprintf(stderr, "pf-trace: unknown option: %s\n", arg);
             return 2;
@@ -574,6 +620,27 @@ int main(int argc, char **argv) {
 
     if (cmd_idx < 0 || cmd_idx >= argc) {
         fprintf(stderr, "pf-trace: missing target command (use: pf-trace [options] -- <cmd> [args...])\n");
+        return 2;
+    }
+
+    if (!stdio_soft_total_set && stdio_hard_total_set &&
+        stdio_soft_total_bytes > stdio_hard_total_bytes) {
+        stdio_soft_total_bytes = stdio_hard_total_bytes;
+    }
+    if (!stdio_unit_floor_set && stdio_hard_total_set &&
+        stdio_unit_floor_bytes > stdio_hard_total_bytes) {
+        stdio_unit_floor_bytes = stdio_hard_total_bytes;
+    }
+    if (stdio_soft_total_bytes > stdio_hard_total_bytes) {
+        fprintf(stderr,
+                "pf-trace: --stdio-soft-total-bytes (%zu) cannot exceed --stdio-hard-total-bytes (%zu)\n",
+                stdio_soft_total_bytes, stdio_hard_total_bytes);
+        return 2;
+    }
+    if (stdio_unit_floor_bytes > stdio_hard_total_bytes) {
+        fprintf(stderr,
+                "pf-trace: --stdio-unit-floor-bytes (%zu) cannot exceed --stdio-hard-total-bytes (%zu)\n",
+                stdio_unit_floor_bytes, stdio_hard_total_bytes);
         return 2;
     }
 
@@ -868,6 +935,10 @@ int main(int argc, char **argv) {
     }
     ctx.workspace_root = workspace_root;
     ctx.workspace_root_len = workspace_root_len;
+    ctx.stdio_max_unit_bytes = PF_STDIO_MAX_UNIT_BYTES;
+    ctx.stdio_soft_total_bytes = stdio_soft_total_bytes;
+    ctx.stdio_unit_floor_bytes = stdio_unit_floor_bytes;
+    ctx.stdio_hard_total_bytes = stdio_hard_total_bytes;
     ctx.invalidate_tgid_stdio = table_invalidate_tgid_stdio;
     ctx.invalidate_user = &tbl;
 

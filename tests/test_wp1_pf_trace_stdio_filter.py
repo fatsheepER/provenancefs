@@ -640,25 +640,29 @@ int main(int argc, char **argv) {
     assert (by_data[b"MT_AFTER\n"].dev, by_data[b"MT_AFTER\n"].ino) == (st.st_dev, st.st_ino)
 
 
-def test_stdio_per_unit_512k_and_total_2m_caps(built_pf_trace: Path, tmp_path: Path) -> None:
+def test_stdio_single_unit_512k_cap_and_default_burst_non_starvation(
+    built_pf_trace: Path,
+    tmp_path: Path,
+) -> None:
     burst_src = tmp_path / "burst.c"
     burst_exe = tmp_path / "burst"
     burst_src.write_text(
         """
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-int main(void) {
+int main(int argc, char **argv) {
+    size_t target = (argc >= 2) ? (size_t)strtoull(argv[1], NULL, 10) : (600u * 1024u);
     char buf[4096];
     memset(buf, 'X', sizeof(buf));
-    /* Write 600 KiB = 150 * 4 KiB */
-    for (int i = 0; i < 150; i++) {
-        size_t off = 0;
-        while (off < sizeof(buf)) {
-            ssize_t n = write(1, buf + off, sizeof(buf) - off);
-            if (n <= 0) return 1;
-            off += (size_t)n;
-        }
+    size_t written = 0;
+    while (written < target) {
+        size_t chunk = target - written;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        ssize_t n = write(1, buf, chunk);
+        if (n <= 0) return 1;
+        written += (size_t)n;
     }
     return 0;
 }
@@ -667,24 +671,385 @@ int main(void) {
     )
     subprocess.run(["gcc", "-O2", str(burst_src), "-o", str(burst_exe)], check=True)
 
-    # Run 5 sequential burst units (5 * 600 KiB raw -> each capped at 512 KiB, total capped at 2 MiB)
-    cmd = " && ".join(f"{burst_exe} > /dev/null" for _ in range(5))
+    # 1. Single-unit 512 KiB cap under default quotas (16 MiB soft / 128 KiB floor / 64 MiB hard)
+    res_single = run_observed_command(
+        [str(burst_exe), str(600 * 1024)],
+        host_trace_path=tmp_path / "single_cap.jsonl",
+        trace_bin=built_pf_trace,
+        workspace_root=tmp_path,
+    )
+    assert res_single.returncode == 0
+    bytes_by_unit: dict[int, int] = {}
+    for f in res_single.stdio_frames:
+        bytes_by_unit[f.unit_seq] = bytes_by_unit.get(f.unit_seq, 0) + len(f.data)
+    assert len(bytes_by_unit) == 1
+    assert next(iter(bytes_by_unit.values())) == 512 * 1024
+
+    # 2. Default-cap regression for Gate 4 scenario: 65x 42,144 B internal pipe probes (~2.61 MiB > old 2 MiB)
+    # followed by a quiet test-runner unit -> ALL probes + test-runner output captured with zero truncation.
+    driver_src = tmp_path / "gate4_driver.c"
+    driver_exe = tmp_path / "gate4_driver"
+    driver_src.write_text(
+        """
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *burst = argv[1];
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull < 0) return 3;
+    for (int i = 0; i < 65; i++) {
+        pid_t p = fork();
+        if (p == 0) {
+            dup2(devnull, 1);
+            close(devnull);
+            char *av[] = { "probe", "42144", NULL };
+            execv(burst, av);
+            _exit(127);
+        }
+        int st = 0;
+        waitpid(p, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 4;
+    }
+    close(devnull);
+    pid_t runner = fork();
+    if (runner == 0) {
+        char *av[] = { "/bin/echo", "VITEST_ALL_7_FILES_PASSED", NULL };
+        execv("/bin/echo", av);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(runner, &st, 0);
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 5;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gcc", "-O2", str(driver_src), "-o", str(driver_exe)], check=True)
+
+    res_burst = run_observed_command(
+        [str(driver_exe), str(burst_exe)],
+        host_trace_path=tmp_path / "default_burst.jsonl",
+        trace_bin=built_pf_trace,
+        workspace_root=tmp_path,
+    )
+    assert res_burst.returncode == 0
+    total_captured = sum(len(f.data) for f in res_burst.stdio_frames)
+    assert total_captured == 65 * 42_144 + len(b"VITEST_ALL_7_FILES_PASSED\n")
+    assert any(b"VITEST_ALL_7_FILES_PASSED\n" in f.data for f in res_burst.stdio_frames)
+
+
+def test_stdio_two_tier_fairness_anti_starvation_and_hard_cap(
+    built_pf_trace: Path,
+    tmp_path: Path,
+) -> None:
+    worker_src = tmp_path / "stdio_worker.c"
+    worker_exe = tmp_path / "stdio_worker"
+    worker_src.write_text(
+        """
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *mode = argv[1];
+    if (strcmp(mode, "fill") == 0) {
+        size_t target = (size_t)strtoull(argv[2], NULL, 10);
+        char ch = (argc >= 4 && argv[3][0]) ? argv[3][0] : 'N';
+        char buf[4096];
+        memset(buf, ch, sizeof(buf));
+        size_t written = 0;
+        while (written < target) {
+            size_t chunk = target - written;
+            if (chunk > sizeof(buf)) chunk = sizeof(buf);
+            ssize_t n = write(1, buf, chunk);
+            if (n <= 0) return 1;
+            written += (size_t)n;
+        }
+        return 0;
+    }
+    if (strcmp(mode, "text") == 0) {
+        const char *msg = argv[2];
+        size_t len = strlen(msg);
+        if (write(1, msg, len) != (ssize_t)len) return 1;
+        return 0;
+    }
+    return 3;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gcc", "-O2", str(worker_src), "-o", str(worker_exe)], check=True)
+
+    driver_src = tmp_path / "fairness_driver.c"
+    driver_exe = tmp_path / "fairness_driver"
+    driver_src.write_text(
+        """
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int spawn_exec(const char *bin, char *const argv[], int out_fd) {
+    pid_t p = fork();
+    if (p == 0) {
+        if (out_fd >= 0) {
+            dup2(out_fd, 1);
+            close(out_fd);
+        }
+        execv(bin, argv);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 5) return 2;
+    const char *worker = argv[1];
+    int probe_count = atoi(argv[2]);
+    char *probe_bytes = argv[3];
+    char *runner_msg = argv[4];
+
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull < 0) return 3;
+
+    for (int i = 0; i < probe_count; i++) {
+        char *av[] = { "noisy_probe", "fill", probe_bytes, "P", NULL };
+        if (spawn_exec(worker, av, devnull) != 0) return 4;
+    }
+
+    /* Post-soft-cap noisy unit (exceeds unit_floor) to verify floor clamping */
+    char *av_post_noisy[] = { "post_noisy", "fill", "16384", "Q", NULL };
+    if (spawn_exec(worker, av_post_noisy, devnull) != 0) return 5;
+    close(devnull);
+
+    /* Quiet test-runner unit AFTER the noisy burst must capture 100% within unit_floor */
+    char *av_runner[] = { "quiet_runner", "text", runner_msg, NULL };
+    if (spawn_exec(worker, av_runner, -1) != 0) return 6;
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gcc", "-O2", str(driver_src), "-o", str(driver_exe)], check=True)
+
+    # A. Soft-cap anti-starvation: 65 noisy probes * 12 KiB = 780 KiB >> 64 KiB soft cap,
+    # unit floor = 4 KiB, hard cap = 1 MiB. Quiet runner (~1.5 KiB) MUST capture 100%!
+    runner_payload = "\n".join(f"PASS tests/suite_{i}.test.ts (8 tests)" for i in range(40)) + "\n"
+    assert len(runner_payload.encode("utf-8")) < 4096
+
+    trace_fair = tmp_path / "fair.jsonl"
+    stdio_fair = tmp_path / "fair.stdio"
+    proc_fair = subprocess.run(
+        [
+            str(built_pf_trace),
+            "--out",
+            str(trace_fair),
+            "--stdio-out",
+            str(stdio_fair),
+            "--stdio-soft-total-bytes",
+            "65536",
+            "--stdio-unit-floor-bytes",
+            "4096",
+            "--stdio-hard-total-bytes",
+            "1048576",
+            "--",
+            str(driver_exe),
+            str(worker_exe),
+            "65",
+            "12288",
+            runner_payload,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc_fair.returncode == 0, proc_fair.stderr.decode(errors="replace")
+    fair_parsed = parse_trace_file(trace_fair)
+    fair_frames = read_stdio_frames(stdio_fair)
+
+    exec_by_argv0: dict[str, list[int]] = {}
+    for ev in fair_parsed.events:
+        if ev.kind == TraceEventKind.EXEC and isinstance(ev.extra.get("argv"), list) and ev.extra["argv"]:
+            exec_by_argv0.setdefault(ev.extra["argv"][0], []).append(ev.extra["unit_seq"])
+
+    bytes_by_unit: dict[int, int] = {}
+    data_by_unit: dict[int, bytearray] = {}
+    for f in fair_frames:
+        bytes_by_unit[f.unit_seq] = bytes_by_unit.get(f.unit_seq, 0) + len(f.data)
+        data_by_unit.setdefault(f.unit_seq, bytearray()).extend(f.data)
+
+    probe_seqs = exec_by_argv0["noisy_probe"]
+    assert len(probe_seqs) == 65
+    # Early probes under 64 KiB soft cap get full 12 KiB; later probes clamp to 4 KiB floor
+    assert bytes_by_unit[probe_seqs[0]] == 12_288
+    assert bytes_by_unit[probe_seqs[-1]] == 4_096
+
+    # Post-soft-cap noisy unit writing 16 KiB gets clamped to exactly 4096 B floor
+    post_noisy_seq = exec_by_argv0["post_noisy"][0]
+    assert bytes_by_unit[post_noisy_seq] == 4_096
+
+    # Quiet runner after 65+ noisy probes is NOT starved and captures 100% of its output!
+    runner_seq = exec_by_argv0["quiet_runner"][0]
+    assert bytes(data_by_unit[runner_seq]).decode("utf-8") == runner_payload
+    assert sum(bytes_by_unit.values()) > 65_536
+    assert sum(bytes_by_unit.values()) <= 1_048_576
+
+    # B. Hard-cap global cutoff: never exceeds --stdio-hard-total-bytes
+    trace_hard = tmp_path / "hard.jsonl"
+    stdio_hard = tmp_path / "hard.stdio"
+    proc_hard = subprocess.run(
+        [
+            str(built_pf_trace),
+            "--out",
+            str(trace_hard),
+            "--stdio-out",
+            str(stdio_hard),
+            "--stdio-soft-total-bytes",
+            "16384",
+            "--stdio-unit-floor-bytes",
+            "4096",
+            "--stdio-hard-total-bytes",
+            "32768",
+            "--",
+            str(driver_exe),
+            str(worker_exe),
+            "20",
+            "8192",
+            "AFTER_HARD_CAP\n",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc_hard.returncode == 0, proc_hard.stderr.decode(errors="replace")
+    hard_frames = read_stdio_frames(stdio_hard)
+    assert sum(len(f.data) for f in hard_frames) == 32_768
+
+    # C. Standalone --stdio-hard-total-bytes (< default soft/floor) clamps cleanly and enforces exact ceiling
+    trace_hard_only = tmp_path / "hard_only.jsonl"
+    stdio_hard_only = tmp_path / "hard_only.stdio"
+    proc_hard_only = subprocess.run(
+        [
+            str(built_pf_trace),
+            "--out",
+            str(trace_hard_only),
+            "--stdio-out",
+            str(stdio_hard_only),
+            "--stdio-hard-total-bytes",
+            "10000",
+            "--",
+            str(worker_exe),
+            "fill",
+            "32768",
+            "H",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc_hard_only.returncode == 0, proc_hard_only.stderr.decode(errors="replace")
+    hard_only_frames = read_stdio_frames(stdio_hard_only)
+    assert sum(len(f.data) for f in hard_only_frames) == 10_000
+
+
+def test_stdio_high_unit_seq_dynamic_growth_over_300_execs(
+    built_pf_trace: Path,
+    tmp_path: Path,
+) -> None:
+    helper_src = tmp_path / "emit_tag.c"
+    helper_exe = tmp_path / "emit_tag"
+    helper_src.write_text(
+        """
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    size_t len = strlen(argv[1]);
+    if (write(1, argv[1], len) != (ssize_t)len) return 1;
+    if (write(1, "\\n", 1) != 1) return 1;
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gcc", "-O2", str(helper_src), "-o", str(helper_exe)], check=True)
+
+    driver_src = tmp_path / "many_units.c"
+    driver_exe = tmp_path / "many_units"
+    driver_src.write_text(
+        """
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *helper = argv[1];
+    /* 20 sequential rounds x 16 parallel children = 320 child execs (>64/128/256 array growths) */
+    int idx = 0;
+    for (int round = 0; round < 20; round++) {
+        pid_t pids[16];
+        for (int k = 0; k < 16; k++) {
+            int cur = idx++;
+            pid_t p = fork();
+            if (p == 0) {
+                char tag[32];
+                snprintf(tag, sizeof(tag), "UNIT_TAG_%04d", cur);
+                char *av[] = { "emit_tag", tag, NULL };
+                execv(helper, av);
+                _exit(127);
+            }
+            pids[k] = p;
+        }
+        for (int k = 0; k < 16; k++) {
+            int st = 0;
+            waitpid(pids[k], &st, 0);
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 3;
+        }
+    }
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gcc", "-O2", str(driver_src), "-o", str(driver_exe)], check=True)
+
     res = run_observed_command(
-        ["/bin/sh", "-c", cmd],
-        host_trace_path=tmp_path / "caps.jsonl",
+        [str(driver_exe), str(helper_exe)],
+        host_trace_path=tmp_path / "many_units.jsonl",
         trace_bin=built_pf_trace,
         workspace_root=tmp_path,
     )
     assert res.returncode == 0
+    assert res.observation.malformed_lines == 0
 
-    bytes_by_unit: dict[int, int] = {}
+    exec_events = [ev for ev in res.events if ev.kind == TraceEventKind.EXEC]
+    # 1 driver + 320 children = 321 exec units
+    assert len(exec_events) == 321
+    unit_seqs = [ev.extra["unit_seq"] for ev in exec_events]
+    assert unit_seqs == list(range(1, 322))
+
+    # Every single one of the 320 child units must have its exact tag captured under its unit_seq
+    text_by_unit: dict[int, bytearray] = {}
     for f in res.stdio_frames:
-        bytes_by_unit[f.unit_seq] = bytes_by_unit.get(f.unit_seq, 0) + len(f.data)
+        if f.fd == 1:
+            text_by_unit.setdefault(f.unit_seq, bytearray()).extend(f.data)
 
-    assert len(bytes_by_unit) == 4  # 4 * 512 KiB = 2 MiB; 5th unit gets 0 due to 2 MiB total cap
-    for uid, total in bytes_by_unit.items():
-        assert total == 512 * 1024, f"unit {uid} got {total} bytes"
-    assert sum(bytes_by_unit.values()) == 2 * 1024 * 1024
+    seen_tags: set[str] = set()
+    for ev in exec_events:
+        argv = ev.extra.get("argv")
+        if isinstance(argv, list) and len(argv) == 2 and argv[0] == "emit_tag":
+            uid = ev.extra["unit_seq"]
+            expected_tag = argv[1]
+            captured = bytes(text_by_unit.get(uid, b"")).decode("utf-8").strip()
+            assert captured == expected_tag, f"unit {uid}: expected {expected_tag!r}, got {captured!r}"
+            seen_tags.add(captured)
+    assert len(seen_tags) == 320
 
 
 # ---------------------------------------------------------------------------
@@ -824,6 +1189,9 @@ def test_pf_trace_cli_validation_for_new_flags(built_pf_trace: Path, tmp_path: P
     assert hlp.returncode == 0
     assert "--workspace-root" in hlp.stdout
     assert "--stdio-out" in hlp.stdout
+    assert "--stdio-soft-total-bytes" in hlp.stdout
+    assert "--stdio-unit-floor-bytes" in hlp.stdout
+    assert "--stdio-hard-total-bytes" in hlp.stdout
 
     for bad_args in (
         ["--workspace-root"],
@@ -831,6 +1199,19 @@ def test_pf_trace_cli_validation_for_new_flags(built_pf_trace: Path, tmp_path: P
         ["--workspace-root", "", "--", "true"],
         ["--stdio-out"],
         ["--stdio-out", "", "--", "true"],
+        ["--stdio-soft-total-bytes"],
+        ["--stdio-soft-total-bytes", "0", "--", "true"],
+        ["--stdio-soft-total-bytes", "-100", "--", "true"],
+        ["--stdio-soft-total-bytes", "+100", "--", "true"],
+        ["--stdio-soft-total-bytes", "100x", "--", "true"],
+        ["--stdio-unit-floor-bytes"],
+        ["--stdio-unit-floor-bytes", "0", "--", "true"],
+        ["--stdio-unit-floor-bytes", "524289", "--", "true"],
+        ["--stdio-hard-total-bytes"],
+        ["--stdio-hard-total-bytes", "0", "--", "true"],
+        ["--stdio-hard-total-bytes", "-1", "--", "true"],
+        ["--stdio-soft-total-bytes", "65536", "--stdio-hard-total-bytes", "32768", "--", "true"],
+        ["--stdio-unit-floor-bytes", "16384", "--stdio-hard-total-bytes", "8192", "--", "true"],
     ):
         res = subprocess.run(
             [str(built_pf_trace), "--out", str(tmp_path / "bad.jsonl"), *bad_args],
