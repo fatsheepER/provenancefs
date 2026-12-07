@@ -1308,6 +1308,21 @@ class FileQueries:
                 anc = parent_path(anc)
         return trunk_dirs
 
+    def _path_existed_on_trunk_at_in_tx(self, path: str, max_pub: int) -> bool:
+        """Return True iff `path` was live on trunk at or before `max_pub` (latest row <= max_pub has mode != 0)."""
+        row = self.db.execute(
+            """
+            SELECT v.mode
+            FROM history h
+            JOIN versions v ON v.id = h.version
+            WHERE h.path = ? AND h.publication <= ?
+            ORDER BY h.publication DESC
+            LIMIT 1
+            """,
+            (path, int(max_pub)),
+        ).fetchone()
+        return row is not None and int(row["mode"]) != 0
+
     def _is_artifact_or_binary_row(self, row: sqlite3.Row) -> bool:
         if int(row["tier"]) == int(Tier.ARTIFACT):
             return True
@@ -1943,6 +1958,7 @@ class FileQueries:
             """,
             (self.session,),
         ).fetchall()
+        trunk_dirs: set[str] | None = None
         for row in de_rows:
             t_paths = tuple(str(p) for p in (json.loads(row["target_paths"]) if row["target_paths"] else ()))
             if path not in t_paths:
@@ -1957,6 +1973,14 @@ class FileQueries:
                 continue
             if self._is_notice_delivered_in_tx(PassiveNoticeKind.DEAD_END, rec.dead_end_id):
                 continue
+
+            # Objective passive-delivery gate (zero path hardcoding): deliver only if backed
+            # by a real non-zero failed command, rolling back an existing trunk file, or inside a trunk dir.
+            if rec.last_failed_act_id is None and not self._path_existed_on_trunk_at_in_tx(path, rec.base_pub):
+                if trunk_dirs is None:
+                    trunk_dirs = self._trunk_dirs_in_tx()
+                if parent_path(path) not in trunk_dirs:
+                    continue
 
             author_label = short_session_label(rec.session_id, row["worker_id"])
             path_syms = self._dead_end_symbols_for_path(rec, path, local_row)

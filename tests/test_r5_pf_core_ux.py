@@ -609,7 +609,7 @@ def test_pf_status_reordered_layout_caps_and_prioritization() -> None:
         "CONFLICTS:",
         "STALE ARTIFACTS (7):",
         "PEER UPDATES (2):",
-        "IN-FLIGHT (2):",
+        "IN-FLIGHT (1):",
         "DRAFTS (10):",
         "STALE TESTS (3):",
         "RECENT DEAD-ENDS (5):",

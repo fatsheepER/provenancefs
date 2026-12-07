@@ -306,7 +306,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         elif len(tier_a) == 1 and not tier_b:
             lines.append(f"IN-FLIGHT: {_fmt_in_flight(tier_a[0])}")
         else:
-            lines.append(f"IN-FLIGHT ({len(in_flight)}):")
+            lines.append(f"IN-FLIGHT ({len(tier_a)}):")
             for item in tier_a[:DEFAULT_STATUS_IN_FLIGHT_LIMIT]:
                 lines.append(f"  {_fmt_in_flight(item)}")
             if len(tier_a) > DEFAULT_STATUS_IN_FLIGHT_LIMIT:
@@ -458,7 +458,11 @@ def format_check_text(report: Any) -> str:
         )
     if report.recent_activities:
         act_items = [
-            f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
+            (
+                f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (in-flight)"
+                if getattr(a, "ended_ns", -1) is None
+                else f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
+            )
             for a in report.recent_activities[:5]
         ]
         _append_section_lines(lines, "RECENT ACTIVITIES", act_items)
