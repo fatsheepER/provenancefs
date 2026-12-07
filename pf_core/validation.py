@@ -158,6 +158,7 @@ class StatusReport:
     in_flight_peers: tuple[dict[str, Any], ...] = ()
     recent_dead_ends: tuple[dict[str, Any], ...] = ()
     draft_evolution: dict[str, dict[str, Any]] = field(default_factory=dict)
+    enclosing_in_flight_act_id: str | None = None
 
     @property
     def behind_trunk(self) -> bool:
@@ -168,7 +169,7 @@ class StatusReport:
         return self.staleness.is_fresh
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "basis": self.basis,
             "trunk_head": self.trunk_head,
@@ -202,6 +203,10 @@ class StatusReport:
                 for a in self.recent_activities
             ],
         }
+        eff_enclosing = self.enclosing_in_flight_act_id or self.staleness.enclosing_in_flight_act_id
+        if eff_enclosing is not None:
+            payload["enclosing_in_flight_act_id"] = eff_enclosing
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,13 +220,14 @@ class CheckReport:
     drafts: tuple[DraftEntry, ...]
     staleness: StalenessReport
     recent_activities: tuple[ActivityRecord, ...] = ()
+    enclosing_in_flight_act_id: str | None = None
 
     @property
     def is_fresh(self) -> bool:
         return self.staleness.is_fresh
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "basis": self.basis,
             "trunk_head": self.trunk_head,
@@ -234,6 +240,10 @@ class CheckReport:
             "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [a.to_dict() for a in self.recent_activities],
         }
+        eff_enclosing = self.enclosing_in_flight_act_id or self.staleness.enclosing_in_flight_act_id
+        if eff_enclosing is not None:
+            payload["enclosing_in_flight_act_id"] = eff_enclosing
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,7 +451,7 @@ class ValidationRunner:
         self.boundary = coerce_boundary(boundary)
         self.plugins = plugins if plugins is not None else store.plugins
         self.recorder = ActivityRecorder(store, self.session, boundary=self.boundary, plugins=self.plugins)
-        self.staleness = StalenessEngine(store, self.session)
+        self.staleness = StalenessEngine(store, self.session, plugins=self.plugins)
 
         if trace_bin is not None:
             self.trace_bin = os.fspath(trace_bin)
@@ -749,12 +759,12 @@ class ValidationRunner:
     ) -> StatusReport:
         """Compute compact recovery panel: drafts + symbols, peer updates, in-flight peers, staleness, dead-ends."""
         freeze_boundary_if_possible(self.boundary)
-        self.resolve_active_trace(attempt_id)
+        active_trace = self.resolve_active_trace(attempt_id)
         info = self.store.session(self.session)
         basis = int(info["basis"])
         head = int(self.store.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
         drafts = self._draft_entries()
-        staleness = self.staleness.analyze()
+        staleness = self.staleness.analyze(active_trace=active_trace, attempt_id=attempt_id)
         recent = tuple(list_activities(self.store, self.session, limit=recent_limit))
 
         queries = FileQueries(self.store, self.session)
@@ -780,6 +790,7 @@ class ValidationRunner:
             in_flight_peers=in_flight_peers,
             recent_dead_ends=recent_dead_ends,
             draft_evolution=draft_evo,
+            enclosing_in_flight_act_id=staleness.enclosing_in_flight_act_id,
         )
 
     def check(
@@ -792,21 +803,22 @@ class ValidationRunner:
     ) -> CheckReport:
         """Run a non-blocking objective freshness & lineage check across the workspace or paths."""
         freeze_boundary_if_possible(self.boundary)
-        self.resolve_active_trace(attempt_id)
+        active_trace = self.resolve_active_trace(attempt_id)
         info = self.store.session(self.session)
         basis = int(info["basis"])
         head = int(self.store.db.execute("SELECT MAX(id) FROM publications").fetchone()[0])
         drafts = self._draft_entries()
         if paths:
-            imp = self.staleness.impact(paths, cwd=cwd)
+            imp = self.staleness.impact(paths, cwd=cwd, active_trace=active_trace, attempt_id=attempt_id)
             staleness = StalenessReport(
                 session_id=self.session,
                 stale_artifacts=imp.stale_artifacts,
                 stale_tests=imp.stale_tests,
+                enclosing_in_flight_act_id=imp.enclosing_in_flight_act_id,
             )
             target_paths = imp.target_paths
         else:
-            staleness = self.staleness.analyze()
+            staleness = self.staleness.analyze(active_trace=active_trace, attempt_id=attempt_id)
             target_paths = ()
         recent = tuple(list_activities(self.store, self.session, limit=recent_limit))
         return CheckReport(
@@ -817,6 +829,7 @@ class ValidationRunner:
             drafts=drafts,
             staleness=staleness,
             recent_activities=recent,
+            enclosing_in_flight_act_id=staleness.enclosing_in_flight_act_id,
         )
 
     def impact(
@@ -828,8 +841,8 @@ class ValidationRunner:
     ) -> ImpactReport:
         """Return impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
         freeze_boundary_if_possible(self.boundary)
-        self.resolve_active_trace(attempt_id)
-        return self.staleness.impact(paths, cwd=cwd)
+        active_trace = self.resolve_active_trace(attempt_id)
+        return self.staleness.impact(paths, cwd=cwd, active_trace=active_trace, attempt_id=attempt_id)
 
 
 # ---------------------------------------------------------------------------

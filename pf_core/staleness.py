@@ -13,17 +13,60 @@ Completely language- and test-framework-agnostic:
 
 from __future__ import annotations
 
+import os
 import posixpath
 import sqlite3
 import stat
+import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Any
 
-from .contracts import StaleArtifactRecord, Tier, normalize_relpath, validate_identifier
-from .plugin_api import TestCaseOutcome, TestCaseStatus
+from .active_trace import ActiveTraceEntry
+from .contracts import (
+    AccessMode,
+    StaleArtifactRecord,
+    Tier,
+    TraceEventFrame,
+    TraceEventKind,
+    normalize_relpath,
+    validate_identifier,
+)
+from .observer import ExecutionUnitSummary, StdioWriteFrame, parse_trace_file, read_stdio_frames, summarize_trace
+from .plugin_api import PluginRegistry, TestCaseOutcome, TestCaseStatus, TestParseContext
 from .policy import PolicyEngine
 from .store import Store, parent_path
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _parse_iso_to_ns(iso_str: str | None) -> int | None:
+    """Convert an ISO-8601 UTC timestamp string to exact integer nanoseconds since Unix epoch."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    delta = dt.astimezone(UTC) - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def _safe_relpath(raw: str) -> str | None:
+    if not raw or raw == "/":
+        return None
+    try:
+        return normalize_relpath(raw)
+    except ValueError:
+        return None
+
+
+def _is_file_mode(mode: int) -> bool:
+    return bool(mode) and (stat.S_ISREG(mode) or stat.S_ISLNK(mode))
 
 
 def compact_cmd(cmd: str, max_chars: int = 120) -> str:
@@ -288,13 +331,14 @@ class StalenessReport:
     session_id: str
     stale_artifacts: tuple[StaleArtifactDetail, ...]
     stale_tests: tuple[StaleTestRecord, ...] = ()
+    enclosing_in_flight_act_id: str | None = None
 
     @property
     def is_fresh(self) -> bool:
         return not self.stale_artifacts and not self.stale_tests
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "fresh": self.is_fresh,
             "stale_artifact_count": len(self.stale_artifacts),
@@ -302,6 +346,9 @@ class StalenessReport:
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
             "stale_tests": [t.to_dict() for t in self.stale_tests],
         }
+        if self.enclosing_in_flight_act_id is not None:
+            payload["enclosing_in_flight_act_id"] = self.enclosing_in_flight_act_id
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,13 +361,14 @@ class ImpactReport:
     fresh_artifacts: tuple[DependentArtifact, ...] = ()
     stale_tests: tuple[StaleTestRecord, ...] = ()
     fresh_tests: tuple[DependentTest, ...] = ()
+    enclosing_in_flight_act_id: str | None = None
 
     @property
     def is_fresh(self) -> bool:
         return not self.stale_artifacts and not self.stale_tests
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "target_paths": list(self.target_paths),
             "fresh": self.is_fresh,
@@ -331,6 +379,30 @@ class ImpactReport:
             "fresh_artifacts": [a.to_dict() for a in self.fresh_artifacts],
             "fresh_tests": [t.to_dict() for t in self.fresh_tests],
         }
+        if self.enclosing_in_flight_act_id is not None:
+            payload["enclosing_in_flight_act_id"] = self.enclosing_in_flight_act_id
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class _OverlayReconcilePoint:
+    """Mid-command trunk reconciliation point (`pf sync` / `pf publish`) for read-only overlay."""
+
+    ts_ns: int | None
+    from_basis: int
+    to_basis: int
+    kind: str  # "sync" | "publish" | "publish_conflict" | "basis_advance"
+
+
+@dataclass(frozen=True, slots=True)
+class _OverlayTransition:
+    """Discrete mid-command change to a session's visible version of a path for read-only overlay."""
+
+    ts_ns: int | None
+    version: tuple[int, int, Tier] | None
+    source: str  # "sync" | "publish" | "publish_conflict" | "basis_advance" | "discard" | "self_write" | "external"
+    basis_after: int | None = None
+    event_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,10 +484,21 @@ def _dedupe_drifts(drifts: Sequence[InputDrift]) -> tuple[InputDrift, ...]:
 class StalenessEngine:
     """Computes objective `STALE ARTIFACTS`, `STALE TESTS`, and reverse impact graphs."""
 
-    def __init__(self, store: Store, session: str) -> None:
+    def __init__(
+        self,
+        store: Store,
+        session: str,
+        *,
+        plugins: PluginRegistry | None = None,
+    ) -> None:
         self.store = store
         self.session = validate_identifier(session, field_name="session")
         self.store.session(self.session)
+        self._plugins = plugins
+
+    @property
+    def plugins(self) -> PluginRegistry:
+        return self._plugins if self._plugins is not None else self.store.plugins
 
     def _version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier] | None:
         row = self.store.db.execute(
@@ -683,8 +766,688 @@ class StalenessEngine:
                 exact_artifact_inputs=in_flight_exact,
             )
 
+    def _file_version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier] | None:
+        row = self.store.db.execute(
+            "SELECT id, version, tier, mode FROM versions WHERE id = ?",
+            (int(version_id),),
+        ).fetchone()
+        if row is None or not _is_file_mode(int(row["mode"])):
+            return None
+        return (int(row["id"]), int(row["version"]), Tier(int(row["tier"])))
+
+    def _pre_snapshot_file_version_in_tx(
+        self,
+        snap: Mapping[str, Any] | None,
+    ) -> tuple[int, int, Tier] | None:
+        if not snap:
+            return None
+        mode = snap.get("mode")
+        if mode is not None and not _is_file_mode(int(mode)):
+            return None
+        vid = snap.get("version_id")
+        if vid is None:
+            return None
+        vnum = snap.get("version")
+        tier = snap.get("tier")
+        if vnum is not None and tier is not None and mode is not None:
+            return (int(vid), int(vnum), Tier(int(tier)))
+        return self._file_version_tuple_by_id(int(vid))
+
+    @staticmethod
+    def _extract_overlay_read_ts(
+        events: Sequence[TraceEventFrame],
+        workspace_root: str | None,
+    ) -> dict[str, list[int]]:
+        """Extract sorted wall-clock read/exec timestamps per workspace-relative path."""
+        root_path: PurePosixPath | None = None
+        if workspace_root is not None:
+            raw_root = os.fspath(workspace_root)
+            if raw_root:
+                root_path = PurePosixPath(posixpath.normpath(raw_root))
+
+        def _scope(raw: str | None) -> str | None:
+            if not raw:
+                return None
+            norm = posixpath.normpath(raw)
+            if root_path is not None:
+                if not norm.startswith("/"):
+                    return None
+                cand = PurePosixPath(norm)
+                if cand == root_path or not cand.is_relative_to(root_path):
+                    return None
+                return _safe_relpath(cand.relative_to(root_path).as_posix())
+            return _safe_relpath(norm)
+
+        read_ts_by_path: dict[str, list[int]] = {}
+        for ev in events:
+            if (
+                ev.kind == TraceEventKind.OPEN
+                and ev.mode in (AccessMode.READ, AccessMode.READ_WRITE, AccessMode.EXEC)
+            ) or ev.kind == TraceEventKind.EXEC:
+                rel = _scope(ev.path)
+                if rel is not None:
+                    read_ts_by_path.setdefault(rel, []).append(int(ev.ts_ns))
+        return read_ts_by_path
+
+    @staticmethod
+    def _filter_exited_terminal_units(
+        events: Sequence[TraceEventFrame],
+        exec_units: Sequence[ExecutionUnitSummary],
+    ) -> tuple[ExecutionUnitSummary, ...]:
+        """Return only terminal execution units whose thread-group leader has ALREADY exited."""
+        if not exec_units:
+            return ()
+        ordered = [ev for _, ev in sorted(enumerate(events), key=lambda pair: (pair[1].ts_ns, pair[0]))]
+        exec_events: list[tuple[int, TraceEventFrame]] = []
+        proc_exit_indices_by_pid: dict[int, list[int]] = {}
+        for idx, ev in enumerate(ordered):
+            if ev.kind == TraceEventKind.EXEC:
+                exec_events.append((idx, ev))
+            elif ev.kind == TraceEventKind.PROC_EXIT:
+                proc_exit_indices_by_pid.setdefault(ev.pid, []).append(idx)
+
+        has_1to1 = len(exec_events) == len(exec_units)
+        exited: list[ExecutionUnitSummary] = []
+        for pos, unit in enumerate(exec_units):
+            if not unit.is_terminal:
+                continue
+            if unit.ended_ns is None or unit.ended_ns <= 0:
+                continue
+            if unit.exit_code is None and unit.signal is None:
+                continue
+            if has_1to1:
+                exec_idx, exec_ev = exec_events[pos]
+                leader_pid = exec_ev.tgid if (exec_ev.tgid is not None and exec_ev.tgid > 0) else exec_ev.pid
+                leader_exits = proc_exit_indices_by_pid.get(leader_pid)
+                if not leader_exits or not any(ex_idx > exec_idx for ex_idx in leader_exits):
+                    continue
+            exited.append(unit)
+        return tuple(exited)
+
+    def _collect_overlay_transitions_in_tx(
+        self,
+        active_trace: ActiveTraceEntry,
+        *,
+        session_basis: int,
+        session_dispatch: int,
+        pre_versions: Mapping[str, tuple[int, int, Tier]],
+        live: Mapping[str, LiveFileNode],
+    ) -> tuple[dict[str, list[_OverlayTransition]], set[str]]:
+        """Reconstruct mid-command per-path version transitions since `active_trace.started_ns` (read-only)."""
+        transitions_by_path: dict[str, list[_OverlayTransition]] = {}
+        events_by_path: set[str] = set()
+        started_ns = int(active_trace.started_ns)
+
+        ev_rows = self.store.db.execute(
+            """
+            SELECT id, op, path, version, basis, command_id, ts_ns
+            FROM events
+            WHERE session = ? AND (ts_ns >= ? OR command_id = ?)
+            ORDER BY ts_ns ASC, id ASC
+            """,
+            (self.session, started_ns, active_trace.act_id),
+        ).fetchall()
+
+        for ev in ev_rows:
+            path = str(ev["path"])
+            if path == "/":
+                continue
+            op = str(ev["op"])
+            ev_id = int(ev["id"])
+            ev_ts = int(ev["ts_ns"])
+            ev_basis = int(ev["basis"]) if ev["basis"] is not None else None
+            cmd_id = str(ev["command_id"]) if ev["command_id"] is not None else None
+            ev_vid = int(ev["version"]) if ev["version"] is not None else None
+            events_by_path.add(path)
+
+            if op == "discard":
+                eff_basis = ev_basis if ev_basis is not None else session_basis
+                hist_row = self.store.db.execute(
+                    """
+                    SELECT h.version, v.mode
+                    FROM history h
+                    JOIN versions v ON v.id = h.version
+                    WHERE h.path = ? AND h.publication <= ?
+                    ORDER BY h.publication DESC
+                    LIMIT 1
+                    """,
+                    (path, eff_basis),
+                ).fetchone()
+                reverted_ver: tuple[int, int, Tier] | None = None
+                if (
+                    ev_vid is not None
+                    and hist_row is not None
+                    and int(hist_row["version"]) == ev_vid
+                    and _is_file_mode(int(hist_row["mode"]))
+                ):
+                    reverted_ver = self._file_version_tuple_by_id(ev_vid)
+                transitions_by_path.setdefault(path, []).append(
+                    _OverlayTransition(
+                        ts_ns=ev_ts,
+                        version=reverted_ver,
+                        source="discard",
+                        basis_after=ev_basis,
+                        event_id=ev_id,
+                    )
+                )
+            elif op in ("create", "write", "rename_to"):
+                if ev_vid is not None:
+                    ver = self._file_version_tuple_by_id(ev_vid)
+                    src = "self_write" if cmd_id == active_trace.act_id else "external"
+                    transitions_by_path.setdefault(path, []).append(
+                        _OverlayTransition(
+                            ts_ns=ev_ts,
+                            version=ver,
+                            source=src,
+                            basis_after=ev_basis,
+                            event_id=ev_id,
+                        )
+                    )
+            elif op in ("unlink", "rmdir", "rename_from"):
+                src = "self_write" if cmd_id == active_trace.act_id else "external"
+                transitions_by_path.setdefault(path, []).append(
+                    _OverlayTransition(
+                        ts_ns=ev_ts,
+                        version=None,
+                        source=src,
+                        basis_after=ev_basis,
+                        event_id=ev_id,
+                    )
+                )
+
+        # Reconstruct mid-command trunk reconciliation points (`pf sync` / `pf publish`).
+        min_iso_ns = (started_ns // 1_000) * 1_000
+        pre_basis = int(session_dispatch)
+        raw_entries: list[tuple[int, int, int, int, str, dict[str, Any]]] = []
+
+        try:
+            sync_rows = self.store.db.execute(
+                """
+                SELECT id, from_basis, to_basis, created_at
+                FROM pf_sync_events
+                WHERE session_id = ?
+                ORDER BY id ASC
+                """,
+                (self.session,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            sync_rows = []
+        for r in sync_rows:
+            ts = _parse_iso_to_ns(r["created_at"])
+            fb = int(r["from_basis"])
+            tb = int(r["to_basis"])
+            if ts is not None and ts < min_iso_ns:
+                pre_basis = max(pre_basis, tb)
+            else:
+                raw_entries.append(
+                    (
+                        ts if ts is not None else 0,
+                        fb,
+                        tb,
+                        0,
+                        "sync",
+                        {"ts_ns": ts, "from_basis": fb, "to_basis": tb},
+                    )
+                )
+
+        pub_rows = self.store.db.execute(
+            """
+            SELECT id, parent_pub, created_at
+            FROM publications
+            WHERE session = ?
+            ORDER BY id ASC
+            """,
+            (self.session,),
+        ).fetchall()
+        for r in pub_rows:
+            ts = _parse_iso_to_ns(r["created_at"])
+            pid = int(r["id"])
+            parent_pub = int(r["parent_pub"]) if r["parent_pub"] is not None else pid
+            if ts is not None and ts < min_iso_ns:
+                pre_basis = max(pre_basis, pid)
+            else:
+                raw_entries.append(
+                    (
+                        ts if ts is not None else 0,
+                        parent_pub,
+                        pid,
+                        1,
+                        "publish",
+                        {"ts_ns": ts, "pub_id": pid, "parent_pub": parent_pub},
+                    )
+                )
+
+        try:
+            conf_rows = self.store.db.execute(
+                """
+                SELECT id, from_basis, head_pub, created_at
+                FROM pf_conflict_events
+                WHERE session_id = ? AND op = 'publish'
+                ORDER BY id ASC
+                """,
+                (self.session,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            conf_rows = []
+        for r in conf_rows:
+            ts = _parse_iso_to_ns(r["created_at"])
+            fb = int(r["from_basis"])
+            hp = int(r["head_pub"])
+            if ts is not None and ts < min_iso_ns:
+                pre_basis = max(pre_basis, hp)
+            else:
+                raw_entries.append(
+                    (
+                        ts if ts is not None else 0,
+                        fb,
+                        hp,
+                        2,
+                        "publish_conflict",
+                        {"ts_ns": ts, "from_basis": fb, "to_basis": hp},
+                    )
+                )
+
+        raw_entries.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        reconcile_points: list[_OverlayReconcilePoint] = []
+        running_basis = pre_basis
+        for _, _, _, _, kind, data in raw_entries:
+            if kind == "sync":
+                fb = int(data["from_basis"])
+                tb = int(data["to_basis"])
+                reconcile_points.append(
+                    _OverlayReconcilePoint(ts_ns=data["ts_ns"], from_basis=fb, to_basis=tb, kind="sync")
+                )
+                running_basis = max(running_basis, tb)
+            elif kind == "publish":
+                pub_id = int(data["pub_id"])
+                parent_pub = int(data["parent_pub"])
+                reconcile_points.append(
+                    _OverlayReconcilePoint(
+                        ts_ns=data["ts_ns"],
+                        from_basis=running_basis,
+                        to_basis=parent_pub,
+                        kind="publish",
+                    )
+                )
+                running_basis = max(running_basis, pub_id)
+            else:
+                fb = int(data["from_basis"])
+                tb = int(data["to_basis"])
+                reconcile_points.append(
+                    _OverlayReconcilePoint(
+                        ts_ns=data["ts_ns"],
+                        from_basis=fb,
+                        to_basis=tb,
+                        kind="publish_conflict",
+                    )
+                )
+                running_basis = max(running_basis, tb)
+
+        if session_basis > running_basis:
+            reconcile_points.append(
+                _OverlayReconcilePoint(
+                    ts_ns=None,
+                    from_basis=running_basis,
+                    to_basis=session_basis,
+                    kind="basis_advance",
+                )
+            )
+
+        # Dual-parent merge versions created during this command.
+        merge_by_path_peer: dict[tuple[str, int], tuple[tuple[int, int, Tier] | None, int]] = {}
+        all_mid_merges: list[tuple[str, int, tuple[int, int, Tier] | None, int]] = []
+        try:
+            merge_rows = self.store.db.execute(
+                """
+                SELECT v.path, v.id AS version_id, v.version, v.tier, v.mode, v.mtime_ns, m.parent AS peer_vid
+                FROM pf_merge_parents m
+                JOIN versions v ON v.id = m.version
+                WHERE m.role = 'public' AND v.author = ? AND v.mtime_ns >= ?
+                ORDER BY v.id ASC
+                """,
+                (self.session, started_ns),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            merge_rows = []
+        for mr in merge_rows:
+            mpath = str(mr["path"])
+            mvid = int(mr["version_id"])
+            peer_vid = int(mr["peer_vid"])
+            mmode = int(mr["mode"])
+            mver = (mvid, int(mr["version"]), Tier(int(mr["tier"]))) if _is_file_mode(mmode) else None
+            mmtime = int(mr["mtime_ns"])
+            merge_by_path_peer[(mpath, peer_vid)] = (mver, mvid)
+            all_mid_merges.append((mpath, mvid, mver, mmtime))
+
+        conflicts_by_path_peer: dict[tuple[str, int], int | None] = {}
+        try:
+            conf_state_rows = self.store.db.execute(
+                "SELECT path, work, peer FROM pf_conflicts WHERE session = ?",
+                (self.session,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            conf_state_rows = []
+        for cr in conf_state_rows:
+            if cr["peer"] is not None:
+                conflicts_by_path_peer[(str(cr["path"]), int(cr["peer"]))] = (
+                    int(cr["work"]) if cr["work"] is not None else None
+                )
+
+        consumed_merge_vids: set[int] = set()
+        for rp in reconcile_points:
+            if rp.to_basis <= rp.from_basis:
+                continue
+            hist_rows = self.store.db.execute(
+                """
+                SELECT h.path, v.id AS version_id, v.version, v.tier, v.mode
+                FROM (
+                    SELECT path, MAX(publication) AS pub
+                    FROM history
+                    WHERE publication > ? AND publication <= ?
+                    GROUP BY path
+                ) latest
+                JOIN history h ON h.path = latest.path AND h.publication = latest.pub
+                JOIN versions v ON v.id = h.version
+                """,
+                (rp.from_basis, rp.to_basis),
+            ).fetchall()
+            for hr in hist_rows:
+                hpath = str(hr["path"])
+                if hpath == "/":
+                    continue
+                peer_vid = int(hr["version_id"])
+                peer_mode = int(hr["mode"])
+                merged_entry = merge_by_path_peer.get((hpath, peer_vid))
+                if merged_entry is not None:
+                    installed, mvid = merged_entry
+                    consumed_merge_vids.add(mvid)
+                else:
+                    if (hpath, peer_vid) in conflicts_by_path_peer:
+                        work_vid = conflicts_by_path_peer[(hpath, peer_vid)]
+                        if work_vid != peer_vid:
+                            continue
+                    pre_v = pre_versions.get(hpath)
+                    live_n = live.get(hpath)
+                    if (
+                        pre_v is not None
+                        and live_n is not None
+                        and pre_v[0] == live_n.version_id
+                        and pre_v[0] != peer_vid
+                        and hpath not in events_by_path
+                    ):
+                        continue
+                    installed = (
+                        (peer_vid, int(hr["version"]), Tier(int(hr["tier"])))
+                        if _is_file_mode(peer_mode)
+                        else None
+                    )
+                transitions_by_path.setdefault(hpath, []).append(
+                    _OverlayTransition(
+                        ts_ns=rp.ts_ns,
+                        version=installed,
+                        source=rp.kind,
+                        basis_after=rp.to_basis,
+                    )
+                )
+
+        for mpath, mvid, mver, mmtime in all_mid_merges:
+            if mvid in consumed_merge_vids:
+                continue
+            transitions_by_path.setdefault(mpath, []).append(
+                _OverlayTransition(
+                    ts_ns=mmtime,
+                    version=mver,
+                    source="sync",
+                    basis_after=session_basis,
+                )
+            )
+
+        for trs in transitions_by_path.values():
+            trs.sort(
+                key=lambda tr: (
+                    tr.ts_ns is None,
+                    tr.ts_ns if tr.ts_ns is not None else 0,
+                    tr.event_id if tr.event_id is not None else 0,
+                    tr.basis_after if tr.basis_after is not None else 0,
+                )
+            )
+
+        externally_introduced: set[str] = set()
+        for path, trs in transitions_by_path.items():
+            if path in pre_versions:
+                continue
+            if any(tr.source != "self_write" and tr.version is not None for tr in trs):
+                externally_introduced.add(path)
+
+        return transitions_by_path, externally_introduced
+
+    def _overlay_in_flight_tests_in_tx(
+        self,
+        active_trace: ActiveTraceEntry,
+        *,
+        session_basis: int,
+        session_dispatch: int,
+        live: dict[str, LiveFileNode],
+        activities: dict[str, _ActivityInfo],
+        known_paths: set[str],
+        policy: PolicyEngine,
+    ) -> bool:
+        """Read-only in-memory overlay of already-exited terminal test units from `active_trace`.
+
+        Returns `True` when live trace coverage is present (or the activity is already committed
+        in SQLite), and `False` when no readable trace file is available. NEVER mutates SQLite.
+        """
+        if active_trace.session_id != self.session:
+            return False
+        # If `finish_activity()` already committed `ended_ns IS NOT NULL`, prefer committed DB rows.
+        if active_trace.act_id in activities:
+            return True
+        if not active_trace.host_trace_path.is_file():
+            return False
+
+        try:
+            parsed = parse_trace_file(active_trace.host_trace_path)
+        except OSError:
+            return False
+
+        stdio_frames: tuple[StdioWriteFrame, ...] = ()
+        if active_trace.host_stdio_path is not None and active_trace.host_stdio_path.is_file():
+            try:
+                stdio_frames = read_stdio_frames(active_trace.host_stdio_path)
+            except (OSError, ValueError):
+                stdio_frames = ()
+
+        if not parsed.events:
+            return True
+
+        obs = summarize_trace(
+            parsed,
+            workspace_root=active_trace.workspace_root,
+            is_scratch=policy.is_scratch,
+            stdio_frames=stdio_frames,
+        )
+        exited_units = self._filter_exited_terminal_units(parsed.events, obs.exec_units)
+        if not exited_units:
+            return True
+
+        all_unit_reads = sorted({p for u in exited_units for p in u.causal_read_paths})
+        all_unit_execs = sorted({u.exec_path for u in exited_units if u.exec_path})
+        parse_ctx = TestParseContext(
+            act_id=active_trace.act_id,
+            cmd=active_trace.cmd,
+            cwd=active_trace.cwd,
+            exit_code=None,
+            stdout="",
+            stderr="",
+            read_paths=tuple(all_unit_reads),
+            write_paths=(),
+            exec_paths=tuple(all_unit_execs),
+            extra={},
+            exec_units=exited_units,
+            has_stdio_capture=obs.has_stdio_capture,
+        )
+        parsed_test = self.plugins.parse_test_activity(parse_ctx)
+        if parsed_test is None or not parsed_test.cases:
+            return True
+
+        # Build pre-snapshot version map and mid-command transitions (strictly read-only).
+        pre_versions: dict[str, tuple[int, int, Tier]] = {}
+        pre_modes: dict[str, int] = {}
+        for raw_p, snap in active_trace.pre_snapshot.items():
+            rel = _safe_relpath(raw_p)
+            if not rel:
+                continue
+            ver = self._pre_snapshot_file_version_in_tx(snap)
+            if ver is not None:
+                pre_versions[rel] = ver
+                if snap.get("mode") is not None:
+                    pre_modes[rel] = int(snap["mode"])
+
+        transitions_by_path, externally_introduced = self._collect_overlay_transitions_in_tx(
+            active_trace,
+            session_basis=session_basis,
+            session_dispatch=session_dispatch,
+            pre_versions=pre_versions,
+            live=live,
+        )
+
+        # Resolve indirect artifact reads (e.g. `.pyc -> .py`, `.so -> .pyx`) before Tier-3 filtering.
+        known_read_paths = set(pre_versions) | externally_introduced | set(live) | set(transitions_by_path)
+        resolved_read_map = self.plugins.resolve_read_paths(all_unit_reads, known_read_paths)
+
+        read_ts_by_path = self._extract_overlay_read_ts(parsed.events, active_trace.workspace_root)
+        for raw_p, first_ts in obs.read_first_ns:
+            rel = _safe_relpath(raw_p)
+            if rel:
+                ts_list = read_ts_by_path.setdefault(rel, [])
+                if int(first_ts) not in ts_list:
+                    ts_list.append(int(first_ts))
+        for raw_obs_path, targets in resolved_read_map.items():
+            raw_rel = _safe_relpath(raw_obs_path)
+            raw_ts_list = read_ts_by_path.get(raw_rel or raw_obs_path)
+            if raw_ts_list:
+                for target in targets:
+                    read_ts_by_path.setdefault(target, []).extend(raw_ts_list)
+        for rel in list(read_ts_by_path):
+            read_ts_by_path[rel] = sorted(set(read_ts_by_path[rel]))
+
+        all_trace_ts: list[int] = [int(ev.ts_ns) for ev in parsed.events]
+        now_ns = time.time_ns()
+        clock_slack_ns = 60_000_000_000  # 60 s slack
+        trace_uses_wall_clock = bool(all_trace_ts) and (
+            (int(active_trace.started_ns) - clock_slack_ns) <= min(all_trace_ts)
+            and max(all_trace_ts) <= (max(now_ns, int(active_trace.started_ns)) + clock_slack_ns)
+        )
+
+        unit_by_group = {f"u{u.unit_id}": u for u in exited_units}
+        seen_groups: dict[str, None] = {}
+        for case in parsed_test.cases:
+            if case.test_group and case.test_group in unit_by_group:
+                seen_groups.setdefault(case.test_group, None)
+
+        test_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = {}
+        combined_reads: dict[str, tuple[int, int, Tier]] = {}
+        for group in seen_groups:
+            unit = unit_by_group[group]
+            unit_end_ns = int(unit.ended_ns)
+            unit_input_paths: set[str] = set()
+            for raw_in in unit.causal_read_paths:
+                in_rel = _safe_relpath(raw_in)
+                if not in_rel:
+                    continue
+                unit_input_paths.add(in_rel)
+                for mapped_target in resolved_read_map.get(in_rel, ()):
+                    unit_input_paths.add(mapped_target)
+
+            group_map: dict[str, tuple[int, int, Tier]] = {}
+            for in_rel in sorted(unit_input_paths):
+                live_node = live.get(in_rel)
+                mode = (
+                    live_node.mode
+                    if live_node is not None
+                    else pre_modes.get(in_rel, stat.S_IFREG | 0o644)
+                )
+                if policy.is_scratch(in_rel, mode=mode):
+                    continue
+                pre_ver = pre_versions.get(in_rel)
+                trs = transitions_by_path.get(in_rel, ())
+                if pre_ver is None and in_rel not in externally_introduced and not trs:
+                    continue
+
+                if not trs:
+                    resolved_ver = pre_ver
+                elif trace_uses_wall_clock:
+                    in_ts_list = read_ts_by_path.get(in_rel, ())
+                    causal_ts = [t for t in in_ts_list if t <= unit_end_ns]
+                    eff_ts = causal_ts[-1] if causal_ts else unit_end_ns
+                    active_ver = pre_ver
+                    for tr in trs:
+                        if tr.ts_ns is not None:
+                            if tr.ts_ns <= eff_ts:
+                                active_ver = tr.version
+                        elif tr.source != "self_write" and active_ver is None and tr.version is not None:
+                            active_ver = tr.version
+                    if active_ver is None and pre_ver is None and in_rel in externally_introduced:
+                        for tr in trs:
+                            if tr.source != "self_write" and tr.version is not None:
+                                active_ver = tr.version
+                                break
+                    resolved_ver = active_ver
+                else:
+                    if pre_ver is not None:
+                        resolved_ver = pre_ver
+                    elif in_rel in externally_introduced:
+                        ext_vers = [tr.version for tr in trs if tr.source != "self_write" and tr.version is not None]
+                        resolved_ver = ext_vers[-1] if ext_vers else None
+                    else:
+                        resolved_ver = None
+
+                if resolved_ver is None:
+                    continue
+                group_map[in_rel] = resolved_ver
+                combined_reads[in_rel] = resolved_ver
+                known_paths.add(in_rel)
+            test_inputs[group] = group_map
+
+        open_row = self.store.db.execute(
+            """
+            SELECT rowid, started_ns
+            FROM activities
+            WHERE act_id = ? AND session_id = ? AND ended_ns IS NULL
+            LIMIT 1
+            """,
+            (active_trace.act_id, self.session),
+        ).fetchone()
+        rowid = (
+            int(open_row["rowid"])
+            if open_row is not None
+            else (max((a.rowid for a in activities.values()), default=0) + 1)
+        )
+        started_ns = int(open_row["started_ns"]) if open_row is not None else int(active_trace.started_ns)
+
+        activities[active_trace.act_id] = _ActivityInfo(
+            act_id=active_trace.act_id,
+            session_id=self.session,
+            cmd=active_trace.cmd,
+            cwd=active_trace.cwd,
+            exit_code=None,
+            duration_ms=None,
+            started_ns=started_ns,
+            ended_ns=None,
+            rowid=rowid,
+            reads=combined_reads,
+            writes={},
+            test_inputs=test_inputs,
+            test_framework=parsed_test.framework,
+            test_cases=list(parsed_test.cases),
+        )
+        return True
+
     def _load_graph_state(
         self,
+        *,
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
     ) -> tuple[
         dict[str, LiveFileNode],
         dict[str, _ActivityInfo],
@@ -692,12 +1455,14 @@ class StalenessEngine:
         set[str],
         set[str],
         set[str],
+        str | None,
     ]:
-        """Load live files, activities, live-artifact producers, known/trunk paths & trunk dirs."""
+        """Load live files, activities, live-artifact producers, known/trunk paths, trunk dirs & enclosing note."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
             session_basis = int(sess_row["basis"])
-            max_pub = max(session_basis, int(sess_row["dispatch"]))
+            session_dispatch = int(sess_row["dispatch"])
+            max_pub = max(session_basis, session_dispatch)
 
             # 1. Live non-directory files in this session.
             live: dict[str, LiveFileNode] = {}
@@ -977,14 +1742,48 @@ class StalenessEngine:
                 policy=policy,
             )
 
-        return live, activities, producers, known_paths, trunk_paths, trunk_dirs
+            # 3c. Read-only in-memory overlay of already-exited terminal test units from the
+            #     enclosing in-flight command's live `pf-trace` + `.stdio` files (never mutates SQLite).
+            overlay_available = False
+            if active_trace is not None:
+                overlay_available = self._overlay_in_flight_tests_in_tx(
+                    active_trace,
+                    session_basis=session_basis,
+                    session_dispatch=session_dispatch,
+                    live=live,
+                    activities=activities,
+                    known_paths=known_paths,
+                    policy=policy,
+                )
+
+            enclosing_in_flight_act_id: str | None = None
+            if not overlay_available:
+                eff_attempt_id = attempt_id or (
+                    active_trace.act_id
+                    if active_trace is not None and active_trace.session_id == self.session
+                    else None
+                )
+                if eff_attempt_id and eff_attempt_id not in activities:
+                    open_act = self.store.db.execute(
+                        """
+                        SELECT act_id
+                        FROM activities
+                        WHERE act_id = ? AND session_id = ? AND ended_ns IS NULL
+                        LIMIT 1
+                        """,
+                        (eff_attempt_id, self.session),
+                    ).fetchone()
+                    if open_act is not None:
+                        enclosing_in_flight_act_id = str(open_act["act_id"])
+
+        return live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_in_flight_act_id
 
     def live_artifact_upstream_reads(
         self,
         artifact_paths: Collection[str] | None = None,
     ) -> dict[str, tuple[str, ...]]:
         """Map live Tier 2 artifact path -> sorted causal upstream read paths (direct + transitive)."""
-        _, _, producers, _, _, _ = self._load_graph_state()
+        _, _, producers, _, _, _, _ = self._load_graph_state()
         targets = (
             [p for p in artifact_paths if p in producers]
             if artifact_paths is not None
@@ -1168,7 +1967,12 @@ class StalenessEngine:
         ordered = sorted(
             (activities[aid] for aid in relevant_act_ids if activities[aid].test_cases),
             key=lambda a: (
-                a.ended_ns or a.started_ns,
+                a.ended_ns
+                if a.ended_ns is not None
+                else max(
+                    (c.test_ended_ns for c in a.test_cases if c.test_ended_ns is not None),
+                    default=a.started_ns,
+                ),
                 1 if a.session_id == self.session else 0,
                 a.rowid,
             ),
@@ -1330,9 +2134,16 @@ class StalenessEngine:
             )
         return stale_tests
 
-    def analyze(self) -> StalenessReport:
+    def analyze(
+        self,
+        *,
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
+    ) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS` and `STALE TESTS` for the session."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs = self._load_graph_state()
+        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id = (
+            self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
+        )
         stale_artifacts_map = self._compute_stale_artifacts(
             live,
             producers,
@@ -1354,6 +2165,7 @@ class StalenessEngine:
             session_id=self.session,
             stale_artifacts=ordered_artifacts,
             stale_tests=tuple(stale_tests),
+            enclosing_in_flight_act_id=enclosing_act_id,
         )
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
@@ -1378,9 +2190,18 @@ class StalenessEngine:
                 resolved.append(candidate)
         return tuple(resolved)
 
-    def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
+    def impact(
+        self,
+        paths: Sequence[str] = (),
+        *,
+        cwd: str = ".",
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
+    ) -> ImpactReport:
         """Compute impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs = self._load_graph_state()
+        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id = (
+            self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
+        )
         stale_artifacts_map = self._compute_stale_artifacts(
             live,
             producers,
@@ -1408,6 +2229,7 @@ class StalenessEngine:
                 fresh_artifacts=(),
                 stale_tests=tuple(all_stale_tests),
                 fresh_tests=(),
+                enclosing_in_flight_act_id=enclosing_act_id,
             )
 
         target_set = set(targets)
@@ -1503,4 +2325,5 @@ class StalenessEngine:
             fresh_artifacts=tuple(impacted_fresh_artifacts),
             stale_tests=tuple(impacted_stale_tests),
             fresh_tests=tuple(impacted_fresh_tests),
+            enclosing_in_flight_act_id=enclosing_act_id,
         )
