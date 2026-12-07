@@ -23,7 +23,9 @@
 #define PF_STDIO_MAGIC_LEN 8
 #define PF_STDIO_FRAME_HDR_LEN 36
 #define PF_STDIO_MAX_UNIT_BYTES (512u * 1024u)
-#define PF_STDIO_MAX_TOTAL_BYTES (2u * 1024u * 1024u)
+#define PF_STDIO_SOFT_TOTAL_BYTES (16u * 1024u * 1024u)
+#define PF_STDIO_UNIT_FLOOR_BYTES (128u * 1024u)
+#define PF_STDIO_HARD_TOTAL_BYTES (64u * 1024u * 1024u)
 
 #define PF_OUTSIDE_WRITTEN_MAX_ENTRIES 4096
 #define PF_OUTSIDE_WRITTEN_BUCKETS 8192
@@ -108,6 +110,10 @@ typedef struct {
     stdio_unit_state_t *stdio_units;
     size_t stdio_units_cap;
     size_t stdio_total_bytes;
+    size_t stdio_max_unit_bytes;
+    size_t stdio_soft_total_bytes;
+    size_t stdio_unit_floor_bytes;
+    size_t stdio_hard_total_bytes;
     uint8_t *stdio_buf;
     size_t stdio_buf_cap;
     invalidate_tgid_stdio_fn invalidate_tgid_stdio;

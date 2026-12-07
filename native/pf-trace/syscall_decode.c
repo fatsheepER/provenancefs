@@ -257,20 +257,60 @@ static stdio_unit_state_t *stdio_unit_get(trace_ctx_t *ctx, uint32_t unit_seq, b
     return &ctx->stdio_units[unit_seq];
 }
 
+static size_t stdio_allowed_bytes_for_unit(const trace_ctx_t *ctx, size_t unit_bytes) {
+    if (!ctx || ctx->stdio_fd < 0) {
+        return 0;
+    }
+    size_t max_unit = ctx->stdio_max_unit_bytes;
+    size_t soft_total = ctx->stdio_soft_total_bytes;
+    size_t unit_floor = ctx->stdio_unit_floor_bytes;
+    size_t hard_total = ctx->stdio_hard_total_bytes;
+
+    if (unit_floor > max_unit) {
+        unit_floor = max_unit;
+    }
+    if (ctx->stdio_total_bytes >= hard_total) {
+        return 0;
+    }
+    size_t hard_rem = hard_total - ctx->stdio_total_bytes;
+
+    if (ctx->stdio_total_bytes < soft_total) {
+        if (unit_bytes >= max_unit) {
+            return 0;
+        }
+        size_t unit_rem = max_unit - unit_bytes;
+        size_t soft_rem = soft_total - ctx->stdio_total_bytes;
+        size_t floor_rem = (unit_bytes < unit_floor) ? (unit_floor - unit_bytes) : 0;
+        size_t budget = (soft_rem > floor_rem) ? soft_rem : floor_rem;
+        if (budget > unit_rem) {
+            budget = unit_rem;
+        }
+        if (budget > hard_rem) {
+            budget = hard_rem;
+        }
+        return budget;
+    }
+
+    if (unit_bytes >= unit_floor) {
+        return 0;
+    }
+    size_t floor_rem = unit_floor - unit_bytes;
+    return (floor_rem < hard_rem) ? floor_rem : hard_rem;
+}
+
 static bool stdio_can_capture(const trace_ctx_t *ctx, uint32_t unit_seq) {
-    if (!ctx || ctx->stdio_fd < 0 || ctx->stdio_total_bytes >= PF_STDIO_MAX_TOTAL_BYTES) {
+    if (!ctx || ctx->stdio_fd < 0 || unit_seq >= PF_STDIO_UNITS_HARD_CAP) {
         return false;
     }
-    if (unit_seq >= PF_STDIO_UNITS_HARD_CAP) {
-        return false;
-    }
+    size_t unit_bytes = 0;
     if (unit_seq < ctx->stdio_units_cap) {
         const stdio_unit_state_t *u = &ctx->stdio_units[unit_seq];
-        if (u->is_binary || u->bytes >= PF_STDIO_MAX_UNIT_BYTES) {
+        if (u->is_binary) {
             return false;
         }
+        unit_bytes = u->bytes;
     }
-    return true;
+    return stdio_allowed_bytes_for_unit(ctx, unit_bytes) > 0;
 }
 
 static bool stdio_ensure_buf(trace_ctx_t *ctx, size_t needed) {
@@ -778,13 +818,7 @@ static void handle_stdio_write_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval,
     if (!unit || unit->is_binary) {
         return;
     }
-    size_t unit_rem = (unit->bytes < PF_STDIO_MAX_UNIT_BYTES)
-                          ? (PF_STDIO_MAX_UNIT_BYTES - unit->bytes)
-                          : 0;
-    size_t total_rem = (ctx->stdio_total_bytes < PF_STDIO_MAX_TOTAL_BYTES)
-                           ? (PF_STDIO_MAX_TOTAL_BYTES - ctx->stdio_total_bytes)
-                           : 0;
-    size_t rem = unit_rem < total_rem ? unit_rem : total_rem;
+    size_t rem = stdio_allowed_bytes_for_unit(ctx, unit->bytes);
     if (rem == 0) {
         return;
     }
