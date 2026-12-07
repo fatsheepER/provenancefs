@@ -232,22 +232,22 @@ def test_pf_merge_conflicts_legacy_db_fallback_without_event_tables(tmp_path: Pa
 def test_honest_count_stale_mentions_ignores_truncated_top_counters() -> None:
     truncated = (
         "session: w2 | basis: #8 | head: #8\n"
-        "drafts: 8 | stale_artifacts: 2 | stale_commands: 10 | stale_tests: 4\n"
+        "drafts: 8 | stale_artifacts: 2 | stale_tests: 4\n"
         "DRAFTS (8):\n"
         "  results/run.npz@v4\n"
     )
     assert _count_stale_mentions(truncated) == (0, 0)
 
     rendered = (
-        "drafts: 8 | stale_artifacts: 2 | stale_commands: 10\n"
+        "drafts: 8 | stale_artifacts: 2 | stale_tests: 1\n"
         "STALE ARTIFACTS (2):\n"
         "  results/run.npz@v4\n"
         "STALE COMMANDS (1):\n"
         "  act_1: python3 sim.py\n"
         "STALE TESTS (1):\n"
-        "  act_2: pytest\n"
+        "  tests/test_sim.py::test_ok [pass, a2]\n"
     )
-    assert _count_stale_mentions(rendered) == (1, 2)
+    assert _count_stale_mentions(rendered) == (1, 1)
 
 
 # ---------------------------------------------------------------------------

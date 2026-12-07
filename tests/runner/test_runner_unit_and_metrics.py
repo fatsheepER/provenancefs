@@ -57,8 +57,8 @@ def test_workspace_prompts_are_symmetric_in_length_and_structure() -> None:
     assert "git push" not in pf_p
     assert "pf log [path[@vN]]" in pf_p or "pf log <path>[@vN]" in pf_p
     assert "pf show <path@vN|dN|aN>" in pf_p
-    # Keep prompt length balanced within a reasonable symmetric margin.
-    assert abs(len(git_p) - len(pf_p)) < 120
+    # Keep prompt length balanced within the strict TB4-R2 < 60 char symmetric margin.
+    assert abs(len(git_p) - len(pf_p)) < 60
 
 
 def test_run_host_git_forces_c_locale_despite_chinese_host_env(
@@ -354,6 +354,7 @@ def test_metrics_aggregates_all_five_groups_for_pf_arm(tmp_path: Path) -> None:
 
     assert loaded.artifact_freshness.stale_artifacts_notices == 1
     assert loaded.artifact_freshness.stale_commands_notices == 0
+    assert loaded.artifact_freshness.stale_tests_notices == 0
 
     assert loaded.negative_exp_compaction.discard_total == 2
     assert loaded.negative_exp_compaction.discard_with_note == 1

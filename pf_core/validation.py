@@ -176,10 +176,8 @@ class StatusReport:
             "recent_dead_ends": list(self.recent_dead_ends),
             "fresh": self.is_fresh,
             "stale_artifact_count": len(self.staleness.stale_artifacts),
-            "stale_command_count": len(self.staleness.stale_commands),
             "stale_test_count": len(self.staleness.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.staleness.stale_artifacts],
-            "stale_commands": [c.to_dict() for c in self.staleness.stale_commands],
             "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [
                 {
@@ -219,10 +217,8 @@ class CheckReport:
             "fresh": self.is_fresh,
             "draft_count": len(self.drafts),
             "stale_artifact_count": len(self.staleness.stale_artifacts),
-            "stale_command_count": len(self.staleness.stale_commands),
             "stale_test_count": len(self.staleness.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.staleness.stale_artifacts],
-            "stale_commands": [c.to_dict() for c in self.staleness.stale_commands],
             "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [a.to_dict() for a in self.recent_activities],
         }
@@ -747,7 +743,6 @@ class ValidationRunner:
             staleness = StalenessReport(
                 session_id=self.session,
                 stale_artifacts=imp.stale_artifacts,
-                stale_commands=imp.stale_commands,
                 stale_tests=imp.stale_tests,
             )
             target_paths = imp.target_paths
@@ -766,7 +761,7 @@ class ValidationRunner:
         )
 
     def impact(self, paths: Sequence[str] = (), *, cwd: str = ".") -> ImpactReport:
-        """Return impacted stale & fresh artifacts and commands for `paths` (or current drafts)."""
+        """Return impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
         freeze_boundary_if_possible(self.boundary)
         return self.staleness.impact(paths, cwd=cwd)
 

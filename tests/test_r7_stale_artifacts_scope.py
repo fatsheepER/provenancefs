@@ -425,7 +425,7 @@ def test_status_and_mutation_caps_with_mixed_tier_a_and_tier_b() -> None:
         basis=1,
         trunk_head=1,
         drafts=(),
-        staleness=StalenessReport(session_id="w2", stale_artifacts=mixed, stale_commands=()),
+        staleness=StalenessReport(session_id="w2", stale_artifacts=mixed),
     )
     txt = format_status_text(report, show_all=False)
     assert "stale_artifacts: 7 (+9 local)" in txt
@@ -631,35 +631,32 @@ def test_metrics_count_stale_mentions_zero_tier_a_and_positive_tier_a() -> None:
     zero_tier_a_line = "STALE ARTIFACTS (0): +64 unpublished local outside trunk dirs (pf status --all)"
     assert _count_stale_mentions(zero_tier_a_line) == (0, 0)
 
-    # Full `pf status` panel with 0 Tier A + 64 Tier B (and 0 stale commands) -> (0, 0).
+    # Full `pf status` panel with 0 Tier A + 64 Tier B (and 0 stale tests) -> (0, 0).
     full_zero_status = (
         "session: w2 | basis: #19 | head: #19\n"
-        "drafts: 64 | stale_artifacts: 0 (+64 local) | stale_commands: 0\n"
+        "drafts: 64 | stale_artifacts: 0 (+64 local) | stale_tests: 0\n"
         "STALE ARTIFACTS (0): +64 unpublished local outside trunk dirs (pf status --all)\n"
         "DRAFTS: none\n"
-        "STALE COMMANDS: none\n"
     )
     assert _count_stale_mentions(full_zero_status) == (0, 0)
 
     # Full `pf status` panel with Tier A == 1 (no Tier B) -> (1, 0).
     single_tier_a_status = (
         "session: w2 | basis: #19 | head: #19\n"
-        "drafts: 1 | stale_artifacts: 1 | stale_commands: 0\n"
+        "drafts: 1 | stale_artifacts: 1 | stale_tests: 0\n"
         "STALE ARTIFACTS: results/walk.npz@v1 (from solve.py@v1, now @v2)\n"
-        "STALE COMMANDS: none\n"
     )
     assert _count_stale_mentions(single_tier_a_status) == (1, 0)
 
     # Full `pf status` panel with Tier A == 3 + 64 Tier B -> (1, 0).
     mixed_tier_a_status = (
         "session: w2 | basis: #19 | head: #19\n"
-        "drafts: 64 | stale_artifacts: 3 (+64 local) | stale_commands: 0\n"
+        "drafts: 64 | stale_artifacts: 3 (+64 local) | stale_tests: 0\n"
         "STALE ARTIFACTS (3):\n"
         "  results/jump.npz@v17 (from submission/gen_run.py@v31, now @v34)\n"
         "  results/run.npz@v1 (from submission/solve.py@v2, now @v7)\n"
         "  results/walk.npz@v12 (from submission/solve.py@v2, now @v7)\n"
         "  +64 unpublished local stale artifact(s) outside trunk dirs (pf status --all)\n"
-        "STALE COMMANDS: none\n"
     )
     assert _count_stale_mentions(mixed_tier_a_status) == (1, 0)
 

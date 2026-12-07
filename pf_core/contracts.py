@@ -76,6 +76,7 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 #   conflict_count, state, created_at)
 # - pf_conflict_events(id, session_id, op, from_basis, head_pub, conflict_count,
 #   paths_json, kinds_json, created_at)
+# - pf_artifact_inputs(act_id, artifact_path, artifact_version, input_path, input_version)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -433,6 +434,7 @@ class TraceEventKind(StrEnum):
     RENAME = "rename"
     UNLINK = "unlink"
     EXEC = "exec"
+    PROC_EXIT = "proc_exit"
     CMD_END = "cmd_end"
     TRUNCATED = "truncated"
 
@@ -455,6 +457,7 @@ class TraceEventFrame:
     ts_ns: int
     pid: int
     ppid: int | None = None
+    tgid: int | None = None
     attempt_id: str | None = None
     syscall: str | None = None
     path: str | None = None
@@ -494,6 +497,7 @@ class TraceEventFrame:
         }
         optional_fields: dict[str, Any] = {
             "ppid": self.ppid,
+            "tgid": self.tgid,
             "attempt_id": self.attempt_id,
             "syscall": self.syscall,
             "path": self.path,
@@ -533,6 +537,7 @@ class TraceEventFrame:
             ts_ns=int(data["ts_ns"]),
             pid=int(data["pid"]),
             ppid=int(data["ppid"]) if data.get("ppid") is not None else None,
+            tgid=int(data["tgid"]) if data.get("tgid") is not None else None,
             attempt_id=data.get("attempt_id") or None,
             syscall=data.get("syscall") or None,
             path=data.get("path") or None,

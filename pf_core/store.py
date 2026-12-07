@@ -10,7 +10,7 @@ Unifies:
 Canonical path convention:
 - Root directory is `"/"`.
 - All other workspace paths are normalized workspace-relative POSIX paths without a
-  leading slash (e.g. `"submission/solve.py"`, `"results/walk.npz"`), matching
+  leading slash (e.g. `"src/app.py"`, `"results/walk.npz"`), matching
   `pf_core.contracts.normalize_relpath` and `pf_core.observer`.
 """
 
@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .cas import CasGcResult, CasPutResult, CasStore
+from .cas import CasGcResult, CasPutResult, CasStore, try_ficlone
 from .contracts import (
     STORE_SCHEMA_VERSION,
     CasObjectRef,
@@ -58,6 +58,10 @@ COMPRESSION_RAW = 0
 COMPRESSION_ZLIB = 1
 ZLIB_LEVEL = 6
 USER_VERSION = 2
+
+SEED_SCRATCH_DIRNAME = "seed_scratch"
+SEED_SCRATCH_MANIFEST_FILENAME = "seed_scratch_manifest.json"
+_SCRATCH_COPY_CHUNK_SIZE = 1024 * 1024  # 1 MiB fallback copy buffer
 
 SESSION_STATUSES = frozenset({"active", "done", "superseded"})
 
@@ -185,9 +189,21 @@ CREATE TABLE pf_activity_writes(
     path TEXT NOT NULL,
     version INTEGER NOT NULL REFERENCES versions(id),
     write_done_ns INTEGER,
+    exact_causal INTEGER,
     PRIMARY KEY(act_id, path, version)
 );
 CREATE INDEX pf_activity_writes_path ON pf_activity_writes(path, version);
+
+CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    artifact_path TEXT NOT NULL,
+    artifact_version INTEGER NOT NULL REFERENCES versions(id),
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, artifact_path, artifact_version, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
+    ON pf_artifact_inputs(input_path, input_version);
 
 CREATE TABLE pf_dead_ends(
     dead_end_id TEXT PRIMARY KEY,
@@ -398,6 +414,19 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
 """
 
+LINEAGE_SATELLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    artifact_path TEXT NOT NULL,
+    artifact_version INTEGER NOT NULL REFERENCES versions(id),
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, artifact_path, artifact_version, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
+    ON pf_artifact_inputs(input_path, input_version);
+"""
+
 
 class CasObjectMissingError(FileNotFoundError):
     """Raised when a Tier 2 version's CAS backing file has been garbage-collected or is absent."""
@@ -535,6 +564,133 @@ def _resolve_host_task_layer(host_task_policy: PolicyLayer | str | Path | None) 
     return load_pf_toml_file(host_task_policy, source=PolicySource.HOST_TASK)
 
 
+def _is_vcs_git_path(relpath: str) -> bool:
+    return relpath == ".git" or relpath.endswith("/.git")
+
+
+def _write_all_fd(fd: int, buf: bytes) -> None:
+    view = memoryview(buf)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write while copying scratch file")
+        written += n
+
+
+def _clone_file_reflink(
+    src: Path,
+    dst: Path,
+    st: os.stat_result,
+    *,
+    prefer_reflink: bool = True,
+) -> bool:
+    """Copy a regular file preferring Linux Btrfs `ioctl(FICLONE)` with clean copy fallback."""
+    used_reflink = False
+    src_fd = os.open(src, os.O_RDONLY)
+    try:
+        dst_fd = os.open(dst, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            if prefer_reflink and st.st_size > 0:
+                used_reflink = try_ficlone(src_fd, dst_fd)
+            if not used_reflink and st.st_size > 0:
+                while True:
+                    chunk = os.read(src_fd, _SCRATCH_COPY_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    _write_all_fd(dst_fd, chunk)
+            with suppress(OSError):
+                os.fchmod(dst_fd, stat.S_IMODE(st.st_mode))
+            with suppress(OSError):
+                os.utime(dst_fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+    return used_reflink
+
+
+def _clone_entry_reflink(
+    src: Path,
+    dst: Path,
+    *,
+    prefer_reflink: bool = True,
+) -> dict[str, int]:
+    """Clone a file, symlink, or directory subtree using O(1) `FICLONE` with copy fallback."""
+    counts = {
+        "dirs": 0,
+        "files": 0,
+        "symlinks": 0,
+        "ficlone_files": 0,
+        "copy_files": 0,
+    }
+    root_st = os.lstat(src)
+    if stat.S_ISLNK(root_st.st_mode):
+        dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            _unlink_force(dst)
+        os.symlink(os.readlink(src), dst)
+        counts["symlinks"] += 1
+        return counts
+    if stat.S_ISREG(root_st.st_mode):
+        dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            _unlink_force(dst)
+        used_reflink = _clone_file_reflink(src, dst, root_st, prefer_reflink=prefer_reflink)
+        counts["files"] += 1
+        counts["ficlone_files" if used_reflink else "copy_files"] += 1
+        return counts
+    if not stat.S_ISDIR(root_st.st_mode):
+        return counts
+
+    dir_finalize: list[tuple[Path, os.stat_result]] = []
+    stack: list[tuple[Path, Path, os.stat_result]] = [(src, dst, root_st)]
+    while stack:
+        cur_src, cur_dst, cur_st = stack.pop()
+        cur_dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if cur_dst.is_symlink() or (cur_dst.exists() and not cur_dst.is_dir()):
+            _unlink_force(cur_dst)
+        cur_dst.mkdir(mode=0o755, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(cur_dst, stat.S_IMODE(cur_st.st_mode) | 0o700)
+        counts["dirs"] += 1
+        dir_finalize.append((cur_dst, cur_st))
+
+        with os.scandir(cur_src) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            child_src = Path(entry.path)
+            child_dst = cur_dst / entry.name
+            child_st = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(child_st.st_mode):
+                if child_dst.exists() or child_dst.is_symlink():
+                    _unlink_force(child_dst)
+                os.symlink(os.readlink(child_src), child_dst)
+                counts["symlinks"] += 1
+            elif stat.S_ISDIR(child_st.st_mode):
+                stack.append((child_src, child_dst, child_st))
+            elif stat.S_ISREG(child_st.st_mode):
+                if child_dst.exists() or child_dst.is_symlink():
+                    _unlink_force(child_dst)
+                used_reflink = _clone_file_reflink(
+                    child_src,
+                    child_dst,
+                    child_st,
+                    prefer_reflink=prefer_reflink,
+                )
+                counts["files"] += 1
+                counts["ficlone_files" if used_reflink else "copy_files"] += 1
+
+    # Restore exact directory permissions & timestamps bottom-up so read-only dirs stay intact.
+    for cur_dst, cur_st in reversed(dir_finalize):
+        with suppress(OSError):
+            os.utime(cur_dst, ns=(cur_st.st_atime_ns, cur_st.st_mtime_ns))
+        with suppress(OSError):
+            os.chmod(cur_dst, stat.S_IMODE(cur_st.st_mode))
+    return counts
+
+
 class Store:
     """Host-side ProvenanceFS v2 store backed by SQLite WAL + Btrfs FICLONE CAS."""
 
@@ -641,12 +797,14 @@ class Store:
                         )
 
     def ensure_lineage_columns(self) -> None:
-        """Idempotently add nullable happens-before timestamp columns on writable v2 stores."""
+        """Idempotently add nullable lineage columns and satellite table on writable v2 stores."""
         if self._read_only:
             return
+        self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column in (
             ("pf_activity_reads", "first_read_ns"),
             ("pf_activity_writes", "write_done_ns"),
+            ("pf_activity_writes", "exact_causal"),
         ):
             cols = {
                 str(row["name"])
@@ -670,6 +828,64 @@ class Store:
     @property
     def sessions_root(self) -> Path:
         return self._sessions_root
+
+    @property
+    def seed_scratch_dir(self) -> Path:
+        return self.state_dir / SEED_SCRATCH_DIRNAME
+
+    @property
+    def seed_scratch_manifest_path(self) -> Path:
+        return self.state_dir / SEED_SCRATCH_MANIFEST_FILENAME
+
+    def seed_scratch_entries(self) -> tuple[str, ...]:
+        """Return recorded Tier 3 scratch seed subtrees (zero SQLite storage)."""
+        manifest = self.seed_scratch_manifest_path
+        if not manifest.is_file():
+            return ()
+        try:
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ()
+        raw_entries = payload.get("entries") if isinstance(payload, dict) else None
+        if not isinstance(raw_entries, list):
+            return ()
+        out: list[str] = []
+        for item in raw_entries:
+            if isinstance(item, str) and item.strip():
+                with suppress(ValueError):
+                    out.append(normalize_relpath(item))
+        return tuple(out)
+
+    def _populate_session_scratch(
+        self,
+        session: str,
+        *,
+        prefer_reflink: bool = True,
+    ) -> dict[str, int]:
+        """Clone recorded seed Tier 3 subtrees into `session_scratch_dir` via FICLONE/fallback."""
+        totals = {
+            "entries": 0,
+            "dirs": 0,
+            "files": 0,
+            "symlinks": 0,
+            "ficlone_files": 0,
+            "copy_files": 0,
+        }
+        entries = self.seed_scratch_entries()
+        if not entries or not self.seed_scratch_dir.is_dir():
+            return totals
+        scratch_root = self.session_scratch_dir(session)
+        scratch_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        for rel in entries:
+            src = self.seed_scratch_dir / rel
+            if not src.exists() and not src.is_symlink():
+                continue
+            dst = self.scratch_file_path(session, rel)
+            stats = _clone_entry_reflink(src, dst, prefer_reflink=prefer_reflink)
+            totals["entries"] += 1
+            for k in ("dirs", "files", "symlinks", "ficlone_files", "copy_files"):
+                totals[k] += stats[k]
+        return totals
 
     @property
     def host_task_layer(self) -> PolicyLayer | None:
@@ -789,6 +1005,10 @@ class Store:
         # Ensure CAS writes go directly into final state_dir (`db_path.parent`).
         store.cas.ensure_initialized()
         now_iso = _utc_now_iso()
+        seed_scratch_entries: list[str] = []
+        seed_scratch_dir = db_path.parent / SEED_SCRATCH_DIRNAME
+        seed_scratch_manifest = db_path.parent / SEED_SCRATCH_MANIFEST_FILENAME
+        linked_final_db = False
 
         try:
             store.db.execute("PRAGMA journal_mode=WAL")
@@ -841,7 +1061,8 @@ class Store:
                         root_st = os.fstat(dirfd)
                         _add_seeded("/", Tier.SOURCE, stat.S_IFDIR | stat.S_IMODE(root_st.st_mode), root_st.st_mtime_ns)
 
-                    # Prune Tier 3 directories from traversal so scratch trees are never indexed.
+                    # Prune Tier 3 directories from traversal so scratch trees are never indexed
+                    # in SQLite, while recording non-`.git` subtrees for zero-copy dispatch init.
                     kept_dirs: list[str] = []
                     for dname in sorted(dirnames):
                         rel = dname if rel_dir == Path(".") else f"{rel_dir.as_posix()}/{dname}"
@@ -852,6 +1073,8 @@ class Store:
                             continue
                         decision = policy.classify_path(rel, mode=st.st_mode)
                         if decision.tier == Tier.SCRATCH:
+                            if not _is_vcs_git_path(rel):
+                                seed_scratch_entries.append(rel)
                             continue
                         _add_seeded(rel, Tier.SOURCE, stat.S_IFDIR | stat.S_IMODE(st.st_mode), st.st_mtime_ns)
                         kept_dirs.append(dname)
@@ -862,6 +1085,8 @@ class Store:
                         st = os.stat(fname, dir_fd=dirfd, follow_symlinks=False)
                         if stat.S_ISLNK(st.st_mode):
                             if policy.is_scratch(rel, mode=st.st_mode):
+                                if not _is_vcs_git_path(rel):
+                                    seed_scratch_entries.append(rel)
                                 continue
                             target = os.readlink(fname, dir_fd=dirfd)
                             if strict_symlinks:
@@ -877,6 +1102,8 @@ class Store:
                         full_src = Path(dirpath) / fname
                         decision = policy.classify_file(rel, full_src, mode=st.st_mode)
                         if decision.tier == Tier.SCRATCH:
+                            if not _is_vcs_git_path(rel):
+                                seed_scratch_entries.append(rel)
                             continue
                         if decision.tier == Tier.ARTIFACT:
                             put = store.cas.put_file(full_src, prefer_reflink=prefer_reflink)
@@ -901,14 +1128,39 @@ class Store:
                             )
             store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             store.close()
+
+            unique_scratch = sorted(set(seed_scratch_entries))
+            if unique_scratch:
+                _rmtree_force(seed_scratch_dir)
+                seed_scratch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for rel in unique_scratch:
+                    _clone_entry_reflink(
+                        src_root / rel,
+                        seed_scratch_dir / rel,
+                        prefer_reflink=prefer_reflink,
+                    )
+                tmp_manifest = db_path.parent / f".{SEED_SCRATCH_MANIFEST_FILENAME}.{os.getpid()}.tmp"
+                try:
+                    tmp_manifest.write_text(
+                        json.dumps({"version": 1, "entries": unique_scratch}, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_manifest, seed_scratch_manifest)
+                finally:
+                    _unlink_force(tmp_manifest)
+
             # Clean any empty WAL/SHM sidecars of tmp_db before linking final db_path.
             for suffix in ("-wal", "-shm"):
                 Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
             os.link(tmp_db, db_path)
+            linked_final_db = True
         finally:
             store.close()
             for suffix in ("", "-wal", "-shm"):
                 Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
+            if not linked_final_db:
+                _rmtree_force(seed_scratch_dir)
+                _unlink_force(seed_scratch_manifest)
 
         return cls(db_path, sessions_root=sessions_root, host_task_policy=host_layer, plugins=plugins)
 
@@ -1523,6 +1775,7 @@ class Store:
         *,
         worker_id: str | None = None,
         publication: int | None = None,
+        prefer_reflink: bool = True,
     ) -> int:
         """Create a new isolated session branched from `publication` (default: latest trunk)."""
         sid = _safe_session_name(session)
@@ -1560,6 +1813,7 @@ class Store:
                 """,
                 (sid, publication),
             )
+        self._populate_session_scratch(sid, prefer_reflink=prefer_reflink)
         return publication
 
     def session(self, session: str) -> sqlite3.Row:

@@ -141,7 +141,7 @@ def test_real_fuse_pf_trace_stale_artifacts_and_clear(
             assert st1.returncode == 0
             st1_text = st1.stdout.decode()
             assert "STALE ARTIFACTS: none" in st1_text
-            assert "STALE COMMANDS: none" in st1_text
+            assert "STALE COMMANDS" not in st1_text
 
             walk_v = host_store.versions_for_path("results/walk.npz")
             assert len(walk_v) == 1
@@ -163,19 +163,22 @@ def test_real_fuse_pf_trace_stale_artifacts_and_clear(
             assert st2.returncode == 0
             st2_text = st2.stdout.decode()
             assert "STALE ARTIFACTS: results/walk.npz@v1 (from solve.py@v1, now @v2)" in st2_text
-            assert "STALE COMMANDS: a1: python3 solve.py" in st2_text
+            assert "STALE COMMANDS" not in st2_text
 
             imp2 = _run_pf_cli(pf_bin, rpc_sock, ["impact", "solve.py"], cwd=mnt)
             assert imp2.returncode == 0
             imp2_text = imp2.stdout.decode()
             assert "STALE ARTIFACTS: results/walk.npz@v1 (from solve.py@v1, now @v2)" in imp2_text
-            assert "STALE COMMANDS: a1: python3 solve.py" in imp2_text
+            assert "STALE COMMANDS" not in imp2_text
 
             chk2 = _run_pf_cli(pf_bin, rpc_sock, ["check", "--json"], cwd=mnt)
             assert chk2.returncode == 0  # non-blocking!
             chk2_data = json.loads(chk2.stdout.decode())
             assert chk2_data["fresh"] is False
             assert chk2_data["stale_artifact_count"] == 1
+            assert chk2_data["stale_artifacts"][0]["producer_act_id"] == "a1"
+            assert chk2_data["stale_artifacts"][0]["producer_cmd"] == "python3 solve.py"
+            assert "stale_commands" not in chk2_data
 
             # Step 4: Re-run `pf run -- python3 solve.py` -> generates walk.npz@v2 -> clears staleness!
             r2 = _run_pf_cli(pf_bin, rpc_sock, ["run", "--", "python3", "solve.py"], cwd=mnt)
@@ -186,13 +189,13 @@ def test_real_fuse_pf_trace_stale_artifacts_and_clear(
             assert st3.returncode == 0
             st3_text = st3.stdout.decode()
             assert "STALE ARTIFACTS: none" in st3_text
-            assert "STALE COMMANDS: none" in st3_text
+            assert "STALE COMMANDS" not in st3_text
 
             imp3 = _run_pf_cli(pf_bin, rpc_sock, ["impact", "solve.py"], cwd=mnt)
             assert imp3.returncode == 0
             imp3_text = imp3.stdout.decode()
             assert "STALE ARTIFACTS: none" in imp3_text
-            assert "STALE COMMANDS: none" in imp3_text
+            assert "STALE COMMANDS" not in imp3_text
             assert "FRESH ARTIFACTS: results/walk.npz@v2" in imp3_text
 
             walk_v_after = host_store.versions_for_path("results/walk.npz")

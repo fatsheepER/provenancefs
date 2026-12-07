@@ -97,17 +97,14 @@ from .rpc import PFRpcServer, PfRpcServer, RpcRequestDispatcher, send_rpc_reques
 from .snapshot_view import EphemeralSnapshotView, MountedSnapshot
 from .staleness import (
     DependentArtifact,
-    DependentCommand,
     DependentTest,
     ImpactReport,
     InputDrift,
     LiveFileNode,
     StaleArtifactDetail,
-    StaleCommandRecord,
     StalenessEngine,
     StalenessReport,
     StaleTestRecord,
-    normalize_command_key,
 )
 from .store import Store
 from .validation import (
@@ -145,7 +142,6 @@ __all__ = [
     "DeadEndRecord",
     "DeadEndSummary",
     "DependentArtifact",
-    "DependentCommand",
     "DependentTest",
     "DiscardResult",
     "DraftEntry",
@@ -184,7 +180,6 @@ __all__ = [
     "STORE_SCHEMA_VERSION",
     "SemanticsPlugin",
     "StaleArtifactDetail",
-    "StaleCommandRecord",
     "StaleTestRecord",
     "StalenessEngine",
     "StalenessReport",
@@ -235,7 +230,6 @@ __all__ = [
     "lineage",
     "list_activities",
     "list_dead_ends",
-    "normalize_command_key",
     "normalize_test_status",
     "parse_file_ref",
     "parse_pf_toml",

@@ -338,7 +338,14 @@ def test_pf_legacy_sync_receipt_fallback_excludes_noop_and_help(tmp_path: Path) 
 
 def test_stale_notice_counting_from_pf_status_and_check_receipts(tmp_path: Path) -> None:
     run_dir = tmp_path / "run-pf-stale-notices"
-    stale_cmd_out = (
+    stale_test_out = (
+        "session: w1 | basis: #2 | head: #2\n"
+        "drafts: 0 | stale_artifacts: 0 | stale_tests: 1\n"
+        "STALE ARTIFACTS: none\n"
+        "STALE TESTS (1):\n"
+        "  tests/test_check.py::test_visible [pass, a35] (from tools/check.py@v1, now @v5)\n"
+    )
+    legacy_cmd_out = (
         "session: w1 | basis: #2 | head: #2\n"
         "drafts: 0 | stale_artifacts: 0 | stale_commands: 1\n"
         "STALE ARTIFACTS: none\n"
@@ -351,21 +358,23 @@ def test_stale_notice_counting_from_pf_status_and_check_receipts(tmp_path: Path)
     )
     w1_dir = run_dir / WORKERS_DIRNAME / "w1"
     with archive(w1_dir) as db, db:
-        _insert_receipt(db, "L1", "c1", "bash", {"command": "pf status"}, {"exit_code": 0, "output": stale_cmd_out})
+        _insert_receipt(db, "L1", "c1", "bash", {"command": "pf status"}, {"exit_code": 0, "output": stale_test_out})
         _insert_receipt(db, "L2", "c2", "bash", {"command": "pf check"}, {"exit_code": 0, "output": stale_art_out})
+        _insert_receipt(db, "L3", "c3", "bash", {"command": "pf status"}, {"exit_code": 0, "output": legacy_cmd_out})
         _insert_receipt(
             db,
-            "L3",
-            "c3",
+            "L4",
+            "c4",
             "bash",
             {"command": "pf status | head -2"},
-            {"exit_code": 0, "output": "session: w1 | basis: #2 | head: #2\ndrafts: 0 | stale_artifacts: 0 | stale_commands: 1\n"},
+            {"exit_code": 0, "output": "session: w1 | basis: #2 | head: #2\ndrafts: 0 | stale_artifacts: 0 | stale_tests: 1\n"},
         )
 
     _write_run_state(run_dir, arm=Arm.PF, run_id="TB4-R1-4.1-PF-012")
     summary = collect_summary_metrics(run_dir)
-    # Truncated `pf status | head -2` omits STALE COMMANDS details, so only the rendered section in L1 is counted.
-    assert summary.artifact_freshness.stale_commands_notices == 1
+    # Truncated `pf status | head -2` omits STALE TESTS details, and legacy STALE COMMANDS is no longer scanned.
+    assert summary.artifact_freshness.stale_tests_notices == 1
+    assert summary.artifact_freshness.stale_commands_notices == 0
     assert summary.artifact_freshness.stale_artifacts_notices == 1
 
 

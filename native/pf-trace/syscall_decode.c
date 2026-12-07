@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,14 @@
 
 #ifndef SYS_openat2
 #define SYS_openat2 437
+#endif
+
+#ifndef SYS_clone3
+#define SYS_clone3 435
+#endif
+
+#ifndef CLONE_THREAD
+#define CLONE_THREAD 0x00010000
 #endif
 
 #ifndef AT_EMPTY_PATH
@@ -65,6 +74,8 @@ static bool is_fd_directory(pid_t tid, int fd) {
 
 static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t args[6]) {
     pending_clear(&t->pending);
+    t->clone_flags_known = false;
+    t->clone_is_thread = false;
 
     /* We target Linux x86-64 (AUDIT_ARCH_X86_64). */
     if (arch != AUDIT_ARCH_X86_64) {
@@ -75,6 +86,23 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
     char raw_dst[PF_MAX_PATH];
 
     switch (nr) {
+    case SYS_clone: {
+        uint64_t flags = args[0];
+        t->clone_flags_known = true;
+        t->clone_is_thread = ((flags & (uint64_t)CLONE_THREAD) != 0);
+        break;
+    }
+    case SYS_clone3: {
+        uintptr_t cl_args_ptr = (uintptr_t)args[0];
+        uint64_t cl_size = args[1];
+        uint64_t flags = 0;
+        if (cl_size >= sizeof(uint64_t) &&
+            read_tracee_bytes(t->tid, cl_args_ptr, &flags, sizeof(flags)) == 0) {
+            t->clone_flags_known = true;
+            t->clone_is_thread = ((flags & (uint64_t)CLONE_THREAD) != 0);
+        }
+        break;
+    }
     case SYS_open: {
         uint64_t flags = (uint32_t)args[1];
         if ((flags & (uint64_t)(O_DIRECTORY | O_PATH)) != 0) {
@@ -287,27 +315,28 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
             }
         }
         if (path && path[0] != '\0') {
-            emit_open_event(ctx->out_fd, ts_ns, t->tid, t->ppid, ctx->attempt_id,
+            emit_open_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                             t->pending.syscall_name, path, t->pending.mode, t->pending.flags);
         }
         break;
     }
     case PENDING_RENAME:
         if (t->pending.path && t->pending.dst_path) {
-            emit_rename_event(ctx->out_fd, ts_ns, t->tid, t->ppid, ctx->attempt_id,
+            emit_rename_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                               t->pending.syscall_name, t->pending.path, t->pending.dst_path,
                               t->pending.has_flags, t->pending.flags);
         }
         break;
     case PENDING_UNLINK:
         if (t->pending.path) {
-            emit_unlink_event(ctx->out_fd, ts_ns, t->tid, t->ppid, ctx->attempt_id,
+            emit_unlink_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                               t->pending.syscall_name, t->pending.path,
                               t->pending.has_flags, t->pending.flags);
         }
         break;
     case PENDING_EXEC: {
         /* Fallback only if PTRACE_EVENT_EXEC did not already consume pending. */
+        t->tgid = t->tid;
         const char *path = t->pending.path;
         char exe_buf[PF_MAX_PATH];
         if (!path || path[0] == '\0') {
@@ -316,9 +345,10 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
             }
         }
         if (path && path[0] != '\0') {
-            emit_exec_event(ctx->out_fd, ts_ns, t->tid, t->ppid, ctx->attempt_id,
-                            t->pending.syscall_name, path, t->pending.cwd);
+            emit_exec_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, t->spawn_ns,
+                            ctx->attempt_id, t->pending.syscall_name, path, t->pending.cwd);
         }
+        t->spawn_ns = 0;
         break;
     }
     default:
@@ -362,11 +392,13 @@ void handle_exec_event(trace_ctx_t *ctx, tracee_t *t, pid_t former_tid, tracee_t
         cwd = cwd_buf;
     }
 
+    t->tgid = t->tid;
     if (path && path[0] != '\0') {
-        emit_exec_event(ctx->out_fd, realtime_ns(), t->tid, t->ppid, ctx->attempt_id,
-                        sc_name, path, cwd);
+        emit_exec_event(ctx->out_fd, realtime_ns(), t->tid, t->ppid, t->tgid, t->spawn_ns,
+                        ctx->attempt_id, sc_name, path, cwd);
     }
 
+    t->spawn_ns = 0;
     pending_clear(&t->pending);
     t->in_syscall = false;
 }

@@ -48,6 +48,7 @@ from pf_plugins.harbor.adapter import HarborAdapter
 from pf_plugins.harbor.results import VerificationResult
 from pf_plugins.harbor.spec import HarborTaskSpec
 from pf_runner.board import (
+    INTEGRATION_TOPOLOGY_HINT,
     BoardEventAction,
     BoardRpcServer,
     BoardService,
@@ -103,19 +104,36 @@ RUN_CONFIG_FILENAME = "run_config.json"
 RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS_ROOT = Path.home() / "codes" / "terminal-bench" / "tasks"
+
+# ---------------------------------------------------------------------------
+# TB4-R2 cross-task frozen orchestration constants (100% symmetric across arms)
+# Do NOT tune per-task; any adjustment requires a new experiment round freeze.
+# ---------------------------------------------------------------------------
 DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC = 300.0
 DEFAULT_COLD_START_STALL_TIMEOUT_SEC = 120.0
 DEFAULT_COLD_START_SETTLE_SEC = 30.0
 DEFAULT_COLD_START_PLANNING_MAX_TURNS = 8
 DEFAULT_SHUTDOWN_GRACE_SEC = 20.0
 DEFAULT_MIDRUN_IDLE_WAKE_SEC = 240.0
-DEFAULT_MIDRUN_IDLE_EARLY_SEC = 120.0
-DEFAULT_MIDRUN_IDLE_STAGGER_SEC = 30.0
-DEFAULT_MAX_MIDRUN_IDLE_PROBES = 2
+DEFAULT_MAX_MIDRUN_IDLE_PROBES = 1
 DEFAULT_HOLD_REMINDER_AGE_SEC = 1500.0
 DEFAULT_HOLD_REMINDER_COOLDOWN_SEC = 900.0
 DEFAULT_OFFBOARD_BASH_THRESHOLD = 3
 DEFAULT_OFFBOARD_REMINDER_COOLDOWN_SEC = 300.0
+
+FROZEN_ORCHESTRATION_CONSTANTS: dict[str, float | int] = {
+    "cold_start_barrier_timeout_sec": DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC,
+    "cold_start_stall_timeout_sec": DEFAULT_COLD_START_STALL_TIMEOUT_SEC,
+    "cold_start_settle_sec": DEFAULT_COLD_START_SETTLE_SEC,
+    "cold_start_planning_max_turns": DEFAULT_COLD_START_PLANNING_MAX_TURNS,
+    "shutdown_grace_sec": DEFAULT_SHUTDOWN_GRACE_SEC,
+    "idle_wake_sec": DEFAULT_MIDRUN_IDLE_WAKE_SEC,
+    "max_idle_probes": DEFAULT_MAX_MIDRUN_IDLE_PROBES,
+    "hold_reminder_age_sec": DEFAULT_HOLD_REMINDER_AGE_SEC,
+    "hold_reminder_cooldown_sec": DEFAULT_HOLD_REMINDER_COOLDOWN_SEC,
+    "offboard_bash_threshold": DEFAULT_OFFBOARD_BASH_THRESHOLD,
+    "offboard_reminder_cooldown_sec": DEFAULT_OFFBOARD_REMINDER_COOLDOWN_SEC,
+}
 _AMBIENT_BOARD_SNAPSHOT_MAX_CHARS = 4_000
 
 
@@ -169,21 +187,75 @@ class _WorkerContainerDeadError(RuntimeError):
     """Internal signal raised when a worker's Docker container is no longer running."""
 
 
+@dataclass(frozen=True, slots=True)
+class RepoMetadata:
+    """Startup repository provenance snapshot (best-effort, never raises or blocks)."""
+
+    repo_root: str
+    git_commit_short: str
+    git_dirty: bool
+
+
 def current_git_commit_short(repo_root: Path = REPO_ROOT) -> str:
     """Return the 7-char HEAD commit hash of `repo_root` (or `'unknown'` if unavailable)."""
-    proc = subprocess.run(
-        ["git", "rev-parse", "--short=7", "HEAD"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=5.0,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
     if proc.returncode == 0:
         val = proc.stdout.strip()
         if val:
             return val[:7]
     return "unknown"
+
+
+def current_git_dirty(repo_root: Path = REPO_ROOT) -> bool:
+    """Return True if `repo_root` has uncommitted or untracked changes (False if clean or unavailable)."""
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    return bool(proc.stdout.strip())
+
+
+def collect_repo_metadata(repo_root: Path = REPO_ROOT) -> RepoMetadata:
+    """Collect `(repo_root, git_commit_short, git_dirty)` with graceful fallback outside Git."""
+    resolved = Path(repo_root).expanduser().resolve()
+    effective_root = str(resolved)
+    try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(resolved),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if top.returncode == 0 and top.stdout.strip():
+            effective_root = str(Path(top.stdout.strip()).resolve())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return RepoMetadata(
+        repo_root=effective_root,
+        git_commit_short=current_git_commit_short(resolved),
+        git_dirty=current_git_dirty(resolved),
+    )
 
 
 def resolve_task_dir(task_ref: str | Path, *, tasks_root: Path = DEFAULT_TASKS_ROOT) -> Path:
@@ -408,17 +480,7 @@ def _build_worker_initial_prompt(
     board_snapshot: str = "",
 ) -> str:
     if worker_index == 1:
-        role_prompt = (
-            build_worker1_kickoff_prompt(workers_count=workers_count)
-            + " Keep your kickoff fast: do a brief structural read-only inspection (task statement, config, entrypoints), "
-            "post all 3-6 concrete, independent subtasks together in a single batch/turn "
-            '(e.g. chained `board post ... && board post ...`) promptly within your first 1-2 quick '
-            "exploration turns, BEFORE running exploratory/prototype Python scripts, editing source files, "
-            "or doing deep mathematical derivation or implementation, so every waiting peer worker "
-            "wakes with a distinct task to claim right away. "
-            'Use `board note "<short broadcast>"` (never `board post`) for announcements or status notes, '
-            'and `board cancel <id> -m "<reason>"` to withdraw any duplicate or mistaken task.'
-        )
+        role_prompt = build_worker1_kickoff_prompt(workers_count=workers_count)
     else:
         role_prompt = _build_peer_kickoff_prompt(
             worker_index=worker_index,
@@ -444,7 +506,7 @@ def _build_worker_initial_prompt(
 
 
 def _build_midrun_idle_wake_prompt(board_snapshot: str = "") -> str:
-    """Build bounded mid-run anti-starvation wake prompt with 3 crisp choices and live board snapshot."""
+    """Build bounded mid-run idle wake prompt with silent-wait as primary option and live board snapshot."""
     snapshot_block = (
         f"\n\nCurrent board snapshot (`board list`):\n```text\n{board_snapshot}\n```"
         if board_snapshot
@@ -452,12 +514,12 @@ def _build_midrun_idle_wake_prompt(board_snapshot: str = "") -> str:
     )
     return (
         "There are currently 0 open tasks while one or more peers are working on `in_progress` tasks "
-        "and at least one normal task is already `done`. Choose ONE option:\n"
-        '1. Post and claim 1 orthogonal verification, hidden-config stress test, or bug-fix task on a `done` module '
-        'atomically via `board post "<title>" --claim` (NEVER duplicate or overlap with an `in_progress` peer\'s task).\n'
-        "2. Post a brief `board note` if you have a useful finding or coordination tip for peers.\n"
-        "3. Reply briefly (no tool calls) to return to silent waiting if no high-value orthogonal work is needed — "
-        "do not invent busywork."
+        f"and at least one normal task is already `done`. {INTEGRATION_TOPOLOGY_HINT}. Choose ONE option:\n"
+        "1. Stay silent / wait (reply briefly with no tool calls) if all core deliverables are already covered by tasks — "
+        "do not invent non-essential polish or busywork.\n"
+        '2. Post and claim 1 concrete task atomically via `board post "<title>" --claim` ONLY for a missing core deliverable '
+        "or a real blocking defect on a `done` module (NEVER duplicate or overlap with an `in_progress` peer's task).\n"
+        "3. Post a brief `board note` if you have a concrete finding or coordination tip for peers."
         f"{snapshot_block}"
     )
 
@@ -654,14 +716,14 @@ class RunConfig:
     cold_start_settle_sec: float = DEFAULT_COLD_START_SETTLE_SEC
     shutdown_grace_sec: float = DEFAULT_SHUTDOWN_GRACE_SEC
     midrun_idle_wake_sec: float = DEFAULT_MIDRUN_IDLE_WAKE_SEC
-    midrun_idle_early_sec: float = DEFAULT_MIDRUN_IDLE_EARLY_SEC
-    midrun_idle_stagger_sec: float = DEFAULT_MIDRUN_IDLE_STAGGER_SEC
     max_midrun_idle_probes: int = DEFAULT_MAX_MIDRUN_IDLE_PROBES
     hold_reminder_age_sec: float = DEFAULT_HOLD_REMINDER_AGE_SEC
     hold_reminder_cooldown_sec: float = DEFAULT_HOLD_REMINDER_COOLDOWN_SEC
     offboard_bash_threshold: int = DEFAULT_OFFBOARD_BASH_THRESHOLD
     offboard_reminder_cooldown_sec: float = DEFAULT_OFFBOARD_REMINDER_COOLDOWN_SEC
+    repo_root: str | Path | None = None
     git_commit_short: str | None = None
+    git_dirty: bool | None = None
     # Injectable hooks for deterministic unit & Mock Provider E2E testing.
     transport: Callable[..., dict[str, Any]] = send
     transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
@@ -690,7 +752,30 @@ class MultiWorkerOrchestrator:
         self.adapter = adapter or HarborAdapter()
         self.spec: HarborTaskSpec = self.adapter.load_task(config.task_dir)
         self.worker_ids: tuple[str, ...] = tuple(f"w{i}" for i in range(1, config.workers_count + 1))
-        self.git_commit_short = config.git_commit_short or current_git_commit_short()
+        needs_meta = (
+            config.repo_root is None
+            or config.git_commit_short is None
+            or config.git_dirty is None
+        )
+        repo_meta: RepoMetadata | None = None
+        if needs_meta:
+            probe_root = Path(config.repo_root) if config.repo_root is not None else REPO_ROOT
+            repo_meta = collect_repo_metadata(probe_root)
+        self.repo_root: str = (
+            str(Path(config.repo_root).expanduser().resolve())
+            if config.repo_root is not None
+            else (repo_meta.repo_root if repo_meta is not None else str(REPO_ROOT.resolve()))
+        )
+        self.git_commit_short: str = (
+            config.git_commit_short
+            if config.git_commit_short is not None
+            else (repo_meta.git_commit_short if repo_meta is not None else "unknown")
+        )
+        self.git_dirty: bool = (
+            bool(config.git_dirty)
+            if config.git_dirty is not None
+            else (repo_meta.git_dirty if repo_meta is not None else False)
+        )
 
         self._lock = threading.RLock()
         self._stop_event: threading.Event = _SignalSafeEvent()
@@ -707,9 +792,7 @@ class MultiWorkerOrchestrator:
         self._worker_completed_sessions: set[str] = set()
         self._idle_parked_workers: set[str] = set()
         self._idle_parked_since: dict[str, float] = {}
-        self._idle_parked_watermark: dict[str, tuple[int, int]] = {}
         self._midrun_probe_count: dict[str, int] = {wid: 0 for wid in self.worker_ids}
-        self._last_midrun_wake_mono: float | None = None
         self._last_hold_reminder_mono: dict[str, float] = {}
         self._cold_start_barrier_released = threading.Event()
         self._cold_start_barrier_timed_out = False
@@ -757,6 +840,18 @@ class MultiWorkerOrchestrator:
                     message=f"run_id {self.config.run_id!r} does not match TB4-R1-x.y-{{Git,PF}}-NNN convention; proceeding.",
                     expected="TB4-R1-x.y-{Git,PF}-NNN",
                     actual=self.config.run_id,
+                )
+            )
+        if self.git_dirty:
+            warnings.append(
+                IntegrityWarning(
+                    code="git_dirty",
+                    message=(
+                        f"Repository {self.repo_root} has uncommitted changes (git_dirty=true); "
+                        "proceeding under operator sovereignty."
+                    ),
+                    expected="clean",
+                    actual="dirty",
                 )
             )
 
@@ -813,6 +908,19 @@ class MultiWorkerOrchestrator:
                     self._original_wall_timeout_sec = raw_orig_wall
                 if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
                     self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
+                saved_repo_root = saved_cfg.get("repo_root")
+                if isinstance(saved_repo_root, str) and saved_repo_root and saved_repo_root != self.repo_root:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="repo_root_drift",
+                            message=(
+                                "Repository root changed since saved run_config.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=saved_repo_root,
+                            actual=self.repo_root,
+                        )
+                    )
 
             # Checksum verification on run_state.json (warn-only!).
             if saved_cfg is not None and saved_state_raw is not None:
@@ -975,7 +1083,9 @@ class MultiWorkerOrchestrator:
             "reasoning_summary": self.config.provider.reasoning_summary,
             "api_key_env": self.config.provider.api_key_env,
             "max_request_seconds": self.config.provider.max_request_seconds,
+            "repo_root": self.repo_root,
             "git_commit_short": self.git_commit_short,
+            "git_dirty": self.git_dirty,
             "wall_timeout_sec": persisted_wall_timeout,
             "max_total_tokens": self.config.max_total_tokens,
             "compact_threshold_tokens": self.config.compact_threshold_tokens,
@@ -1297,25 +1407,14 @@ class MultiWorkerOrchestrator:
 
     def _enter_idle_parked(self, worker_id: str, now_mono: float) -> None:
         with self._lock:
-            already_parked = worker_id in self._idle_parked_workers
-        if already_parked:
-            return
-        watermark = (0, 0)
-        if self._board is not None:
-            with contextlib.suppress(Exception):
-                summary = self._board.summary()
-                watermark = (summary.board_dones, summary.board_notes)
-        with self._lock:
             if worker_id not in self._idle_parked_workers:
                 self._idle_parked_workers.add(worker_id)
                 self._idle_parked_since[worker_id] = now_mono
-                self._idle_parked_watermark[worker_id] = watermark
 
     def _clear_idle_parked(self, worker_id: str) -> None:
         with self._lock:
             self._idle_parked_workers.discard(worker_id)
             self._idle_parked_since.pop(worker_id, None)
-            self._idle_parked_watermark.pop(worker_id, None)
 
     def _maybe_enqueue_hold_reminders(self, now_mono: float) -> None:
         """Enqueue soft ghost-lock reminders when a normal task is long-held while peers sit idle."""
@@ -1351,9 +1450,9 @@ class MultiWorkerOrchestrator:
                 peers_str = ", ".join(peer_list)
                 msg = (
                     f"You have held {task_id} for {age_str} while 0 open tasks remain and peer(s) "
-                    f"[{peers_str}] are idle; run `board done {task_id} -m \"<summary>\"` if finished, "
-                    "or split remaining polish/verification into a follow-up task via `board post` "
-                    '(or register new follow-up work atomically via `board post "<title>" --claim` once your current task is done).'
+                    f"[{peers_str}] are idle; run `board done {task_id} -m \"<summary>\"` if finished "
+                    '(or register genuinely missing follow-up work atomically via `board post "<title>" --claim` once done). '
+                    f"{INTEGRATION_TOPOLOGY_HINT}."
                 )
                 self._board.enqueue_worker_notice(str(holder), "hold_reminder", msg)
 
@@ -1454,7 +1553,7 @@ class MultiWorkerOrchestrator:
         all_tasks: Sequence[Any],
         now_mono: float,
     ) -> bool:
-        """Atomically grant a bounded, staggered mid-run anti-starvation wake to the longest-idle peer."""
+        """Atomically grant a bounded mid-run idle wake to the longest-idle eligible peer."""
         if self._board is None or self._is_stopping():
             return False
         max_probes = int(self.config.max_midrun_idle_probes)
@@ -1475,16 +1574,10 @@ class MultiWorkerOrchestrator:
         if in_progress_normal < 1 or done_normal < 1:
             return False
 
-        board_summary = self._board.summary()
-        cur_wm = (board_summary.board_dones, board_summary.board_notes)
         wake_sec = max(0.0, float(self.config.midrun_idle_wake_sec))
-        early_sec = max(0.0, float(self.config.midrun_idle_early_sec))
-        stagger_sec = max(0.0, float(self.config.midrun_idle_stagger_sec))
 
         with self._lock:
             if worker_id not in self._idle_parked_workers:
-                return False
-            if self._last_midrun_wake_mono is not None and (now_mono - self._last_midrun_wake_mono) < stagger_sec:
                 return False
 
             eligible: list[tuple[float, str]] = []
@@ -1495,10 +1588,7 @@ class MultiWorkerOrchestrator:
                 parked_at = self._idle_parked_since.get(wid)
                 if parked_at is None:
                     continue
-                wm = self._idle_parked_watermark.get(wid, cur_wm)
-                new_signal = (cur_wm[0] > wm[0]) or (cur_wm[1] > wm[1])
-                base_sec = min(wake_sec, early_sec) if new_signal else wake_sec
-                threshold = base_sec * (2**probes)
+                threshold = wake_sec * (2**probes)
                 if (now_mono - parked_at) >= threshold:
                     eligible.append((parked_at, wid))
 
@@ -1509,11 +1599,9 @@ class MultiWorkerOrchestrator:
             if chosen_wid != worker_id:
                 return False
 
-            self._last_midrun_wake_mono = now_mono
             self._midrun_probe_count[worker_id] = self._midrun_probe_count.get(worker_id, 0) + 1
             self._idle_parked_workers.discard(worker_id)
             self._idle_parked_since.pop(worker_id, None)
-            self._idle_parked_watermark.pop(worker_id, None)
             return True
 
     def _trigger_team_stop(self, reason: PauseReason, *, summary: str = "") -> None:
@@ -1536,7 +1624,6 @@ class MultiWorkerOrchestrator:
             self._worker_cancel_events[worker_id].set()
             self._idle_parked_workers.discard(worker_id)
             self._idle_parked_since.pop(worker_id, None)
-            self._idle_parked_watermark.pop(worker_id, None)
 
         released: list[str] = []
         if self._board is not None:
@@ -2468,18 +2555,20 @@ __all__ = [
     "DEFAULT_HOLD_REMINDER_AGE_SEC",
     "DEFAULT_HOLD_REMINDER_COOLDOWN_SEC",
     "DEFAULT_MAX_MIDRUN_IDLE_PROBES",
-    "DEFAULT_MIDRUN_IDLE_EARLY_SEC",
-    "DEFAULT_MIDRUN_IDLE_STAGGER_SEC",
     "DEFAULT_MIDRUN_IDLE_WAKE_SEC",
     "DEFAULT_OFFBOARD_BASH_THRESHOLD",
     "DEFAULT_OFFBOARD_REMINDER_COOLDOWN_SEC",
     "DEFAULT_SHUTDOWN_GRACE_SEC",
     "DEFAULT_TASKS_ROOT",
+    "FROZEN_ORCHESTRATION_CONSTANTS",
     "RUN_CONFIG_FILENAME",
     "MultiWorkerOrchestrator",
+    "RepoMetadata",
     "RunConfig",
     "RunResult",
+    "collect_repo_metadata",
     "current_git_commit_short",
+    "current_git_dirty",
     "default_run_id",
     "load_saved_run_metadata",
     "resolve_task_dir",

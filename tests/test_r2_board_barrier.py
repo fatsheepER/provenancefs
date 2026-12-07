@@ -860,7 +860,7 @@ def test_symmetric_kickoff_prompts_cover_batch_post_global_note_and_cancel(tmp_p
     sentences = [s.strip() for s in k1.split(".") if s.strip()]
     assert len(sentences) == 2
     assert "3-6" in k1
-    assert "one batch" in k1
+    assert "single batch/turn" in k1
     assert 'board note "<short broadcast>"' in k1
     assert 'board cancel <id> -m "<reason>"' in k1
 
@@ -886,8 +886,9 @@ def test_symmetric_kickoff_prompts_cover_batch_post_global_note_and_cancel(tmp_p
             assert "never `board post`" in git_p
             assert 'board cancel <id> -m "<reason>"' in git_p
             if widx == 1:
-                assert "board post ... && board post ..." in git_p
+                assert 'chained `board post "<title>" --desc "<scope & acceptance>"` commands' in git_p
                 assert "single batch/turn" in git_p
+                assert git_p.count("3-6 concrete, independent subtasks") == 1
 
     # Peer kickoff normal prompt handles already-claimed tasks cleanly.
     peer_ok = _build_peer_kickoff_prompt(worker_index=2, workers_count=3, barrier_timed_out=False)

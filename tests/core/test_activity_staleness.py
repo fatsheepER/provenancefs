@@ -10,7 +10,7 @@ from pathlib import Path
 from pf_core.activity import ActivityRecorder, get_activity, list_activities
 from pf_core.contracts import AccessMode, Tier, TraceEventFrame, TraceEventKind
 from pf_core.observer import CommandObservation, RenameRecord
-from pf_core.staleness import StalenessEngine, normalize_command_key
+from pf_core.staleness import StalenessEngine
 from pf_core.store import Store
 from pf_core.validation import PfCommandDispatcher, ValidationRunner
 from pf_core.view import View
@@ -202,14 +202,16 @@ def test_direct_transitive_staleness_idempotent_rebuild_and_cross_session(tmp_pa
         by_art = {a.artifact_path: a for a in rep.stale_artifacts}
         assert set(by_art) == {"solver", "results/walk.npz"}
         assert by_art["solver"].format_compact() == "solver@v1 (from submission/solve.py@v1, now @v2)"
+        assert by_art["solver"].producer_act_id == "a1"
+        assert by_art["solver"].producer_cmd == "gcc -o solver submission/solve.py"
         assert by_art["solver"].to_contract_records()[0].format_compact() == "solver@v1 (from submission/solve.py@v1, now @v2)"
         assert by_art["results/walk.npz"].is_transitive
         assert by_art["results/walk.npz"].transitive_via == ("solver",)
-        assert len(rep.stale_commands) == 2
+        assert by_art["results/walk.npz"].producer_act_id == "a2"
+        assert by_art["results/walk.npz"].producer_cmd == "./solver --gait walk"
 
         imp = engine.impact(["solve.py"], cwd="submission")
         assert {a.artifact_path for a in imp.stale_artifacts} == {"solver", "results/walk.npz"}
-        assert {c.act_id for c in imp.stale_commands} == {"a1", "a2"}
 
         # Rebuild solver -> v2; solver becomes fresh, results/walk.npz becomes DIRECTLY stale (from solver@v1, now @v2).
         s3 = recorder.begin_activity("gcc -o solver submission/solve.py", ".")
@@ -221,7 +223,8 @@ def test_direct_transitive_staleness_idempotent_rebuild_and_cross_session(tmp_pa
         rep2 = engine.analyze()
         assert [a.artifact_path for a in rep2.stale_artifacts] == ["results/walk.npz"]
         assert rep2.stale_artifacts[0].format_compact() == "results/walk.npz@v1 (from solver@v1, now @v2)"
-        assert [c.act_id for c in rep2.stale_commands] == ["a2"]
+        assert rep2.stale_artifacts[0].producer_act_id == "a2"
+        assert rep2.stale_artifacts[0].producer_cmd == "./solver --gait walk"
 
         # Deterministic byte-identical rebuild of results/walk.npz (same bytes -> CPR no-op, still @v1,
         # but explicit O_TRUNC write updates producer to a4 reading solver@v2 -> clears staleness!).
@@ -286,9 +289,7 @@ def test_inplace_edit_does_not_self_invalidate_and_deleted_input_drift(tmp_path:
         assert rep.stale_artifacts[0].format_compact() == "results/out.npz@v1 (from config.toml@v1, now deleted)"
 
 
-def test_axi_dispatcher_flags_help_json_and_command_key_normalization(tmp_path: Path) -> None:
-    assert normalize_command_key("  python3   solve.py  ", "./sub/../sub/") == ("python3 solve.py", "sub")
-
+def test_axi_dispatcher_flags_help_and_json(tmp_path: Path) -> None:
     seed = _make_seed(tmp_path)
     db_path = tmp_path / "state" / "store.sqlite3"
     with Store.initialize(db_path, seed, origin="unit") as store:
@@ -301,7 +302,8 @@ def test_axi_dispatcher_flags_help_json_and_command_key_normalization(tmp_path: 
         assert r_bare.exit_code == 0
         assert "session: w1" in r_bare.stdout
         assert "STALE ARTIFACTS: none" in r_bare.stdout
-        assert "STALE COMMANDS: none" in r_bare.stdout
+        assert "stale_tests: 0" in r_bare.stdout
+        assert "STALE COMMANDS" not in r_bare.stdout
 
         # JSON output
         r_json = dispatcher.dispatch(["status", "--json"])
@@ -309,6 +311,8 @@ def test_axi_dispatcher_flags_help_json_and_command_key_normalization(tmp_path: 
         data = json.loads(r_json.stdout)
         assert data["session_id"] == "w1"
         assert data["fresh"] is True
+        assert "stale_commands" not in data
+        assert "stale_command_count" not in data
 
         # Subcommand --help
         for sub in ("status", "impact", "check", "run"):

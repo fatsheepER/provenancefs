@@ -45,6 +45,8 @@ DEFAULT_COMPACT_FRACTION = 0.70
 DEFAULT_COMPACT_MAX_TOKENS = 220_000
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 30.0
 DEFAULT_IDLE_TIMEOUT_SECONDS = 180.0
+DEFAULT_RESPONSES_IDLE_TIMEOUT_SECONDS = 480.0
+DEFAULT_RESPONSES_REASONING_SUMMARY = "concise"
 DEFAULT_MAX_REQUEST_SECONDS = 1200.0
 DEFAULT_BACKOFF_SECONDS = 2.0
 DEFAULT_MAX_BACKOFF_SECONDS = 60.0
@@ -524,8 +526,8 @@ class Provider:
         compact_threshold_tokens: int | None = None,
         compact_tail_tokens: int = DEFAULT_COMPACT_TAIL_TOKENS,
         max_retries: int | None = None,
-        timeout_seconds: float = 300.0,
-        reasoning_summary: str | None = "auto",
+        timeout_seconds: float = DEFAULT_RESPONSES_IDLE_TIMEOUT_SECONDS,
+        reasoning_summary: str | None = DEFAULT_RESPONSES_REASONING_SUMMARY,
     ) -> Provider:
         """Preset for OpenAI `gpt-6.2-sol` via Responses API."""
         return cls(

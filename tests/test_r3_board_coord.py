@@ -174,11 +174,12 @@ def test_worker1_kickoff_prompt_fast_kickoff_single_task_and_dual_arm_symmetry(t
     assert len(sentences) == 2
 
     # Fast structural kickoff + defer deep solving guidance
-    assert "brief structural inspection" in k1
+    assert "brief read-only structural inspection" in k1
     assert "task statement, config, entrypoints" in k1
     assert "3-6" in k1
-    assert "one batch" in k1
-    assert "save deep mathematical derivation" in k1
+    assert "single batch/turn" in k1
+    assert "save deep investigation" in k1
+    assert "deep mathematical derivation" not in k1
     assert "AFTER posting and claiming" in k1
 
     # Single-active-task & no-false-broadcast guidance
@@ -199,8 +200,9 @@ def test_worker1_kickoff_prompt_fast_kickoff_single_task_and_dual_arm_symmetry(t
         spec, worker_index=1, workers_count=3, workspace_prompt="ProvenanceFS Workspace"
     )
     assert w1_git.split("## Git Workspace")[0] == w1_pf.split("## ProvenanceFS Workspace")[0]
-    assert "brief structural inspection" in w1_git
-    assert "save deep mathematical derivation" in w1_git
+    assert "brief read-only structural inspection" in w1_git
+    assert "save deep investigation" in w1_git
+    assert "deep mathematical derivation" not in w1_git
     assert "at most 1 `in_progress` task at a time" in w1_git
 
     # Cold-start barrier defaults stay intact and unweakened

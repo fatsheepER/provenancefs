@@ -584,7 +584,7 @@ def test_upgraded_status_panel_and_rpc_server_cancel_and_multisession(tmp_path: 
         assert "other.py" in out
         assert "SECRET_OTHER_DRAFT" not in out
         assert "STALE ARTIFACTS: none" in out
-        assert "STALE COMMANDS: none" in out
+        assert "STALE COMMANDS" not in out
         assert "RECENT DEAD-ENDS:" in out
         assert "Division by zero" in out
 

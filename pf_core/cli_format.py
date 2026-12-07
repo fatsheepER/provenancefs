@@ -21,7 +21,6 @@ DEFAULT_STATUS_DRAFTS_LIMIT = 8
 DEFAULT_STATUS_PEER_UPDATES_LIMIT = 5
 DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
 DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT = 5
-DEFAULT_STATUS_STALE_COMMANDS_LIMIT = 3
 DEFAULT_STATUS_STALE_TESTS_LIMIT = 10
 DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
 DEFAULT_STATUS_HELP_LIMIT = 2
@@ -221,8 +220,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
             f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
-            f"| stale_commands: {len(report.staleness.stale_commands)}"
-            + (f" | stale_tests: {len(report.staleness.stale_tests)}" if report.staleness.stale_tests else "")
+            f"| stale_tests: {len(report.staleness.stale_tests)}"
         ),
     ]
 
@@ -360,24 +358,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     else:
         lines.append("DRAFTS: none")
 
-    # 6. STALE COMMANDS (default max 3, prioritizing commands reading existing trunk paths).
-    stale_cmds = report.staleness.stale_commands
-    if show_all:
-        ordered_cmds = list(stale_cmds)
-    else:
-        ordered_cmds = [
-            c
-            for _, c in sorted(
-                enumerate(stale_cmds),
-                key=lambda pair: (0 if getattr(pair[1], "reads_trunk_path", False) else 1, -pair[0]),
-            )
-        ]
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in ordered_cmds],
-        limit=None if show_all else DEFAULT_STATUS_STALE_COMMANDS_LIMIT,
-    )
+    # 6. STALE TESTS (case-level outcomes from test_parsers plugins, default max 10).
     if report.staleness.stale_tests:
         _append_section_lines(
             lines,
@@ -411,7 +392,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         hints.append("Run `pf sync` to merge unsynced peer updates")
     if not report.is_fresh:
         hints.append("Run `pf impact <path>` to inspect downstream dependencies")
-        hints.append("Re-run the stale command directly to refresh lineage")
+        hints.append("Rebuild stale artifacts or re-run stale tests directly to refresh lineage")
     if recent_de:
         hints.append("Run `pf show <dN>` to inspect a dead-end diff and failed output")
     hints = hints[:DEFAULT_STATUS_HELP_LIMIT]
@@ -427,18 +408,13 @@ def format_impact_text(report: ImpactReport) -> str:
     lines: list[str] = []
     targets_label = ", ".join(report.target_paths) if report.target_paths else "(workspace)"
     lines.append(
-        f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_commands: {len(report.stale_commands)}"
+        f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_tests: {len(report.stale_tests)}"
     )
     ordered_stale = sorted(report.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
         lines,
         "STALE ARTIFACTS",
         [a.format_compact() for a in ordered_stale],
-    )
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in report.stale_commands],
     )
     if report.stale_tests:
         _append_section_lines(
@@ -451,12 +427,6 @@ def format_impact_text(report: ImpactReport) -> str:
             lines,
             "FRESH ARTIFACTS",
             [a.format_compact() for a in report.fresh_artifacts],
-        )
-    if report.fresh_commands:
-        _append_section_lines(
-            lines,
-            "FRESH COMMANDS",
-            [c.format_compact() for c in report.fresh_commands],
         )
     if report.fresh_tests:
         _append_section_lines(
@@ -472,18 +442,13 @@ def format_check_text(report: Any) -> str:
     scope = ", ".join(report.target_paths) if report.target_paths else "all"
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
     lines: list[str] = [
-        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_commands: {len(report.staleness.stale_commands)}",
+        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_tests: {len(report.staleness.stale_tests)}",
     ]
     ordered_stale = sorted(report.staleness.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
         lines,
         "STALE ARTIFACTS",
         [a.format_compact() for a in ordered_stale],
-    )
-    _append_section_lines(
-        lines,
-        "STALE COMMANDS",
-        [c.format_compact() for c in report.staleness.stale_commands],
     )
     if report.staleness.stale_tests:
         _append_section_lines(
@@ -505,6 +470,63 @@ def format_check_text(report: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _format_validation_summary(ver: dict[str, Any] | None) -> str:
+    if not isinstance(ver, dict):
+        return "unverified"
+    status = str(ver.get("status") or "unverified")
+    if ver.get("act_id"):
+        test_part = f" [{ver['test_summary']}]" if ver.get("test_summary") else ""
+        return (
+            f"{status} ({ver['act_id']}: {compact_text(ver.get('cmd'), 100)}, "
+            f"exit={ver.get('exit_code')}){test_part}"
+        )
+    return status
+
+
+def _format_freshness_summary(freshness: dict[str, Any] | None) -> str | None:
+    if not isinstance(freshness, dict):
+        return None
+    status = str(freshness.get("status") or "unknown")
+    trunk_head = freshness.get("trunk_head")
+    head_tag = f"trunk #{trunk_head}" if trunk_head is not None else "trunk"
+    total = int(freshness.get("total_inputs") or 0)
+    source = str(freshness.get("source") or "none")
+
+    if status == "unknown":
+        return f"unknown vs {head_tag} (no tracked upstream inputs; source={source})"
+    if status == "no_inputs":
+        return f"fresh vs {head_tag} (0 workspace inputs; source={source})"
+
+    if status == "stale":
+        stale_items = freshness.get("stale_inputs") or []
+        shown = [
+            f"{it['built_version']} -> {it['trunk_version']}"
+            for it in stale_items[:4]
+        ]
+        more = f", +{len(stale_items) - 4} more" if len(stale_items) > 4 else ""
+        return (
+            f"stale vs {head_tag} ({len(stale_items)}/{total} input(s) behind trunk: "
+            f"{', '.join(shown)}{more})"
+        )
+
+    if status == "local_draft":
+        draft_items = freshness.get("local_draft_inputs") or []
+        shown = [
+            f"{it['built_version']} ({it['state']}, trunk={it['trunk_version']})"
+            for it in draft_items[:4]
+        ]
+        more = f", +{len(draft_items) - 4} more" if len(draft_items) > 4 else ""
+        return (
+            f"local_draft vs {head_tag} ({len(draft_items)}/{total} unpublished input(s): "
+            f"{', '.join(shown)}{more})"
+        )
+
+    fresh_items = freshness.get("fresh_inputs") or []
+    shown = [str(it) for it in fresh_items[:4]]
+    more = f", +{len(fresh_items) - 4} more" if len(fresh_items) > 4 else ""
+    return f"fresh vs {head_tag} ({total}/{total} input(s) match trunk: {', '.join(shown)}{more})"
+
+
 def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     kind = str(item.get("kind") or "conflict")
@@ -524,15 +546,7 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
         lines.append(f"  peer ({peer_label}, {pub_str})")
 
     ver = peer.get("verification") or {}
-    ver_status = ver.get("status") or "unverified"
-    if ver.get("act_id"):
-        test_part = f" [{ver['test_summary']}]" if ver.get("test_summary") else ""
-        lines.append(
-            f"  peer verification: {ver_status} ({ver['act_id']}: {compact_text(ver.get('cmd'), 100)}, "
-            f"exit={ver.get('exit_code')}){test_part}"
-        )
-    else:
-        lines.append(f"  peer verification: {ver_status}")
+    lines.append(f"  peer verification: {_format_validation_summary(ver)}")
 
     if kind in ("artifact", "binary"):
         ours_p = item.get("ours_producer") or {}
@@ -545,12 +559,20 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
             f"cmd={ours_cmd} exit={ours_p.get('exit_code')} "
             f"at={ours_p.get('timestamp') or 'unknown'}"
         )
+        lines.append(f"    ours validation: {_format_validation_summary(ours_p.get('verification'))}")
+        ours_fresh = _format_freshness_summary(ours_p.get("freshness"))
+        if ours_fresh:
+            lines.append(f"    ours freshness: {ours_fresh}")
         lines.append(
             f"  peer producer: {peer_p.get('version') or 'absent'} "
             f"({peer_p.get('size', 0)}B, sha256={peer_p.get('sha256_short', 'none')}) "
             f"cmd={peer_cmd} exit={peer_p.get('exit_code')} "
             f"at={peer_p.get('timestamp') or 'unknown'}"
         )
+        lines.append(f"    peer validation: {_format_validation_summary(peer_p.get('verification') or ver)}")
+        peer_fresh = _format_freshness_summary(peer_p.get("freshness"))
+        if peer_fresh:
+            lines.append(f"    peer freshness: {peer_fresh}")
 
     diff_slice = item.get("diff") or []
     if diff_slice:
@@ -624,6 +646,13 @@ def format_publish_text(result: PublishResult, *, stale_artifacts: Sequence[Any]
     return "\n".join(lines) + "\n"
 
 
+def _format_pulled_entry(p: dict[str, Any]) -> str:
+    if p.get("resolution") == "theirs":
+        dropped = f", dropped {p['dropped_draft']}" if p.get("dropped_draft") else ""
+        return f"{p['version']} [{p['peer']}, adopt-theirs{dropped}]"
+    return f"{p['version']} [{p['peer']}, {p['action']}]"
+
+
 def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ()) -> str:
     if result.state == "conflict":
         lines = [
@@ -633,7 +662,7 @@ def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ())
             _append_section_lines(
                 lines,
                 "PULLED",
-                [f"{p['version']} [{p['peer']}, {p['action']}]" for p in result.pulled],
+                [_format_pulled_entry(p) for p in result.pulled],
             )
         if result.merged:
             _append_section_lines(
@@ -655,7 +684,7 @@ def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ())
         _append_section_lines(
             lines,
             "PULLED",
-            [f"{p['version']} [{p['peer']}, {p['action']}]" for p in result.pulled],
+            [_format_pulled_entry(p) for p in result.pulled],
         )
     if result.merged:
         _append_section_lines(

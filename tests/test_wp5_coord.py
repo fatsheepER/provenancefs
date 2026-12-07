@@ -203,7 +203,7 @@ def test_timeout_defaults_and_cli_max_request_seconds_propagation(
     assert ds.max_request_seconds == 1200.0
 
     gpt = Provider.openai_gpt_62_sol()
-    assert gpt.timeout_seconds == 300.0
+    assert gpt.timeout_seconds == 480.0
     assert gpt.max_request_seconds == 1200.0
 
     custom = cli_mod.resolve_provider(model="deepseek-v4.1-flash", max_request_seconds=900.0)
@@ -363,8 +363,9 @@ def test_hard_cap_formula_and_strengthened_arm_symmetric_prompts(tmp_path: Path)
     for w1_prompt in (w1_git, w1_pf):
         assert "3-6" in w1_prompt
         assert "board post" in w1_prompt
-        assert "read-only inspection" in w1_prompt
-        assert "BEFORE running exploratory/prototype Python scripts, editing source files" in w1_prompt
+        assert "read-only structural inspection" in w1_prompt
+        assert "save deep investigation, prototyping, or editing source files for AFTER posting and claiming" in w1_prompt
+        assert w1_prompt.count("3-6 concrete, independent subtasks") == 1
     # Strictly arm-symmetric outside workspace section.
     assert w1_git.split("## Git Workspace")[0] == w1_pf.split("## ProvenanceFS Workspace")[0]
 

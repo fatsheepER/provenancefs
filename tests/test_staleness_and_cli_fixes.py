@@ -11,7 +11,6 @@ from pf_core.cli_format import (
     DEFAULT_STATUS_DRAFTS_LIMIT,
     DEFAULT_STATUS_IN_FLIGHT_LIMIT,
     DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
-    DEFAULT_STATUS_STALE_COMMANDS_LIMIT,
     DEFAULT_STATUS_STALE_TESTS_LIMIT,
     format_check_text,
     format_impact_text,
@@ -26,10 +25,8 @@ from pf_core.plugin_api import TestCaseStatus
 from pf_core.queries import FileQueries
 from pf_core.staleness import (
     DependentArtifact,
-    DependentCommand,
     InputDrift,
     StaleArtifactDetail,
-    StaleCommandRecord,
     StalenessEngine,
     StalenessReport,
     StaleTestRecord,
@@ -87,17 +84,16 @@ def test_tier1_source_files_not_flagged_as_stale_artifacts(tmp_path: Path) -> No
         imp_fresh = engine.impact(["submission/gen_walk.py"])
         assert [a.artifact_path for a in imp_fresh.fresh_artifacts] == ["results/walk.npz"]
 
-        # Modify upstream gen_walk.py -> ONLY Tier-2 results/walk.npz is stale, NOT Tier-1 biped_core.py.
-        # Inline `python3 -c` producer stays orthogonal: artifact is in STALE ARTIFACTS while the
-        # one-off inline script is excluded from STALE COMMANDS.
+        # Modify upstream gen_walk.py -> ONLY Tier-2 results/walk.npz is stale, NOT Tier-1 biped_core.py,
+        # and exact `producer_act_id` / `producer_cmd` are preserved on the stale artifact.
         _write_via_view(view, "submission/gen_walk.py", b"STEP = 2\n")
         rep = engine.analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/walk.npz"]
-        assert rep.stale_commands == ()
+        assert rep.stale_artifacts[0].producer_act_id == "a1"
+        assert rep.stale_artifacts[0].producer_cmd == "python3 -c 'edit_and_build()'"
 
         imp_stale = engine.impact(["submission/gen_walk.py"])
         assert [a.artifact_path for a in imp_stale.stale_artifacts] == ["results/walk.npz"]
-        assert imp_stale.stale_commands == ()
 
         # Pure Tier-1 shell edit chain (a.py -> b.py) produces zero stale artifacts.
         s2 = recorder.begin_activity("cat submission/biped_core.py > submission/copy.py", ".")
@@ -156,7 +152,6 @@ def test_cross_session_unpublished_private_draft_never_leaks_as_deleted(tmp_path
         rep2_initial = eng2.analyze()
         assert rep2_initial.is_fresh
         assert rep2_initial.stale_artifacts == ()
-        assert rep2_initial.stale_commands == ()
 
         # When w2 modifies shared config.toml, ONLY config.toml drift is reported (no scratch/* leak).
         _write_via_view(v2, "config.toml", b"dt = 0.005\n")
@@ -210,26 +205,26 @@ def test_multiline_commands_compacted_in_status_impact_and_check(tmp_path: Path)
             ),
         )
 
-        # Fresh impact text compacts DependentArtifact display; heredoc producer is excluded
-        # from fresh_commands/stale_commands while its Tier-2 artifact stays tracked.
+        # Fresh impact text compacts DependentArtifact display while tracking the Tier-2 artifact.
         imp_fresh = engine.impact(["submission/gen_walk.py"])
         assert len(imp_fresh.fresh_artifacts) == 1
-        assert imp_fresh.fresh_commands == ()
         assert "\n" not in imp_fresh.fresh_artifacts[0].format_compact()
         imp_fresh_txt = format_impact_text(imp_fresh)
         assert len(imp_fresh_txt) < 600
         assert "x_149" not in imp_fresh_txt
+        assert "STALE COMMANDS" not in imp_fresh_txt
+        assert "FRESH COMMANDS" not in imp_fresh_txt
 
-        # Stale status, impact, and check text keep the Tier-2 artifact stale while excluding
-        # the heredoc wrapper from STALE COMMANDS, and still compact recent_activities.
+        # Stale status, impact, and check text keep the Tier-2 artifact stale and compact recent_activities.
         _write_via_view(view, "submission/gen_walk.py", b"STEP = 2\n")
         rep = engine.analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/walk.npz"]
-        assert rep.stale_commands == ()
+        assert rep.stale_artifacts[0].producer_cmd == heredoc_cmd
 
         imp_stale_txt = format_impact_text(engine.impact(["submission/gen_walk.py"]))
         assert len(imp_stale_txt) < 600
         assert "x_149" not in imp_stale_txt
+        assert "STALE COMMANDS" not in imp_stale_txt
 
         chk = CheckReport(
             session_id="w1",
@@ -245,16 +240,14 @@ def test_multiline_commands_compacted_in_status_impact_and_check(tmp_path: Path)
         )
         chk_txt = format_check_text(chk)
         assert "drafts: 1 |" in chk_txt
+        assert "STALE COMMANDS" not in chk_txt
         assert "x_149" not in chk_txt
         assert len(chk_txt) < 800
 
-    # Also verify DependentArtifact & DependentCommand directly.
+    # Also verify DependentArtifact directly.
     da = DependentArtifact("results/walk.npz", 1, Tier.ARTIFACT, "a1", heredoc_cmd)
-    dc = DependentCommand("a1", heredoc_cmd, ".", 0)
     assert "\n" not in da.format_compact()
-    assert "\n" not in dc.format_compact()
     assert da.to_dict()["compact"] == da.format_compact()
-    assert dc.to_dict()["compact"] == dc.format_compact()
 
 
 def test_status_section_caps_bare_dirs_and_show_all_toggle() -> None:
@@ -286,19 +279,6 @@ def test_status_section_caps_bare_dirs_and_show_all_toggle() -> None:
         )
         for i in range(1, 14)
     )
-    stale_commands = tuple(
-        StaleCommandRecord(
-            act_id=f"a{i}",
-            session_id="w1",
-            cmd=f"python3 run_{i:02d}.py\n# extra line {i}",
-            cwd=".",
-            exit_code=0 if i % 3 else 1,
-            duration_ms=10,
-            direct_drifts=(drift,),
-            root_drifts=(drift,),
-        )
-        for i in range(1, 13)
-    )
     stale_tests = tuple(
         StaleTestRecord(
             act_id="a12",
@@ -319,7 +299,6 @@ def test_status_section_caps_bare_dirs_and_show_all_toggle() -> None:
         staleness=StalenessReport(
             session_id="w1",
             stale_artifacts=stale_artifacts,
-            stale_commands=stale_commands,
             stale_tests=stale_tests,
         ),
         in_flight_peers=in_flight,
@@ -330,6 +309,8 @@ def test_status_section_caps_bare_dirs_and_show_all_toggle() -> None:
     assert "drafts: 18 |" in default_txt
     assert "scratch@v1" not in default_txt
     assert "dev@v1" not in default_txt
+    assert "STALE COMMANDS" not in default_txt
+    assert "stale_commands" not in default_txt
 
     # Section headers preserve true total counts and show capped footers.
     assert "DRAFTS (18):" in default_txt
@@ -341,26 +322,16 @@ def test_status_section_caps_bare_dirs_and_show_all_toggle() -> None:
     assert "STALE ARTIFACTS (13):" in default_txt
     assert f"... (+{13 - DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT} more; run `pf status --all`)" in default_txt
 
-    assert "STALE COMMANDS (12):" in default_txt
-    assert f"... (+{12 - DEFAULT_STATUS_STALE_COMMANDS_LIMIT} more; run `pf status --all`)" in default_txt
-    # Most recent stale commands (a12..a10 under R5 cap=3) are preferred over older (a9..a1).
-    assert "  a12: python3 run_12.py" in default_txt
-    assert "  a10: python3 run_10.py" in default_txt
-    assert "  a9: python3 run_09.py" not in default_txt
-    assert "  a1: python3 run_01.py" not in default_txt
-    assert "  a4: python3 run_04.py" not in default_txt
-
     assert "STALE TESTS (12):" in default_txt
     assert f"... (+{12 - DEFAULT_STATUS_STALE_TESTS_LIMIT} more; run `pf status --all`)" in default_txt
 
     # show_all=True shows every item and zero overflow footers.
     all_txt = format_status_text(report, show_all=True)
     assert "... (+" not in all_txt
+    assert "STALE COMMANDS" not in all_txt
     assert "src/f18.py@v1" in all_txt
     assert "dev/p14.py" in all_txt
     assert "results/a13.npz@v1" in all_txt
-    assert "  a1: python3 run_01.py" in all_txt
-    assert "  a12: python3 run_12.py" in all_txt
     assert "tests/test_suite.py::test_case_12" in all_txt
 
 

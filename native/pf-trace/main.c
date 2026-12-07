@@ -51,11 +51,48 @@ static tracee_t *table_find(tracee_table_t *tbl, pid_t tid) {
     return NULL;
 }
 
-static tracee_t *table_insert(tracee_table_t *tbl, pid_t tid, pid_t ppid, bool early_stop) {
+static pid_t read_proc_tgid(pid_t tid) {
+    char status_path[64];
+    snprintf(status_path, sizeof(status_path), "/proc/%d/status", (int)tid);
+    int fd = open(status_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return tid;
+    }
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return tid;
+    }
+    buf[n] = '\0';
+    const char *p = strstr(buf, "Tgid:");
+    if (!p) {
+        return tid;
+    }
+    p += 5;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    char *endp = NULL;
+    long v = strtol(p, &endp, 10);
+    if (!endp || endp == p || v <= 0) {
+        return tid;
+    }
+    return (pid_t)v;
+}
+
+static tracee_t *table_insert(tracee_table_t *tbl, pid_t tid, pid_t ppid, pid_t tgid,
+                              int64_t spawn_ns, bool early_stop) {
     tracee_t *existing = table_find(tbl, tid);
     if (existing) {
         if (ppid > 0) {
             existing->ppid = ppid;
+        }
+        if (tgid > 0) {
+            existing->tgid = tgid;
+        }
+        if (spawn_ns > 0 && (existing->spawn_ns <= 0 || spawn_ns < existing->spawn_ns)) {
+            existing->spawn_ns = spawn_ns;
         }
         return existing;
     }
@@ -65,6 +102,8 @@ static tracee_t *table_insert(tracee_table_t *tbl, pid_t tid, pid_t ppid, bool e
     }
     node->tid = tid;
     node->ppid = ppid;
+    node->tgid = tgid;
+    node->spawn_ns = spawn_ns;
     node->early_stop = early_stop;
     unsigned int h = tid_hash(tid);
     node->next = tbl->buckets[h];
@@ -255,6 +294,9 @@ static bool resume_orphaned_early_stops(tracee_table_t *tbl, pid_t fallback_ppid
             t->early_stop = false;
             if (t->ppid == 0) {
                 t->ppid = fallback_ppid;
+            }
+            if (t->tgid == 0) {
+                t->tgid = read_proc_tgid(t->tid);
             }
             (void)ptrace(PTRACE_SYSCALL, t->tid, NULL, NULL);
         }
@@ -630,8 +672,8 @@ int main(int argc, char **argv) {
         close(go_pipe[1]);
         int st = 0;
         while (waitpid(root_pid, &st, __WALL) < 0 && errno == EINTR) {}
-        emit_cmd_start(out_fd, start_real_ns, root_pid, getpid(), attempt_id, effective_cmd, start_cwd);
-        emit_cmd_end(out_fd, realtime_ns(), root_pid, attempt_id, true, 125, false, 0,
+        emit_cmd_start(out_fd, start_real_ns, root_pid, getpid(), root_pid, attempt_id, effective_cmd, start_cwd);
+        emit_cmd_end(out_fd, realtime_ns(), root_pid, root_pid, attempt_id, true, 125, false, 0,
                      monotonic_ms() - start_mono_ms);
         close(sfd);
         close(out_fd);
@@ -666,7 +708,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    emit_cmd_start(out_fd, start_real_ns, root_pid, getpid(), attempt_id, effective_cmd, start_cwd);
+    emit_cmd_start(out_fd, start_real_ns, root_pid, getpid(), root_pid, attempt_id, effective_cmd, start_cwd);
 
     trace_ctx_t ctx = {
         .out_fd = out_fd,
@@ -678,13 +720,14 @@ int main(int argc, char **argv) {
     memset(&tbl, 0, sizeof(tbl));
 
     if (!root_exited) {
-        table_insert(&tbl, root_pid, getpid(), false);
+        table_insert(&tbl, root_pid, getpid(), root_pid, start_real_ns, false);
         /* Release child from sync pipe and start syscall tracing. */
         char go = 'G';
         while (write(go_pipe[1], &go, 1) < 0 && errno == EINTR) {}
         close(go_pipe[1]);
         (void)ptrace(PTRACE_SYSCALL, root_pid, NULL, NULL);
     } else {
+        emit_proc_exit(out_fd, realtime_ns(), root_pid, getpid(), root_pid, attempt_id);
         close(go_pipe[1]);
     }
 
@@ -733,6 +776,10 @@ int main(int argc, char **argv) {
             saw_event = true;
 
             if (WIFEXITED(st) || WIFSIGNALED(st)) {
+                tracee_t *exiting = table_find(&tbl, tid);
+                pid_t ex_ppid = exiting ? exiting->ppid : (tid == root_pid ? getpid() : 0);
+                pid_t ex_tgid = (exiting && exiting->tgid > 0) ? exiting->tgid : tid;
+                emit_proc_exit(out_fd, realtime_ns(), tid, ex_ppid, ex_tgid, attempt_id);
                 table_remove(&tbl, tid);
                 if (tid == root_pid) {
                     root_exited = true;
@@ -754,12 +801,13 @@ int main(int argc, char **argv) {
 
             if (!t) {
                 /* Child arrived before parent's PTRACE_EVENT_FORK/VFORK/CLONE. */
+                int64_t early_spawn_ns = realtime_ns();
                 if (abort_stage > 0) {
                     int deliver = (abort_stage >= 2) ? SIGKILL : SIGTERM;
-                    table_insert(&tbl, tid, root_pid, false);
+                    table_insert(&tbl, tid, root_pid, read_proc_tgid(tid), early_spawn_ns, false);
                     (void)ptrace(PTRACE_CONT, tid, NULL, (void *)(uintptr_t)deliver);
                 } else {
-                    table_insert(&tbl, tid, 0, true);
+                    table_insert(&tbl, tid, 0, 0, early_spawn_ns, true);
                 }
                 continue;
             }
@@ -768,11 +816,26 @@ int main(int argc, char **argv) {
                 event == PTRACE_EVENT_VFORK ||
                 event == PTRACE_EVENT_CLONE) {
                 unsigned long child_msg = 0;
+                int64_t child_spawn_ns = realtime_ns();
                 if (ptrace(PTRACE_GETEVENTMSG, tid, NULL, &child_msg) == 0 && child_msg > 0) {
                     pid_t child_tid = (pid_t)child_msg;
+                    pid_t child_tgid = child_tid;
+                    if (event == PTRACE_EVENT_CLONE) {
+                        if (t->clone_flags_known) {
+                            child_tgid = t->clone_is_thread
+                                             ? (t->tgid > 0 ? t->tgid : tid)
+                                             : child_tid;
+                        } else {
+                            child_tgid = read_proc_tgid(child_tid);
+                        }
+                    }
                     tracee_t *ct = table_find(&tbl, child_tid);
                     if (ct) {
                         ct->ppid = tid;
+                        ct->tgid = child_tgid;
+                        if (ct->spawn_ns <= 0 || child_spawn_ns < ct->spawn_ns) {
+                            ct->spawn_ns = child_spawn_ns;
+                        }
                         if (ct->early_stop) {
                             ct->early_stop = false;
                             if (abort_stage > 0) {
@@ -783,9 +846,11 @@ int main(int argc, char **argv) {
                             }
                         }
                     } else {
-                        table_insert(&tbl, child_tid, tid, false);
+                        table_insert(&tbl, child_tid, tid, child_tgid, child_spawn_ns, false);
                     }
                 }
+                t->clone_flags_known = false;
+                t->clone_is_thread = false;
                 if (abort_stage > 0) {
                     (void)ptrace(PTRACE_CONT, tid, NULL, NULL);
                 } else {
@@ -802,8 +867,12 @@ int main(int argc, char **argv) {
                     former_tid = (pid_t)former_msg;
                     if (former_tid != tid) {
                         former_t = table_find(&tbl, former_tid);
+                        if (former_t && t->spawn_ns <= 0 && former_t->spawn_ns > 0) {
+                            t->spawn_ns = former_t->spawn_ns;
+                        }
                     }
                 }
+                t->tgid = tid;
                 handle_exec_event(&ctx, t, former_tid, former_t);
                 if (former_t && former_tid != tid) {
                     table_remove(&tbl, former_tid);
@@ -861,7 +930,7 @@ int main(int argc, char **argv) {
             }
             if (abort_reason) {
                 abort_stage = 1;
-                emit_truncated_event(out_fd, realtime_ns(), root_pid, attempt_id,
+                emit_truncated_event(out_fd, realtime_ns(), root_pid, root_pid, attempt_id,
                                      now_ms - start_mono_ms, abort_signal, abort_reason,
                                      timeout_ms, kill_grace_ms);
                 resume_early_stops_for_abort(&tbl, SIGTERM);
@@ -909,6 +978,10 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (WIFEXITED(st) || WIFSIGNALED(st)) {
+                    tracee_t *exiting = table_find(&tbl, tid);
+                    pid_t ex_ppid = exiting ? exiting->ppid : (tid == root_pid ? getpid() : 0);
+                    pid_t ex_tgid = (exiting && exiting->tgid > 0) ? exiting->tgid : tid;
+                    emit_proc_exit(out_fd, realtime_ns(), tid, ex_ppid, ex_tgid, attempt_id);
                     table_remove(&tbl, tid);
                 } else if (WIFSTOPPED(st)) {
                     (void)ptrace(PTRACE_DETACH, tid, NULL, NULL);
@@ -1040,7 +1113,7 @@ int main(int argc, char **argv) {
         tracer_exit = 1;
     }
 
-    emit_cmd_end(out_fd, realtime_ns(), root_pid, attempt_id,
+    emit_cmd_end(out_fd, realtime_ns(), root_pid, root_pid, attempt_id,
                  has_exit_code, exit_code, has_signal, term_sig, total_duration_ms);
 
     table_clear(&tbl);

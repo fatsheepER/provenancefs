@@ -58,6 +58,10 @@ from pf_runner.contracts import (
 
 _ATTACHMENT_FLAGS = frozenset({"--file", "--attach", "--attachment", "-f", "-a"})
 DEFAULT_HOLD_REMINDER_MIN_AGE_SEC = 15 * 60.0
+INTEGRATION_TOPOLOGY_HINT = (
+    f"{INTEGRATION_TASK_TAG} unlocks only when all open/in_progress normal tasks close; "
+    "avoid spawning non-essential polish tasks"
+)
 _DEFAULT_INTEGRATION_TITLE = f"{INTEGRATION_TASK_TAG} Final integration verification & sign-off"
 _DEFAULT_INTEGRATION_DESC = (
     "Verify end-to-end integration across all completed tasks. "
@@ -280,8 +284,8 @@ def build_worker1_kickoff_prompt(*, workers_count: int = 3) -> str:
         raise ValueError(f"workers_count must be >= 1: {workers_count}")
     return (
         f"You are Worker 1 of {workers_count} peer workers sharing a decentralized task board; "
-        'first do a brief structural inspection (task statement, config, entrypoints), quickly post all 3-6 concrete, independent subtasks (including independent verification / edge-case testing where helpful) together in one batch/turn using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers can start immediately, and save deep mathematical derivation, prototyping, or coding for AFTER posting and claiming your own subtask. '
-        'Then claim ONE task with `board claim <id>` (or atomically post and claim follow-up work via `board post "<title>" --claim`; each worker may hold at most 1 `in_progress` task at a time—never chain multiple `board claim` commands or claim/announce ownership of tasks you have not successfully claimed; if broadcasting a note after claiming, chain with `&&`, not `;`, and only announce the task actually claimed), finish with `board done <id> -m "<summary>"` or release with `board release <id>` before claiming another (use `board note "<short broadcast>"` for announcements instead of `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
+        'first do a brief read-only structural inspection (task statement, config, entrypoints), quickly post all 3-6 concrete, independent subtasks (including independent verification / edge-case testing where helpful) together in a single batch/turn using chained `board post "<title>" --desc "<scope & acceptance>"` commands so waiting peers can start immediately, and save deep investigation, prototyping, or editing source files for AFTER posting and claiming your own subtask. '
+        'Then claim ONE task with `board claim <id>` (or atomically post and claim follow-up work via `board post "<title>" --claim`; each worker may hold at most 1 `in_progress` task at a time—never chain multiple `board claim` commands or claim/announce ownership of tasks you have not successfully claimed; if broadcasting a note after claiming, chain with `&&`, not `;`, and only announce the task actually claimed), finish with `board done <id> -m "<summary>"` or release with `board release <id>` before claiming another (use `board note "<short broadcast>"` for announcements, never `board post`, and `board cancel <id> -m "<reason>"` to withdraw duplicates), and converge through the automatic `[INTEGRATION]` task and `board finalize`.'
     )
 
 
@@ -2132,8 +2136,8 @@ class BoardService:
             age_str = _format_compact_age(age_sec)
             return (
                 f'notice: you have held {tid} for {age_str} (0 open tasks); '
-                f'run `board done {tid} -m "..."` if finished, `board post` to split remaining polish, '
-                f"or `board release {tid}` to hand off."
+                f'run `board done {tid} -m "..."` if finished or `board release {tid}` to hand off. '
+                f"{INTEGRATION_TOPOLOGY_HINT}."
             )
 
     def list_state(
@@ -2646,6 +2650,7 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
     elif counts["total"] == 0:
         help_hints.append('Run `board post "<title>" --desc "<scope & acceptance>"` to post the first task')
         help_hints.append('Run `board note "<short broadcast>"` for announcements (not `board post`)')
+        help_hints.append(INTEGRATION_TOPOLOGY_HINT)
     else:
         if counts["open"] > 0:
             help_hints.append(
@@ -2658,6 +2663,7 @@ def _format_list_text(state: dict[str, Any], *, status_filter: BoardTaskStatus |
             'or `board note "<short broadcast>"` for announcements'
         )
         help_hints.append('Run `board cancel <id> -m "<reason>"` to withdraw an open or self-claimed duplicate')
+        help_hints.append(INTEGRATION_TOPOLOGY_HINT)
 
     if help_hints:
         lines.append(f"help[{len(help_hints)}]:")
@@ -2950,6 +2956,7 @@ def dispatch_board_cli(
                 payload: dict[str, Any] = {
                     "task": task.to_dict(),
                     "reverted_integration_task_id": reverted_id,
+                    "integration_topology_hint": INTEGRATION_TOPOLOGY_HINT,
                 }
                 if auto_claim:
                     payload["claimed"] = True
@@ -3000,6 +3007,7 @@ def dispatch_board_cli(
                         f"help: Run `board claim {task.id}` to claim this task "
                         '(use `board note "<short broadcast>"` for announcements, not `board post`)'
                     )
+                lines.append(f"topology: {INTEGRATION_TOPOLOGY_HINT}")
                 resp = RpcResponseFrame(exit_code=0, stdout="\n".join(lines) + "\n")
 
         elif subcmd == str(BoardAction.CLAIM):

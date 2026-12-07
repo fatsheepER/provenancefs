@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -28,10 +30,11 @@ from pf_runner.contracts import (
     RunMode,
     RunStatus,
 )
-from pf_runner.fork_protocol import resume_fork, run_silent_prefix
+from pf_runner.fork_protocol import resume_fork, run_fork_arm, run_silent_prefix
 from pf_runner.host_loop import DEFAULT_HOST_NATIVE_BIN_DIR
 from pf_runner.host_provider import (
     DEFAULT_MAX_REQUEST_SECONDS,
+    DEFAULT_RESPONSES_REASONING_SUMMARY,
     VALID_REASONING_EFFORTS,
     VALID_REASONING_SUMMARIES,
     Provider,
@@ -39,7 +42,9 @@ from pf_runner.host_provider import (
 from pf_runner.orchestrator import (
     DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC,
     DEFAULT_TASKS_ROOT,
+    RepoMetadata,
     RunConfig,
+    collect_repo_metadata,
     default_run_id,
     load_saved_run_metadata,
     resolve_task_dir,
@@ -50,6 +55,28 @@ logger = logging.getLogger(__name__)
 
 _UNSET: Any = object()
 _CLI_REASONING_SUMMARY_CHOICES = (*VALID_REASONING_SUMMARIES, "none")
+
+
+def format_startup_repo_line(meta: RepoMetadata) -> str:
+    """Format the single-line startup provenance banner."""
+    return (
+        f"pf-runner startup: repo_root={meta.repo_root} "
+        f"git_commit_short={meta.git_commit_short} "
+        f"git_dirty={str(bool(meta.git_dirty)).lower()}"
+    )
+
+
+def _emit_startup_repo_metadata(meta: RepoMetadata, *, json_stdout: bool) -> str:
+    """Print and log startup repo metadata (warn-only on dirty/unknown; never blocks)."""
+    line = format_startup_repo_line(meta)
+    print(line, file=sys.stderr if json_stdout else sys.stdout, flush=True)
+    if meta.git_dirty:
+        logger.warning("%s (working tree has uncommitted changes; continuing under operator sovereignty)", line)
+    elif meta.git_commit_short == "unknown":
+        logger.warning("%s (git metadata unavailable; continuing under operator sovereignty)", line)
+    else:
+        logger.info("%s", line)
+    return line
 
 
 def _normalize_cli_reasoning_summary(value: Any) -> Any:
@@ -139,7 +166,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--reasoning-summary",
         choices=_CLI_REASONING_SUMMARY_CHOICES,
         default=None,
-        help="Override Responses API reasoning summary (auto, concise, detailed, or none; preset default: auto for gpt-6.2-sol)",
+        help=(
+            "Override Responses API reasoning summary (auto, concise, detailed, or none; "
+            f"preset default: {DEFAULT_RESPONSES_REASONING_SUMMARY} for gpt-6.2-sol)"
+        ),
     )
     parser.add_argument(
         "--max-request-seconds",
@@ -218,6 +248,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-dir", default=None, help="Track B source workspace directory (silent-prefix)")
     parser.add_argument("--task-prompt", default=None, help="Explicit prompt string for Track B silent-prefix")
     parser.add_argument("--docker-image", default=None, help="Optional Docker image for Track B silent-prefix")
+    parser.add_argument(
+        "--materialize-only",
+        action="store_true",
+        help="Track B resume-fork: materialize workspace & verify digest without running the post-fork loop",
+    )
 
     parser.add_argument("--json", action="store_true", help="Print compact JSON run summary to stdout")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose host logging")
@@ -233,6 +268,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    is_track_b = (
+        args.resume_fork is not None
+        or args.mode in (str(RunMode.RESUME_FORK), str(RunMode.SILENT_PREFIX))
+    )
+    repo_meta = collect_repo_metadata()
+    _emit_startup_repo_metadata(repo_meta, json_stdout=bool(args.json or is_track_b))
+
     # Track B mode routing (`--mode silent-prefix` or `--resume-fork <dir>`).
     if args.resume_fork is not None or args.mode == str(RunMode.RESUME_FORK):
         ckpt_dir = args.resume_fork or args.checkpoint_dir
@@ -241,22 +283,90 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.arm:
             parser.error("--arm {git,pf} is required for resume-fork mode")
         out_dir = Path(args.run_dir or f"./runs/fork-{args.arm}").resolve()
-        res = resume_fork(ckpt_dir, arm=Arm(args.arm), output_dir=out_dir)
+        if args.materialize_only:
+            with closing(
+                resume_fork(
+                    ckpt_dir,
+                    arm=Arm(args.arm),
+                    output_dir=out_dir,
+                    mount_fuse=False,
+                    init_git_worktree=(Arm(args.arm) == Arm.GIT),
+                )
+            ) as res:
+                payload = {
+                    "mode": str(RunMode.RESUME_FORK),
+                    "arm": str(res.arm),
+                    "workspace_dir": str(res.workspace_dir),
+                    "workspace_sha256": res.workspace_digest.tree_sha256,
+                    "warnings": [w.to_dict() for w in res.warnings],
+                }
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+
+        compact_tail_tokens = (
+            args.compact_tail_tokens
+            if args.compact_tail_tokens is not None
+            else DEFAULT_COMPACT_TAIL_TOKENS
+        )
+        fork_reasoning_summary = (
+            _normalize_cli_reasoning_summary(args.reasoning_summary)
+            if args.reasoning_summary is not None
+            else _UNSET
+        )
+        provider = resolve_provider(
+            config_path=args.config,
+            model=args.model,
+            reasoning_effort=args.reasoning_effort,
+            reasoning_summary=fork_reasoning_summary,
+            compact_threshold_tokens=args.compact_threshold_tokens,
+            compact_tail_tokens=compact_tail_tokens,
+            max_request_seconds=args.max_request_seconds,
+        )
+        fork_task_dir = (
+            resolve_task_dir(args.task, tasks_root=Path(args.tasks_root)) if args.task else None
+        )
+        fork_policy_path = Path(args.policy).expanduser().resolve() if args.policy else None
+        fork_res = run_fork_arm(
+            ckpt_dir,
+            arm=Arm(args.arm),
+            run_dir=out_dir,
+            provider=provider,
+            task_dir=fork_task_dir,
+            tasks_root=Path(args.tasks_root),
+            native_bin_dir=Path(args.native_bin_dir).resolve(),
+            allow_internet=bool(args.allow_internet) if args.allow_internet is not None else False,
+            host_user_fallback=args.host_user_fallback,
+            host_task_policy_path=fork_policy_path,
+            compact_threshold_tokens=args.compact_threshold_tokens,
+            compact_tail_tokens=compact_tail_tokens,
+            wall_timeout_sec=args.wall_timeout_sec,
+            max_total_tokens=args.max_total_tokens,
+            skip_verifier=args.skip_verifier,
+            run_id=args.run_id,
+            git_commit_short=repo_meta.git_commit_short,
+            docker_image=args.docker_image,
+        )
         payload = {
             "mode": str(RunMode.RESUME_FORK),
-            "arm": str(res.arm),
-            "workspace_dir": str(res.workspace_dir),
-            "workspace_sha256": res.workspace_digest.tree_sha256,
-            "warnings": [w.to_dict() for w in res.warnings],
+            "run_id": fork_res.run_id,
+            "task_slug": fork_res.task_slug,
+            "arm": str(fork_res.arm),
+            "status": str(fork_res.run_state.status),
+            "run_dir": str(fork_res.run_dir),
+            "workspace_sha256": fork_res.starting_workspace_sha256,
+            "recovery_tax": fork_res.recovery_tax.to_dict(),
+            "recovery_tax_path": str(fork_res.recovery_tax_path),
+            "summary_path": str(fork_res.summary_path),
+            "warnings": [w.to_dict() for w in fork_res.warnings],
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return 0
+        return 0 if fork_res.run_state.status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) else 2
 
     if args.mode == str(RunMode.SILENT_PREFIX):
         if not args.checkpoint_dir:
             parser.error("--checkpoint-dir is required for --mode silent-prefix")
-        if not args.source_dir:
-            parser.error("--source-dir is required for --mode silent-prefix")
+        if not args.source_dir and not args.task:
+            parser.error("--source-dir or --task is required for --mode silent-prefix")
         compact_tail_tokens = (
             args.compact_tail_tokens
             if args.compact_tail_tokens is not None
@@ -276,20 +386,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             compact_tail_tokens=compact_tail_tokens,
             max_request_seconds=args.max_request_seconds,
         )
-        res = run_silent_prefix(
-            source_dir=args.source_dir,
-            checkpoint_dir=args.checkpoint_dir,
-            provider=provider,
-            task=args.task_prompt or "Work on the repository task.",
-            fork_at_tokens=args.fork_at_tokens,
-            fork_at_turns=args.fork_at_turns,
-            docker_image=args.docker_image,
-            native_bin_dir=args.native_bin_dir,
-            compact_threshold_tokens=args.compact_threshold_tokens,
-            compact_tail_tokens=compact_tail_tokens,
-            wall_timeout_sec=args.wall_timeout_sec,
-            run_id=args.run_id,
+        silent_task_dir = (
+            resolve_task_dir(args.task, tasks_root=Path(args.tasks_root)) if args.task else None
         )
+        silent_policy_path = Path(args.policy).expanduser().resolve() if args.policy else None
+        prefix_kwargs: dict[str, Any] = {
+            "source_dir": args.source_dir,
+            "checkpoint_dir": args.checkpoint_dir,
+            "provider": provider,
+            "task": args.task_prompt or (None if silent_task_dir is not None else "Work on the repository task."),
+            "fork_at_tokens": args.fork_at_tokens,
+            "fork_at_turns": args.fork_at_turns,
+            "docker_image": args.docker_image,
+            "native_bin_dir": args.native_bin_dir,
+            "compact_threshold_tokens": args.compact_threshold_tokens,
+            "compact_tail_tokens": compact_tail_tokens,
+            "wall_timeout_sec": args.wall_timeout_sec,
+            "run_id": args.run_id,
+            "git_commit_short": repo_meta.git_commit_short,
+        }
+        if silent_task_dir is not None:
+            prefix_kwargs["task_dir"] = silent_task_dir
+            prefix_kwargs["tasks_root"] = Path(args.tasks_root)
+            prefix_kwargs["allow_internet"] = bool(args.allow_internet) if args.allow_internet is not None else False
+            prefix_kwargs["host_user_fallback"] = args.host_user_fallback
+            prefix_kwargs["host_task_policy_path"] = silent_policy_path
+        elif silent_policy_path is not None:
+            prefix_kwargs["host_task_policy_path"] = silent_policy_path
+        res = run_silent_prefix(**prefix_kwargs)
         print(json.dumps(res.manifest.to_dict(), indent=2, ensure_ascii=False))
         return 0
 
@@ -461,6 +585,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         cold_start_barrier_timeout_sec=args.cold_start_barrier_timeout_sec,
         resume=is_resume,
         skip_verifier=args.skip_verifier,
+        repo_root=repo_meta.repo_root,
+        git_commit_short=repo_meta.git_commit_short,
+        git_dirty=repo_meta.git_dirty,
     )
     result = run_multi_worker(cfg)
 
@@ -472,6 +599,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "pause_reason": str(result.run_state.pause_reason) if result.run_state.pause_reason else None,
         "reward": result.summary.outcome.reward,
         "cap_reached": result.summary.outcome.cap_reached,
+        "repo_root": repo_meta.repo_root,
+        "git_commit_short": repo_meta.git_commit_short,
+        "git_dirty": repo_meta.git_dirty,
         "run_dir": str(result.run_dir),
         "summary_path": str(result.summary_path),
         "warnings_count": len(result.warnings),

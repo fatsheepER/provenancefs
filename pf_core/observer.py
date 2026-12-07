@@ -38,6 +38,7 @@ from pf_core.contracts import (
     normalize_relpath,
     validate_identifier,
 )
+from pf_core.policy import PolicyEngine
 
 PF_TRACE_OUT_ENV = "PF_TRACE_OUT"
 PF_TRACE_DIR_ENV = "PF_TRACE_DIR"
@@ -47,6 +48,18 @@ DEFAULT_KILL_GRACE_MS = 1000
 DEFAULT_HOST_TIMEOUT_BUFFER_SEC = 15.0
 DEFAULT_REAP_TIMEOUT_SEC = 3.0
 DEFAULT_MAX_WARNINGS = 64
+
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0o2000000)
+_PSEUDO_FS_PREFIXES = ("/dev/", "/proc/", "/sys/")
+_PSEUDO_FS_EXACT = frozenset({"/dev", "/proc", "/sys"})
+_DEFAULT_POLICY: PolicyEngine | None = None
+
+
+def _default_is_scratch(relpath: str) -> bool:
+    global _DEFAULT_POLICY
+    if _DEFAULT_POLICY is None:
+        _DEFAULT_POLICY = PolicyEngine()
+    return _DEFAULT_POLICY.is_scratch(relpath)
 
 _DOCKER_EXEC_VALUE_FLAGS = frozenset(
     {"-u", "--user", "-e", "--env", "--env-file", "-w", "--workdir", "--detach-keys"}
@@ -118,6 +131,7 @@ class CommandObservation:
     exec_paths: tuple[str, ...] = ()
     read_first_ns: tuple[tuple[str, int], ...] = ()
     write_done_ns: tuple[tuple[str, int], ...] = ()
+    artifact_causal_inputs: tuple[tuple[str, tuple[str, ...]], ...] = ()
     exit_code: int | None = None
     signal: int | None = None
     duration_ms: int | None = None
@@ -159,6 +173,11 @@ class CommandObservation:
         """Return mapping of path -> causal write-completion upper-bound timestamp in ns."""
         return dict(self.write_done_ns)
 
+    @property
+    def artifact_causal_inputs_map(self) -> dict[str, tuple[str, ...]]:
+        """Return mapping of written/renamed target path -> exact causal input paths."""
+        return dict(self.artifact_causal_inputs)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "attempt_id": self.attempt_id,
@@ -172,6 +191,7 @@ class CommandObservation:
             "exec_paths": list(self.exec_paths),
             "read_first_ns": dict(self.read_first_ns),
             "write_done_ns": dict(self.write_done_ns),
+            "artifact_causal_inputs": {k: list(v) for k, v in self.artifact_causal_inputs},
             "exit_code": self.exit_code,
             "signal": self.signal,
             "effective_exit_code": self.effective_exit_code,
@@ -361,6 +381,7 @@ def _compute_causal_timestamps(
             TraceEventKind.RENAME,
             TraceEventKind.UNLINK,
             TraceEventKind.EXEC,
+            TraceEventKind.PROC_EXIT,
         ):
             pid = ev.pid
             prev_first = pid_first.get(pid)
@@ -474,10 +495,503 @@ def _compute_causal_timestamps(
     return read_first_ns, write_done_ns
 
 
+def _is_dataflow_eligible(
+    raw_abs_path: str,
+    scoped: str | None,
+    is_scratch_fn: Callable[[str], bool],
+) -> bool:
+    """Return True iff `raw_abs_path` may propagate intra-command file dataflow.
+
+    Strictly filters out pseudo-filesystems (`/dev/*`, `/proc/*`, `/sys/*`) and
+    `Tier.SCRATCH` paths (such as `__pycache__/*.pyc`) to prevent graph collapse.
+    """
+    norm = posixpath.normpath(raw_abs_path)
+    if norm in _PSEUDO_FS_EXACT or norm.startswith(_PSEUDO_FS_PREFIXES):
+        return False
+    if scoped is not None:
+        return not is_scratch_fn(scoped)
+    return not ("/__pycache__/" in norm or norm.endswith((".pyc", ".pyo")))
+
+
+def _compute_exact_causal_graph(
+    events: Sequence[TraceEventFrame],
+    *,
+    root: PurePosixPath | None,
+    is_scratch: Callable[[str], bool] | None = None,
+    write_mtime_ns: Mapping[str, int] | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Reconstruct exact OS-level per-artifact causal inputs from `pf-trace` events.
+
+    Implements four strict POSIX causality rules:
+    1. Address-space equivalence groups with `execve` as a strict memory barrier:
+       - Threads sharing `tgid` (`CLONE_THREAD`) share one execution unit.
+       - Forked children that have not called `execve` inherit reads from their
+         ancestor chain (and a writing parent inherits reads from its non-exec
+         worker children, e.g. `multiprocessing.Pool`) bounded by happens-before.
+       - Cross-`execve` spawns start a fresh execution unit, strictly cutting
+         parent pre-`execve` memory-read inheritance.
+    2. Cross-`execve` non-`O_CLOEXEC` redirection inheritance:
+       - Descriptors opened by the same `pid` before `execve` without `O_CLOEXEC`
+         (bash, pipelines, tail-call `sh -c`, chained `env`) bind to the post-`execve`
+         unit.
+       - Pending non-`O_CLOEXEC` redirections opened by a parent shell immediately
+         before spawning a direct `exec` child (Debian `dash`, BusyBox `ash`) bind
+         to that child unit.
+    3. Same-parent concurrent pipeline connectivity:
+       - Multiple `exec` sibling jobs of the same parent merge ONLY when their
+         `[first_ns, exit_ns]` intervals strictly overlap (`first_a < exit_b` and
+         `first_b < exit_a`), using exact `spawn_ns` and `proc_exit` endpoints.
+         Sequential sibling jobs remain strictly isolated.
+    4. Filtered intra-command file dataflow transitive closure:
+       - Regular files written/renamed by an earlier job (including `/tmp/a.o`,
+         generated `gen.c`, atomic `.tmp -> rename`) propagate causal inputs to
+         fixed point, resetting on `O_TRUNC` / `rename` overwrites while strictly
+         excluding `/dev/*`, `/proc/*`, `/sys/*`, and `Tier.SCRATCH`.
+    """
+    if not events:
+        return {}
+
+    is_scratch_fn = is_scratch if is_scratch is not None else _default_is_scratch
+    ordered = [ev for _, ev in sorted(enumerate(events), key=lambda pair: (pair[1].ts_ns, pair[0]))]
+
+    next_uid = 1
+    pid_unit: dict[int, int] = {}
+    tgid_unit: dict[int, int] = {}
+    pid_ppid: dict[int, int] = {}
+    unit_is_exec: set[int] = set()
+    unit_has_syscall: set[int] = set()
+    unit_parent_unit: dict[int, int | None] = {}
+    unit_no_exec_parent: dict[int, int] = {}
+    unit_no_exec_children: dict[int, list[int]] = {}
+    unit_exec_children: dict[int, list[int]] = {}
+    unit_members: dict[int, set[int]] = {}
+    unit_first_ns: dict[int, int] = {}
+    unit_last_ns: dict[int, int] = {}
+    unit_exit_ns: dict[int, int] = {}
+    unit_has_explicit_exit: set[int] = set()
+
+    resolved_unit: dict[int, int] = {}
+    extra_read_bindings: dict[int, list[int]] = {}
+    pre_exec_non_cloexec_by_pid: dict[int, list[int]] = {}
+    pending_parent_non_cloexec: dict[int, list[int]] = {}
+
+    def _alloc_unit(ts_ns: int) -> int:
+        nonlocal next_uid
+        u = next_uid
+        next_uid += 1
+        unit_first_ns[u] = ts_ns
+        unit_last_ns[u] = ts_ns
+        unit_members[u] = set()
+        return u
+
+    def _touch_unit(u: int, ts_ns: int) -> None:
+        if ts_ns < unit_first_ns[u]:
+            unit_first_ns[u] = ts_ns
+        if ts_ns > unit_last_ns[u]:
+            unit_last_ns[u] = ts_ns
+
+    def _ensure_pid_unit(
+        pid: int,
+        ppid: int | None,
+        tgid: int | None,
+        ts_ns: int,
+        *,
+        is_syscall: bool,
+    ) -> int:
+        if ppid is not None and ppid != pid:
+            pid_ppid.setdefault(pid, ppid)
+        eff_tgid = tgid if (tgid is not None and tgid > 0) else pid
+        existing = pid_unit.get(pid)
+        if existing is not None:
+            _touch_unit(existing, ts_ns)
+            if is_syscall:
+                unit_has_syscall.add(existing)
+            return existing
+
+        if eff_tgid != pid:
+            # Same-process thread (`CLONE_THREAD`): share thread-group execution unit.
+            if eff_tgid in tgid_unit:
+                u = tgid_unit[eff_tgid]
+            elif ppid is not None and ppid in pid_unit:
+                u = pid_unit[ppid]
+                tgid_unit[eff_tgid] = u
+            else:
+                u = _alloc_unit(ts_ns)
+                tgid_unit[eff_tgid] = u
+            pid_unit[pid] = u
+            unit_members[u].add(pid)
+            _touch_unit(u, ts_ns)
+            if is_syscall:
+                unit_has_syscall.add(u)
+            return u
+
+        # Root process or forked child prior to any `execve`.
+        u = _alloc_unit(ts_ns)
+        pid_unit[pid] = u
+        tgid_unit[eff_tgid] = u
+        unit_members[u].add(pid)
+        eff_ppid = ppid if (ppid is not None and ppid != pid) else pid_ppid.get(pid)
+        if eff_ppid is not None and eff_ppid in pid_unit:
+            pu = pid_unit[eff_ppid]
+            unit_parent_unit[u] = pu
+            unit_no_exec_parent[u] = pu
+            unit_no_exec_children.setdefault(pu, []).append(u)
+        else:
+            unit_parent_unit[u] = None
+        if is_syscall:
+            unit_has_syscall.add(u)
+        return u
+
+    # Pass 1: Assign execution units and bind cross-`execve` non-`O_CLOEXEC` descriptors.
+    for eidx, ev in enumerate(ordered):
+        if ev.kind == TraceEventKind.CMD_START:
+            _ensure_pid_unit(ev.pid, ev.ppid, ev.tgid, ev.ts_ns, is_syscall=False)
+        elif ev.kind == TraceEventKind.OPEN:
+            u = _ensure_pid_unit(ev.pid, ev.ppid, ev.tgid, ev.ts_ns, is_syscall=True)
+            resolved_unit[eidx] = u
+            is_cloexec = bool(ev.flags is not None and (ev.flags & _O_CLOEXEC))
+            if not is_cloexec:
+                pre_exec_non_cloexec_by_pid.setdefault(ev.pid, []).append(eidx)
+                pending_parent_non_cloexec.setdefault(ev.pid, []).append(eidx)
+        elif ev.kind in (TraceEventKind.RENAME, TraceEventKind.UNLINK):
+            u = _ensure_pid_unit(ev.pid, ev.ppid, ev.tgid, ev.ts_ns, is_syscall=True)
+            resolved_unit[eidx] = u
+        elif ev.kind == TraceEventKind.EXEC:
+            pid = ev.pid
+            ppid = ev.ppid if (ev.ppid is not None and ev.ppid != pid) else pid_ppid.get(pid)
+            if ppid is not None and ppid != pid:
+                pid_ppid[pid] = ppid
+            prev_u = pid_unit.get(pid)
+            if ppid is not None and ppid in pid_unit:
+                parent_u: int | None = pid_unit[ppid]
+            elif prev_u is not None:
+                parent_u = prev_u
+            else:
+                parent_u = None
+
+            start_ts = ev.ts_ns
+            raw_spawn = ev.extra.get("spawn_ns")
+            if isinstance(raw_spawn, int) and 0 < raw_spawn < start_ts:
+                start_ts = raw_spawn
+
+            new_u = _alloc_unit(start_ts)
+            _touch_unit(new_u, ev.ts_ns)
+            unit_is_exec.add(new_u)
+            unit_has_syscall.add(new_u)
+            unit_parent_unit[new_u] = parent_u
+            if parent_u is not None:
+                unit_exec_children.setdefault(parent_u, []).append(new_u)
+
+            # Detach single-pid pre-exec wrapper from parent's no-exec children list.
+            if prev_u is not None and prev_u not in unit_is_exec and len(unit_members.get(prev_u, ())) <= 1:
+                old_np = unit_no_exec_parent.get(prev_u)
+                if old_np is not None:
+                    kids = unit_no_exec_children.get(old_np)
+                    if kids and prev_u in kids:
+                        kids.remove(prev_u)
+
+            pid_unit[pid] = new_u
+            tgid_unit[pid] = new_u
+            unit_members[new_u].add(pid)
+            resolved_unit[eidx] = new_u
+
+            # Source B1: Same-pid non-O_CLOEXEC opens before execve (bash, pipelines, env, tail-call).
+            same_opens = pre_exec_non_cloexec_by_pid.get(pid, [])
+            for oeidx in same_opens:
+                resolved_unit[oeidx] = new_u
+                _touch_unit(new_u, ordered[oeidx].ts_ns)
+            pending_parent_non_cloexec[pid] = []
+
+            # Source B2: Parent-pid pending non-O_CLOEXEC redirections (dash / BusyBox ash).
+            if ppid is not None and pending_parent_non_cloexec.get(ppid):
+                parent_opens = pending_parent_non_cloexec.pop(ppid)
+                parent_pre = pre_exec_non_cloexec_by_pid.get(ppid)
+                if parent_pre:
+                    moved_set = set(parent_opens)
+                    pre_exec_non_cloexec_by_pid[ppid] = [idx for idx in parent_pre if idx not in moved_set]
+                for oeidx in parent_opens:
+                    oev = ordered[oeidx]
+                    if oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
+                        resolved_unit[oeidx] = new_u
+                        _touch_unit(new_u, oev.ts_ns)
+                    if oev.mode in (AccessMode.READ, AccessMode.READ_WRITE):
+                        extra_read_bindings.setdefault(new_u, []).append(oeidx)
+        elif ev.kind == TraceEventKind.PROC_EXIT:
+            u = pid_unit.get(ev.pid)
+            if u is None:
+                u = _ensure_pid_unit(ev.pid, ev.ppid, ev.tgid, ev.ts_ns, is_syscall=False)
+            _touch_unit(u, ev.ts_ns)
+            prev_ex = unit_exit_ns.get(u)
+            if prev_ex is None or ev.ts_ns > prev_ex:
+                unit_exit_ns[u] = ev.ts_ns
+            unit_has_explicit_exit.add(u)
+
+    # Finalize lifecycle right endpoints; only apply FUSE mtime fallback when `proc_exit` is absent.
+    for u, last_ts in unit_last_ns.items():
+        if u not in unit_exit_ns:
+            unit_exit_ns[u] = last_ts
+
+    if write_mtime_ns:
+        for eidx, u in resolved_unit.items():
+            if u in unit_has_explicit_exit:
+                continue
+            ev = ordered[eidx]
+            target_raw: str | None = None
+            if ev.kind == TraceEventKind.OPEN and ev.mode in (
+                AccessMode.WRITE,
+                AccessMode.TRUNCATE,
+                AccessMode.READ_WRITE,
+            ):
+                target_raw = ev.path
+            elif ev.kind == TraceEventKind.RENAME:
+                target_raw = ev.dst_path
+            if target_raw:
+                scoped_w = _scope_path(target_raw, root)
+                if scoped_w is not None and scoped_w in write_mtime_ns:
+                    mt = int(write_mtime_ns[scoped_w])
+                    if mt > unit_exit_ns[u]:
+                        unit_exit_ns[u] = mt
+
+    # Pass 2: Same-parent concurrent pipeline connectivity (strict interval overlap).
+    pipeline_peers: dict[int, frozenset[int]] = {}
+    for siblings in unit_exec_children.values():
+        if len(siblings) < 2:
+            continue
+        sorted_sibs = sorted(siblings, key=lambda u: (unit_first_ns[u], unit_exit_ns[u], u))
+        comp: list[int] = []
+        comp_max_end = -1
+        for u in sorted_sibs:
+            s = unit_first_ns[u]
+            e = unit_exit_ns[u]
+            if not comp:
+                comp = [u]
+                comp_max_end = e
+            elif s < comp_max_end:
+                comp.append(u)
+                if e > comp_max_end:
+                    comp_max_end = e
+            else:
+                if len(comp) >= 2:
+                    frozen = frozenset(comp)
+                    for m in comp:
+                        pipeline_peers[m] = frozen
+                comp = [u]
+                comp_max_end = e
+        if len(comp) >= 2:
+            frozen = frozenset(comp)
+            for m in comp:
+                pipeline_peers[m] = frozen
+
+    # Map every unit to its direct children (both exec and non-exec) for pipeline-stage subshells.
+    all_children: dict[int, list[int]] = {}
+    for u, pu in unit_parent_unit.items():
+        if pu is not None:
+            all_children.setdefault(pu, []).append(u)
+
+    def _descendants_of(root_u: int) -> list[int]:
+        out: list[int] = []
+        stack = list(all_children.get(root_u, ()))
+        seen: set[int] = {root_u}
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            out.append(cur)
+            stack.extend(all_children.get(cur, ()))
+        return out
+
+    # Pass 3: Build per-unit read lists and filtered intra-command file write timelines.
+    # unit_reads[u]: list of (raw_norm, scoped_or_None, ts_ns, eidx)
+    unit_reads: dict[int, list[tuple[str, str | None, int, int]]] = {}
+    # file_write_log[raw_norm]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_or_None)
+    file_write_log: dict[str, list[tuple[int, int, int, bool, bool, str | None]]] = {}
+    # target_write_log[scoped_dst]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_elig, scoped_src)
+    target_write_log: dict[str, list[tuple[int, int, int, bool, bool, str | None, str | None]]] = {}
+
+    for eidx, ev in enumerate(ordered):
+        u = resolved_unit.get(eidx)
+        if u is None:
+            continue
+        if ev.kind == TraceEventKind.OPEN:
+            assert ev.path is not None
+            raw = posixpath.normpath(ev.path)
+            scoped = _scope_path(ev.path, root)
+            if ev.mode in (AccessMode.READ, AccessMode.READ_WRITE, AccessMode.EXEC):
+                unit_reads.setdefault(u, []).append((raw, scoped, ev.ts_ns, eidx))
+            if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
+                is_ow = ev.mode == AccessMode.TRUNCATE
+                if _is_dataflow_eligible(raw, scoped, is_scratch_fn):
+                    file_write_log.setdefault(raw, []).append((ev.ts_ns, eidx, u, is_ow, False, None))
+                if scoped is not None:
+                    target_write_log.setdefault(scoped, []).append((ev.ts_ns, eidx, u, is_ow, False, None, None))
+        elif ev.kind == TraceEventKind.RENAME:
+            assert ev.path is not None and ev.dst_path is not None
+            raw_src = posixpath.normpath(ev.path)
+            raw_dst = posixpath.normpath(ev.dst_path)
+            scoped_src = _scope_path(ev.path, root)
+            scoped_dst = _scope_path(ev.dst_path, root)
+            src_elig = raw_src if _is_dataflow_eligible(raw_src, scoped_src, is_scratch_fn) else None
+            if _is_dataflow_eligible(raw_dst, scoped_dst, is_scratch_fn):
+                file_write_log.setdefault(raw_dst, []).append((ev.ts_ns, eidx, u, True, True, src_elig))
+            if scoped_dst is not None:
+                target_write_log.setdefault(scoped_dst, []).append(
+                    (ev.ts_ns, eidx, u, True, True, src_elig, scoped_src)
+                )
+        elif ev.kind == TraceEventKind.EXEC:
+            assert ev.path is not None
+            raw = posixpath.normpath(ev.path)
+            scoped = _scope_path(ev.path, root)
+            unit_reads.setdefault(u, []).append((raw, scoped, ev.ts_ns, eidx))
+
+    for u, oeidx_list in extra_read_bindings.items():
+        for oeidx in oeidx_list:
+            oev = ordered[oeidx]
+            assert oev.path is not None
+            raw = posixpath.normpath(oev.path)
+            scoped = _scope_path(oev.path, root)
+            unit_reads.setdefault(u, []).append((raw, scoped, oev.ts_ns, oeidx))
+
+    def _contributing_writers_of_file(
+        raw_path: str,
+        before_eidx: int,
+        visited_files: set[str],
+    ) -> list[tuple[int, int]]:
+        """Return list of `(writer_unit, write_ts_ns)` contributing to `raw_path` before `before_eidx`."""
+        if raw_path in visited_files:
+            return []
+        log = file_write_log.get(raw_path)
+        if not log:
+            return []
+        prior = [entry for entry in log if entry[1] < before_eidx]
+        if not prior:
+            return []
+        # Find latest full overwrite (`O_TRUNC` or `RENAME`).
+        start_pos = 0
+        for pos in range(len(prior) - 1, -1, -1):
+            if prior[pos][3]:
+                start_pos = pos
+                break
+        visited_files.add(raw_path)
+        writers: list[tuple[int, int]] = []
+        for w_ts, w_idx, w_u, _is_ow, is_ren, src_elig in prior[start_pos:]:
+            writers.append((w_u, w_ts))
+            if is_ren and src_elig is not None:
+                writers.extend(_contributing_writers_of_file(src_elig, w_idx, visited_files))
+        return writers
+
+    def _enqueue_unit(
+        causal_bounds: dict[int, int],
+        downward_expanded: set[int],
+        worklist: list[tuple[int, int, bool]],
+        u: int,
+        bound_ts: int,
+        allow_downward: bool,
+    ) -> None:
+        prev_bound = causal_bounds.get(u)
+        need_bound = prev_bound is None or bound_ts > prev_bound
+        need_down = allow_downward and u not in downward_expanded
+        if not need_bound and not need_down:
+            return
+        eff_bound = bound_ts if (prev_bound is None or bound_ts > prev_bound) else prev_bound
+        causal_bounds[u] = eff_bound
+        if allow_downward:
+            downward_expanded.add(u)
+        worklist.append((u, eff_bound, allow_downward))
+
+    # Pass 4: Fixed-point causal closure for each written/renamed workspace target.
+    artifact_causal: dict[str, tuple[str, ...]] = {}
+    for target_path, wlog in sorted(target_write_log.items()):
+        # Start from the latest full overwrite of `target_path` (or all appends if none).
+        start_pos = 0
+        for pos in range(len(wlog) - 1, -1, -1):
+            if wlog[pos][3]:
+                start_pos = pos
+                break
+
+        causal_bounds: dict[int, int] = {}
+        downward_expanded: set[int] = set()
+        worklist: list[tuple[int, int, bool]] = []
+        direct_inputs: set[str] = set()
+
+        for w_ts, w_idx, w_u, _is_ow, is_ren, src_elig, scoped_src in wlog[start_pos:]:
+            if is_ren:
+                _enqueue_unit(causal_bounds, downward_expanded, worklist, w_u, w_ts, True)
+                if scoped_src is not None and scoped_src != target_path:
+                    direct_inputs.add(scoped_src)
+                if src_elig is not None:
+                    for src_u, _src_w_ts in _contributing_writers_of_file(src_elig, w_idx, set()):
+                        _enqueue_unit(
+                            causal_bounds,
+                            downward_expanded,
+                            worklist,
+                            src_u,
+                            min(unit_exit_ns[src_u], w_ts),
+                            True,
+                        )
+            else:
+                _enqueue_unit(causal_bounds, downward_expanded, worklist, w_u, max(w_ts, unit_exit_ns[w_u]), True)
+
+        while worklist:
+            cur_u, cur_bound, allow_down = worklist.pop()
+
+            # Rule 2(a) upward: non-exec child inherits reads from non-exec ancestor chain.
+            np = unit_no_exec_parent.get(cur_u)
+            if np is not None:
+                _enqueue_unit(causal_bounds, downward_expanded, worklist, np, min(unit_exit_ns[np], cur_bound), False)
+
+            # Rule 2(a) downward: writing parent inherits reads from its non-exec worker children.
+            if allow_down and cur_u in unit_has_syscall:
+                for nkid in unit_no_exec_children.get(cur_u, ()):
+                    if unit_first_ns[nkid] <= cur_bound:
+                        _enqueue_unit(
+                            causal_bounds,
+                            downward_expanded,
+                            worklist,
+                            nkid,
+                            min(unit_exit_ns[nkid], cur_bound),
+                            True,
+                        )
+
+            # Rule 2(c): same-parent concurrent sibling pipeline connectivity.
+            peers = pipeline_peers.get(cur_u)
+            if peers:
+                for peer in peers:
+                    if peer == cur_u:
+                        continue
+                    peer_bound = max(unit_exit_ns[peer], cur_bound)
+                    _enqueue_unit(causal_bounds, downward_expanded, worklist, peer, peer_bound, True)
+                    for desc in _descendants_of(peer):
+                        if unit_first_ns[desc] <= peer_bound:
+                            _enqueue_unit(causal_bounds, downward_expanded, worklist, desc, unit_exit_ns[desc], True)
+
+            # Rule 2(d): filtered intra-command file dataflow transitive closure.
+            for raw_r, scoped_r, r_ts, r_idx in unit_reads.get(cur_u, ()):
+                if r_ts > cur_bound:
+                    continue
+                if not _is_dataflow_eligible(raw_r, scoped_r, is_scratch_fn):
+                    continue
+                for prod_u, _prod_w_ts in _contributing_writers_of_file(raw_r, r_idx, set()):
+                    prod_bound = min(unit_exit_ns[prod_u], r_ts)
+                    _enqueue_unit(causal_bounds, downward_expanded, worklist, prod_u, prod_bound, True)
+
+        inputs: set[str] = set(direct_inputs)
+        for u, u_bound in causal_bounds.items():
+            for _raw_r, scoped_r, r_ts, _r_idx in unit_reads.get(u, ()):
+                if scoped_r is not None and scoped_r != target_path and r_ts <= u_bound:
+                    inputs.add(scoped_r)
+        inputs.discard(target_path)
+        artifact_causal[target_path] = tuple(sorted(inputs))
+
+    return artifact_causal
+
+
 def summarize_trace(
     source: TraceParseResult | Iterable[TraceEventFrame],
     *,
     workspace_root: str | Path | None = None,
+    is_scratch: Callable[[str], bool] | None = None,
+    write_mtime_ns: Mapping[str, int] | None = None,
 ) -> CommandObservation:
     """Aggregate parsed `pf-trace` events into a `CommandObservation` summary.
 
@@ -586,6 +1100,12 @@ def summarize_trace(
         root=root,
         root_pid=root_pid,
     )
+    artifact_causal_map = _compute_exact_causal_graph(
+        events,
+        root=root,
+        is_scratch=is_scratch,
+        write_mtime_ns=write_mtime_ns,
+    )
 
     return CommandObservation(
         attempt_id=attempt_id,
@@ -599,6 +1119,7 @@ def summarize_trace(
         exec_paths=tuple(exec_seen),
         read_first_ns=tuple(read_first_map.items()),
         write_done_ns=tuple(write_done_map.items()),
+        artifact_causal_inputs=tuple(artifact_causal_map.items()),
         exit_code=exit_code,
         signal=sig,
         duration_ms=duration_ms,

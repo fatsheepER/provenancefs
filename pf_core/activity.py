@@ -34,7 +34,6 @@ from typing import Any, Protocol, runtime_checkable
 
 from .contracts import (
     AccessMode,
-    PolicySource,
     Tier,
     TraceEventFrame,
     TraceEventKind,
@@ -51,8 +50,8 @@ from .view import CommandFreezeResult, View
 _ACT_ID_NUM_RE = re.compile(r"^a([1-9][0-9]*)$")
 
 # Recognized human-authored source/config/doc extensions that should stay Tier 1
-# even when created via a shell command (e.g. `cat > solve.py <<EOF`) and later read
-# by another command (e.g. `python3 solve.py`), unless executed directly as a binary
+# even when created via a shell command (e.g. `cat > app.py <<EOF`) and later read
+# by another command (e.g. `python3 app.py`), unless executed directly as a binary
 # or already classified as Tier 2 by policy/content safety valve.
 _RECOGNIZED_SOURCE_EXTENSIONS = frozenset(
     {
@@ -438,7 +437,9 @@ def _should_promote_tier1_intermediate(
     """Decide whether a command-generated newly created Tier 1 file should promote to Tier 2.
 
     Guardrails:
-    - Never promote Tier 3 scratch files or files explicitly pinned to `[tier1] include`.
+    - Never promote Tier 3 scratch files, files explicitly pinned to `[tier1] include`,
+      or files tracked orthogonally via `[derived] include` (derived text outputs stay
+      Tier 1 for text diff / 3-way merge while entering `STALE ARTIFACTS`).
     - Promote when:
       1. The file is executed directly (`execve`) and is extensionless or non-source (e.g. `./solver`), OR
       2. The file has no recognized human source/config extension (e.g. extensionless `./solver`,
@@ -447,8 +448,8 @@ def _should_promote_tier1_intermediate(
     dec = policy.classify_path(relpath, mode=mode)
     if dec.tier == Tier.SCRATCH:
         return False
-    if dec.tier == Tier.SOURCE and not dec.needs_content_check and dec.source != PolicySource.BUILTIN:
-        # Explicitly pinned to Tier 1 by host/repo pf.toml `[tier1] include`.
+    if dec.explicit_tier1 or dec.is_derived:
+        # Explicitly pinned to Tier 1 (`[tier1] include`) or orthogonal `[derived] include`.
         return False
     if dec.tier == Tier.ARTIFACT:
         return True
@@ -1498,6 +1499,7 @@ class ActivityRecorder:
         )
 
         effective_write_done_ns: dict[str, int | None] = {}
+        write_mtime_ns_map: dict[str, int] = {}
         for rel in sorted(write_candidates):
             post_node = post_snapshot[rel]
             w_done_ns = write_done_ns_by_path.get(rel)
@@ -1507,7 +1509,46 @@ class ActivityRecorder:
                     post_mtime_int = int(post_mtime)
                     if scope.started_ns <= post_mtime_int <= ended_ns:
                         w_done_ns = post_mtime_int if w_done_ns is None else max(w_done_ns, post_mtime_int)
+                        write_mtime_ns_map[rel] = post_mtime_int
             effective_write_done_ns[rel] = w_done_ns
+
+        # Reconstruct exact per-artifact causal inputs using this session's resolved Tier-3 scratch policy.
+        # Only mark exact causal when `events` is a complete trace covering `observation`'s reads/execs
+        # (guarding against synthetic tests that attach a partial 1-event fragment alongside manual
+        # `CommandObservation(read_paths=..., exec_paths=...)`).
+        exact_causal_raw: dict[str, tuple[str, ...]] = {}
+        if events:
+            exact_obs = summarize_trace(
+                events,
+                workspace_root=workspace_root,
+                is_scratch=policy.is_scratch,
+                write_mtime_ns=write_mtime_ns_map if write_mtime_ns_map else None,
+            )
+            ev_inputs = {
+                rel
+                for raw_p in (*exact_obs.read_paths, *exact_obs.exec_paths)
+                if (rel := _safe_relpath(raw_p)) is not None
+            }
+            if not ((obs_reads | obs_execs) - ev_inputs):
+                exact_causal_raw = dict(exact_obs.artifact_causal_inputs)
+        elif observation is not None and observation.artifact_causal_inputs:
+            exact_causal_raw = dict(observation.artifact_causal_inputs)
+
+        exact_causal_by_art: dict[str, set[str]] = {}
+        for raw_art, raw_inputs in exact_causal_raw.items():
+            art_rel = _safe_relpath(raw_art)
+            if not art_rel:
+                continue
+            expanded: set[str] = set()
+            for raw_in in raw_inputs:
+                in_rel = _safe_relpath(raw_in)
+                if not in_rel:
+                    continue
+                expanded.add(in_rel)
+                for mapped_target in resolved_read_map.get(in_rel, ()):
+                    expanded.add(mapped_target)
+            expanded.discard(art_rel)
+            exact_causal_by_art[art_rel] = expanded
 
         resolved_reads: dict[str, tuple[dict[str, Any], int | None]] = {}
         for rel in obs_reads | obs_execs | resolved_read_targets:
@@ -1620,8 +1661,53 @@ class ActivityRecorder:
                 )
             if write_rows:
                 self.store.db.executemany(
-                    "INSERT OR IGNORE INTO pf_activity_writes(act_id, path, version, write_done_ns) VALUES(?, ?, ?, ?)",
-                    [(scope.act_id, rel, vid, w_ns) for rel, vid, _, _, _, w_ns in write_rows],
+                    """
+                    INSERT OR IGNORE INTO pf_activity_writes(
+                        act_id, path, version, write_done_ns, exact_causal
+                    ) VALUES(?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (scope.act_id, rel, vid, w_ns, 1 if rel in exact_causal_by_art else 0)
+                        for rel, vid, _, _, _, w_ns in write_rows
+                    ],
+                )
+            artifact_input_rows: list[tuple[str, str, int, str, int]] = []
+            read_vid_by_path = {rel: vid for rel, vid, _, _, _, _ in read_rows}
+            for art_rel, art_vid, _, _, _, art_w_ns in write_rows:
+                if art_rel not in exact_causal_by_art:
+                    continue
+                for in_rel in sorted(exact_causal_by_art[art_rel]):
+                    if in_rel == art_rel or in_rel not in read_vid_by_path:
+                        continue
+                    in_vid = read_vid_by_path[in_rel]
+                    in_trs = transitions_by_path.get(in_rel)
+                    if in_trs and trace_uses_wall_clock and art_w_ns is not None:
+                        in_ts_list = read_ts_by_path.get(in_rel, ())
+                        causal_ts = [t for t in in_ts_list if t <= art_w_ns]
+                        if causal_ts:
+                            art_in_node, _ = self._resolve_read_node_and_ts(
+                                rel=in_rel,
+                                pre_node=scope.pre_snapshot.get(in_rel),
+                                post_node=post_snapshot.get(in_rel),
+                                transitions=in_trs,
+                                read_ts_list=(causal_ts[-1],),
+                                raw_first_read_ns=causal_ts[-1],
+                                cmd_write_anchors=cmd_write_anchors,
+                                effective_write_done_ns={art_rel: art_w_ns},
+                                pre_basis=scope.pre_basis,
+                                externally_introduced=(in_rel in externally_introduced_paths),
+                            )
+                            if art_in_node is not None and _is_file_mode(int(art_in_node["mode"])):
+                                in_vid = int(art_in_node["version_id"])
+                    artifact_input_rows.append((scope.act_id, art_rel, art_vid, in_rel, in_vid))
+            if artifact_input_rows:
+                self.store.db.executemany(
+                    """
+                    INSERT OR IGNORE INTO pf_artifact_inputs(
+                        act_id, artifact_path, artifact_version, input_path, input_version
+                    ) VALUES(?, ?, ?, ?, ?)
+                    """,
+                    artifact_input_rows,
                 )
             if stdout or stderr:
                 self.store.record_activity_output(scope.act_id, stdout, stderr)

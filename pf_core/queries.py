@@ -414,7 +414,7 @@ def is_pure_control_plane_command(command: str) -> bool:
     Avoids noisy self-triggering of passive `pf_context` notices on pure `pf status` /
     `pf sync` / `pf publish` / `board ...` shell calls while still delivering notices on
     any command that reads, writes, or executes workspace files (including compound
-    commands like `pf sync && cat submission/biped_core.py`).
+    commands like `pf sync && cat src/module.py`).
     """
     text = (command or "").strip()
     if not text:
@@ -1718,9 +1718,14 @@ class FileQueries:
             peer_vid = conflict_row["peer"]
             dedupe_key = f"conflict:{path}:{peer_vid if peer_vid is not None else 'none'}"
             if not self._is_notice_delivered_in_tx(PassiveNoticeKind.PEER_UPDATE, dedupe_key):
+                action_hint = (
+                    "pf status / pf sync --theirs / pf sync --ours / pf publish --ours"
+                    if kind in ("artifact", "binary")
+                    else "pf status / pf sync --theirs / pf discard / pf publish"
+                )
                 line = (
                     f"! conflict: {path} [{kind}] draft={draft_h} vs public={public_h} "
-                    f"[{author_label}] (pf status / pf discard / pf publish --ours)"
+                    f"[{author_label}] ({action_hint})"
                 )
                 candidates.append(
                     _PendingNotice(
