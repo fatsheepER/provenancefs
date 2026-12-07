@@ -1138,6 +1138,32 @@ class StalenessEngine:
         for act in ordered:
             fw = act.test_framework or "unknown"
             for case in act.test_cases:
+                fp = case.file_path
+                if fp and case.nodeid == fp and case.status == TestCaseStatus.PASS:
+                    # A later file-level PASS supersedes earlier case-level records for the same (framework, file_path).
+                    to_drop = [
+                        key
+                        for key, (old_act, old_case) in latest.items()
+                        if key[0] == fw
+                        and old_act.act_id != act.act_id
+                        and "::" in key[1]
+                        and (old_case.file_path == fp or key[1].split("::", 1)[0] == fp)
+                    ]
+                    for key in to_drop:
+                        del latest[key]
+                elif "::" in case.nodeid:
+                    # A later case-level result supersedes any earlier file-level record (PASS/FAIL/ERROR) for that file.
+                    case_fp = fp or case.nodeid.split("::", 1)[0]
+                    if case_fp:
+                        file_key = (fw, case_fp)
+                        prev = latest.get(file_key)
+                        if (
+                            prev is not None
+                            and prev[0].act_id != act.act_id
+                            and prev[1].file_path == case_fp
+                            and prev[1].nodeid == prev[1].file_path
+                        ):
+                            del latest[file_key]
                 latest[(fw, case.nodeid)] = (act, case)
         return latest
 
@@ -1161,6 +1187,13 @@ class StalenessEngine:
                 via.append(in_path)
                 roots.extend(upstream.root_drifts)
         return _dedupe_drifts(direct), tuple(sorted(set(via))), _dedupe_drifts(roots)
+
+    @staticmethod
+    def _sibling_case_files(act: _ActivityInfo, case: TestCaseOutcome) -> set[str]:
+        """Return other test files executed in the same multi-file activity."""
+        if not case.file_path:
+            return set()
+        return {c.file_path for c in act.test_cases if c.file_path and c.file_path != case.file_path}
 
     @staticmethod
     def _case_matches_paths(
@@ -1201,6 +1234,15 @@ class StalenessEngine:
             drift_paths = {d.input_path for d in (direct if direct else roots)}
             if not self._case_matches_paths(act, case, drift_paths):
                 continue
+            siblings = self._sibling_case_files(act, case)
+            if siblings:
+                case_direct = tuple(d for d in direct if d.input_path not in siblings)
+                case_via = tuple(p for p in via if p not in siblings)
+                case_roots = tuple(d for d in roots if d.input_path not in siblings)
+            else:
+                case_direct, case_via, case_roots = direct, via, roots
+            if not case_direct and not case_via:
+                continue
             stale_tests.append(
                 StaleTestRecord(
                     act_id=act.act_id,
@@ -1209,9 +1251,9 @@ class StalenessEngine:
                     last_status=case.status,
                     message_head=case.message_head,
                     file_path=case.file_path,
-                    direct_drifts=direct,
-                    transitive_via=via,
-                    root_drifts=roots,
+                    direct_drifts=case_direct,
+                    transitive_via=case_via,
+                    root_drifts=case_roots,
                 )
             )
         return stale_tests
@@ -1354,6 +1396,11 @@ class StalenessEngine:
                 continue
             if not self._case_matches_paths(act, case, set(matched_reads)):
                 continue
+            siblings = self._sibling_case_files(act, case)
+            if siblings:
+                matched_reads = [p for p in matched_reads if p not in siblings]
+                if not matched_reads:
+                    continue
             st = stale_test_by_key.get((framework, nodeid))
             if st is not None:
                 impacted_stale_tests.append(st)

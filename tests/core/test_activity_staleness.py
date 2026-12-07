@@ -10,6 +10,7 @@ from pathlib import Path
 from pf_core.activity import ActivityRecorder, get_activity, list_activities
 from pf_core.contracts import AccessMode, Tier, TraceEventFrame, TraceEventKind
 from pf_core.observer import CommandObservation, RenameRecord
+from pf_core.plugin_api import TestCaseStatus
 from pf_core.staleness import StalenessEngine
 from pf_core.store import Store
 from pf_core.validation import PfCommandDispatcher, ValidationRunner
@@ -333,3 +334,276 @@ def test_axi_dispatcher_flags_help_and_json(tmp_path: Path) -> None:
         r_bad_run = dispatcher.dispatch(["run", "--nope", "echo", "hi"])
         assert r_bad_run.exit_code == 2
         assert "unknown flag" in r_bad_run.stdout
+
+
+def test_staleness_bidirectional_file_and_case_test_overrides(tmp_path: Path) -> None:
+    seed = tmp_path / "seed_js"
+    (seed / "src").mkdir(parents=True)
+    (seed / "tests").mkdir(parents=True)
+    (seed / "src" / "submit.ts").write_text("export const v = 1;\n", encoding="utf-8")
+    (seed / "tests" / "pipeline.test.ts").write_text("// pipeline tests\n", encoding="utf-8")
+    (seed / "tests" / "other.test.ts").write_text("// other tests\n", encoding="utf-8")
+    (seed / "tests" / "broken.test.ts").write_text("// broken tests\n", encoding="utf-8")
+    (seed / "tests" / "err.test.ts").write_text("// err tests\n", encoding="utf-8")
+
+    db_path = tmp_path / "state" / "store.sqlite3"
+    with Store.initialize(db_path, seed, origin="unit") as store:
+        store.dispatch("w1", worker_id="w1")
+        view = View(store, "w1")
+        recorder = ActivityRecorder(store, "w1", boundary=view)
+        engine = StalenessEngine(store, "w1")
+
+        # 1) Case-level FAIL in tests/pipeline.test.ts and tests/other.test.ts (mirrors a83).
+        s1 = recorder.begin_activity("cd /app && timeout 900 npm test 2>&1 | tail -30", ".")
+        recorder.finish_activity(
+            s1,
+            observation=CommandObservation(
+                read_paths=("src/submit.ts", "tests/pipeline.test.ts", "tests/other.test.ts"),
+                exit_code=0,
+            ),
+            stdout=(
+                " ❯ tests/pipeline.test.ts  (30 tests | 1 failed) 152ms\n"
+                "   ❯ tests/pipeline.test.ts > batch > rejects contradictory\n"
+                "     → ENOENT: submission.json\n"
+                " ❯ tests/other.test.ts  (2 tests | 1 failed) 40ms\n"
+                "   ❯ tests/other.test.ts > suite > other fail\n"
+                "     → AssertionError: boom\n"
+                " Test Files  2 failed (2)\n"
+                "   Duration  1.50s\n"
+            ),
+        )
+
+        # Edit src/submit.ts -> both case-level FAILs become stale.
+        _write_via_view(view, "src/submit.ts", b"export const v = 2;\n")
+        rep1 = engine.analyze()
+        assert {st.nodeid for st in rep1.stale_tests} == {
+            "tests/pipeline.test.ts::batch > rejects contradictory",
+            "tests/other.test.ts::suite > other fail",
+        }
+
+        # 2) Direction A: Later file-level PASS for tests/pipeline.test.ts (mirrors a137) clears its earlier case-level FAIL,
+        # while leaving tests/other.test.ts::suite > other fail intact.
+        s2 = recorder.begin_activity("cd /app && timeout 900 npm test 2>&1 | tail -25", ".")
+        recorder.finish_activity(
+            s2,
+            observation=CommandObservation(
+                read_paths=("src/submit.ts", "tests/pipeline.test.ts"),
+                exit_code=0,
+            ),
+            stdout=(
+                " ✓ tests/pipeline.test.ts  (30 tests) 190ms\n"
+                " Test Files  1 passed (1)\n"
+                "   Duration  1.20s\n"
+            ),
+        )
+        rep2 = engine.analyze()
+        assert {st.nodeid for st in rep2.stale_tests} == {"tests/other.test.ts::suite > other fail"}
+
+        # Edit src/submit.ts -> now tests/pipeline.test.ts (file-level PASS from a2) becomes stale, NOT a1's case-level FAIL.
+        _write_via_view(view, "src/submit.ts", b"export const v = 3;\n")
+        rep3 = engine.analyze()
+        by_nid3 = {st.nodeid: st for st in rep3.stale_tests}
+        assert "tests/pipeline.test.ts" in by_nid3
+        assert by_nid3["tests/pipeline.test.ts"].last_status == TestCaseStatus.PASS
+        assert "tests/pipeline.test.ts::batch > rejects contradictory" not in by_nid3
+
+        # 3) Direction B (PASS -> case-level): Later case-level FAIL for tests/pipeline.test.ts clears earlier file-level PASS.
+        s3 = recorder.begin_activity("cd /app && npx vitest run tests/pipeline.test.ts", ".")
+        recorder.finish_activity(
+            s3,
+            observation=CommandObservation(
+                read_paths=("src/submit.ts", "tests/pipeline.test.ts"),
+                exit_code=1,
+            ),
+            stdout=(
+                " FAIL  tests/pipeline.test.ts > batch > new regression\n"
+                "AssertionError: expected 3 to be 2\n"
+                " Test Files  1 failed (1)\n"
+                "   Duration  0.90s\n"
+            ),
+        )
+        _write_via_view(view, "src/submit.ts", b"export const v = 4;\n")
+        rep4 = engine.analyze()
+        nids4 = {st.nodeid for st in rep4.stale_tests}
+        assert "tests/pipeline.test.ts" not in nids4
+        assert "tests/pipeline.test.ts::batch > new regression" in nids4
+
+        # 4) Direction B (file-level FAIL -> case-level PASS) & (file-level ERROR -> case-level FAIL) + non-clobber on file-level FAIL.
+        s4 = recorder.begin_activity("cd /app && npm test", ".")
+        recorder.finish_activity(
+            s4,
+            observation=CommandObservation(read_paths=("src/submit.ts", "tests/broken.test.ts"), exit_code=1),
+            stdout=" × tests/broken.test.ts  (0 tests)\n Test Files  1 failed (1)\n   Duration  0.50s\n",
+        )
+        s5 = recorder.begin_activity("cd /app && npx vitest run tests/broken.test.ts", ".")
+        recorder.finish_activity(
+            s5,
+            observation=CommandObservation(read_paths=("src/submit.ts", "tests/broken.test.ts"), exit_code=0),
+            stdout=" ✓ tests/broken.test.ts > suite > now works 5ms\n",
+        )
+        # Jest file-level ERROR -> later Jest case-level FAIL clears file-level ERROR; also cross-framework isolation.
+        s6 = recorder.begin_activity("cd /app && npx jest tests/err.test.ts", ".")
+        recorder.finish_activity(
+            s6,
+            observation=CommandObservation(read_paths=("src/submit.ts", "tests/err.test.ts"), exit_code=1),
+            stderr="FAIL tests/err.test.ts\n  Test suite failed to run\nTest Suites: 1 failed, 1 total\nTests: 0 total\n",
+        )
+        s7 = recorder.begin_activity("cd /app && npx jest --verbose tests/err.test.ts", ".")
+        recorder.finish_activity(
+            s7,
+            observation=CommandObservation(read_paths=("src/submit.ts", "tests/err.test.ts"), exit_code=1),
+            stderr="FAIL tests/err.test.ts\n  Suite\n    ✕ fails cleanly (2 ms)\nTest Suites: 1 failed, 1 total\nTests: 1 failed, 1 total\n",
+        )
+        # File-level FAIL on tests/pipeline.test.ts does NOT clear earlier case-level FAIL on tests/pipeline.test.ts.
+        s8 = recorder.begin_activity("cd /app && npm test", ".")
+        recorder.finish_activity(
+            s8,
+            observation=CommandObservation(read_paths=("src/submit.ts", "tests/pipeline.test.ts"), exit_code=1),
+            stdout=" × tests/pipeline.test.ts  (0 tests)\n Test Files  1 failed (1)\n   Duration  0.40s\n",
+        )
+        # Different framework (jest) file-level PASS on tests/other.test.ts must NOT clear vitest case-level FAIL.
+        s9 = recorder.begin_activity("cd /app && npx jest tests/other.test.ts", ".")
+        recorder.finish_activity(
+            s9,
+            observation=CommandObservation(read_paths=("src/submit.ts", "tests/other.test.ts"), exit_code=0),
+            stderr="PASS tests/other.test.ts\nTest Suites: 1 passed, 1 total\nTests: 1 passed, 1 total\n",
+        )
+
+        _write_via_view(view, "src/submit.ts", b"export const v = 5;\n")
+        rep5 = engine.analyze()
+        keys5 = {(st.framework, st.nodeid) for st in rep5.stale_tests}
+        # File-level FAIL on broken.test.ts was cleared by case-level PASS:
+        assert ("vitest", "tests/broken.test.ts") not in keys5
+        assert ("vitest", "tests/broken.test.ts::suite > now works") in keys5
+        # File-level ERROR on err.test.ts was cleared by case-level FAIL:
+        assert ("jest", "tests/err.test.ts") not in keys5
+        assert ("jest", "tests/err.test.ts::Suite > fails cleanly") in keys5
+        # Later file-level FAIL did NOT clear earlier case-level record:
+        assert ("vitest", "tests/pipeline.test.ts::batch > new regression") in keys5
+        assert ("vitest", "tests/pipeline.test.ts") in keys5
+        # Cross-framework isolation: jest PASS did NOT clear vitest FAIL on tests/other.test.ts:
+        assert ("vitest", "tests/other.test.ts::suite > other fail") in keys5
+        assert ("jest", "tests/other.test.ts") in keys5
+
+
+def test_stale_tests_exclude_sibling_test_file_drifts(tmp_path: Path) -> None:
+    """In a multi-file test run, sibling test file drifts must not leak into unrelated test cases."""
+    seed = tmp_path / "seed_sibling"
+    (seed / "src").mkdir(parents=True)
+    (seed / "tests").mkdir(parents=True)
+    (seed / "src" / "output.ts").write_text("export const out = 1;\n", encoding="utf-8")
+    (seed / "tests" / "helper.ts").write_text("export const h = 1;\n", encoding="utf-8")
+    (seed / "tests" / "core.test.ts").write_text("// core\n", encoding="utf-8")
+    (seed / "tests" / "output.test.ts").write_text("// output\n", encoding="utf-8")
+    (seed / "tests" / "form.test.tsx").write_text("// form\n", encoding="utf-8")
+
+    db_path = tmp_path / "state" / "store.sqlite3"
+    with Store.initialize(db_path, seed, origin="unit") as store:
+        store.dispatch("w1", worker_id="w1")
+        view = View(store, "w1")
+        recorder = ActivityRecorder(store, "w1", boundary=view)
+        engine = StalenessEngine(store, "w1")
+
+        # Multi-file npm test reads src/output.ts, shared helper, and all three test files.
+        s1 = recorder.begin_activity("cd /app && npm test", ".")
+        recorder.finish_activity(
+            s1,
+            observation=CommandObservation(
+                read_paths=(
+                    "src/output.ts",
+                    "tests/helper.ts",
+                    "tests/core.test.ts",
+                    "tests/output.test.ts",
+                    "tests/form.test.tsx",
+                ),
+                exit_code=0,
+            ),
+            stdout=(
+                " ✓ tests/core.test.ts  (10 tests) 12ms\n"
+                " ✓ tests/output.test.ts  (8 tests) 10ms\n"
+                " ✓ tests/form.test.tsx  (4 tests) 90ms\n"
+                " Test Files  3 passed (3)\n"
+                "   Duration  1.10s\n"
+            ),
+        )
+
+        # 1) Edit BOTH src/output.ts AND tests/output.test.ts (mirrors TB4-R2-3.2-PF-002 w3/a76).
+        _write_via_view(view, "src/output.ts", b"export const out = 2;\n")
+        _write_via_view(view, "tests/output.test.ts", b"// output v2\n")
+
+        rep1 = engine.analyze()
+        by_id1 = {st.nodeid: st for st in rep1.stale_tests}
+        assert set(by_id1) == {"tests/core.test.ts", "tests/output.test.ts", "tests/form.test.tsx"}
+        assert {d.input_path for d in by_id1["tests/core.test.ts"].direct_drifts} == {"src/output.ts"}
+        assert {d.input_path for d in by_id1["tests/form.test.tsx"].direct_drifts} == {"src/output.ts"}
+        assert {d.input_path for d in by_id1["tests/output.test.ts"].direct_drifts} == {
+            "src/output.ts",
+            "tests/output.test.ts",
+        }
+        assert "tests/output.test.ts" not in by_id1["tests/core.test.ts"].format_compact()
+
+        # Re-run tests/output.test.ts -> output.test.ts becomes fresh; core/form still blame only src/output.ts.
+        s2 = recorder.begin_activity("cd /app && npx vitest run tests/output.test.ts", ".")
+        recorder.finish_activity(
+            s2,
+            observation=CommandObservation(
+                read_paths=("src/output.ts", "tests/helper.ts", "tests/output.test.ts"),
+                exit_code=0,
+            ),
+            stdout=(
+                " ✓ tests/output.test.ts  (8 tests) 10ms\n"
+                " Test Files  1 passed (1)\n"
+                "   Duration  0.80s\n"
+            ),
+        )
+        rep2 = engine.analyze()
+        by_id2 = {st.nodeid: st for st in rep2.stale_tests}
+        assert set(by_id2) == {"tests/core.test.ts", "tests/form.test.tsx"}
+        assert {d.input_path for d in by_id2["tests/core.test.ts"].direct_drifts} == {"src/output.ts"}
+        assert {d.input_path for d in by_id2["tests/core.test.ts"].root_drifts} == {"src/output.ts"}
+
+        # 2) impact() on fresh multi-file tests excludes sibling test files from via_paths.
+        s3 = recorder.begin_activity("cd /app && npm test", ".")
+        recorder.finish_activity(
+            s3,
+            observation=CommandObservation(
+                read_paths=(
+                    "src/output.ts",
+                    "tests/helper.ts",
+                    "tests/core.test.ts",
+                    "tests/output.test.ts",
+                    "tests/form.test.tsx",
+                ),
+                exit_code=0,
+            ),
+            stdout=(
+                " ✓ tests/core.test.ts  (10 tests) 12ms\n"
+                " ✓ tests/output.test.ts  (8 tests) 10ms\n"
+                " ✓ tests/form.test.tsx  (4 tests) 90ms\n"
+                " Test Files  3 passed (3)\n"
+                "   Duration  1.10s\n"
+            ),
+        )
+        imp = engine.impact(["src/output.ts", "tests/output.test.ts"])
+        fresh_by_id = {ft.nodeid: ft for ft in imp.fresh_tests}
+        assert set(fresh_by_id) == {"tests/core.test.ts", "tests/output.test.ts", "tests/form.test.tsx"}
+        assert fresh_by_id["tests/core.test.ts"].via_paths == ("src/output.ts",)
+        assert fresh_by_id["tests/output.test.ts"].via_paths == ("src/output.ts", "tests/output.test.ts")
+
+        # 3) Editing two sibling test files (no source change) blames each test only for itself.
+        _write_via_view(view, "tests/core.test.ts", b"// core v2\n")
+        _write_via_view(view, "tests/output.test.ts", b"// output v3\n")
+        rep3 = engine.analyze()
+        by_id3 = {st.nodeid: st for st in rep3.stale_tests}
+        assert set(by_id3) == {"tests/core.test.ts", "tests/output.test.ts"}
+        assert {d.input_path for d in by_id3["tests/core.test.ts"].direct_drifts} == {"tests/core.test.ts"}
+        assert {d.input_path for d in by_id3["tests/output.test.ts"].direct_drifts} == {"tests/output.test.ts"}
+
+        # 4) Shared non-case helper file (tests/helper.ts) still invalidates all tests in the suite.
+        _write_via_view(view, "tests/helper.ts", b"export const h = 2;\n")
+        rep4 = engine.analyze()
+        by_id4 = {st.nodeid: st for st in rep4.stale_tests}
+        assert set(by_id4) == {"tests/core.test.ts", "tests/output.test.ts", "tests/form.test.tsx"}
+        assert "tests/helper.ts" in {d.input_path for d in by_id4["tests/form.test.tsx"].direct_drifts}
+        assert "tests/core.test.ts" not in {d.input_path for d in by_id4["tests/form.test.tsx"].direct_drifts}
+

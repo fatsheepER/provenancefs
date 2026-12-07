@@ -45,6 +45,7 @@ from pf_core.observer import (
     DEFAULT_REAP_TIMEOUT_SEC,
     TimeoutBudget,
     inject_docker_exec_token,
+    normalize_skip_prefixes,
     reap_container_exec_token,
     run_observed_command,
 )
@@ -534,6 +535,7 @@ def _run_traced_shell(
     cancel_event: threading.Event | None = None,
     reap_fn: Callable[[], None] | None = None,
     fsop_bin: str = CONTAINER_FSOP_BIN,
+    trace_skip_prefixes: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Run a shell command under static C11 `pf-trace` and optionally persist PF lineage."""
     if cancel_event is not None and cancel_event.is_set():
@@ -579,6 +581,7 @@ def _run_traced_shell(
             cancel_event=cancel_event,
             reap_fn=reap_fn,
             fsop_bin=fsop_bin,
+            skip_prefixes=trace_skip_prefixes,
         )
         stdout_text = observed.stdout.decode("utf-8", "replace")
         stderr_text = observed.stderr.decode("utf-8", "replace")
@@ -677,6 +680,7 @@ class ContainerToolWorkspace:
         trace_enabled: bool = True,
         host_trace_dir: str | Path | None = None,
         container_trace_dir: str = PF_TRACE_DIR,
+        trace_skip_prefixes: Sequence[str | Path] = (),
         bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
         fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
         activity_recorder: ActivityRecorder | None = None,
@@ -731,6 +735,7 @@ class ContainerToolWorkspace:
         self._trace_enabled = bool(trace_enabled)
         self._host_trace_dir = Path(host_trace_dir).resolve() if host_trace_dir is not None else None
         self._container_trace_dir = container_trace_dir
+        self._trace_skip_prefixes = normalize_skip_prefixes(trace_skip_prefixes)
         self._bash_timeout_sec = float(bash_timeout_sec)
         self._fsop_timeout_sec = float(fsop_timeout_sec)
         self._activity_recorder = activity_recorder
@@ -843,6 +848,7 @@ class ContainerToolWorkspace:
                     cancel_event=self._cancel_event,
                     reap_fn=reap_fn,
                     fsop_bin=self._fsop_bin,
+                    trace_skip_prefixes=self._trace_skip_prefixes,
                 )
             return _run_direct_shell(
                 exec_prefix,
@@ -920,6 +926,7 @@ class LocalToolWorkspace:
         trace_bin: str | Path | None = None,
         trace_enabled: bool = True,
         trace_dir: str | Path | None = None,
+        trace_skip_prefixes: Sequence[str | Path] = (),
         bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
         fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
         activity_recorder: ActivityRecorder | None = None,
@@ -937,6 +944,7 @@ class LocalToolWorkspace:
         self._trace_bin = str(Path(trace_bin).resolve() if trace_bin else (DEFAULT_HOST_NATIVE_BIN_DIR / "pf-trace"))
         self._trace_enabled = bool(trace_enabled)
         self._trace_dir = Path(trace_dir).resolve() if trace_dir is not None else (self.workdir.parent / ".pf-traces")
+        self._trace_skip_prefixes = normalize_skip_prefixes(trace_skip_prefixes)
         self._bash_timeout_sec = float(bash_timeout_sec)
         self._fsop_timeout_sec = float(fsop_timeout_sec)
         self._activity_recorder = activity_recorder
@@ -1010,6 +1018,7 @@ class LocalToolWorkspace:
                     activity_recorder=self._activity_recorder,
                     expose_act_id=self._expose_act_id,
                     cancel_event=self._cancel_event,
+                    trace_skip_prefixes=self._trace_skip_prefixes,
                 )
             return _run_direct_shell(
                 self._exec_prefix,

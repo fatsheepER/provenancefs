@@ -16,10 +16,13 @@ Responsibilities:
 from __future__ import annotations
 
 import errno
+import logging
 import os
+import shutil
 import stat
 import threading
 import time
+import tomllib
 import uuid
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -41,6 +44,8 @@ from .store import (
     parent_path,
     path_key,
 )
+
+logger = logging.getLogger(__name__)
 
 SPILL_THRESHOLD = 256 * 1024  # 256 KiB before spilling provisional Tier 1 writes to staging disk
 SCRATCH_INODE_BASE = 1 << 48
@@ -202,6 +207,7 @@ class View:
         self._node_by_inode_cache: dict[int, dict[str, Any]] = {}
         self._missing_paths: set[str] = set()
         self._children_by_path: dict[str, list[str]] = {}
+        self._dir_links_by_path: dict[str, int] = {}
         self._basis: int | None = None
 
         self._handles: dict[int, OpenHandle] = {}
@@ -236,6 +242,7 @@ class View:
         self._node_by_inode_cache.clear()
         self._missing_paths.clear()
         self._children_by_path.clear()
+        self._dir_links_by_path.clear()
         self._basis = None
 
     def _invalidate_cache(self) -> None:
@@ -357,7 +364,7 @@ class View:
     def _scratch_stat_row(self, key: str, host_path: Path, st: os.stat_result | None = None) -> dict[str, Any]:
         if st is None:
             try:
-                st = host_path.lstat()
+                st = os.lstat(host_path)
             except OSError as exc:
                 fail(exc.errno or errno.ENOENT, key)
                 raise AssertionError from exc
@@ -368,6 +375,7 @@ class View:
             "mode": st.st_mode,
             "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
             "mtime_ns": st.st_mtime_ns,
+            "st_nlink": st.st_nlink,
             "tier": int(Tier.SCRATCH),
             "is_scratch": True,
         }
@@ -380,20 +388,6 @@ class View:
             return sorted(os.listdir(host_dir))
         except OSError:
             return []
-
-    def _scratch_subdir_count(self, dir_key: str) -> int:
-        host_dir = self._scratch_host_path(dir_key)
-        if not host_dir.is_dir() or host_dir.is_symlink():
-            return 0
-        count = 0
-        try:
-            with os.scandir(host_dir) as it:
-                for entry in it:
-                    if entry.is_dir(follow_symlinks=False):
-                        count += 1
-        except OSError:
-            return 0
-        return count
 
     def _verify_parent_dir_exists(self, key: str) -> str:
         if key == "/":
@@ -487,9 +481,14 @@ class View:
             entry = self._cmd.entries[key]
             if entry.mode == 0:
                 # Could still be a scratch entry if someone created a Tier 3 file at a tombstoned path.
-                host_p = self._scratch_host_path(key)
-                if key != "/" and (host_p.exists() or host_p.is_symlink()) and self._is_scratch_path(key, mode=host_p.lstat().st_mode):
-                    return self._scratch_stat_row(key, host_p)
+                if key != "/":
+                    host_p = self._scratch_host_path(key)
+                    try:
+                        st = os.lstat(host_p)
+                    except OSError:
+                        return None
+                    if self._is_scratch_path(key, mode=st.st_mode):
+                        return self._scratch_stat_row(key, host_p, st)
                 return None
             return self._cmd_entry_to_row(entry)
 
@@ -501,10 +500,12 @@ class View:
         # 3. Check Tier 3 scratch pass-through.
         if key != "/":
             host_p = self._scratch_host_path(key)
-            if host_p.exists() or host_p.is_symlink():
-                st = host_p.lstat()
-                if self._is_scratch_path(key, mode=st.st_mode):
-                    return self._scratch_stat_row(key, host_p, st)
+            try:
+                st = os.lstat(host_p)
+            except OSError:
+                return None
+            if self._is_scratch_path(key, mode=st.st_mode):
+                return self._scratch_stat_row(key, host_p, st)
         return None
 
     def _lookup_node(self, key: str) -> dict[str, Any]:
@@ -622,6 +623,7 @@ class View:
                         "mode": st.st_mode,
                         "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
                         "mtime_ns": st.st_mtime_ns,
+                        "st_nlink": st.st_nlink,
                         "is_scratch": True,
                     }
                 if self._cmd is not None and handle.inode in self._cmd.inodes:
@@ -748,6 +750,55 @@ class View:
 
             return [(name, ino, mode) for name, (ino, mode) in sorted(entries.items())]
 
+    def _compute_tier12_dir_links(self, key: str) -> int:
+        db_modes: dict[str, int] = {
+            basename_of(str(r[0])): int(r[1])
+            for r in self.db.execute(
+                """
+                SELECT n.path, v.mode
+                FROM nodes n JOIN versions v ON v.id = n.version
+                WHERE n.session = ? AND n.parent = ?
+                """,
+                (self.session, key),
+            )
+        }
+        if self._cmd is not None:
+            for p, entry in self._cmd.entries.items():
+                if parent_path(p) != key:
+                    continue
+                bname = basename_of(p)
+                if entry.mode == 0:
+                    db_modes.pop(bname, None)
+                else:
+                    db_modes[bname] = int(entry.mode)
+
+        subdir_count = sum(1 for m in db_modes.values() if stat.S_ISDIR(m))
+
+        host_dir = self._scratch_host_path(key)
+        try:
+            host_st = os.lstat(host_dir)
+        except OSError:
+            host_st = None
+        if host_st is not None and stat.S_ISDIR(host_st.st_mode):
+            try:
+                with os.scandir(host_dir) as it:
+                    for entry in it:
+                        sc_name = entry.name
+                        if sc_name in db_modes:
+                            continue
+                        try:
+                            sc_st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISDIR(sc_st.st_mode) and self._is_scratch_path(
+                            child_path(key, sc_name), mode=sc_st.st_mode
+                        ):
+                            subdir_count += 1
+            except OSError:
+                pass
+
+        return 2 + subdir_count
+
     def directory_links(self, path: str) -> int:
         with self._lock:
             key = path_key(path)
@@ -755,13 +806,16 @@ class View:
             if not stat.S_ISDIR(row["mode"]):
                 return 1
             if row.get("is_scratch"):
-                return 2 + self._scratch_subdir_count(key)
-            subdir_count = 0
-            for name in self.children(key):
-                c_row = self._lookup_node_or_none(child_path(key, name))
-                if c_row is not None and stat.S_ISDIR(c_row["mode"]):
-                    subdir_count += 1
-            return 2 + subdir_count
+                return int(row["st_nlink"])
+            can_cache = not self.db.in_transaction and (self._cmd is None or not self._cmd.entries)
+            if can_cache:
+                cached = self._dir_links_by_path.get(key)
+                if cached is not None:
+                    return cached
+            links = self._compute_tier12_dir_links(key)
+            if can_cache:
+                self._dir_links_by_path[key] = links
+            return links
 
     def opendir(self, path: str, pid: int = 0) -> int:
         with self._lock:
@@ -1281,17 +1335,40 @@ class View:
                 effective_policy = self._policy
                 pf_entry = cmd.entries.get(REPO_POLICY_RELPATH)
                 if pf_entry is not None:
-                    if pf_entry.mode == 0:
+                    if pf_entry.mode == 0 or not stat.S_ISREG(pf_entry.mode):
                         effective_policy = PolicyEngine(host_task=self.store.host_task_layer)
-                    elif stat.S_ISREG(pf_entry.mode):
-                        effective_policy = PolicyEngine(host_task=self.store.host_task_layer).with_repo_toml(
-                            self._cmd_entry_bytes(pf_entry)
-                        )
+                    else:
+                        try:
+                            effective_policy = PolicyEngine(host_task=self.store.host_task_layer).with_repo_toml(
+                                self._cmd_entry_bytes(pf_entry)
+                            )
+                        except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
+                            logger.warning(
+                                "Invalid repo %s in command %s (session=%s): %s; falling back to BUILTIN + HOST_TASK policy",
+                                REPO_POLICY_RELPATH,
+                                cmd.command_id,
+                                self.session,
+                                exc,
+                            )
+                            effective_policy = PolicyEngine(host_task=self.store.host_task_layer)
 
-                # Step 2: Pre-ingest Tier 2 files into host CAS outside the SQLite write lock (single-pass SHA + FICLONE).
+                # Step 2: Pre-ingest Tier 2 files into host CAS outside the SQLite write lock (single-pass SHA + FICLONE),
+                # and route newly created entries (`pre is None`) matching updated `pf.toml` Tier 3 rules straight to scratch.
                 # Map path -> (tier, sha256, size, mode, mtime_ns, tier1_source)
                 prepared_live: dict[str, tuple[Tier, str | None, int, int, int, _CmdEntry]] = {}
                 deleted_paths: list[str] = []
+                scratch_routed: list[tuple[str, _CmdEntry]] = []
+
+                blocked_scratch_paths: set[str] = set()
+                if pf_entry is not None and self._handles:
+                    open_cmd_inodes = {h.inode for h in self._handles.values() if not h.is_scratch}
+                    if open_cmd_inodes:
+                        for p_open, e_open in cmd.entries.items():
+                            if e_open.mode != 0 and e_open.inode in open_cmd_inodes:
+                                cur_anc: str | None = p_open
+                                while cur_anc is not None and cur_anc != "/":
+                                    blocked_scratch_paths.add(cur_anc)
+                                    cur_anc = parent_path(cur_anc)
 
                 for p, entry in sorted(cmd.entries.items()):
                     pre = cmd.pre.get(p)
@@ -1300,6 +1377,15 @@ class View:
                             ephemeral_pruned.append(p)
                         else:
                             deleted_paths.append(p)
+                        continue
+
+                    if (
+                        pf_entry is not None
+                        and pre is None
+                        and p not in blocked_scratch_paths
+                        and effective_policy.classify_path(p, mode=entry.mode).tier == Tier.SCRATCH
+                    ):
+                        scratch_routed.append((p, entry))
                         continue
 
                     if stat.S_ISDIR(entry.mode):
@@ -1400,6 +1486,75 @@ class View:
                                 _unlink_force(stg)
                         else:
                             prepared_live[p] = (final_tier, src_sha, src_size, entry.mode, entry.mtime_ns, entry)
+
+                # Materialize same-command scratch entries directly under `sessions/<session>/scratch/`
+                # (directories shallow->deep first, then files/symlinks), leaving 0 rows in SQLite/CAS.
+                if scratch_routed:
+                    ordered_scratch = sorted(
+                        scratch_routed,
+                        key=lambda item: (0 if stat.S_ISDIR(item[1].mode) else 1, item[0].count("/"), item[0]),
+                    )
+                    scratch_dirs_to_finalize: list[tuple[Path, _CmdEntry]] = []
+                    for p, entry in ordered_scratch:
+                        dst_host = self._scratch_host_path(p)
+                        _ensure_parent_dirs(dst_host)
+                        if stat.S_ISDIR(entry.mode):
+                            if dst_host.is_symlink() or (dst_host.exists() and not dst_host.is_dir()):
+                                _unlink_force(dst_host)
+                            dst_host.mkdir(mode=0o755, parents=True, exist_ok=True)
+                            with suppress(OSError):
+                                os.chmod(dst_host, (stat.S_IMODE(entry.mode) or 0o755) | 0o700)
+                            scratch_dirs_to_finalize.append((dst_host, entry))
+                            continue
+
+                        if dst_host.exists() or dst_host.is_symlink():
+                            if dst_host.is_dir() and not dst_host.is_symlink():
+                                _rmtree_force(dst_host)
+                            else:
+                                _unlink_force(dst_host)
+
+                        if stat.S_ISLNK(entry.mode):
+                            raw_target = (
+                                entry.symlink_target
+                                if entry.symlink_target is not None
+                                else self.store.read_version_bytes(int(entry.clean_source["id"]))  # type: ignore[index]
+                            )
+                            os.symlink(os.fsdecode(raw_target), dst_host)
+                            with suppress(OSError):
+                                os.utime(dst_host, ns=(entry.mtime_ns, entry.mtime_ns), follow_symlinks=False)
+                            continue
+
+                        if entry.content_dirty:
+                            if entry.staging_fp is not None:
+                                assert entry.staging_path is not None
+                                entry.staging_fp.flush()
+                                entry.staging_fp.close()
+                                entry.staging_fp = None
+                                try:
+                                    os.replace(entry.staging_path, dst_host)
+                                    entry.staging_path = None
+                                except OSError as exc:
+                                    if exc.errno != errno.EXDEV:
+                                        raise
+                                    shutil.copyfile(entry.staging_path, dst_host)
+                            else:
+                                assert entry.buf is not None
+                                dst_host.write_bytes(bytes(entry.buf))
+                        elif entry.clean_source is not None:
+                            self.store.copy_version_to_file(entry.clean_source, dst_host, writable=True)
+                        else:
+                            dst_host.write_bytes(b"")
+
+                        with suppress(OSError):
+                            os.chmod(dst_host, stat.S_IMODE(entry.mode) or 0o644)
+                        with suppress(OSError):
+                            os.utime(dst_host, ns=(entry.mtime_ns, entry.mtime_ns))
+
+                    for dst_host, entry in reversed(scratch_dirs_to_finalize):
+                        with suppress(OSError):
+                            os.utime(dst_host, ns=(entry.mtime_ns, entry.mtime_ns))
+                        with suppress(OSError):
+                            os.chmod(dst_host, stat.S_IMODE(entry.mode) or 0o755)
 
                 # Step 3: Commit all folded net changes in a single atomic SQLite transaction.
                 # Order: live directories shallow->deep, live files/symlinks, deletions deep->shallow.
@@ -1628,7 +1783,7 @@ class View:
     def create(self, path: str, mode: int, pid: int, data: bytes = b"") -> int:
         with self._lock:
             key = path_key(path)
-            self._verify_parent_dir_exists(key)
+            parent = self._verify_parent_dir_exists(key)
             if self._lookup_node_or_none(key) is not None:
                 fail(errno.EEXIST, path)
 
@@ -1638,6 +1793,7 @@ class View:
                 _ensure_parent_dirs(host_p)
                 if stat.S_ISDIR(mode):
                     os.mkdir(host_p, stat.S_IMODE(mode) or 0o755)
+                    self._dir_links_by_path.pop(parent, None)
                     return self._scratch_inode(host_p.lstat())
                 if stat.S_ISLNK(mode):
                     os.symlink(os.fsdecode(data), host_p)
@@ -2035,7 +2191,7 @@ class View:
     def unlink(self, path: str, pid: int, *, directory: bool = False) -> None:
         with self._lock:
             key = path_key(path)
-            self._verify_parent_dir_exists(key)
+            parent = self._verify_parent_dir_exists(key)
             row = self._lookup_node(key)
             if stat.S_ISDIR(row["mode"]) != directory:
                 fail(errno.ENOTDIR if directory else errno.EISDIR, path)
@@ -2046,6 +2202,7 @@ class View:
                 host_p = self._scratch_host_path(key)
                 if directory:
                     os.rmdir(host_p)
+                    self._dir_links_by_path.pop(parent, None)
                 else:
                     os.unlink(host_p)
                 return
@@ -2137,8 +2294,8 @@ class View:
         with self._lock:
             old_key = path_key(old)
             new_key = path_key(new)
-            self._verify_parent_dir_exists(old_key)
-            self._verify_parent_dir_exists(new_key)
+            old_parent = self._verify_parent_dir_exists(old_key)
+            new_parent = self._verify_parent_dir_exists(new_key)
 
             src_row = self._lookup_node(old_key)
             if old_key == new_key:
@@ -2168,6 +2325,9 @@ class View:
                 if dst_row is not None and not dst_row.get("is_scratch"):
                     self.unlink(new_key, pid, directory=stat.S_ISDIR(dst_row["mode"]))
                 os.replace(src_host, dst_host)
+                if stat.S_ISDIR(src_row["mode"]):
+                    self._dir_links_by_path.pop(old_parent, None)
+                    self._dir_links_by_path.pop(new_parent, None)
                 return
 
             # Case 2: Scratch -> Tier 1/2 (promote scratch file into tracked/CPR space)
@@ -2180,6 +2340,7 @@ class View:
                     for child in sorted(os.listdir(src_host)):
                         self.rename(child_path(old_key, child), child_path(new_key, child), pid)
                     _rmtree_force(src_host)
+                    self._dir_links_by_path.pop(old_parent, None)
                     return
                 if dst_row is not None:
                     self.unlink(new_key, pid, directory=False)
@@ -2203,6 +2364,7 @@ class View:
                     if dst_row is not None and not dst_row.get("is_scratch"):
                         self.unlink(new_key, pid, directory=True)
                     dst_host.mkdir(mode=stat.S_IMODE(src_row["mode"]) or 0o755, exist_ok=True)
+                    self._dir_links_by_path.pop(new_parent, None)
                     for child in self.children(old_key):
                         self.rename(child_path(old_key, child), child_path(new_key, child), pid)
                     self.unlink(old_key, pid, directory=True)

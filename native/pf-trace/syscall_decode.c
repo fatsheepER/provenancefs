@@ -62,6 +62,23 @@ const char *classify_open_mode(uint64_t flags) {
     return "r";
 }
 
+bool path_matches_skip_prefix(const trace_ctx_t *ctx, const char *path) {
+    if (!ctx || ctx->skip_prefix_count == 0 || !path || path[0] != '/') {
+        return false;
+    }
+    for (size_t i = 0; i < ctx->skip_prefix_count; i++) {
+        const char *prefix = ctx->skip_prefixes[i];
+        size_t len = ctx->skip_prefix_lens[i];
+        if (len == 1 && prefix[0] == '/') {
+            return true;
+        }
+        if (strncmp(path, prefix, len) == 0 && (path[len] == '\0' || path[len] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_fd_directory(pid_t tid, int fd) {
     char proc_fd[64];
     snprintf(proc_fd, sizeof(proc_fd), "/proc/%d/fd/%d", (int)tid, fd);
@@ -72,7 +89,7 @@ static bool is_fd_directory(pid_t tid, int fd) {
     return S_ISDIR(st.st_mode);
 }
 
-static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t args[6]) {
+static void handle_entry(const trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t args[6]) {
     pending_clear(&t->pending);
     t->clone_flags_known = false;
     t->clone_is_thread = false;
@@ -117,6 +134,9 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
         if (read_tracee_string(t->tid, (uintptr_t)args[0], raw_path, sizeof(raw_path)) == 0) {
             t->pending.path = resolve_tracee_path(t->tid, AT_FDCWD, raw_path);
         }
+        if (t->pending.path && path_matches_skip_prefix(ctx, t->pending.path)) {
+            pending_clear(&t->pending);
+        }
         break;
     }
     case SYS_creat: {
@@ -129,6 +149,9 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
         t->pending.mode = classify_open_mode(flags);
         if (read_tracee_string(t->tid, (uintptr_t)args[0], raw_path, sizeof(raw_path)) == 0) {
             t->pending.path = resolve_tracee_path(t->tid, AT_FDCWD, raw_path);
+        }
+        if (t->pending.path && path_matches_skip_prefix(ctx, t->pending.path)) {
+            pending_clear(&t->pending);
         }
         break;
     }
@@ -146,6 +169,9 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
         t->pending.mode = classify_open_mode(flags);
         if (read_tracee_string(t->tid, (uintptr_t)args[1], raw_path, sizeof(raw_path)) == 0) {
             t->pending.path = resolve_tracee_path(t->tid, dirfd, raw_path);
+        }
+        if (t->pending.path && path_matches_skip_prefix(ctx, t->pending.path)) {
+            pending_clear(&t->pending);
         }
         break;
     }
@@ -171,6 +197,9 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
         if (read_tracee_string(t->tid, (uintptr_t)args[1], raw_path, sizeof(raw_path)) == 0) {
             t->pending.path = resolve_tracee_path(t->tid, dirfd, raw_path);
         }
+        if (t->pending.path && path_matches_skip_prefix(ctx, t->pending.path)) {
+            pending_clear(&t->pending);
+        }
         break;
     }
     case SYS_rename: {
@@ -182,7 +211,9 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
         }
         t->pending.path = resolve_tracee_path(t->tid, AT_FDCWD, raw_path);
         t->pending.dst_path = resolve_tracee_path(t->tid, AT_FDCWD, raw_dst);
-        if (!t->pending.path || !t->pending.dst_path) {
+        if (!t->pending.path || !t->pending.dst_path ||
+            (path_matches_skip_prefix(ctx, t->pending.path) &&
+             path_matches_skip_prefix(ctx, t->pending.dst_path))) {
             pending_clear(&t->pending);
             return;
         }
@@ -203,7 +234,9 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
         }
         t->pending.path = resolve_tracee_path(t->tid, olddirfd, raw_path);
         t->pending.dst_path = resolve_tracee_path(t->tid, newdirfd, raw_dst);
-        if (!t->pending.path || !t->pending.dst_path) {
+        if (!t->pending.path || !t->pending.dst_path ||
+            (path_matches_skip_prefix(ctx, t->pending.path) &&
+             path_matches_skip_prefix(ctx, t->pending.dst_path))) {
             pending_clear(&t->pending);
             return;
         }
@@ -223,7 +256,8 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
             return;
         }
         t->pending.path = resolve_tracee_path(t->tid, AT_FDCWD, raw_path);
-        if (!t->pending.path) {
+        if (!t->pending.path || path_matches_skip_prefix(ctx, t->pending.path)) {
+            pending_clear(&t->pending);
             return;
         }
         t->pending.active = true;
@@ -237,7 +271,8 @@ static void handle_entry(tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t
             return;
         }
         t->pending.path = resolve_tracee_path(t->tid, dirfd, raw_path);
-        if (!t->pending.path) {
+        if (!t->pending.path || path_matches_skip_prefix(ctx, t->pending.path)) {
+            pending_clear(&t->pending);
             return;
         }
         t->pending.active = true;
@@ -314,21 +349,23 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
                 path = fallback;
             }
         }
-        if (path && path[0] != '\0') {
+        if (path && path[0] != '\0' && !path_matches_skip_prefix(ctx, path)) {
             emit_open_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                             t->pending.syscall_name, path, t->pending.mode, t->pending.flags);
         }
         break;
     }
     case PENDING_RENAME:
-        if (t->pending.path && t->pending.dst_path) {
+        if (t->pending.path && t->pending.dst_path &&
+            !(path_matches_skip_prefix(ctx, t->pending.path) &&
+              path_matches_skip_prefix(ctx, t->pending.dst_path))) {
             emit_rename_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                               t->pending.syscall_name, t->pending.path, t->pending.dst_path,
                               t->pending.has_flags, t->pending.flags);
         }
         break;
     case PENDING_UNLINK:
-        if (t->pending.path) {
+        if (t->pending.path && !path_matches_skip_prefix(ctx, t->pending.path)) {
             emit_unlink_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                               t->pending.syscall_name, t->pending.path,
                               t->pending.has_flags, t->pending.flags);
@@ -414,7 +451,7 @@ void handle_syscall_stop(trace_ctx_t *ctx, tracee_t *t) {
                 for (int i = 0; i < 6; i++) {
                     args[i] = info.entry.args[i];
                 }
-                handle_entry(t, info.arch, info.entry.nr, args);
+                handle_entry(ctx, t, info.arch, info.entry.nr, args);
             } else if (info.op == PTRACE_SYSCALL_INFO_EXIT) {
                 handle_exit(ctx, t, info.exit.rval, info.exit.is_error != 0);
             }
@@ -440,7 +477,7 @@ void handle_syscall_stop(trace_ctx_t *ctx, tracee_t *t) {
         uint64_t args[6] = {
             regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9
         };
-        handle_entry(t, AUDIT_ARCH_X86_64, regs.orig_rax, args);
+        handle_entry(ctx, t, AUDIT_ARCH_X86_64, regs.orig_rax, args);
     } else {
         t->in_syscall = false;
         int64_t rval = (int64_t)regs.rax;

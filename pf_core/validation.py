@@ -43,7 +43,12 @@ from .contracts import (
 )
 from .dead_ends import list_dead_ends
 from .mount import MountedSession
-from .observer import DEFAULT_COMMAND_TIMEOUT_SEC, TimeoutBudget, run_observed_command
+from .observer import (
+    DEFAULT_COMMAND_TIMEOUT_SEC,
+    TimeoutBudget,
+    normalize_skip_prefixes,
+    run_observed_command,
+)
 from .plugin_api import PluginRegistry
 from .publication import freeze_boundary_if_possible
 from .queries import FileQueries
@@ -412,6 +417,7 @@ class ValidationRunner:
         trace_bin: str | Path | None = None,
         trace_dir: str | Path | None = None,
         container_trace_dir: str | Path | None = None,
+        trace_skip_prefixes: Sequence[str | Path] = (),
         exec_prefix: Sequence[str] = (),
         at_base_runner: Callable[..., Any] | None = None,
         allow_other_snapshots: bool | None = False,
@@ -441,6 +447,7 @@ class ValidationRunner:
         self.container_trace_dir = (
             posixpath.normpath(os.fspath(container_trace_dir)) if container_trace_dir is not None else None
         )
+        self.trace_skip_prefixes = normalize_skip_prefixes(trace_skip_prefixes)
         self.at_base_runner = at_base_runner
         self.allow_other_snapshots = allow_other_snapshots
 
@@ -506,6 +513,7 @@ class ValidationRunner:
                 stdin_bytes=stdin_bytes,
                 workspace_root=self.workspace_root,
                 cancel_event=cancel_event,
+                skip_prefixes=self.trace_skip_prefixes,
             )
             stdout_text = observed.stdout.decode("utf-8", errors="replace")
             stderr_text = observed.stderr.decode("utf-8", errors="replace")

@@ -38,7 +38,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pf_core.cli import PFCliDispatcher
@@ -61,10 +61,11 @@ from pf_core.contracts import (
     RpcResponseFrame,
 )
 from pf_core.mount import MountedSession, ensure_private_mount_parent, is_user_allow_other_enabled
+from pf_core.observer import MAX_PF_TRACE_SKIP_PREFIXES
 from pf_core.queries import FileQueries
 from pf_core.rpc import PFRpcServer
 from pf_core.snapshot_view import MountedSnapshot
-from pf_core.store import Store
+from pf_core.store import Store, _clone_entry_reflink
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec
@@ -90,6 +91,136 @@ logger = logging.getLogger(__name__)
 
 _COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
 _PF_WRITE_SUBCOMMANDS = frozenset({"publish", "sync", "discard", "note", "run"})
+_PASSTHROUGH_DEP_DIRNAMES = frozenset({"node_modules", ".venv", "venv"})
+
+
+def _is_passthrough_dep_entry(rel: str) -> bool:
+    """Return True if `rel` is a pre-installed dependency tree eligible for kernel bind-mount passthrough."""
+    norm = str(rel).strip().strip("/")
+    if not norm or norm == ".":
+        return False
+    p = PurePosixPath(norm)
+    if p.is_absolute() or ".." in p.parts:
+        return False
+    return p.name in _PASSTHROUGH_DEP_DIRNAMES
+
+
+def _select_passthrough_dep_entries(
+    seed_scratch_entries: Sequence[str],
+    scratch_root: Path,
+) -> tuple[tuple[str, Path], ...]:
+    """Select real non-symlink dependency directories eligible for kernel bind-mount passthrough.
+
+    Matches `PurePosixPath(rel).name in _PASSTHROUGH_DEP_DIRNAMES` at any depth (so nested
+    `<subproject>/node_modules` is covered, while cleanable dirs like `dist/` are never
+    bind-mounted and never hit `EBUSY` on `rm -rf`).
+    """
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw in seed_scratch_entries:
+        cleaned = str(raw).strip().lstrip("/")
+        if not cleaned:
+            continue
+        norm = posixpath.normpath(cleaned)
+        if norm in seen or not _is_passthrough_dep_entry(norm):
+            continue
+        seen.add(norm)
+        candidates.append(norm)
+    candidates.sort(key=lambda r: (len(PurePosixPath(r).parts), r))
+    selected: list[tuple[str, Path]] = []
+    selected_paths: list[PurePosixPath] = []
+    for rel in candidates:
+        p = PurePosixPath(rel)
+        if any(p.is_relative_to(anc) for anc in selected_paths):
+            continue
+        host_src = scratch_root / rel
+        if host_src.is_dir() and not host_src.is_symlink():
+            selected.append((rel, host_src))
+            selected_paths.append(p)
+    return tuple(selected)
+
+
+def _build_trace_skip_prefixes(
+    workdir: str,
+    seed_scratch_entries: Sequence[str],
+) -> tuple[str, ...]:
+    """Build normalized container absolute paths for `pf-trace --skip-prefix` from `seed_scratch_entries`."""
+    norm_workdir = posixpath.normpath(workdir)
+    ordered: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for raw in seed_scratch_entries:
+        cleaned = str(raw).strip().lstrip("/")
+        if not cleaned:
+            continue
+        norm_rel = posixpath.normpath(cleaned)
+        if norm_rel in (".", "..") or norm_rel.startswith("../") or norm_rel.startswith("/"):
+            continue
+        target = posixpath.normpath(posixpath.join(norm_workdir, norm_rel))
+        if target in seen:
+            continue
+        seen.add(target)
+        ordered.append((target, _is_passthrough_dep_entry(norm_rel)))
+    if len(ordered) <= MAX_PF_TRACE_SKIP_PREFIXES:
+        return tuple(target for target, _ in ordered)
+    prioritized = [t for t, is_dep in ordered if is_dep] + [t for t, is_dep in ordered if not is_dep]
+    logger.warning(
+        "Truncating pf-trace --skip-prefix list from %d to %d entries",
+        len(prioritized),
+        MAX_PF_TRACE_SKIP_PREFIXES,
+    )
+    return tuple(prioritized[:MAX_PF_TRACE_SKIP_PREFIXES])
+
+
+def _chown_root_owned_best_effort(
+    container: AgentContainer,
+    targets: Sequence[str],
+    uid: int | None = None,
+    gid: int | None = None,
+    *,
+    runs_as_root: bool = True,
+    timeout_sec: float = 5.0,
+) -> bool:
+    """Incrementally reclaim root-owned files under `targets` inside `container` before teardown.
+
+    Uses `find <targets> -uid 0 -exec chown -h <uid>:<gid> {} +` so only root-written files
+    (e.g. `node_modules/.vite`) are chowned without timing out on ~25k untouched files;
+    falls back to `chown -Rh` if `find` fails or is unavailable.
+    """
+    if not runs_as_root or not targets:
+        return False
+    eff_uid = os.getuid() if uid is None else int(uid)
+    eff_gid = os.getgid() if gid is None else int(gid)
+    if eff_uid == 0:
+        return False
+    clean_targets = list(
+        dict.fromkeys(
+            posixpath.normpath(p)
+            for p in targets
+            if p and posixpath.normpath(p) not in ("/", ".")
+        )
+    )
+    if not clean_targets:
+        return False
+    target_owner = f"{eff_uid}:{eff_gid}"
+    find_cmd = ["find", *clean_targets, "-uid", "0", "-exec", "chown", "-h", target_owner, "{}", "+"]
+    find_timed_out = False
+    try:
+        res = container.exec(find_cmd, user="0:0", timeout_sec=timeout_sec)
+        if res.exit_code == 0 and not res.timed_out:
+            return True
+        find_timed_out = bool(res.timed_out)
+    except Exception:
+        pass
+    if find_timed_out:
+        return False
+    with contextlib.suppress(Exception):
+        fb = container.exec(
+            ["chown", "-Rh", target_owner, *clean_targets],
+            user="0:0",
+            timeout_sec=timeout_sec,
+        )
+        return fb.exit_code == 0 and not fb.timed_out
+    return False
 
 
 def _detect_pf_subcommand(argv: Sequence[str]) -> tuple[str, bool, bool]:
@@ -136,7 +267,8 @@ def build_pf_workspace_prompt() -> str:
         "- Commands: `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
         "`pf discard [paths...] -m \"<lesson>\"`, `pf log [path[@vN]]`, "
         "`pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, `pf run --at-base`.\n"
-        "- Optional: `pf note <path> \"<caveat>\"` attaches a per-file note shown on peer read/edit."
+        "- Optional: `pf note <path> \"<caveat>\"` attaches a per-file note shown on peer read/edit; "
+        "root `pf.toml` (`[scratch] ignore = [...]`) ignores scratch."
     )
 
 
@@ -433,6 +565,7 @@ class PFWorkerHandle:
     ctl_sock_tmp_dir: Path | None = None
     docker_bin: str = "docker"
     runs_as_root: bool = False
+    passthrough_targets: tuple[str, ...] = ()
     rpc_lock: threading.RLock = field(default_factory=threading.RLock)
 
     def is_container_alive(self) -> bool:
@@ -547,6 +680,7 @@ class PFRuntime:
         self._closed = False
         self._workers: dict[str, PFWorkerHandle] = {}
         self._at_base_containers: set[AgentContainer] = set()
+        self._at_base_container_chown: dict[AgentContainer, tuple[bool, tuple[str, ...]]] = {}
 
     def freeze_trunk(self, reason: str = "frozen") -> None:
         """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
@@ -708,6 +842,8 @@ class PFRuntime:
             if cancel_event is not None and cancel_event.is_set():
                 return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
 
+            runs_as_root = effective_user is None and fuse_uid == 0
+
             snap_parent = self.pf_state_dir / "snapshots-tmp"
             snap_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(snap_parent, 0o700)
@@ -716,54 +852,79 @@ class PFRuntime:
             snap_mp = snap_root / "mnt"
             snap_mp.mkdir(mode=0o755)
 
-            snap = MountedSnapshot(
-                store.path,
-                publication,
-                snap_mp,
-                uid=fuse_uid,
-                gid=fuse_gid,
-                allow_other=self.effective_allow_other,
-                fallback_to_private=True,
-                upper_root=snap_root,
-            )
-
-            ctr_env: dict[str, str] = {
-                PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
-            }
-            if effective_home is not None:
-                ctr_env["HOME"] = effective_home
-
-            cfg = self.adapter.build_agent_container_config(
-                self.spec,
-                snap_mp,
-                image=self._agent_image,
-                container_name=_at_base_container_name(self.run_id, worker_id),
-                allow_internet=self.allow_internet,
-                host_user_fallback=not self.effective_allow_other,
-                run_id=self.run_id,
-                arm=Arm.PF,
-                worker_id=None,
-                session_id=session_id,
-                extra_env=ctr_env,
-                anti_cheat_mounts=ac_mounts,
-                workspace_bind_propagation=None if self.effective_allow_other else "rslave",
-            )
-            cfg = replace(
-                cfg,
-                extra_labels={
-                    "org.provenancefs.role": "at-base",
-                    "org.provenancefs.parent-worker-id": worker_id,
-                },
-            )
-
             ctr: AgentContainer | None = None
+            snap: MountedSnapshot | None = None
             snap_started = False
+            at_base_passthrough_rels: list[str] = []
+            at_base_passthrough_targets: list[str] = []
             try:
+                at_base_extra_mounts: list[MountSpec] = []
+                if self.effective_allow_other and store.seed_scratch_dir.is_dir():
+                    seed_entries = _select_passthrough_dep_entries(
+                        store.seed_scratch_entries(),
+                        store.seed_scratch_dir,
+                    )
+                    if seed_entries:
+                        ephemeral_scratch_root = snap_root / "seed_scratch"
+                        for rel, seed_src in seed_entries:
+                            ephemeral_dst = ephemeral_scratch_root / rel
+                            _clone_entry_reflink(seed_src, ephemeral_dst, prefer_reflink=True)
+                            target = posixpath.join(self.spec.workdir, rel)
+                            at_base_extra_mounts.append(
+                                MountSpec(source=str(ephemeral_dst), target=target, read_only=False)
+                            )
+                            at_base_passthrough_rels.append(rel)
+                            at_base_passthrough_targets.append(target)
+
+                snap = MountedSnapshot(
+                    store.path,
+                    publication,
+                    snap_mp,
+                    uid=fuse_uid,
+                    gid=fuse_gid,
+                    allow_other=self.effective_allow_other,
+                    fallback_to_private=True,
+                    upper_root=snap_root,
+                )
+
+                ctr_env: dict[str, str] = {
+                    PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
+                }
+                if effective_home is not None:
+                    ctr_env["HOME"] = effective_home
+
+                cfg = self.adapter.build_agent_container_config(
+                    self.spec,
+                    snap_mp,
+                    image=self._agent_image,
+                    container_name=_at_base_container_name(self.run_id, worker_id),
+                    allow_internet=self.allow_internet,
+                    host_user_fallback=not self.effective_allow_other,
+                    run_id=self.run_id,
+                    arm=Arm.PF,
+                    worker_id=None,
+                    session_id=session_id,
+                    extra_mounts=tuple(at_base_extra_mounts),
+                    extra_env=ctr_env,
+                    anti_cheat_mounts=ac_mounts,
+                    workspace_bind_propagation=None if self.effective_allow_other else "rslave",
+                )
+                cfg = replace(
+                    cfg,
+                    extra_labels={
+                        "org.provenancefs.role": "at-base",
+                        "org.provenancefs.parent-worker-id": worker_id,
+                    },
+                )
+
                 if self.effective_allow_other:
                     snap.start()
                     snap_started = True
                     if cancel_event is not None and cancel_event.is_set():
                         return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+                    for rel in at_base_passthrough_rels:
+                        with contextlib.suppress(PermissionError):
+                            (snap_mp / rel).mkdir(parents=True, exist_ok=True)
                     exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
                     try:
                         if not exec_cwd_host.is_dir():
@@ -776,6 +937,10 @@ class PFRuntime:
                     ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
                     with self._lock:
                         self._at_base_containers.add(ctr)
+                        if at_base_passthrough_targets:
+                            ab_chown_map = getattr(self, "_at_base_container_chown", None)
+                            if isinstance(ab_chown_map, dict):
+                                ab_chown_map[ctr] = (runs_as_root, tuple(at_base_passthrough_targets))
                     ctr.start()
                 else:
                     ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
@@ -815,13 +980,24 @@ class PFRuntime:
                     docker_bin=self.adapter.docker_bin,
                 )
             finally:
-                # Always remove container BEFORE unmounting FUSE (critical for rslave mounts!).
+                # Always reclaim root-owned files on passthrough mounts and remove container
+                # BEFORE unmounting FUSE (critical for rslave mounts!).
                 if ctr is not None:
+                    if at_base_passthrough_targets:
+                        _chown_root_owned_best_effort(
+                            ctr,
+                            at_base_passthrough_targets,
+                            runs_as_root=runs_as_root,
+                            timeout_sec=3.0,
+                        )
                     with contextlib.suppress(Exception):
                         ctr.remove(force=True)
                     with self._lock:
                         self._at_base_containers.discard(ctr)
-                if snap_started:
+                        ab_chown_map = getattr(self, "_at_base_container_chown", None)
+                        if isinstance(ab_chown_map, dict):
+                            ab_chown_map.pop(ctr, None)
+                if snap_started and snap is not None:
                     with contextlib.suppress(Exception):
                         snap.stop()
                 shutil.rmtree(snap_root, ignore_errors=True)
@@ -899,7 +1075,28 @@ class PFRuntime:
             ctr: AgentContainer | None = None
             tool_store: Store | None = None
             rpc_store: Store | None = None
+            passthrough_targets: tuple[str, ...] = ()
             try:
+                # Open dedicated worker Store connection first so seed_scratch metadata is available
+                # for kernel bind-mount passthrough and pf-trace --skip-prefix wiring.
+                tool_store = Store(self.store_db_path, host_task_policy=self._active_policy_path)
+                seed_scratch_entries = tool_store.seed_scratch_entries()
+                trace_skip_prefixes = _build_trace_skip_prefixes(self.spec.workdir, seed_scratch_entries)
+
+                passthrough_mounts: list[MountSpec] = []
+                passthrough_target_list: list[str] = []
+                if self.effective_allow_other and seed_scratch_entries:
+                    scratch_root = tool_store.session_scratch_dir(session_id)
+                    for rel, host_src in _select_passthrough_dep_entries(seed_scratch_entries, scratch_root):
+                        target = posixpath.join(self.spec.workdir, rel)
+                        passthrough_mounts.append(
+                            MountSpec(source=str(host_src), target=target, read_only=False)
+                        )
+                        passthrough_target_list.append(target)
+                passthrough_targets = tuple(passthrough_target_list)
+
+                all_extra_mounts = extra_mounts + tuple(passthrough_mounts)
+
                 if self.effective_allow_other:
                     # Mount FUSE first (allow_other=True), then start container with native USER.
                     mounted.start()
@@ -913,7 +1110,7 @@ class PFRuntime:
                         arm=Arm.PF,
                         worker_id=worker_id,
                         session_id=session_id,
-                        extra_mounts=extra_mounts,
+                        extra_mounts=all_extra_mounts,
                         extra_env=extra_env,
                         protect_anti_cheat=bool(ac_mounts),
                         image=self._agent_image,
@@ -923,6 +1120,7 @@ class PFRuntime:
                     )
                 else:
                     # Start container FIRST over empty mountpoint with rslave propagation, then mount FUSE!
+                    # Safely skip bind-mount passthrough in rslave mode.
                     ctr = self.adapter.start_agent_container(
                         self.spec,
                         mountpoint,
@@ -946,8 +1144,7 @@ class PFRuntime:
 
                 assert ctr.container_id is not None
 
-                # Dedicated Store connections: one for worker tool thread, one for RPC server thread.
-                tool_store = Store(self.store_db_path, host_task_policy=self._active_policy_path)
+                # Dedicated Store connection for RPC server thread (tool_store is already open).
                 rpc_store = Store(self.store_db_path, host_task_policy=self._active_policy_path)
 
                 exec_prefix: list[str] = ["docker", "exec", "-i"]
@@ -975,6 +1172,7 @@ class PFRuntime:
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
                     allow_other_snapshots=self.effective_allow_other,
@@ -987,6 +1185,7 @@ class PFRuntime:
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
                     allow_other_snapshots=self.effective_allow_other,
@@ -1012,6 +1211,7 @@ class PFRuntime:
                     trace_enabled=True,
                     host_trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_skip_prefixes=trace_skip_prefixes,
                     bash_timeout_sec=self.bash_timeout_sec,
                     fsop_timeout_sec=self.fsop_timeout_sec,
                     activity_recorder=tool_runner.recorder,
@@ -1042,6 +1242,7 @@ class PFRuntime:
                     ctl_sock_tmp_dir=ctl_tmp_dir,
                     docker_bin=self.adapter.docker_bin,
                     runs_as_root=runs_as_root,
+                    passthrough_targets=passthrough_targets,
                     rpc_lock=dispatcher.lock,
                 )
                 self._workers[worker_id] = handle
@@ -1055,6 +1256,13 @@ class PFRuntime:
                         (PF_TRACE_DIR,),
                         runs_as_root=runs_as_root,
                     )
+                    if passthrough_targets:
+                        _chown_root_owned_best_effort(
+                            ctr,
+                            passthrough_targets,
+                            runs_as_root=runs_as_root,
+                            timeout_sec=3.0,
+                        )
                     with contextlib.suppress(Exception):
                         ctr.remove(force=True)
                 with contextlib.suppress(Exception):
@@ -1087,6 +1295,13 @@ class PFRuntime:
                     runs_as_root=handle.runs_as_root,
                     timeout_sec=3.0,
                 )
+                if handle.passthrough_targets:
+                    _chown_root_owned_best_effort(
+                        handle.container,
+                        handle.passthrough_targets,
+                        runs_as_root=handle.runs_as_root,
+                        timeout_sec=3.0,
+                    )
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1104,13 +1319,20 @@ class PFRuntime:
             rpc_srv.unregister_session(handle.session_id)
 
         if not getattr(handle, "_container_stopped", False):
-            # Best-effort reclaim ownership of root-created trace files before removing container.
+            # Best-effort reclaim ownership of root-created trace and passthrough cache files before removing container.
             _chown_container_paths_best_effort(
                 handle.container,
                 (PF_TRACE_DIR,),
                 runs_as_root=handle.runs_as_root,
                 timeout_sec=3.0,
             )
+            if handle.passthrough_targets:
+                _chown_root_owned_best_effort(
+                    handle.container,
+                    handle.passthrough_targets,
+                    runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
 
             # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
             with contextlib.suppress(Exception):
@@ -1163,7 +1385,21 @@ class PFRuntime:
         with self._lock:
             at_base_ctrs = list(self._at_base_containers)
             self._at_base_containers.clear()
+            ab_chown_map = getattr(self, "_at_base_container_chown", None)
+            ab_chown_info = (
+                {c: ab_chown_map.pop(c, (False, ())) for c in at_base_ctrs}
+                if isinstance(ab_chown_map, dict)
+                else {}
+            )
         for ab_ctr in at_base_ctrs:
+            ab_root, ab_targets = ab_chown_info.get(ab_ctr, (False, ()))
+            if ab_targets:
+                _chown_root_owned_best_effort(
+                    ab_ctr,
+                    ab_targets,
+                    runs_as_root=ab_root,
+                    timeout_sec=3.0,
+                )
             with contextlib.suppress(Exception):
                 ab_ctr.remove(force=True)
 
@@ -1176,6 +1412,13 @@ class PFRuntime:
                     runs_as_root=handle.runs_as_root,
                     timeout_sec=3.0,
                 )
+                if handle.passthrough_targets:
+                    _chown_root_owned_best_effort(
+                        handle.container,
+                        handle.passthrough_targets,
+                        runs_as_root=handle.runs_as_root,
+                        timeout_sec=3.0,
+                    )
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]
