@@ -1189,6 +1189,13 @@ class StalenessEngine:
         return _dedupe_drifts(direct), tuple(sorted(set(via))), _dedupe_drifts(roots)
 
     @staticmethod
+    def _sibling_case_files(act: _ActivityInfo, case: TestCaseOutcome) -> set[str]:
+        """Return other test files executed in the same multi-file activity."""
+        if not case.file_path:
+            return set()
+        return {c.file_path for c in act.test_cases if c.file_path and c.file_path != case.file_path}
+
+    @staticmethod
     def _case_matches_paths(
         act: _ActivityInfo,
         case: TestCaseOutcome,
@@ -1227,6 +1234,15 @@ class StalenessEngine:
             drift_paths = {d.input_path for d in (direct if direct else roots)}
             if not self._case_matches_paths(act, case, drift_paths):
                 continue
+            siblings = self._sibling_case_files(act, case)
+            if siblings:
+                case_direct = tuple(d for d in direct if d.input_path not in siblings)
+                case_via = tuple(p for p in via if p not in siblings)
+                case_roots = tuple(d for d in roots if d.input_path not in siblings)
+            else:
+                case_direct, case_via, case_roots = direct, via, roots
+            if not case_direct and not case_via:
+                continue
             stale_tests.append(
                 StaleTestRecord(
                     act_id=act.act_id,
@@ -1235,9 +1251,9 @@ class StalenessEngine:
                     last_status=case.status,
                     message_head=case.message_head,
                     file_path=case.file_path,
-                    direct_drifts=direct,
-                    transitive_via=via,
-                    root_drifts=roots,
+                    direct_drifts=case_direct,
+                    transitive_via=case_via,
+                    root_drifts=case_roots,
                 )
             )
         return stale_tests
@@ -1380,6 +1396,11 @@ class StalenessEngine:
                 continue
             if not self._case_matches_paths(act, case, set(matched_reads)):
                 continue
+            siblings = self._sibling_case_files(act, case)
+            if siblings:
+                matched_reads = [p for p in matched_reads if p not in siblings]
+                if not matched_reads:
+                    continue
             st = stale_test_by_key.get((framework, nodeid))
             if st is not None:
                 impacted_stale_tests.append(st)
