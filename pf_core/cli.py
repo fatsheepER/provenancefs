@@ -574,7 +574,7 @@ class PFCliDispatcher:
             else:
                 return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
 
-        report = self.runner.status()
+        report = self.runner.status(attempt_id=attempt_id)
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
         surfaced_art_cnt = len(report.staleness.stale_artifacts) if show_all else len(tier_a_stale)
         surfaced_test_cnt = len(report.staleness.stale_tests)
@@ -1054,7 +1054,7 @@ class PFCliDispatcher:
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
         )
-        report = self.runner.impact(scope_paths, cwd=rel_cwd)
+        report = self.runner.impact(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
         self._record_stale_notice(
             "impact",
             attempt_id=attempt_id,
@@ -1091,7 +1091,7 @@ class PFCliDispatcher:
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
         )
-        report = self.runner.check(scope_paths, cwd=rel_cwd)
+        report = self.runner.check(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
         self._record_stale_notice(
             "check",
             attempt_id=attempt_id,

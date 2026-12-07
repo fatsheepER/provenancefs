@@ -35,6 +35,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pf_runner.host_provider as host_provider
+from pf_core.active_trace import (
+    ActiveTraceEntry,
+    active_trace_scope,
+    is_concrete_store_path,
+)
 from pf_core.activity import ActivityRecorder, CommandBoundary, coerce_boundary
 from pf_core.contracts import (
     CONTAINER_FSOP_BIN,
@@ -44,6 +49,7 @@ from pf_core.contracts import (
 from pf_core.observer import (
     DEFAULT_REAP_TIMEOUT_SEC,
     TimeoutBudget,
+    derive_stdio_path,
     inject_docker_exec_token,
     normalize_skip_prefixes,
     reap_container_exec_token,
@@ -562,69 +568,91 @@ def _run_traced_shell(
     )
 
     budget = TimeoutBudget(command_timeout_sec=timeout_sec)
+    trace_ctx: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
+    if scope is not None and activity_recorder is not None:
+        recorder_store = getattr(activity_recorder, "store", None)
+        store_path = getattr(recorder_store, "path", None)
+        if is_concrete_store_path(store_path):
+            assert store_path is not None
+            trace_ctx = active_trace_scope(
+                ActiveTraceEntry(
+                    store_path=store_path,
+                    session_id=scope.session_id,
+                    act_id=scope.act_id,
+                    cmd=scope.cmd,
+                    cwd=scope.cwd,
+                    host_trace_path=host_trace_path,
+                    host_stdio_path=Path(derive_stdio_path(host_trace_path)),
+                    workspace_root=workspace_root,
+                    pre_snapshot=scope.pre_snapshot,
+                    started_ns=scope.started_ns,
+                )
+            )
+
     t0 = time.monotonic()
     observed = None
     stdout_text = ""
     stderr_text = ""
-    try:
-        observed = run_observed_command(
-            [shell_bin, "-c", command],
-            host_trace_path=host_trace_path,
-            container_trace_path=container_trace_path,
-            trace_bin=trace_bin,
-            exec_prefix=exec_prefix,
-            attempt_id=attempt_id,
-            budget=budget,
-            cmd_label=command,
-            cwd=cwd,
-            workspace_root=workspace_root,
-            cancel_event=cancel_event,
-            reap_fn=reap_fn,
-            fsop_bin=fsop_bin,
-            skip_prefixes=trace_skip_prefixes,
-        )
-        stdout_text = observed.stdout.decode("utf-8", "replace")
-        stderr_text = observed.stderr.decode("utf-8", "replace")
-    except (OSError, RuntimeError) as exc:
-        if cancel_event is not None and cancel_event.is_set():
-            logger.warning("Degrading traced shell error during cancellation: %s", exc)
-            raise ToolCancelled(f"Traced shell command cancelled: {exc}") from exc
-        raise
-    finally:
-        wall_ms = max(0, round((time.monotonic() - t0) * 1000.0))
-        is_cancelled = bool(
-            (observed is not None and observed.cancelled)
-            or (cancel_event is not None and cancel_event.is_set())
-        )
-        if scope is not None and not scope.finished and activity_recorder is not None:
-            try:
-                if observed is not None:
-                    dur = (
-                        observed.observation.duration_ms
-                        if observed.observation.duration_ms is not None
-                        else wall_ms
-                    )
-                    activity_recorder.finish_activity(
-                        scope,
-                        observation=observed.observation,
-                        events=observed.events,
-                        exit_code=observed.returncode,
-                        duration_ms=dur,
-                        workspace_root=workspace_root,
-                        stdout=stdout_text,
-                        stderr=stderr_text,
-                    )
-                else:
-                    activity_recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
-            except (OSError, RuntimeError) as exc:
-                if is_cancelled:
-                    logger.warning(
-                        "Degrading finish_activity(%s) failure during cancellation: %s",
-                        scope.act_id,
-                        exc,
-                    )
-                else:
-                    raise
+    with trace_ctx:
+        try:
+            observed = run_observed_command(
+                [shell_bin, "-c", command],
+                host_trace_path=host_trace_path,
+                container_trace_path=container_trace_path,
+                trace_bin=trace_bin,
+                exec_prefix=exec_prefix,
+                attempt_id=attempt_id,
+                budget=budget,
+                cmd_label=command,
+                cwd=cwd,
+                workspace_root=workspace_root,
+                cancel_event=cancel_event,
+                reap_fn=reap_fn,
+                fsop_bin=fsop_bin,
+                skip_prefixes=trace_skip_prefixes,
+            )
+            stdout_text = observed.stdout.decode("utf-8", "replace")
+            stderr_text = observed.stderr.decode("utf-8", "replace")
+        except (OSError, RuntimeError) as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                logger.warning("Degrading traced shell error during cancellation: %s", exc)
+                raise ToolCancelled(f"Traced shell command cancelled: {exc}") from exc
+            raise
+        finally:
+            wall_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+            is_cancelled = bool(
+                (observed is not None and observed.cancelled)
+                or (cancel_event is not None and cancel_event.is_set())
+            )
+            if scope is not None and not scope.finished and activity_recorder is not None:
+                try:
+                    if observed is not None:
+                        dur = (
+                            observed.observation.duration_ms
+                            if observed.observation.duration_ms is not None
+                            else wall_ms
+                        )
+                        activity_recorder.finish_activity(
+                            scope,
+                            observation=observed.observation,
+                            events=observed.events,
+                            exit_code=observed.returncode,
+                            duration_ms=dur,
+                            workspace_root=workspace_root,
+                            stdout=stdout_text,
+                            stderr=stderr_text,
+                        )
+                    else:
+                        activity_recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
+                except (OSError, RuntimeError) as exc:
+                    if is_cancelled:
+                        logger.warning(
+                            "Degrading finish_activity(%s) failure during cancellation: %s",
+                            scope.act_id,
+                            exc,
+                        )
+                    else:
+                        raise
 
     assert observed is not None
     if observed.cancelled or (cancel_event is not None and cancel_event.is_set()):
