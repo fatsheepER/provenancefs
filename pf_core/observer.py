@@ -18,6 +18,7 @@ import json
 import os
 import posixpath
 import signal
+import struct
 import subprocess
 import threading
 import time
@@ -49,6 +50,9 @@ DEFAULT_HOST_TIMEOUT_BUFFER_SEC = 15.0
 DEFAULT_REAP_TIMEOUT_SEC = 3.0
 DEFAULT_MAX_WARNINGS = 64
 MAX_PF_TRACE_SKIP_PREFIXES = 32
+PF_STDIO_MAGIC = b"PFSTDIO1"
+_STDIO_FRAME_HEADER = struct.Struct("<IB3xQQqI")
+PF_STDIO_MAX_FRAME_LEN = 512 * 1024
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0o2000000)
 _PSEUDO_FS_PREFIXES = ("/dev/", "/proc/", "/sys/")
@@ -206,6 +210,18 @@ class CommandObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class StdioWriteFrame:
+    """Single POSIX `(st_dev, st_ino)`-tagged stdout/stderr write frame from `pf-trace`."""
+
+    unit_seq: int
+    fd: int
+    dev: int
+    ino: int
+    ts_ns: int
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class ObservedCommandResult:
     """Combined stdout/stderr/exit status and structured `pf-trace` observation."""
 
@@ -216,6 +232,64 @@ class ObservedCommandResult:
     events: tuple[TraceEventFrame, ...]
     host_timed_out: bool = False
     cancelled: bool = False
+    stdio_path: Path | None = None
+    stdio_frames: tuple[StdioWriteFrame, ...] = ()
+
+
+def derive_stdio_path(trace_path: str | Path) -> str:
+    """Derive the sibling `.stdio` binary capture path for a `pf-trace` JSONL path."""
+    text = os.fspath(trace_path)
+    if text.endswith(".jsonl"):
+        return text[:-6] + ".stdio"
+    return text + ".stdio"
+
+
+def parse_stdio_bytes(raw: bytes | bytearray | memoryview) -> tuple[StdioWriteFrame, ...]:
+    """Decode binary `PFSTDIO1` frames, gracefully ignoring an incomplete tail frame."""
+    view = memoryview(raw)
+    total = len(view)
+    if total == 0:
+        return ()
+    magic_len = len(PF_STDIO_MAGIC)
+    if total < magic_len:
+        if PF_STDIO_MAGIC.startswith(bytes(view)):
+            return ()
+        raise ValueError("invalid pf-trace stdio magic header")
+    if bytes(view[:magic_len]) != PF_STDIO_MAGIC:
+        raise ValueError("invalid pf-trace stdio magic header")
+
+    frames: list[StdioWriteFrame] = []
+    hdr_size = _STDIO_FRAME_HEADER.size
+    offset = magic_len
+    while offset + hdr_size <= total:
+        unit_seq, fd, dev, ino, ts_ns, payload_len = _STDIO_FRAME_HEADER.unpack_from(view, offset)
+        if fd not in (1, 2) or payload_len > PF_STDIO_MAX_FRAME_LEN:
+            break
+        payload_start = offset + hdr_size
+        payload_end = payload_start + payload_len
+        if payload_end > total:
+            break
+        frames.append(
+            StdioWriteFrame(
+                unit_seq=unit_seq,
+                fd=fd,
+                dev=dev,
+                ino=ino,
+                ts_ns=ts_ns,
+                data=bytes(view[payload_start:payload_end]),
+            )
+        )
+        offset = payload_end
+    return tuple(frames)
+
+
+def read_stdio_frames(path: str | Path) -> tuple[StdioWriteFrame, ...]:
+    """Read and decode `pf-trace` binary `.stdio` frames (safe for live/in-progress files)."""
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        return ()
+    return parse_stdio_bytes(raw)
 
 
 def normalize_skip_prefixes(skip_prefixes: Sequence[str | Path] | None) -> tuple[str, ...]:
@@ -257,6 +331,8 @@ def build_pf_trace_argv(
     kill_grace_ms: int | None = None,
     cmd_label: str | None = None,
     skip_prefixes: Sequence[str | Path] = (),
+    stdio_out_path: str | Path | None = None,
+    workspace_root: str | Path | None = None,
 ) -> list[str]:
     """Construct a safe `pf-trace` argv vector for host or container execution."""
     if not cmd:
@@ -290,6 +366,19 @@ def build_pf_trace_argv(
         argv.extend(["--cmd-label", cmd_label])
     for prefix in normalize_skip_prefixes(skip_prefixes):
         argv.extend(["--skip-prefix", prefix])
+    if stdio_out_path is not None:
+        stdio_text = os.fspath(stdio_out_path)
+        if not stdio_text or "\x00" in stdio_text:
+            raise ValueError(f"stdio_out_path must be a non-empty path without NUL: {stdio_out_path!r}")
+        argv.extend(["--stdio-out", stdio_text])
+    if workspace_root is not None:
+        ws_text = os.fspath(workspace_root)
+        if not ws_text or "\x00" in ws_text or not ws_text.startswith("/"):
+            raise ValueError(f"workspace_root must be an absolute POSIX path: {workspace_root!r}")
+        ws_norm = posixpath.normpath(ws_text)
+        if ws_norm.startswith("//"):
+            ws_norm = posixpath.normpath("/" + ws_norm.lstrip("/"))
+        argv.extend(["--workspace-root", ws_norm])
 
     argv.append("--")
     argv.extend(str(part) for part in cmd)
@@ -1339,6 +1428,8 @@ def run_observed_command(
     host_path = Path(host_trace_path)
     host_path.parent.mkdir(parents=True, exist_ok=True)
     inner_out = container_trace_path if container_trace_path is not None else host_path
+    host_stdio_path = Path(derive_stdio_path(host_path))
+    inner_stdio_path = derive_stdio_path(inner_out)
 
     effective_exec_prefix, _exec_token = inject_docker_exec_token(exec_prefix)
     reaped = False
@@ -1373,6 +1464,8 @@ def run_observed_command(
         kill_grace_ms=effective_budget.kill_grace_ms,
         cmd_label=cmd_label,
         skip_prefixes=skip_prefixes,
+        stdio_out_path=inner_stdio_path,
+        workspace_root=workspace_root,
     )
     full_argv = [*effective_exec_prefix, *trace_argv]
 
@@ -1478,6 +1571,16 @@ def run_observed_command(
     if (not reaped) and (cancelled or host_timed_out or (obs.truncated and obs.truncation_reason == "timeout")):
         _trigger_reap()
 
+    stdio_path: Path | None = None
+    stdio_frames: tuple[StdioWriteFrame, ...] = ()
+    if host_stdio_path.exists():
+        stdio_path = host_stdio_path
+        try:
+            stdio_frames = read_stdio_frames(host_stdio_path)
+        except (OSError, ValueError):
+            if not cancelled:
+                raise
+
     return ObservedCommandResult(
         returncode=returncode,
         stdout=b"".join(stdout_chunks),
@@ -1486,4 +1589,6 @@ def run_observed_command(
         events=parsed.events,
         host_timed_out=host_timed_out,
         cancelled=cancelled,
+        stdio_path=stdio_path,
+        stdio_frames=stdio_frames,
     )

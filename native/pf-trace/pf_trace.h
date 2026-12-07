@@ -15,12 +15,29 @@
 #define PF_MAX_KILL_GRACE_MS 60000
 #define PF_POST_EXIT_DRAIN_MS 200
 
+#define PF_EXEC_ARGV_MAX_ITEMS 32
+#define PF_EXEC_ARGV_MAX_ITEM_LEN 256
+#define PF_EXEC_ARGV_MAX_TOTAL_BYTES 2048
+
+#define PF_STDIO_MAGIC "PFSTDIO1"
+#define PF_STDIO_MAGIC_LEN 8
+#define PF_STDIO_FRAME_HDR_LEN 36
+#define PF_STDIO_MAX_UNIT_BYTES (512u * 1024u)
+#define PF_STDIO_MAX_TOTAL_BYTES (2u * 1024u * 1024u)
+
+#define PF_OUTSIDE_WRITTEN_MAX_ENTRIES 4096
+#define PF_OUTSIDE_WRITTEN_BUCKETS 8192
+
 typedef enum {
     PENDING_NONE = 0,
     PENDING_OPEN,
     PENDING_RENAME,
     PENDING_UNLINK,
     PENDING_EXEC,
+    PENDING_WRITE,
+    PENDING_WRITEV,
+    PENDING_FD_DUP,
+    PENDING_FD_INV,
 } pending_kind_t;
 
 typedef struct {
@@ -34,6 +51,13 @@ typedef struct {
     uint64_t flags;
     bool has_flags;
     bool skip;
+    char **exec_argv;
+    size_t exec_argc;
+    bool has_exec_argv;
+    uint8_t stdio_fd;
+    uint8_t stdio_inv_mask; /* bit 0 = stdout (fd 1), bit 1 = stderr (fd 2) */
+    uintptr_t stdio_ptr;
+    size_t stdio_count;
 } pending_syscall_t;
 
 typedef struct tracee {
@@ -41,24 +65,57 @@ typedef struct tracee {
     pid_t ppid;
     pid_t tgid;
     int64_t spawn_ns;
+    uint32_t unit_seq;
     bool early_stop;
     bool in_syscall; /* Fallback toggle if PTRACE_GET_SYSCALL_INFO is unavailable */
     bool clone_flags_known;
     bool clone_is_thread;
+    uint64_t stdout_dev;
+    uint64_t stdout_ino;
+    bool stdout_valid;
+    uint64_t stderr_dev;
+    uint64_t stderr_ino;
+    bool stderr_valid;
     pending_syscall_t pending;
     struct tracee *next;
 } tracee_t;
 
 typedef struct {
+    uint32_t bytes;
+    bool is_binary;
+} stdio_unit_state_t;
+
+typedef struct {
+    char *slots[PF_OUTSIDE_WRITTEN_BUCKETS];
+    size_t count;
+    bool degraded;
+} outside_written_set_t;
+
+typedef void (*invalidate_tgid_stdio_fn)(void *user, pid_t tgid, bool inv_out, bool inv_err);
+
+typedef struct {
     int out_fd;
+    int stdio_fd;
     const char *attempt_id;
     bool use_syscall_info;
+    uint32_t next_unit_seq;
     const char *skip_prefixes[PF_MAX_SKIP_PREFIXES];
     size_t skip_prefix_lens[PF_MAX_SKIP_PREFIXES];
     size_t skip_prefix_count;
+    const char *workspace_root;
+    size_t workspace_root_len;
+    outside_written_set_t outside_written;
+    stdio_unit_state_t *stdio_units;
+    size_t stdio_units_cap;
+    size_t stdio_total_bytes;
+    uint8_t *stdio_buf;
+    size_t stdio_buf_cap;
+    invalidate_tgid_stdio_fn invalidate_tgid_stdio;
+    void *invalidate_user;
 } trace_ctx_t;
 
 /* json_out.c */
+int write_all(int fd, const void *buf, size_t len);
 int64_t monotonic_ms(void);
 int64_t realtime_ns(void);
 bool is_valid_identifier(const char *s);
@@ -76,9 +133,12 @@ int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                       const char *path, bool has_flags, uint64_t flags);
 int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     int64_t spawn_ns, const char *attempt_id, const char *syscall_name,
-                    const char *path, const char *cwd);
+                    const char *path, const char *cwd,
+                    uint32_t unit_seq, bool has_argv, char *const *exec_argv, size_t exec_argc);
 int emit_proc_exit(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
-                   const char *attempt_id);
+                   const char *attempt_id,
+                   bool has_exit_code, int exit_code,
+                   bool has_signal, int sig);
 int emit_truncated_event(int fd, int64_t ts_ns, pid_t pid, pid_t tgid,
                          const char *attempt_id, int64_t duration_ms,
                          int sig, const char *reason,
@@ -96,8 +156,11 @@ char *resolve_tracee_path(pid_t tid, int dirfd, const char *raw_path);
 
 /* syscall_decode.c */
 void pending_clear(pending_syscall_t *p);
+void trace_ctx_cleanup(trace_ctx_t *ctx);
 const char *classify_open_mode(uint64_t flags);
 bool path_matches_skip_prefix(const trace_ctx_t *ctx, const char *path);
+bool path_in_workspace(const trace_ctx_t *ctx, const char *path);
+bool path_is_pseudo_fs(const char *path);
 void handle_syscall_stop(trace_ctx_t *ctx, tracee_t *t);
 void handle_exec_event(trace_ctx_t *ctx, tracee_t *t, pid_t former_tid, tracee_t *former_t);
 
