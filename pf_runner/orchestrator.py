@@ -497,7 +497,10 @@ def _build_worker_initial_prompt(
         f"Keep persistent source code, helper scripts, and intermediate artifacts inside `{spec.workdir}` (NOT `/tmp`), "
         f"as ephemeral paths outside `{spec.workdir}` are lost if the container is recreated on resume.\n\n"
         f"## Multi-Worker Coordination\n"
-        f"{role_prompt}\n\n"
+        f"{role_prompt}\n"
+        "When you have no active task and are waiting for peers or `[INTEGRATION]`, "
+        "reply briefly with no tool calls to wait idle (the harness wakes you automatically)—"
+        "avoid running `sleep` polling loops (which appear as active off-board work to peers).\n\n"
         f"## {workspace_prompt}\n"
     )
     if board_snapshot:
@@ -515,7 +518,8 @@ def _build_midrun_idle_wake_prompt(board_snapshot: str = "") -> str:
     return (
         "There are currently 0 open tasks while one or more peers are working on `in_progress` tasks "
         f"and at least one normal task is already `done`. {INTEGRATION_TOPOLOGY_HINT}. Choose ONE option:\n"
-        "1. Stay silent / wait (reply briefly with no tool calls) if all core deliverables are already covered by tasks — "
+        "1. Stay silent / wait (reply briefly with no tool calls; avoid `sleep` polling loops) "
+        "if all core deliverables are already covered by tasks — "
         "do not invent non-essential polish or busywork.\n"
         '2. Post and claim 1 concrete task atomically via `board post "<title>" --claim` ONLY for a missing core deliverable '
         "or a real blocking defect on a `done` module (NEVER duplicate or overlap with an `in_progress` peer's task).\n"

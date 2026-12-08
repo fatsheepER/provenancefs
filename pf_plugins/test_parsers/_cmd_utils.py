@@ -337,6 +337,10 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
                 duration_ms=case.duration_ms if case.duration_ms is not None else prev_case.duration_ms,
                 message_head=case.message_head or prev_case.message_head,
                 file_path=case.file_path or prev_case.file_path,
+                test_group=case.test_group or prev_case.test_group,
+                test_ended_ns=case.test_ended_ns if case.test_ended_ns is not None else prev_case.test_ended_ns,
+                framework=case.framework or prev_case.framework,
+                file_complete=case.file_complete or prev_case.file_complete,
             )
             best[case.nodeid] = (rank, merged)
         elif rank == prev_rank:
@@ -347,6 +351,12 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
                 duration_ms=prev_case.duration_ms if prev_case.duration_ms is not None else case.duration_ms,
                 message_head=prev_case.message_head or case.message_head,
                 file_path=prev_case.file_path or case.file_path,
+                test_group=prev_case.test_group or case.test_group,
+                test_ended_ns=(
+                    prev_case.test_ended_ns if prev_case.test_ended_ns is not None else case.test_ended_ns
+                ),
+                framework=prev_case.framework or case.framework,
+                file_complete=prev_case.file_complete or case.file_complete,
             )
             best[case.nodeid] = (prev_rank, merged)
     return tuple(best[nid][1] for nid in order)
@@ -375,6 +385,7 @@ def make_case(
     duration_ms: int | None = None,
     message_head: str | None = None,
     file_path: str | None = None,
+    file_complete: bool = False,
 ) -> TestCaseOutcome:
     return TestCaseOutcome(
         nodeid=nodeid.strip(),
@@ -382,4 +393,5 @@ def make_case(
         duration_ms=duration_ms,
         message_head=clean_message_head(message_head),
         file_path=file_path,
+        file_complete=file_complete,
     )

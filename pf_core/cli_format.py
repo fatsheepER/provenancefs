@@ -23,6 +23,7 @@ DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
 DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT = 5
 DEFAULT_STATUS_STALE_TESTS_LIMIT = 10
 DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
+DEFAULT_STATUS_DEAD_END_PATHS_LIMIT = 3
 DEFAULT_STATUS_HELP_LIMIT = 2
 DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT = 3
 
@@ -40,6 +41,22 @@ def compact_text(text: Any, limit: int = 160) -> str:
 def _is_bare_dir_draft(draft: Any) -> bool:
     mode = getattr(draft, "mode", 0)
     return bool(mode) and stat.S_ISDIR(int(mode))
+
+
+def _is_silent_dead_end(item: dict[str, Any]) -> bool:
+    if "eligible_for_passive_notice" in item:
+        return not bool(item["eligible_for_passive_notice"])
+    return not bool(str(item.get("note") or "").strip())
+
+
+def _format_dead_end_paths(paths: Sequence[Any] | None, *, show_all: bool) -> str:
+    clean = [str(p) for p in (paths or ()) if p]
+    if not clean:
+        return "-"
+    if show_all or len(clean) <= DEFAULT_STATUS_DEAD_END_PATHS_LIMIT:
+        return ", ".join(clean)
+    shown = ", ".join(clean[:DEFAULT_STATUS_DEAD_END_PATHS_LIMIT])
+    return f"{shown} (+{len(clean) - DEFAULT_STATUS_DEAD_END_PATHS_LIMIT} more)"
 
 
 def _stale_artifact_sort_key(art: Any) -> tuple[int, str]:
@@ -306,7 +323,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         elif len(tier_a) == 1 and not tier_b:
             lines.append(f"IN-FLIGHT: {_fmt_in_flight(tier_a[0])}")
         else:
-            lines.append(f"IN-FLIGHT ({len(in_flight)}):")
+            lines.append(f"IN-FLIGHT ({len(tier_a)}):")
             for item in tier_a[:DEFAULT_STATUS_IN_FLIGHT_LIMIT]:
                 lines.append(f"  {_fmt_in_flight(item)}")
             if len(tier_a) > DEFAULT_STATUS_IN_FLIGHT_LIMIT:
@@ -367,14 +384,16 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
         )
 
-    # 7. RECENT DEAD-ENDS (max 3).
-    recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
+    # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
+    raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
+    recent_de = raw_recent_de if show_all else tuple(d for d in raw_recent_de if not _is_silent_dead_end(d))
     if recent_de:
         de_items = []
         for d in recent_de:
-            paths_str = ", ".join(d.get("target_paths") or ()) or "-"
+            paths_str = _format_dead_end_paths(d.get("target_paths"), show_all=show_all)
             rc_str = f" exit={d['last_exit_code']}" if d.get("last_exit_code") is not None else ""
-            note = compact_text(d.get("note") or "(silent discard)", 100)
+            raw_note = str(d.get("note") or "").strip()
+            note = compact_text(raw_note or "(silent discard)", 100)
             silenced_tag = " [silenced]" if d.get("auto_silenced") else ""
             de_items.append(f'{d["dead_end_id"]} [{d["author_label"]}] {paths_str}{rc_str}: "{note}"{silenced_tag}')
         _append_section_lines(
@@ -383,6 +402,13 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             de_items,
             limit=None if show_all else DEFAULT_STATUS_DEAD_ENDS_LIMIT,
         )
+
+    # 7b. Objective note when enclosing in-flight activity lacks live trace overlay.
+    enclosing_act_id = getattr(report, "enclosing_in_flight_act_id", None) or getattr(
+        getattr(report, "staleness", None), "enclosing_in_flight_act_id", None
+    )
+    if enclosing_act_id:
+        lines.append(f"note: enclosing activity {enclosing_act_id} is still running")
 
     # 8. Contextual next-step hints (AXI §9, max 2 lines).
     hints: list[str] = []
@@ -458,10 +484,19 @@ def format_check_text(report: Any) -> str:
         )
     if report.recent_activities:
         act_items = [
-            f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
+            (
+                f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (in-flight)"
+                if getattr(a, "ended_ns", -1) is None
+                else f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
+            )
             for a in report.recent_activities[:5]
         ]
         _append_section_lines(lines, "RECENT ACTIVITIES", act_items)
+    enclosing_act_id = getattr(report, "enclosing_in_flight_act_id", None) or getattr(
+        getattr(report, "staleness", None), "enclosing_in_flight_act_id", None
+    )
+    if enclosing_act_id:
+        lines.append(f"note: enclosing activity {enclosing_act_id} is still running")
     return "\n".join(lines) + "\n"
 
 

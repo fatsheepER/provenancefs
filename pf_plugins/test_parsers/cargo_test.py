@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
 
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
@@ -13,6 +14,9 @@ from pf_core.plugin_api import (
     TestParseResult,
     clean_message_head,
 )
+
+if TYPE_CHECKING:
+    from pf_core.observer import ExecutionUnitSummary
 
 from ._cmd_utils import (
     fold_test_cases,
@@ -92,11 +96,34 @@ class CargoTestParserPlugin(BaseTestParserPlugin):
                 return True
         return False
 
+    def match_unit(self, unit: ExecutionUnitSummary) -> bool:
+        if not unit.exec_path:
+            return False
+        base = PurePosixPath(unit.exec_path).name.lower()
+        if base != "cargo":
+            return False
+        args = list(unit.argv[1:]) if unit.argv else []
+        idx = 0
+        if idx < len(args) and args[idx].startswith("+"):
+            idx += 1
+        if idx >= len(args) or args[idx] != "test":
+            return False
+        rest = args[idx + 1 :]
+        return not _CARGO_SKIP_FLAGS.intersection(rest)
+
+    def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
+        if not self.match_unit(unit):
+            return None
+        return self._parse_body(ctx)
+
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
+        return self._parse_body(ctx)
 
-        text = strip_ansi(ctx.combined_output)
+    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
+        raw_combined = ctx.extra.get("unit_stdio_combined") if ctx.extra else None
+        text = strip_ansi(raw_combined if isinstance(raw_combined, str) and raw_combined else ctx.combined_output)
         lines = text.splitlines()
         failure_msgs = _extract_cargo_failure_messages(lines)
 

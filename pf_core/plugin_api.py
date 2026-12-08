@@ -21,13 +21,17 @@ from __future__ import annotations
 import difflib
 import importlib
 import logging
+import shlex
 import threading
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from .observer import ExecutionUnitSummary
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +112,10 @@ class TestCaseOutcome:
     duration_ms: int | None = None
     message_head: str | None = None
     file_path: str | None = None
+    test_group: str | None = None
+    test_ended_ns: int | None = None
+    framework: str | None = None
+    file_complete: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.nodeid, str) or not self.nodeid.strip():
@@ -130,6 +138,14 @@ class TestCaseOutcome:
             payload["message_head"] = self.message_head
         if self.file_path is not None:
             payload["file_path"] = self.file_path
+        if self.test_group is not None:
+            payload["test_group"] = self.test_group
+        if self.test_ended_ns is not None:
+            payload["test_ended_ns"] = self.test_ended_ns
+        if self.framework is not None:
+            payload["framework"] = self.framework
+        if self.file_complete:
+            payload["file_complete"] = True
         return payload
 
 
@@ -149,6 +165,8 @@ class TestParseContext:
     write_paths: tuple[str, ...] = ()
     exec_paths: tuple[str, ...] = ()
     extra: Mapping[str, Any] = field(default_factory=dict)
+    exec_units: tuple[ExecutionUnitSummary, ...] = ()
+    has_stdio_capture: bool = False
 
     @property
     def combined_output(self) -> str:
@@ -233,15 +251,29 @@ class TestParserPlugin(Protocol):
 
 
 class BaseTestParserPlugin:
-    """Convenience base class with default no-op read-path resolution."""
+    """Convenience base class with default no-op unit-matching and read-path resolution."""
 
     name: str = "base"
 
     def matches(self, ctx: TestParseContext) -> bool:  # pragma: no cover - abstract hook
         return False
 
+    def match_unit(self, unit: ExecutionUnitSummary) -> bool:
+        """Return True if this plugin recognizes an OS-level terminal `ExecutionUnitSummary`."""
+        return False
+
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:  # pragma: no cover - abstract hook
         return None
+
+    def parse_unit(
+        self,
+        unit: ExecutionUnitSummary,
+        ctx: TestParseContext,
+    ) -> TestParseResult | None:
+        """Parse a single matched `ExecutionUnitSummary` using its unit-scoped context."""
+        if not self.match_unit(unit):
+            return None
+        return self.parse(ctx)
 
     def resolve_read_paths(
         self,
@@ -249,6 +281,51 @@ class BaseTestParserPlugin:
         known_paths: AbstractSet[str],
     ) -> dict[str, tuple[str, ...]]:
         return {}
+
+
+def _build_unit_parse_context(
+    unit: ExecutionUnitSummary,
+    outer_ctx: TestParseContext,
+    *,
+    use_outer_stdio_fallback: bool,
+) -> TestParseContext:
+    unit_cmd = shlex.join(unit.argv) if unit.argv else (unit.exec_path or outer_ctx.cmd)
+    unit_cwd = unit.cwd if (unit.cwd and not unit.cwd.startswith("/")) else outer_ctx.cwd
+    unit_exit = unit.effective_exit_code if unit.effective_exit_code is not None else outer_ctx.exit_code
+    if unit.stdio_stdout or unit.stdio_stderr:
+        u_stdout = unit.stdio_stdout
+        u_stderr = unit.stdio_stderr
+    elif use_outer_stdio_fallback:
+        u_stdout = outer_ctx.stdout
+        u_stderr = outer_ctx.stderr
+    else:
+        u_stdout = ""
+        u_stderr = ""
+    u_reads = unit.causal_read_paths if unit.causal_read_paths else outer_ctx.read_paths
+    u_extra: dict[str, Any] = dict(outer_ctx.extra)
+    if unit.stdio_combined:
+        u_extra["unit_stdio_combined"] = unit.stdio_combined
+    return TestParseContext(
+        act_id=outer_ctx.act_id,
+        cmd=unit_cmd,
+        cwd=unit_cwd,
+        exit_code=unit_exit,
+        stdout=u_stdout,
+        stderr=u_stderr,
+        read_paths=u_reads,
+        write_paths=outer_ctx.write_paths,
+        exec_paths=(unit.exec_path,) if unit.exec_path else outer_ctx.exec_paths,
+        extra=u_extra,
+        exec_units=(unit,),
+        has_stdio_capture=outer_ctx.has_stdio_capture,
+    )
+
+
+def _plugin_implements_match_unit(plugin: TestParserPlugin) -> bool:
+    fn = getattr(type(plugin), "match_unit", None)
+    if fn is None or fn is BaseTestParserPlugin.match_unit:
+        return False
+    return callable(getattr(plugin, "match_unit", None))
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +704,86 @@ class PluginRegistry:
         return {k: tuple(v) for k, v in merged.items() if v}
 
     def parse_test_activity(self, ctx: TestParseContext) -> TestParseResult | None:
-        """Invoke the first matching `TestParserPlugin`; return `None` cleanly on miss or error."""
+        """Parse test outcomes across OS-level terminal `exec_units`, falling back to shell matching."""
+        terminal_units = [u for u in ctx.exec_units if u.is_terminal]
+        if terminal_units:
+            use_outer_stdio_fallback = (
+                not ctx.has_stdio_capture
+                and not any(u.stdio_stdout or u.stdio_stderr for u in ctx.exec_units)
+            )
+            order: list[str] = []
+            by_nodeid: dict[str, TestCaseOutcome] = {}
+            frameworks_seen: list[str] = []
+
+            for unit in terminal_units:
+                for plugin in self.test_parsers:
+                    if not _plugin_implements_match_unit(plugin):
+                        continue
+                    try:
+                        if not plugin.match_unit(unit):  # type: ignore[attr-defined]
+                            continue
+                        unit_ctx = _build_unit_parse_context(
+                            unit,
+                            ctx,
+                            use_outer_stdio_fallback=use_outer_stdio_fallback,
+                        )
+                        parse_unit_fn = getattr(plugin, "parse_unit", None)
+                        res = parse_unit_fn(unit, unit_ctx) if callable(parse_unit_fn) else plugin.parse(unit_ctx)
+                    except Exception:
+                        logger.debug(
+                            "test parser plugin %s failed on act %s unit u%s",
+                            plugin.name,
+                            ctx.act_id,
+                            unit.unit_id,
+                            exc_info=True,
+                        )
+                        continue
+                    if res is not None and res.cases:
+                        group_id = f"u{unit.unit_id}"
+                        end_ns = unit.ended_ns if unit.ended_ns > 0 else None
+                        fw = res.framework or plugin.name
+                        if fw not in frameworks_seen:
+                            frameworks_seen.append(fw)
+                        for case in res.cases:
+                            tagged = TestCaseOutcome(
+                                nodeid=case.nodeid,
+                                status=case.status,
+                                duration_ms=case.duration_ms,
+                                message_head=case.message_head,
+                                file_path=case.file_path,
+                                test_group=case.test_group or group_id,
+                                test_ended_ns=case.test_ended_ns if case.test_ended_ns is not None else end_ns,
+                                framework=case.framework or fw,
+                                file_complete=case.file_complete,
+                            )
+                            if tagged.nodeid not in by_nodeid:
+                                order.append(tagged.nodeid)
+                            by_nodeid[tagged.nodeid] = tagged
+                        break
+
+            if order:
+                return TestParseResult(
+                    framework=frameworks_seen[0],
+                    act_id=ctx.act_id,
+                    cases=tuple(by_nodeid[nid] for nid in order),
+                )
+
+            # Fallback for legacy traces without `argv` or custom plugins that only implement `matches()`.
+            any_unit_has_argv = any(bool(u.argv) for u in terminal_units)
+            for plugin in self.test_parsers:
+                if any_unit_has_argv and _plugin_implements_match_unit(plugin):
+                    continue
+                try:
+                    if not plugin.matches(ctx):
+                        continue
+                    result = plugin.parse(ctx)
+                    if result is not None and result.cases:
+                        return result
+                except Exception:
+                    logger.debug("test parser plugin %s failed on act %s", plugin.name, ctx.act_id, exc_info=True)
+                    continue
+            return None
+
         for plugin in self.test_parsers:
             try:
                 if not plugin.matches(ctx):
