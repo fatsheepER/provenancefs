@@ -115,6 +115,7 @@ class TestCaseOutcome:
     test_group: str | None = None
     test_ended_ns: int | None = None
     framework: str | None = None
+    file_complete: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.nodeid, str) or not self.nodeid.strip():
@@ -143,6 +144,8 @@ class TestCaseOutcome:
             payload["test_ended_ns"] = self.test_ended_ns
         if self.framework is not None:
             payload["framework"] = self.framework
+        if self.file_complete:
+            payload["file_complete"] = True
         return payload
 
 
@@ -751,6 +754,7 @@ class PluginRegistry:
                                 test_group=case.test_group or group_id,
                                 test_ended_ns=case.test_ended_ns if case.test_ended_ns is not None else end_ns,
                                 framework=case.framework or fw,
+                                file_complete=case.file_complete,
                             )
                             if tagged.nodeid not in by_nodeid:
                                 order.append(tagged.nodeid)

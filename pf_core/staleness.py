@@ -1669,10 +1669,11 @@ class StalenessEngine:
                     }
                     tg_select = "test_group" if "test_group" in tc_cols else "NULL AS test_group"
                     te_select = "test_ended_ns" if "test_ended_ns" in tc_cols else "NULL AS test_ended_ns"
+                    fc_select = "file_complete" if "file_complete" in tc_cols else "0 AS file_complete"
                     case_rows = self.store.db.execute(
                         f"""
                         SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                               {tg_select}, {te_select}
+                               {tg_select}, {te_select}, {fc_select}
                         FROM pf_activity_test_cases
                         ORDER BY rowid ASC
                         """
@@ -1693,6 +1694,7 @@ class StalenessEngine:
                                     test_group=str(cr["test_group"]) if cr["test_group"] is not None else None,
                                     test_ended_ns=int(cr["test_ended_ns"]) if cr["test_ended_ns"] is not None else None,
                                     framework=fw,
+                                    file_complete=bool(cr["file_complete"]),
                                 )
                             )
                 except sqlite3.OperationalError:
@@ -1989,35 +1991,57 @@ class StalenessEngine:
             ),
         )
         for act in ordered:
-            for case in act.test_cases:
-                fw = case.framework or act.test_framework or "unknown"
-                fp = case.file_path
-                if fp and case.nodeid == fp and case.status == TestCaseStatus.PASS:
-                    # A later file-level PASS supersedes earlier case-level records for the same (framework, file_path).
-                    to_drop = [
-                        key
-                        for key, (old_act, old_case) in latest.items()
-                        if key[0] == fw
-                        and (old_act.act_id, old_case.test_group) != (act.act_id, case.test_group)
-                        and "::" in key[1]
-                        and (old_case.file_path == fp or key[1].split("::", 1)[0] == fp)
-                    ]
-                    for key in to_drop:
-                        del latest[key]
-                elif "::" in case.nodeid:
-                    # A later case-level result supersedes any earlier file-level record (PASS/FAIL/ERROR) for that file.
-                    case_fp = fp or case.nodeid.split("::", 1)[0]
-                    if case_fp:
-                        file_key = (fw, case_fp)
-                        prev = latest.get(file_key)
-                        if (
-                            prev is not None
-                            and (prev[0].act_id, prev[1].test_group) != (act.act_id, case.test_group)
-                            and prev[1].file_path == case_fp
-                            and prev[1].nodeid == prev[1].file_path
-                        ):
-                            del latest[file_key]
-                latest[(fw, case.nodeid)] = (act, case)
+            # Group by `test_group` so multi-unit activities apply earlier runs before later ones.
+            grouped: dict[str | None, list[TestCaseOutcome]] = {}
+            group_order: dict[str | None, int] = {}
+            for idx, case in enumerate(act.test_cases):
+                if case.test_group not in grouped:
+                    grouped[case.test_group] = []
+                    group_order[case.test_group] = idx
+                grouped[case.test_group].append(case)
+
+            ordered_groups = sorted(
+                grouped.items(),
+                key=lambda kv: (
+                    max((c.test_ended_ns for c in kv[1] if c.test_ended_ns is not None), default=act.started_ns),
+                    group_order[kv[0]],
+                ),
+            )
+            for _tg, group_cases in ordered_groups:
+                for case in group_cases:
+                    fw = case.framework or act.test_framework or "unknown"
+                    fp = case.file_path or (case.nodeid.split("::", 1)[0] if "::" in case.nodeid else None)
+                    if fp and (
+                        (case.nodeid == fp and case.status == TestCaseStatus.PASS)
+                        or ("::" in case.nodeid and case.file_complete)
+                    ):
+                        # A later file-level PASS or unfiltered full-file case-level rerun (`file_complete`)
+                        # supersedes earlier case-level records for the same `(framework, file_path)`,
+                        # while a file-level FAIL/ERROR (e.g. 0-test import error) leaves prior case failures intact.
+                        to_drop = [
+                            key
+                            for key, (old_act, old_case) in latest.items()
+                            if key[0] == fw
+                            and (old_act.act_id, old_case.test_group) != (act.act_id, case.test_group)
+                            and "::" in key[1]
+                            and (old_case.file_path == fp or key[1].split("::", 1)[0] == fp)
+                        ]
+                        for key in to_drop:
+                            del latest[key]
+                    if "::" in case.nodeid:
+                        # A later case-level result supersedes any earlier file-level record (PASS/FAIL/ERROR) for that file.
+                        case_fp = fp or case.nodeid.split("::", 1)[0]
+                        if case_fp:
+                            file_key = (fw, case_fp)
+                            prev = latest.get(file_key)
+                            if (
+                                prev is not None
+                                and (prev[0].act_id, prev[1].test_group) != (act.act_id, case.test_group)
+                                and prev[1].file_path == case_fp
+                                and prev[1].nodeid == prev[1].file_path
+                            ):
+                                del latest[file_key]
+                    latest[(fw, case.nodeid)] = (act, case)
         if live is not None:
             latest = {
                 key: pair

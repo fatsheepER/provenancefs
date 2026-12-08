@@ -23,6 +23,7 @@ DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
 DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT = 5
 DEFAULT_STATUS_STALE_TESTS_LIMIT = 10
 DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
+DEFAULT_STATUS_DEAD_END_PATHS_LIMIT = 3
 DEFAULT_STATUS_HELP_LIMIT = 2
 DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT = 3
 
@@ -46,6 +47,16 @@ def _is_silent_dead_end(item: dict[str, Any]) -> bool:
     if "eligible_for_passive_notice" in item:
         return not bool(item["eligible_for_passive_notice"])
     return not bool(str(item.get("note") or "").strip())
+
+
+def _format_dead_end_paths(paths: Sequence[Any] | None, *, show_all: bool) -> str:
+    clean = [str(p) for p in (paths or ()) if p]
+    if not clean:
+        return "-"
+    if show_all or len(clean) <= DEFAULT_STATUS_DEAD_END_PATHS_LIMIT:
+        return ", ".join(clean)
+    shown = ", ".join(clean[:DEFAULT_STATUS_DEAD_END_PATHS_LIMIT])
+    return f"{shown} (+{len(clean) - DEFAULT_STATUS_DEAD_END_PATHS_LIMIT} more)"
 
 
 def _stale_artifact_sort_key(art: Any) -> tuple[int, str]:
@@ -379,7 +390,7 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     if recent_de:
         de_items = []
         for d in recent_de:
-            paths_str = ", ".join(d.get("target_paths") or ()) or "-"
+            paths_str = _format_dead_end_paths(d.get("target_paths"), show_all=show_all)
             rc_str = f" exit={d['last_exit_code']}" if d.get("last_exit_code") is not None else ""
             raw_note = str(d.get("note") or "").strip()
             note = compact_text(raw_note or "(silent discard)", 100)

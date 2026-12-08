@@ -254,6 +254,7 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     file_path TEXT,
     test_group TEXT,
     test_ended_ns INTEGER,
+    file_complete INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -452,6 +453,7 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     file_path TEXT,
     test_group TEXT,
     test_ended_ns INTEGER,
+    file_complete INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -860,6 +862,7 @@ class Store:
             ("pf_activity_writes", "exact_causal", "INTEGER"),
             ("pf_activity_test_cases", "test_group", "TEXT"),
             ("pf_activity_test_cases", "test_ended_ns", "INTEGER"),
+            ("pf_activity_test_cases", "file_complete", "INTEGER"),
         ):
             cols = {
                 str(row["name"])
@@ -1564,15 +1567,16 @@ class Store:
                 case.file_path,
                 case.test_group,
                 case.test_ended_ns,
+                1 if case.file_complete else 0,
             )
             for case in result.cases
         ]
         sql = """
             INSERT INTO pf_activity_test_cases(
                 act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                test_group, test_ended_ns
+                test_group, test_ended_ns, file_complete
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(act_id, nodeid) DO UPDATE SET
                 framework=excluded.framework,
                 status=excluded.status,
@@ -1580,7 +1584,8 @@ class Store:
                 message_head=excluded.message_head,
                 file_path=excluded.file_path,
                 test_group=excluded.test_group,
-                test_ended_ns=excluded.test_ended_ns
+                test_ended_ns=excluded.test_ended_ns,
+                file_complete=excluded.file_complete
         """
         if self.db.in_transaction:
             self.db.executemany(sql, rows)
@@ -1599,10 +1604,11 @@ class Store:
                 return None
             tg_select = "test_group" if "test_group" in cols else "NULL AS test_group"
             te_select = "test_ended_ns" if "test_ended_ns" in cols else "NULL AS test_ended_ns"
+            fc_select = "file_complete" if "file_complete" in cols else "0 AS file_complete"
             rows = self.db.execute(
                 f"""
                 SELECT framework, nodeid, status, duration_ms, message_head, file_path,
-                       {tg_select}, {te_select}
+                       {tg_select}, {te_select}, {fc_select}
                 FROM pf_activity_test_cases
                 WHERE act_id = ?
                 ORDER BY rowid ASC
@@ -1624,6 +1630,7 @@ class Store:
                 test_group=str(r["test_group"]) if r["test_group"] is not None else None,
                 test_ended_ns=int(r["test_ended_ns"]) if r["test_ended_ns"] is not None else None,
                 framework=str(r["framework"]),
+                file_complete=bool(r["file_complete"]),
             )
             for r in rows
         )

@@ -18,7 +18,7 @@ from __future__ import annotations
 import importlib.machinery
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
@@ -281,6 +281,79 @@ def _parse_extra_case_jsonl(payload: object, *, cwd: str) -> list[TestCaseOutcom
     return out
 
 
+_PYTEST_CASE_FILTER_FLAGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "-x",
+        "--exitfirst",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--sw",
+        "--stepwise",
+        "--stepwise-skip",
+        "--maxfail",
+    }
+)
+_PYTEST_CASE_FILTER_PREFIXES = ("--maxfail=",)
+
+
+def _has_pytest_case_filter(args: Sequence[str]) -> bool:
+    for tok in args:
+        if tok in _PYTEST_CASE_FILTER_FLAGS or tok.startswith(_PYTEST_CASE_FILTER_PREFIXES):
+            return True
+        if tok.startswith(("-k", "-m")) and not tok.startswith("--"):
+            return True
+        if (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 2
+            and tok[1] not in ("o", "p", "c", "r", "W", "n", "l", "b", "d", "k", "m")
+            and "x" in tok[1:]
+        ):
+            return True
+        if not tok.startswith("-") and "::" in tok:
+            return True
+    return False
+
+
+def _extract_pytest_args_from_tokens(toks: Sequence[str]) -> list[str] | None:
+    if not toks:
+        return None
+    exe_name = PurePosixPath(toks[0]).name.lower()
+    args = list(toks[1:])
+    if is_python_interpreter(exe_name):
+        stripped = strip_python_flags(args)
+        if len(stripped) >= 2 and stripped[0] == "-m" and stripped[1] == "pytest":
+            return None if PYTEST_INFO_ARGS.intersection(stripped[2:]) else list(stripped[2:])
+        if stripped and PurePosixPath(stripped[0]).name.lower() in ("pytest", "py.test"):
+            return None if PYTEST_INFO_ARGS.intersection(stripped[1:]) else list(stripped[1:])
+        return None
+    if exe_name in ("pytest", "py.test"):
+        return None if PYTEST_INFO_ARGS.intersection(args) else args
+    return None
+
+
+def _is_pytest_run_file_complete(
+    ctx: TestParseContext,
+    *,
+    unit: ExecutionUnitSummary | None = None,
+) -> bool:
+    if unit is not None:
+        if not unit.exec_path:
+            return False
+        toks = [unit.exec_path, *(list(unit.argv[1:]) if unit.argv else [])]
+        pargs = _extract_pytest_args_from_tokens(toks)
+        return pargs is not None and not _has_pytest_case_filter(pargs)
+    for toks in split_command_segments(ctx.cmd):
+        pargs = _extract_pytest_args_from_tokens(toks)
+        if pargs is not None and _has_pytest_case_filter(pargs):
+            return False
+    return True
+
+
 class PytestParserPlugin(BaseTestParserPlugin):
     """Test parser plugin for `pytest` / `py.test` / `python -m pytest`."""
 
@@ -342,14 +415,14 @@ class PytestParserPlugin(BaseTestParserPlugin):
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx, unit=unit))
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx))
 
-    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
+    def _parse_body(self, ctx: TestParseContext, *, file_complete: bool = False) -> TestParseResult | None:
         cases: list[TestCaseOutcome] = []
 
         # Optional structured sideband inputs (e.g., CTRF JSON or hook JSONL in ctx.extra).
@@ -380,7 +453,15 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 fp = normalize_case_file_path(nodeid.split("::", 1)[0], cwd=ctx.cwd)
                 if status == TestCaseStatus.SKIP and fp:
                     skipped_files_seen.add(fp)
-                cases.append(make_case(nodeid, status, message_head=msg, file_path=fp))
+                cases.append(
+                    make_case(
+                        nodeid,
+                        status,
+                        message_head=msg,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
                 continue
 
             m_summary = _PYTEST_SUMMARY_LINE_RE.match(line)
@@ -391,7 +472,15 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 if not msg and status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
                     msg = _match_failure_msg(nodeid, failure_msgs)
                 fp = normalize_case_file_path(nodeid.split("::", 1)[0], cwd=ctx.cwd)
-                cases.append(make_case(nodeid, status, message_head=msg, file_path=fp))
+                cases.append(
+                    make_case(
+                        nodeid,
+                        status,
+                        message_head=msg,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
                 continue
 
             m_skip = _PYTEST_SUMMARY_SKIPPED_RE.match(line)
@@ -404,6 +493,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                     TestCaseStatus.SKIP,
                     message_head=m_skip.group("msg"),
                     file_path=fp,
+                    file_complete=bool(file_complete and fp),
                 )
                 if "::" in raw_nid:
                     if fp:
@@ -418,7 +508,15 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 target = m_collect.group("target").strip()
                 msg = failure_msgs.get(f"ERROR collecting {target}") or _match_failure_msg(target, failure_msgs)
                 fp = normalize_case_file_path(target, cwd=ctx.cwd)
-                cases.append(make_case(target, TestCaseStatus.ERROR, message_head=msg, file_path=fp))
+                cases.append(
+                    make_case(
+                        target,
+                        TestCaseStatus.ERROR,
+                        message_head=msg,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
 
         for outcome in summary_skipped_fallback:
             if outcome.file_path is None or outcome.file_path not in skipped_files_seen:
@@ -548,14 +646,14 @@ class UnittestParserPlugin(BaseTestParserPlugin):
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx, unit=unit))
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx))
 
-    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
+    def _parse_body(self, ctx: TestParseContext, *, file_complete: bool = False) -> TestParseResult | None:
         text = strip_ansi(ctx.combined_output)
         failure_blocks = _parse_unittest_failure_blocks(text)
         cases: list[TestCaseOutcome] = []

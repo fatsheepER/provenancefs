@@ -49,6 +49,71 @@ _JS_INFO_ARGS = frozenset(
     }
 )
 
+_JS_CASE_FILTER_FLAGS = frozenset(
+    {
+        "-t",
+        "--testNamePattern",
+        "--test-name-pattern",
+        "-g",
+        "--grep",
+        "-b",
+        "--bail",
+    }
+)
+_JS_CASE_FILTER_PREFIXES = (
+    "-t=",
+    "--testNamePattern=",
+    "--test-name-pattern=",
+    "-g=",
+    "--grep=",
+    "-b=",
+    "--bail=",
+)
+_JS_LINE_FILTER_RE = re.compile(r"\.[cm]?[jt]sx?:\d+(?::\d+)?$", re.IGNORECASE)
+
+
+def _has_js_case_filter(args: Sequence[str]) -> bool:
+    """Return True when runner args restrict execution to a subset of cases or bail early."""
+    for tok in args:
+        if tok in _JS_CASE_FILTER_FLAGS or tok.startswith(_JS_CASE_FILTER_PREFIXES):
+            return True
+        if _JS_LINE_FILTER_RE.search(tok):
+            return True
+    return False
+
+
+def _extract_js_unit_args(unit: ExecutionUnitSummary, target_kind: str) -> list[str]:
+    if not unit.exec_path:
+        return []
+    base = PurePosixPath(unit.exec_path).name.lower()
+    args = list(unit.argv[1:]) if unit.argv else []
+    if base == target_kind:
+        return args
+    if base in ("node", "nodejs"):
+        script, rest = _extract_node_script_and_args(args)
+        if script is not None and _classify_js_node_script(script) == target_kind:
+            return rest
+    return []
+
+
+def _is_js_run_file_complete(
+    ctx: TestParseContext,
+    target_kind: str,
+    *,
+    unit: ExecutionUnitSummary | None = None,
+) -> bool:
+    if unit is not None:
+        return not _has_js_case_filter(_extract_js_unit_args(unit, target_kind))
+    for seg_toks in split_command_segments(ctx.cmd):
+        kind, args = _extract_js_runner_invocation_from_tokens(seg_toks)
+        if (
+            kind in (target_kind, "npm_test")
+            and not _JS_INFO_ARGS.intersection(args)
+            and _has_js_case_filter(args)
+        ):
+            return False
+    return True
+
 
 _NODE_VALUE_FLAGS = frozenset(
     {
@@ -226,7 +291,7 @@ _JEST_FAIL_DETAIL_HDR_RE = re.compile(r"^\s*●\s+(?P<title>.+?)\s*$")
 _JEST_SUITE_ERR_RE = re.compile(r"Test suite failed to run", re.IGNORECASE)
 
 
-def _parse_jest_json(text: str, *, cwd: str) -> list[TestCaseOutcome]:
+def _parse_jest_json(text: str, *, cwd: str, file_complete: bool = False) -> list[TestCaseOutcome]:
     stripped = text.strip()
     if not stripped.startswith("{"):
         return []
@@ -264,24 +329,28 @@ def _parse_jest_json(text: str, *, cwd: str) -> list[TestCaseOutcome]:
                     first = strip_ansi(str(failures[0]))
                     first_line = next((ln.strip() for ln in first.splitlines() if ln.strip()), "")
                     msg = clean_message_head(first_line)
+                norm_fp = normalize_case_file_path(fp, cwd=cwd)
                 out.append(
                     make_case(
                         f"{fp}::{name}",
                         status,
                         duration_ms=duration_ms,
                         message_head=msg,
-                        file_path=normalize_case_file_path(fp, cwd=cwd),
+                        file_path=norm_fp,
+                        file_complete=bool(file_complete and norm_fp),
                     )
                 )
         elif str(file_res.get("status") or "").lower() == "failed" or file_res.get("message"):
             raw_msg = strip_ansi(str(file_res.get("message") or "Test suite failed to run"))
             first_line = next((ln.strip() for ln in raw_msg.splitlines() if ln.strip()), raw_msg)
+            norm_fp = normalize_case_file_path(fp, cwd=cwd)
             out.append(
                 make_case(
                     fp,
                     TestCaseStatus.ERROR,
                     message_head=first_line,
-                    file_path=normalize_case_file_path(fp, cwd=cwd),
+                    file_path=norm_fp,
+                    file_complete=bool(file_complete and norm_fp),
                 )
             )
     return out
@@ -336,16 +405,16 @@ class JestParserPlugin(BaseTestParserPlugin):
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_js_run_file_complete(ctx, self.name, unit=unit))
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_js_run_file_complete(ctx, self.name))
 
-    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
+    def _parse_body(self, ctx: TestParseContext, *, file_complete: bool = False) -> TestParseResult | None:
         text = strip_ansi(ctx.combined_output)
-        json_cases = _parse_jest_json(text, cwd=ctx.cwd)
+        json_cases = _parse_jest_json(text, cwd=ctx.cwd, file_complete=file_complete)
         if json_cases:
             return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=fold_test_cases(json_cases))
 
@@ -371,6 +440,7 @@ class JestParserPlugin(BaseTestParserPlugin):
                             TestCaseStatus.ERROR,
                             message_head=suite_error_msg or "Test suite failed to run",
                             file_path=fp,
+                            file_complete=bool(file_complete and fp),
                         )
                     )
                 else:
@@ -380,6 +450,7 @@ class JestParserPlugin(BaseTestParserPlugin):
                             TestCaseStatus.PASS,
                             duration_ms=current_file_dur_ms,
                             file_path=fp,
+                            file_complete=bool(file_complete and fp),
                         )
                     )
             suite_error_msg = None
@@ -448,7 +519,16 @@ class JestParserPlugin(BaseTestParserPlugin):
                 fp = normalize_case_file_path(current_file, cwd=ctx.cwd)
                 nodeid = f"{fp or current_file}::{full_name}"
                 msg = failure_details.get(full_name) if status == TestCaseStatus.FAIL else None
-                cases.append(make_case(nodeid, status, duration_ms=dur_ms, message_head=msg, file_path=fp))
+                cases.append(
+                    make_case(
+                        nodeid,
+                        status,
+                        duration_ms=dur_ms,
+                        message_head=msg,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
                 current_file_cases += 1
                 continue
 
@@ -526,17 +606,17 @@ class VitestParserPlugin(BaseTestParserPlugin):
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_js_run_file_complete(ctx, self.name, unit=unit))
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, file_complete=_is_js_run_file_complete(ctx, self.name))
 
-    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
+    def _parse_body(self, ctx: TestParseContext, *, file_complete: bool = False) -> TestParseResult | None:
         text = strip_ansi(ctx.combined_output)
         # Vitest `--reporter=json` uses the same Jest-compatible JSON structure.
-        json_cases = _parse_jest_json(text, cwd=ctx.cwd)
+        json_cases = _parse_jest_json(text, cwd=ctx.cwd, file_complete=file_complete)
         if json_cases:
             return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=fold_test_cases(json_cases))
 
@@ -586,9 +666,25 @@ class VitestParserPlugin(BaseTestParserPlugin):
             fp = normalize_case_file_path(raw_file, cwd=ctx.cwd)
             file_key = fp or raw_file
             if icon in ("✓", "√"):
-                cases.append(make_case(file_key, TestCaseStatus.PASS, duration_ms=dur_ms, file_path=fp))
+                cases.append(
+                    make_case(
+                        file_key,
+                        TestCaseStatus.PASS,
+                        duration_ms=dur_ms,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
             elif icon in ("×", "✕", "✗", "❯") and file_key not in case_level_files:
-                cases.append(make_case(file_key, TestCaseStatus.FAIL, duration_ms=dur_ms, file_path=fp))
+                cases.append(
+                    make_case(
+                        file_key,
+                        TestCaseStatus.FAIL,
+                        duration_ms=dur_ms,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
 
         for raw_line in lines:
             stripped = raw_line.strip()
@@ -611,6 +707,7 @@ class VitestParserPlugin(BaseTestParserPlugin):
                             duration_ms=prev_case.duration_ms,
                             message_head=arrow_msg,
                             file_path=prev_case.file_path,
+                            file_complete=prev_case.file_complete,
                         )
                 last_fail_summary_idx = None
                 continue
@@ -637,7 +734,16 @@ class VitestParserPlugin(BaseTestParserPlugin):
                 )
                 nid = f"{file_key}::{name}"
                 msg = fail_msgs.get(nid) if status == TestCaseStatus.FAIL else None
-                cases.append(make_case(nid, status, duration_ms=dur_ms, message_head=msg, file_path=fp))
+                cases.append(
+                    make_case(
+                        nid,
+                        status,
+                        duration_ms=dur_ms,
+                        message_head=msg,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
                 case_level_files.add(file_key)
                 if current_file_hdr is not None:
                     hdr_raw = str(current_file_hdr[1])
@@ -654,7 +760,15 @@ class VitestParserPlugin(BaseTestParserPlugin):
                 name = " > ".join(p.strip() for p in m_fail_sum.group("name").split(">") if p.strip())
                 nid = f"{file_key}::{name}"
                 msg = fail_msgs.get(nid)
-                cases.append(make_case(nid, TestCaseStatus.FAIL, message_head=msg, file_path=fp))
+                cases.append(
+                    make_case(
+                        nid,
+                        TestCaseStatus.FAIL,
+                        message_head=msg,
+                        file_path=fp,
+                        file_complete=bool(file_complete and fp),
+                    )
+                )
                 last_fail_summary_idx = len(cases) - 1
                 case_level_files.add(file_key)
                 if current_file_hdr is not None:
@@ -697,7 +811,16 @@ class VitestParserPlugin(BaseTestParserPlugin):
                     file_key = fp or hdr_raw
                     nid = f"{file_key}::{title}"
                     msg = fail_msgs.get(nid) if status == TestCaseStatus.FAIL else None
-                    cases.append(make_case(nid, status, duration_ms=dur_ms, message_head=msg, file_path=fp))
+                    cases.append(
+                        make_case(
+                            nid,
+                            status,
+                            duration_ms=dur_ms,
+                            message_head=msg,
+                            file_path=fp,
+                            file_complete=bool(file_complete and fp),
+                        )
+                    )
                     case_level_files.add(file_key)
                     current_file_hdr[3] = int(current_file_hdr[3]) + 1  # type: ignore[arg-type]
 
@@ -706,7 +829,15 @@ class VitestParserPlugin(BaseTestParserPlugin):
         # Include any `FAIL file > name` lines not already emitted.
         for nid, msg in fail_msgs.items():
             fp = normalize_case_file_path(nid.split("::", 1)[0], cwd=ctx.cwd)
-            cases.append(make_case(nid, TestCaseStatus.FAIL, message_head=msg, file_path=fp))
+            cases.append(
+                make_case(
+                    nid,
+                    TestCaseStatus.FAIL,
+                    message_head=msg,
+                    file_path=fp,
+                    file_complete=bool(file_complete and fp),
+                )
+            )
 
         folded = fold_test_cases(cases)
         if not folded:
