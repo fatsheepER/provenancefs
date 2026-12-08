@@ -42,6 +42,12 @@ def _is_bare_dir_draft(draft: Any) -> bool:
     return bool(mode) and stat.S_ISDIR(int(mode))
 
 
+def _is_silent_dead_end(item: dict[str, Any]) -> bool:
+    if "eligible_for_passive_notice" in item:
+        return not bool(item["eligible_for_passive_notice"])
+    return not bool(str(item.get("note") or "").strip())
+
+
 def _stale_artifact_sort_key(art: Any) -> tuple[int, str]:
     rank = getattr(art, "scope_rank", None)
     path = str(getattr(art, "artifact_path", ""))
@@ -367,14 +373,16 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
         )
 
-    # 7. RECENT DEAD-ENDS (max 3).
-    recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
+    # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
+    raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
+    recent_de = raw_recent_de if show_all else tuple(d for d in raw_recent_de if not _is_silent_dead_end(d))
     if recent_de:
         de_items = []
         for d in recent_de:
             paths_str = ", ".join(d.get("target_paths") or ()) or "-"
             rc_str = f" exit={d['last_exit_code']}" if d.get("last_exit_code") is not None else ""
-            note = compact_text(d.get("note") or "(silent discard)", 100)
+            raw_note = str(d.get("note") or "").strip()
+            note = compact_text(raw_note or "(silent discard)", 100)
             silenced_tag = " [silenced]" if d.get("auto_silenced") else ""
             de_items.append(f'{d["dead_end_id"]} [{d["author_label"]}] {paths_str}{rc_str}: "{note}"{silenced_tag}')
         _append_section_lines(

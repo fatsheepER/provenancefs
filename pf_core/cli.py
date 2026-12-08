@@ -118,6 +118,8 @@ _SUB_HELP: dict[str, str] = {
     "status": (
         "usage: pf status [--all] [--json]\n"
         "Show compact recovery panel: drafts, peer updates, in-flight peers, staleness, and recent dead-ends.\n"
+        "Default view hides silent cleanup discards and collapses out-of-trunk tiers; "
+        "`--all` expands all drafts, peer updates, in-flight/stale tiers, and silent discards.\n"
         "flags: --all, --json, --help\n"
     ),
     "publish": (
@@ -574,7 +576,11 @@ class PFCliDispatcher:
             else:
                 return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
 
-        report = self.runner.status(attempt_id=attempt_id)
+        report = self.runner.status(
+            attempt_id=attempt_id,
+            include_silent_dead_ends=show_all,
+            dead_ends_limit=None if show_all else 5,
+        )
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
         surfaced_art_cnt = len(report.staleness.stale_artifacts) if show_all else len(tier_a_stale)
         surfaced_test_cnt = len(report.staleness.stale_tests)

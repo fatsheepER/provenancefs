@@ -262,12 +262,13 @@ def build_pf_workspace_prompt() -> str:
     """Concise workspace synchronization reference for the PF arm (symmetric with Git)."""
     return (
         "Workspace synchronization (PF):\n"
-        "- Sync/publish via `pf` (before `[INTEGRATION]`); "
+        "- Use `pf` before `[INTEGRATION]`; "
         "never paste file contents into `board note`.\n"
-        "- `pf status`, `pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
-        "`pf discard [paths...] [-m \"<lesson>\"]` (`-m`: dead-end peer warning; omit to clean), "
-        "`pf log [path[@vN]]`, `pf show <path@vN|dN|aN>`, `pf diff`, `pf impact`, `pf check`, "
-        "`pf run --at-base -- <cmd>` (read-only; keeps drafts/freshness).\n"
+        "- `pf status` (trunk/noted; `--all`: full/silent discards), "
+        "`pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
+        "`pf discard [paths...] [-m \"<lesson>\"]` (-m dead-end; omit to clean), "
+        "`pf log [path[@vN]]`, `pf show <path@vN|dN|aN>`, `pf diff`/`pf impact`/`pf check`, "
+        "`pf run --at-base -- <cmd>` (read-only; freshness).\n"
         "- Optional: `pf note <path> \"<caveat>\"` (per-file note, peer read/edit); "
         "`pf.toml` `[scratch] ignore`."
     )

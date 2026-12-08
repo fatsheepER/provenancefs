@@ -1955,12 +1955,23 @@ class StalenessEngine:
 
         return stale_artifacts
 
+    @staticmethod
+    def _is_live_test_case(case: TestCaseOutcome, live: Mapping[str, LiveFileNode]) -> bool:
+        """Return False when a test case's known workspace file no longer exists in `live`."""
+        if not case.file_path:
+            return True
+        norm = _safe_relpath(case.file_path)
+        if norm is None:
+            return True
+        return norm in live
+
     def _latest_test_cases(
         self,
         activities: dict[str, _ActivityInfo],
         producers: dict[str, _ActivityInfo],
+        live: Mapping[str, LiveFileNode] | None = None,
     ) -> dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]]:
-        """Map each observed `(framework, nodeid)` to its latest relevant `(activity, case)` execution."""
+        """Map each live observed `(framework, nodeid)` to its latest relevant `(activity, case)` execution."""
         relevant_act_ids: set[str] = {a.act_id for a in activities.values() if a.session_id == self.session}
         relevant_act_ids.update(p.act_id for p in producers.values() if p.act_id in activities)
         latest: dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]] = {}
@@ -2007,6 +2018,12 @@ class StalenessEngine:
                         ):
                             del latest[file_key]
                 latest[(fw, case.nodeid)] = (act, case)
+        if live is not None:
+            latest = {
+                key: pair
+                for key, pair in latest.items()
+                if self._is_live_test_case(pair[1], live)
+            }
         return latest
 
     def _activity_staleness_detail(
@@ -2087,7 +2104,7 @@ class StalenessEngine:
         stale_artifacts: dict[str, StaleArtifactDetail],
         known_paths: set[str] | None = None,
     ) -> list[StaleTestRecord]:
-        latest_cases = self._latest_test_cases(activities, producers)
+        latest_cases = self._latest_test_cases(activities, producers, live=live)
         stale_tests: list[StaleTestRecord] = []
         act_cache: dict[
             tuple[str, str | None],
@@ -2280,7 +2297,7 @@ class StalenessEngine:
 
         # Select impacted stale vs fresh latest test cases (per (framework, nodeid)).
         stale_test_by_key = {(st.framework, st.nodeid): st for st in all_stale_tests}
-        latest_cases = self._latest_test_cases(activities, producers)
+        latest_cases = self._latest_test_cases(activities, producers, live=live)
         impacted_stale_tests: list[StaleTestRecord] = []
         impacted_fresh_tests: list[DependentTest] = []
 

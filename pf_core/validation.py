@@ -754,7 +754,8 @@ class ValidationRunner:
         self,
         *,
         recent_limit: int = 5,
-        dead_ends_limit: int = 5,
+        dead_ends_limit: int | None = 5,
+        include_silent_dead_ends: bool = False,
         attempt_id: str | None = None,
     ) -> StatusReport:
         """Compute compact recovery panel: drafts + symbols, peer updates, in-flight peers, staleness, dead-ends."""
@@ -774,7 +775,11 @@ class ValidationRunner:
         peer_updates = tuple(p.to_dict() for p in peer_updates_objs)
         in_flight_objs = queries.in_flight_peers()
         in_flight_peers = tuple(p.to_dict() for p in in_flight_objs)
-        recent_de_objs = list_dead_ends(self.store, include_silent=True, limit=dead_ends_limit)
+        recent_de_objs = list_dead_ends(
+            self.store,
+            include_silent=include_silent_dead_ends,
+            limit=dead_ends_limit,
+        )
         recent_dead_ends = tuple(d.to_dict() for d in recent_de_objs)
 
         return StatusReport(

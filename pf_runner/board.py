@@ -3182,7 +3182,8 @@ def dispatch_board_cli(
                             lines.append(
                                 'help: Before starting follow-up edits/stress-tests, register atomically via '
                                 'board post "<title>" --claim (so peers & [INTEGRATION] see you are active); '
-                                "otherwise reply briefly with no tool calls to wait idle."
+                                "otherwise reply briefly with no tool calls to wait idle. "
+                                "Avoid `sleep` polling loops (the harness wakes you automatically)."
                             )
                         else:
                             integ_state, integ_task = board.integration_state()
