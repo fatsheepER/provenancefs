@@ -76,7 +76,9 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 #   conflict_count, state, created_at)
 # - pf_conflict_events(id, session_id, op, from_basis, head_pub, conflict_count,
 #   paths_json, kinds_json, created_at)
-# - pf_artifact_inputs(act_id, artifact_path, artifact_version, input_path, input_version)
+# - pf_artifact_inputs(act_id, artifact_path, artifact_version, input_path, input_version) [legacy read-compat]
+# - pf_artifact_input_groups(act_id, input_group, input_path, input_version)
+# - pf_test_inputs(act_id, test_group, input_path, input_version)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")

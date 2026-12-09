@@ -84,11 +84,21 @@ def fuse_workdir() -> Iterator[Path]:
 
 
 def _artifact_inputs_in_db(store: Store, act_id: str, artifact_path: str) -> set[str]:
+    assert (
+        store.db.execute(
+            "SELECT COUNT(*) FROM pf_artifact_inputs WHERE act_id = ?",
+            (act_id,),
+        ).fetchone()[0]
+        == 0
+    )
     rows = store.db.execute(
         """
-        SELECT input_path
-        FROM pf_artifact_inputs
-        WHERE act_id = ? AND artifact_path = ?
+        SELECT g.input_path
+        FROM pf_activity_writes w
+        JOIN pf_artifact_input_groups g
+          ON g.act_id = w.act_id AND g.input_group = w.input_group
+        WHERE w.act_id = ? AND w.path = ? AND w.input_group IS NOT NULL
+          AND g.input_path != w.path
         """,
         (act_id, artifact_path),
     ).fetchall()
@@ -789,10 +799,11 @@ def test_empty_exact_causal_set_does_not_fallback_and_in_flight_overlay_converge
 
 
 def test_store_required_tables_and_legacy_db_offline_read_compat(tmp_path: Path) -> None:
-    """Verify `pf_artifact_inputs` is NOT in `STORE_REQUIRED_TABLES`, legacy DBs read cleanly offline,
-    and writable reopen idempotently migrates.
+    """Verify `pf_artifact_inputs` and `pf_artifact_input_groups` are NOT in `STORE_REQUIRED_TABLES`,
+    legacy DBs read cleanly offline, and writable reopen idempotently migrates.
     """
     assert "pf_artifact_inputs" not in STORE_REQUIRED_TABLES
+    assert "pf_artifact_input_groups" not in STORE_REQUIRED_TABLES
     assert set(STORE_REQUIRED_TABLES) == {"events", "versions", "activities", "pf_dead_ends"}
 
     seed = tmp_path / "seed"
@@ -822,11 +833,12 @@ def test_store_required_tables_and_legacy_db_offline_read_compat(tmp_path: Path)
         view.flush(fh2, os.getpid())
         view.release(fh2, os.getpid())
 
-    # Simulate a legacy v2 DB created BEFORE TB4-R2-1.3 (no pf_artifact_inputs table, no exact_causal col).
+    # Simulate a legacy v2 DB created BEFORE TB4-R2-1.3 (no pf_artifact_inputs/groups tables, no exact_causal/input_group cols).
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute("DROP TABLE pf_artifact_inputs")
+        conn.execute("DROP TABLE pf_artifact_input_groups")
         conn.execute(
             """
             CREATE TABLE pf_activity_writes_legacy(
@@ -851,16 +863,19 @@ def test_store_required_tables_and_legacy_db_offline_read_compat(tmp_path: Path)
     with Store(db_path, read_only=True) as ro:
         tables = {r[0] for r in ro.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "pf_artifact_inputs" not in tables
+        assert "pf_artifact_input_groups" not in tables
         rep = StalenessEngine(ro, "w1").analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["out.bin"]
         assert {d.input_path for d in rep.stale_artifacts[0].direct_drifts} == {"solve.py"}
 
-    # 2. Writable reopen idempotently migrates pf_artifact_inputs + exact_causal while preserving staleness!
+    # 2. Writable reopen idempotently migrates pf_artifact_input_groups + exact_causal + input_group while preserving staleness!
     with Store(db_path) as rw:
         tables = {r[0] for r in rw.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert "pf_artifact_inputs" in tables
+        assert "pf_artifact_input_groups" in tables
         cols = {str(r["name"]) for r in rw.db.execute("PRAGMA table_info(pf_activity_writes)").fetchall()}
         assert "exact_causal" in cols
+        assert "input_group" in cols
         rep2 = StalenessEngine(rw, "w1").analyze()
         assert [a.artifact_path for a in rep2.stale_artifacts] == ["out.bin"]
 

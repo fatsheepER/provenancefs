@@ -18,7 +18,7 @@ import posixpath
 import sqlite3
 import stat
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
@@ -46,6 +46,12 @@ from .policy import PolicyEngine
 from .store import Store, parent_path
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_SQLITE_IN_CHUNK = 500
+
+
+def _iter_chunks(items: Sequence[str], chunk_size: int = _SQLITE_IN_CHUNK) -> Iterator[Sequence[str]]:
+    for idx in range(0, len(items), chunk_size):
+        yield items[idx : idx + chunk_size]
 
 
 def _parse_iso_to_ns(iso_str: str | None) -> int | None:
@@ -556,6 +562,8 @@ class _ActivityInfo:
     read_first_ns: dict[str, int | None] = field(default_factory=dict)
     write_done_ns: dict[str, int | None] = field(default_factory=dict)
     exact_artifact_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
+    artifact_input_group_by_path: dict[str, str] = field(default_factory=dict)
+    artifact_input_groups: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
     test_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
@@ -567,10 +575,11 @@ def _causal_read_items_for_artifact(
 ) -> list[tuple[str, tuple[int, int, Tier]]]:
     """Return sorted `(input_path, (version_id, version_num, tier))` causal inputs for `artifact_path`.
 
-    Prefers exact per-artifact causal edges persisted in `pf_artifact_inputs`
-    (distinguishing an explicitly empty exact input set from missing metadata),
-    falling back seamlessly to `pf_activity_reads` filtered by `first_read_ns <= write_done_ns`
-    on legacy stores or synthetic activities without `pf-trace` causal graphs.
+    Prefers exact per-artifact causal edges persisted in `pf_artifact_input_groups` (or legacy
+    `pf_artifact_inputs`), distinguishing an explicitly empty exact input set from missing
+    metadata, falling back seamlessly to `pf_activity_reads` filtered by
+    `first_read_ns <= write_done_ns` on legacy stores or synthetic activities without `pf-trace`
+    causal graphs.
     """
     exact = act.exact_artifact_inputs.get(artifact_path)
     if exact is not None:
@@ -1717,30 +1726,35 @@ class StalenessEngine:
                 )
 
             if activities:
+                act_ids = list(activities.keys())
                 read_cols = {
                     str(r["name"])
                     for r in self.store.db.execute("PRAGMA table_info(pf_activity_reads)").fetchall()
                 }
                 read_ts_select = "r.first_read_ns" if "first_read_ns" in read_cols else "NULL AS first_read_ns"
-                read_rows = self.store.db.execute(
-                    f"""
-                    SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier, {read_ts_select}
-                    FROM pf_activity_reads r
-                    JOIN versions v ON v.id = r.version
-                    """
-                ).fetchall()
-                for rr in read_rows:
-                    info = activities.get(str(rr["act_id"]))
-                    if info is not None:
-                        rpath = str(rr["path"])
-                        info.reads[rpath] = (
-                            int(rr["version_id"]),
-                            int(rr["version"]),
-                            Tier(int(rr["tier"])),
-                        )
-                        info.read_first_ns[rpath] = (
-                            int(rr["first_read_ns"]) if rr["first_read_ns"] is not None else None
-                        )
+                for chunk in _iter_chunks(act_ids):
+                    placeholders = ",".join("?" for _ in chunk)
+                    read_rows = self.store.db.execute(
+                        f"""
+                        SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier, {read_ts_select}
+                        FROM pf_activity_reads r
+                        JOIN versions v ON v.id = r.version
+                        WHERE r.act_id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for rr in read_rows:
+                        info = activities.get(str(rr["act_id"]))
+                        if info is not None:
+                            rpath = str(rr["path"])
+                            info.reads[rpath] = (
+                                int(rr["version_id"]),
+                                int(rr["version"]),
+                                Tier(int(rr["tier"])),
+                            )
+                            info.read_first_ns[rpath] = (
+                                int(rr["first_read_ns"]) if rr["first_read_ns"] is not None else None
+                            )
 
                 write_cols = {
                     str(r["name"])
@@ -1748,75 +1762,140 @@ class StalenessEngine:
                 }
                 write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
                 exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
-                write_rows = self.store.db.execute(
-                    f"""
-                    SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier,
-                           {write_ts_select}, {exact_select}
-                    FROM pf_activity_writes w
-                    JOIN versions v ON v.id = w.version
-                    """
-                ).fetchall()
-                for wr in write_rows:
-                    info = activities.get(str(wr["act_id"]))
-                    if info is not None:
-                        wpath = str(wr["path"])
-                        info.writes[wpath] = (
-                            int(wr["version_id"]),
-                            int(wr["version"]),
-                            Tier(int(wr["tier"])),
-                        )
-                        info.write_done_ns[wpath] = (
-                            int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
-                        )
-                        if wr["exact_causal"]:
-                            info.exact_artifact_inputs.setdefault(wpath, {})
+                group_select = "w.input_group" if "input_group" in write_cols else "NULL AS input_group"
+                for chunk in _iter_chunks(act_ids):
+                    placeholders = ",".join("?" for _ in chunk)
+                    write_rows = self.store.db.execute(
+                        f"""
+                        SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier,
+                               {write_ts_select}, {exact_select}, {group_select}
+                        FROM pf_activity_writes w
+                        JOIN versions v ON v.id = w.version
+                        WHERE w.act_id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for wr in write_rows:
+                        info = activities.get(str(wr["act_id"]))
+                        if info is not None:
+                            wpath = str(wr["path"])
+                            info.writes[wpath] = (
+                                int(wr["version_id"]),
+                                int(wr["version"]),
+                                Tier(int(wr["tier"])),
+                            )
+                            info.write_done_ns[wpath] = (
+                                int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
+                            )
+                            if wr["exact_causal"]:
+                                info.exact_artifact_inputs.setdefault(wpath, {})
+                            raw_group = wr["input_group"]
+                            if raw_group:
+                                info.artifact_input_group_by_path[wpath] = str(raw_group)
+                            else:
+                                info.artifact_input_group_by_path.pop(wpath, None)
+
+                group_act_ids = [aid for aid, info in activities.items() if info.artifact_input_group_by_path]
+                if group_act_ids:
+                    try:
+                        for chunk in _iter_chunks(group_act_ids):
+                            placeholders = ",".join("?" for _ in chunk)
+                            grp_rows = self.store.db.execute(
+                                f"""
+                                SELECT g.act_id, g.input_group, g.input_path,
+                                       v.id AS input_version_id, v.version AS input_version_num,
+                                       v.tier AS input_tier
+                                FROM pf_artifact_input_groups g
+                                JOIN versions v ON v.id = g.input_version
+                                WHERE g.act_id IN ({placeholders})
+                                """,
+                                chunk,
+                            ).fetchall()
+                            for gr in grp_rows:
+                                info = activities.get(str(gr["act_id"]))
+                                if info is None:
+                                    continue
+                                info.artifact_input_groups.setdefault(str(gr["input_group"]), {})[
+                                    str(gr["input_path"])
+                                ] = (
+                                    int(gr["input_version_id"]),
+                                    int(gr["input_version_num"]),
+                                    Tier(int(gr["input_tier"])),
+                                )
+                        for aid in group_act_ids:
+                            info = activities[aid]
+                            for wpath, gid in info.artifact_input_group_by_path.items():
+                                gmap = info.artifact_input_groups.get(gid)
+                                if gmap is not None:
+                                    info.exact_artifact_inputs[wpath] = gmap
+                    except sqlite3.OperationalError:
+                        pass
 
                 try:
-                    ai_rows = self.store.db.execute(
-                        """
-                        SELECT ai.act_id, ai.artifact_path, ai.artifact_version,
-                               ai.input_path, v.id AS input_version_id,
-                               v.version AS input_version_num, v.tier AS input_tier
-                        FROM pf_artifact_inputs ai
-                        JOIN versions v ON v.id = ai.input_version
-                        """
-                    ).fetchall()
-                    for air in ai_rows:
-                        info = activities.get(str(air["act_id"]))
-                        if info is None:
-                            continue
-                        apath = str(air["artifact_path"])
-                        avid = int(air["artifact_version"])
-                        w_entry = info.writes.get(apath)
-                        if w_entry is not None and w_entry[0] != avid:
-                            continue
-                        info.exact_artifact_inputs.setdefault(apath, {})[str(air["input_path"])] = (
-                            int(air["input_version_id"]),
-                            int(air["input_version_num"]),
-                            Tier(int(air["input_tier"])),
-                        )
+                    for chunk in _iter_chunks(act_ids):
+                        placeholders = ",".join("?" for _ in chunk)
+                        ai_rows = self.store.db.execute(
+                            f"""
+                            SELECT ai.act_id, ai.artifact_path, ai.artifact_version,
+                                   ai.input_path, v.id AS input_version_id,
+                                   v.version AS input_version_num, v.tier AS input_tier
+                            FROM pf_artifact_inputs ai
+                            JOIN versions v ON v.id = ai.input_version
+                            WHERE ai.act_id IN ({placeholders})
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for air in ai_rows:
+                            info = activities.get(str(air["act_id"]))
+                            if info is None:
+                                continue
+                            apath = str(air["artifact_path"])
+                            avid = int(air["artifact_version"])
+                            w_entry = info.writes.get(apath)
+                            if w_entry is not None and w_entry[0] != avid:
+                                continue
+                            existing = info.exact_artifact_inputs.get(apath)
+                            if existing is None:
+                                target_map: dict[str, tuple[int, int, Tier]] = {}
+                                info.exact_artifact_inputs[apath] = target_map
+                            elif apath in info.artifact_input_group_by_path and existing is info.artifact_input_groups.get(
+                                info.artifact_input_group_by_path[apath]
+                            ):
+                                target_map = dict(existing)
+                                info.exact_artifact_inputs[apath] = target_map
+                            else:
+                                target_map = existing
+                            target_map[str(air["input_path"])] = (
+                                int(air["input_version_id"]),
+                                int(air["input_version_num"]),
+                                Tier(int(air["input_tier"])),
+                            )
                 except sqlite3.OperationalError:
                     pass
 
                 try:
-                    ti_rows = self.store.db.execute(
-                        """
-                        SELECT ti.act_id, ti.test_group, ti.input_path,
-                               v.id AS input_version_id, v.version AS input_version_num,
-                               v.tier AS input_tier
-                        FROM pf_test_inputs ti
-                        JOIN versions v ON v.id = ti.input_version
-                        """
-                    ).fetchall()
-                    for tir in ti_rows:
-                        info = activities.get(str(tir["act_id"]))
-                        if info is None:
-                            continue
-                        info.test_inputs.setdefault(str(tir["test_group"]), {})[str(tir["input_path"])] = (
-                            int(tir["input_version_id"]),
-                            int(tir["input_version_num"]),
-                            Tier(int(tir["input_tier"])),
-                        )
+                    for chunk in _iter_chunks(act_ids):
+                        placeholders = ",".join("?" for _ in chunk)
+                        ti_rows = self.store.db.execute(
+                            f"""
+                            SELECT ti.act_id, ti.test_group, ti.input_path,
+                                   v.id AS input_version_id, v.version AS input_version_num,
+                                   v.tier AS input_tier
+                            FROM pf_test_inputs ti
+                            JOIN versions v ON v.id = ti.input_version
+                            WHERE ti.act_id IN ({placeholders})
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for tir in ti_rows:
+                            info = activities.get(str(tir["act_id"]))
+                            if info is None:
+                                continue
+                            info.test_inputs.setdefault(str(tir["test_group"]), {})[str(tir["input_path"])] = (
+                                int(tir["input_version_id"]),
+                                int(tir["input_version_num"]),
+                                Tier(int(tir["input_tier"])),
+                            )
                 except sqlite3.OperationalError:
                     pass
 
@@ -1828,43 +1907,53 @@ class StalenessEngine:
                     tg_select = "test_group" if "test_group" in tc_cols else "NULL AS test_group"
                     te_select = "test_ended_ns" if "test_ended_ns" in tc_cols else "NULL AS test_ended_ns"
                     fc_select = "file_complete" if "file_complete" in tc_cols else "0 AS file_complete"
-                    case_rows = self.store.db.execute(
-                        f"""
-                        SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                               {tg_select}, {te_select}, {fc_select}
-                        FROM pf_activity_test_cases
-                        ORDER BY rowid ASC
-                        """
-                    ).fetchall()
-                    for cr in case_rows:
-                        info = activities.get(str(cr["act_id"]))
-                        if info is not None:
-                            fw = str(cr["framework"])
-                            if info.test_framework is None:
-                                info.test_framework = fw
-                            info.test_cases.append(
-                                TestCaseOutcome(
-                                    nodeid=str(cr["nodeid"]),
-                                    status=TestCaseStatus(str(cr["status"])),
-                                    duration_ms=int(cr["duration_ms"]) if cr["duration_ms"] is not None else None,
-                                    message_head=cr["message_head"],
-                                    file_path=cr["file_path"],
-                                    test_group=str(cr["test_group"]) if cr["test_group"] is not None else None,
-                                    test_ended_ns=int(cr["test_ended_ns"]) if cr["test_ended_ns"] is not None else None,
-                                    framework=fw,
-                                    file_complete=bool(cr["file_complete"]),
+                    for chunk in _iter_chunks(act_ids):
+                        placeholders = ",".join("?" for _ in chunk)
+                        case_rows = self.store.db.execute(
+                            f"""
+                            SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
+                                   {tg_select}, {te_select}, {fc_select}
+                            FROM pf_activity_test_cases
+                            WHERE act_id IN ({placeholders})
+                            ORDER BY rowid ASC
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for cr in case_rows:
+                            info = activities.get(str(cr["act_id"]))
+                            if info is not None:
+                                fw = str(cr["framework"])
+                                if info.test_framework is None:
+                                    info.test_framework = fw
+                                info.test_cases.append(
+                                    TestCaseOutcome(
+                                        nodeid=str(cr["nodeid"]),
+                                        status=TestCaseStatus(str(cr["status"])),
+                                        duration_ms=int(cr["duration_ms"]) if cr["duration_ms"] is not None else None,
+                                        message_head=cr["message_head"],
+                                        file_path=cr["file_path"],
+                                        test_group=str(cr["test_group"]) if cr["test_group"] is not None else None,
+                                        test_ended_ns=(
+                                            int(cr["test_ended_ns"]) if cr["test_ended_ns"] is not None else None
+                                        ),
+                                        framework=fw,
+                                        file_complete=bool(cr["file_complete"]),
+                                    )
                                 )
-                            )
                 except sqlite3.OperationalError:
                     pass
 
             # Record paths observed in this session's own activities as session-known.
+            seen_exact_maps: set[int] = set()
             for act in activities.values():
                 if act.session_id == self.session:
                     known_paths.update(act.reads)
                     known_paths.update(act.writes)
                     for exact_map in act.exact_artifact_inputs.values():
-                        known_paths.update(exact_map)
+                        mid = id(exact_map)
+                        if mid not in seen_exact_maps:
+                            seen_exact_maps.add(mid)
+                            known_paths.update(exact_map)
                     for test_in_map in act.test_inputs.values():
                         known_paths.update(test_in_map)
 

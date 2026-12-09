@@ -17,13 +17,15 @@ Responsibilities:
 
 from __future__ import annotations
 
+import inspect
 import os
 import posixpath
 import re
 import sqlite3
 import stat
 import time
-from collections.abc import Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -50,6 +52,8 @@ from .store import Store
 from .view import CommandFreezeResult, View
 
 _ACT_ID_NUM_RE = re.compile(r"^a([1-9][0-9]*)$")
+_SQLITE_IN_CHUNK = 500
+_SUMMARIZE_SUPPORTS_COMPUTE_CAUSAL = "compute_causal" in inspect.signature(summarize_trace).parameters
 
 
 @runtime_checkable
@@ -211,6 +215,88 @@ class _CmdWriteAnchor:
     ts_ns: int
     basis: int | None
     event_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Top2ByPath:
+    """Top-2 maximum integer values across distinct paths for O(1) max-excluding-path queries."""
+
+    first: tuple[int, str] | None = None
+    second: tuple[int, str] | None = None
+
+    @classmethod
+    def from_best_by_path(cls, best_by_path: Mapping[str, int]) -> _Top2ByPath:
+        first: tuple[int, str] | None = None
+        second: tuple[int, str] | None = None
+        for path, val in best_by_path.items():
+            cand = (val, path)
+            if first is None or val > first[0]:
+                second = first
+                first = cand
+            elif second is None or val > second[0]:
+                second = cand
+        return cls(first=first, second=second)
+
+    @classmethod
+    def from_pairs(cls, pairs: Iterable[tuple[str, int | None]]) -> _Top2ByPath:
+        best_by_path: dict[str, int] = {}
+        for path, val in pairs:
+            if val is None:
+                continue
+            prev = best_by_path.get(path)
+            if prev is None or val > prev:
+                best_by_path[path] = val
+        return cls.from_best_by_path(best_by_path)
+
+    def max_excluding(self, exclude_path: str) -> int | None:
+        if self.first is None:
+            return None
+        if self.first[1] != exclude_path:
+            return self.first[0]
+        if self.second is not None:
+            return self.second[0]
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _WriteAnchorSummary:
+    """O(E)-precomputed top-2 distinct-path summaries of `cmd_write_anchors` for O(1) lookup."""
+
+    basis_top2: _Top2ByPath
+    ts_top2: _Top2ByPath
+    event_id_top2: _Top2ByPath
+
+    @classmethod
+    def from_anchors(cls, anchors: Sequence[_CmdWriteAnchor]) -> _WriteAnchorSummary:
+        best_basis: dict[str, int] = {}
+        best_ts: dict[str, int] = {}
+        best_eid: dict[str, int] = {}
+        for a in anchors:
+            p = a.path
+            if a.basis is not None:
+                prev_b = best_basis.get(p)
+                if prev_b is None or a.basis > prev_b:
+                    best_basis[p] = a.basis
+            prev_t = best_ts.get(p)
+            if prev_t is None or a.ts_ns > prev_t:
+                best_ts[p] = a.ts_ns
+            prev_e = best_eid.get(p)
+            if prev_e is None or a.event_id > prev_e:
+                best_eid[p] = a.event_id
+        return cls(
+            basis_top2=_Top2ByPath.from_best_by_path(best_basis),
+            ts_top2=_Top2ByPath.from_best_by_path(best_ts),
+            event_id_top2=_Top2ByPath.from_best_by_path(best_eid),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedRawGroup:
+    """Pre-filtered resolved input group before per-artifact self-exclusion or dynamic timestamp overrides."""
+
+    base_set: frozenset[str]
+    base_pairs: tuple[tuple[str, int], ...]
+    dynamic_inputs: tuple[tuple[str, Sequence[int]], ...]
 
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
@@ -889,6 +975,8 @@ class ActivityRecorder:
         effective_write_done_ns: Mapping[str, int | None],
         pre_basis: int | None,
         externally_introduced: bool,
+        anchor_summary: _WriteAnchorSummary | None = None,
+        write_done_top2: _Top2ByPath | None = None,
     ) -> tuple[dict[str, Any] | None, int | None]:
         """Resolve which file version of `rel` was actually live when this command read it."""
         if not transitions:
@@ -898,22 +986,25 @@ class ActivityRecorder:
                 return post_node, raw_first_read_ns
             return None, raw_first_read_ns
 
-        other_anchors = [a for a in cmd_write_anchors if a.path != rel]
-        anchor_bases = [a.basis for a in other_anchors if a.basis is not None]
-        max_write_basis = max(anchor_bases) if anchor_bases else None
+        summary = anchor_summary if anchor_summary is not None else _WriteAnchorSummary.from_anchors(cmd_write_anchors)
+        max_write_basis = summary.basis_top2.max_excluding(rel)
 
         # Path 1: Wall-clock trace read timestamp(s) available -> exact happens-before replay.
         if read_ts_list:
             if len(read_ts_list) == 1:
                 eff_read_ts = read_ts_list[0]
             else:
-                out_write_times = [ts for wp, ts in effective_write_done_ns.items() if wp != rel and ts is not None]
-                if not out_write_times and other_anchors:
-                    out_write_times = [a.ts_ns for a in other_anchors]
-                if out_write_times:
-                    upper_bound = max(out_write_times)
-                    causal = [t for t in read_ts_list if t <= upper_bound]
-                    eff_read_ts = causal[-1] if causal else read_ts_list[0]
+                wd_top2 = (
+                    write_done_top2
+                    if write_done_top2 is not None
+                    else _Top2ByPath.from_pairs(effective_write_done_ns.items())
+                )
+                upper_bound = wd_top2.max_excluding(rel)
+                if upper_bound is None:
+                    upper_bound = summary.ts_top2.max_excluding(rel)
+                if upper_bound is not None:
+                    idx = bisect_right(read_ts_list, upper_bound)
+                    eff_read_ts = read_ts_list[idx - 1] if idx > 0 else read_ts_list[0]
                 else:
                     eff_read_ts = read_ts_list[0]
 
@@ -945,9 +1036,9 @@ class ActivityRecorder:
         if not ext_trs:
             return pre_node, raw_first_read_ns
 
-        if other_anchors:
-            max_w_ts = max(a.ts_ns for a in other_anchors)
-            max_w_id = max(a.event_id for a in other_anchors)
+        max_w_ts = summary.ts_top2.max_excluding(rel)
+        max_w_id = summary.event_id_top2.max_excluding(rel)
+        if max_w_ts is not None and max_w_id is not None:
             active = pre_node
             for tr in ext_trs:
                 if tr.source == "discard" and tr.event_id is not None:
@@ -1078,6 +1169,56 @@ class ActivityRecorder:
             return str(ev_row["command_id"])
         return None
 
+    def _find_prior_producer_acts_batch(
+        self,
+        pairs: Sequence[tuple[str, int]],
+        current_act_id: str,
+    ) -> dict[tuple[str, int], str]:
+        """Batch lookup of prior producer activities inside a read transaction (zero write lock)."""
+        if not pairs:
+            return {}
+        found: dict[tuple[str, int], str] = {}
+        missing: set[tuple[str, int]] = set()
+        for path, version_id in pairs:
+            vid = int(version_id)
+            row = self.store.db.execute(
+                """
+                SELECT w.act_id
+                FROM pf_activity_writes w
+                JOIN activities a ON a.act_id = w.act_id
+                WHERE w.path = ? AND w.version = ? AND w.act_id != ?
+                ORDER BY COALESCE(a.ended_ns, a.started_ns) DESC, a.rowid DESC
+                LIMIT 1
+                """,
+                (path, vid, current_act_id),
+            ).fetchone()
+            if row is not None:
+                found[(path, vid)] = str(row["act_id"])
+            else:
+                missing.add((path, vid))
+
+        if missing:
+            missing_vids = sorted({vid for _, vid in missing})
+            for idx in range(0, len(missing_vids), _SQLITE_IN_CHUNK):
+                chunk = missing_vids[idx : idx + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                ev_rows = self.store.db.execute(
+                    f"""
+                    SELECT e.path, e.version, e.command_id
+                    FROM events e
+                    JOIN activities a ON a.act_id = e.command_id
+                    WHERE e.command_id IS NOT NULL AND e.command_id != ?
+                      AND e.version IN ({placeholders})
+                    ORDER BY e.id DESC
+                    """,
+                    (current_act_id, *chunk),
+                ).fetchall()
+                for ev_row in ev_rows:
+                    key = (str(ev_row["path"]), int(ev_row["version"]))
+                    if key in missing and key not in found and ev_row["command_id"]:
+                        found[key] = str(ev_row["command_id"])
+        return found
+
     def finish_activity(
         self,
         scope: ActivityScope,
@@ -1104,7 +1245,15 @@ class ActivityRecorder:
 
         derived_observation = False
         if observation is None and events:
-            observation = summarize_trace(events, workspace_root=workspace_root, stdio_frames=stdio_frames)
+            if _SUMMARIZE_SUPPORTS_COMPUTE_CAUSAL:
+                observation = summarize_trace(
+                    events,
+                    workspace_root=workspace_root,
+                    stdio_frames=stdio_frames,
+                    compute_causal=False,
+                )
+            else:
+                observation = summarize_trace(events, workspace_root=workspace_root, stdio_frames=stdio_frames)
             derived_observation = True
 
         eff_exit_code = exit_code
@@ -1175,7 +1324,12 @@ class ActivityRecorder:
             _merge_obs_timestamps(observation)
 
         if events and not derived_observation:
-            _merge_obs_timestamps(summarize_trace(events, workspace_root=workspace_root))
+            if _SUMMARIZE_SUPPORTS_COMPUTE_CAUSAL:
+                _merge_obs_timestamps(
+                    summarize_trace(events, workspace_root=workspace_root, compute_causal=False)
+                )
+            else:
+                _merge_obs_timestamps(summarize_trace(events, workspace_root=workspace_root))
 
         explicit_event_writes, rw_only_paths, event_execs, read_ts_by_path = _extract_event_access_sets(
             events, workspace_root
@@ -1322,7 +1476,7 @@ class ActivityRecorder:
         # Only mark exact causal when `events` is a complete trace covering `observation`'s reads/execs
         # (guarding against synthetic tests that attach a partial 1-event fragment alongside manual
         # `CommandObservation(read_paths=..., exec_paths=...)`).
-        exact_causal_raw: dict[str, tuple[str, ...]] = {}
+        exact_source_obs: CommandObservation | None = None
         exec_units: tuple[ExecutionUnitSummary, ...] = ()
         has_stdio_capture = bool(observation.has_stdio_capture) if observation is not None else False
         if events:
@@ -1339,7 +1493,7 @@ class ActivityRecorder:
                 if (rel := _safe_relpath(raw_p)) is not None
             }
             if not ((obs_reads | obs_execs) - ev_inputs):
-                exact_causal_raw = dict(exact_obs.artifact_causal_inputs)
+                exact_source_obs = exact_obs
             exec_units = exact_obs.exec_units
             if stdio_frames is not None:
                 has_stdio_capture = exact_obs.has_stdio_capture
@@ -1364,25 +1518,49 @@ class ActivityRecorder:
                         merged_units.append(u)
                 exec_units = tuple(merged_units)
         elif observation is not None:
-            if observation.artifact_causal_inputs:
-                exact_causal_raw = dict(observation.artifact_causal_inputs)
+            if getattr(observation, "artifact_to_input_group", ()) or observation.artifact_causal_inputs:
+                exact_source_obs = observation
             exec_units = observation.exec_units
 
-        exact_causal_by_art: dict[str, set[str]] = {}
-        for raw_art, raw_inputs in exact_causal_raw.items():
-            art_rel = _safe_relpath(raw_art)
-            if not art_rel:
-                continue
-            expanded: set[str] = set()
-            for raw_in in raw_inputs:
-                in_rel = _safe_relpath(raw_in)
-                if not in_rel:
-                    continue
-                expanded.add(in_rel)
-                for mapped_target in resolved_read_map.get(in_rel, ()):
-                    expanded.add(mapped_target)
-            expanded.discard(art_rel)
-            exact_causal_by_art[art_rel] = expanded
+        # Normalize raw exact causal mappings into deduplicated raw groups without re-iterating W x R.
+        art_to_raw_gid: dict[str, str] = {}
+        raw_group_inputs_raw: dict[str, tuple[str, ...]] = {}
+        if exact_source_obs is not None:
+            obs_art_to_group = getattr(exact_source_obs, "artifact_to_input_group", ())
+            if obs_art_to_group:
+                for raw_gid, raw_inputs in getattr(exact_source_obs, "artifact_input_groups", ()):
+                    raw_group_inputs_raw[str(raw_gid)] = tuple(raw_inputs)
+                for raw_art, raw_gid in obs_art_to_group:
+                    art_rel = _safe_relpath(raw_art)
+                    if art_rel:
+                        art_to_raw_gid[art_rel] = str(raw_gid)
+            elif exact_source_obs.artifact_causal_inputs:
+                by_obj_id: dict[int, str] = {}
+                by_tuple: dict[tuple[str, ...], str] = {}
+                for raw_art, raw_inputs in exact_source_obs.artifact_causal_inputs:
+                    art_rel = _safe_relpath(raw_art)
+                    if not art_rel:
+                        continue
+                    if not raw_inputs:
+                        art_to_raw_gid[art_rel] = ""
+                        continue
+                    obj_id = id(raw_inputs)
+                    raw_gid = by_obj_id.get(obj_id)
+                    if raw_gid is None:
+                        key_tuple = raw_inputs if isinstance(raw_inputs, tuple) else tuple(raw_inputs)
+                        raw_gid = by_tuple.get(key_tuple)
+                        if raw_gid is None:
+                            raw_gid = f"_r{len(by_tuple) + 1}"
+                            by_tuple[key_tuple] = raw_gid
+                            raw_group_inputs_raw[raw_gid] = key_tuple
+                        by_obj_id[obj_id] = raw_gid
+                    art_to_raw_gid[art_rel] = raw_gid
+
+        # Precompute O(E) top-2 write-anchor summaries once so every read resolution is O(1).
+        anchor_summary = _WriteAnchorSummary.from_anchors(cmd_write_anchors)
+        write_done_top2 = (
+            _Top2ByPath.from_pairs(effective_write_done_ns.items()) if trace_uses_wall_clock else _Top2ByPath()
+        )
 
         resolved_reads: dict[str, tuple[dict[str, Any], int | None]] = {}
         for rel in obs_reads | obs_execs | resolved_read_targets:
@@ -1403,44 +1581,268 @@ class ActivityRecorder:
                 effective_write_done_ns=effective_write_done_ns if trace_uses_wall_clock else {},
                 pre_basis=scope.pre_basis,
                 externally_introduced=(rel in externally_introduced_paths),
+                anchor_summary=anchor_summary,
+                write_done_top2=write_done_top2,
             )
             if read_node is None or not _is_file_mode(int(read_node["mode"])):
                 continue
             resolved_reads[rel] = (read_node, recorded_read_ns)
 
+        # Prepare ALL write/read rows, prior-producer lookups, exact input groups, and test parsing
+        # OUTSIDE `self.store.transaction()` so SQLite `BEGIN IMMEDIATE` holds the lock only for pure writes.
+        write_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
+        for rel in sorted(write_candidates):
+            post_node = post_snapshot[rel]
+            vid = int(post_node["version_id"])
+            vnum = int(post_node["version"])
+            tier = Tier(int(post_node["tier"]))
+            sha = post_node["sha256"]
+            write_rows.append((rel, vid, vnum, tier, sha, effective_write_done_ns.get(rel)))
+
+        sorted_read_items: list[tuple[str, int, int, Tier, str | None, int | None]] = []
+        for rel in sorted(resolved_reads):
+            read_node, recorded_read_ns = resolved_reads[rel]
+            sorted_read_items.append(
+                (
+                    rel,
+                    int(read_node["version_id"]),
+                    int(read_node["version"]),
+                    Tier(int(read_node["tier"])),
+                    read_node["sha256"],
+                    recorded_read_ns,
+                )
+            )
+
+        with self.store.read_transaction():
+            prior_producers = self._find_prior_producer_acts_batch(
+                [(rel, vid) for rel, vid, _, _, _, _ in sorted_read_items],
+                scope.act_id,
+            )
+
         linked_cross_command: list[str] = []
-        read_refs: list[ActivityFileRef] = []
-        write_refs: list[ActivityFileRef] = []
+        read_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
+        backfill_writes: list[tuple[str, str, int]] = []
+        for rel, vid, vnum, tier, sha, recorded_read_ns in sorted_read_items:
+            prior_act = prior_producers.get((rel, vid))
+            if prior_act is not None:
+                backfill_writes.append((prior_act, rel, vid))
+                if tier == Tier.ARTIFACT and rel not in linked_cross_command:
+                    linked_cross_command.append(rel)
+            read_rows.append((rel, vid, vnum, tier, sha, recorded_read_ns))
 
+        read_vid_by_path = {rel: vid for rel, vid, _, _, _, _ in read_rows}
+        resolved_dyn_cache: dict[tuple[str, int], int] = {}
+
+        def _resolve_in_vid_at_ts(in_rel: str, eff_ts: int) -> int:
+            cache_key = (in_rel, eff_ts)
+            cached = resolved_dyn_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            default_vid = read_vid_by_path[in_rel]
+            in_trs = transitions_by_path.get(in_rel)
+            if not in_trs:
+                resolved_dyn_cache[cache_key] = default_vid
+                return default_vid
+            node, _ = self._resolve_read_node_and_ts(
+                rel=in_rel,
+                pre_node=scope.pre_snapshot.get(in_rel),
+                post_node=post_snapshot.get(in_rel),
+                transitions=in_trs,
+                read_ts_list=(eff_ts,),
+                raw_first_read_ns=eff_ts,
+                cmd_write_anchors=cmd_write_anchors,
+                effective_write_done_ns={},
+                pre_basis=scope.pre_basis,
+                externally_introduced=(in_rel in externally_introduced_paths),
+                anchor_summary=anchor_summary,
+                write_done_top2=write_done_top2,
+            )
+            res_vid = int(node["version_id"]) if (node is not None and _is_file_mode(int(node["mode"]))) else default_vid
+            resolved_dyn_cache[cache_key] = res_vid
+            return res_vid
+
+        prepared_raw_groups: dict[str, _PreparedRawGroup] = {}
+        for raw_gid, raw_inputs in raw_group_inputs_raw.items():
+            expanded: set[str] = set()
+            for raw_in in raw_inputs:
+                in_rel = _safe_relpath(raw_in)
+                if not in_rel:
+                    continue
+                if in_rel in read_vid_by_path:
+                    expanded.add(in_rel)
+                for mapped_target in resolved_read_map.get(in_rel, ()):
+                    if mapped_target in read_vid_by_path:
+                        expanded.add(mapped_target)
+            sorted_inputs = sorted(expanded)
+            base_pairs = tuple((p, read_vid_by_path[p]) for p in sorted_inputs)
+            dyn_inputs: list[tuple[str, Sequence[int]]] = []
+            if trace_uses_wall_clock:
+                for p in sorted_inputs:
+                    if transitions_by_path.get(p):
+                        in_ts_list = read_ts_by_path.get(p)
+                        if in_ts_list:
+                            dyn_inputs.append((p, in_ts_list))
+            prepared_raw_groups[raw_gid] = _PreparedRawGroup(
+                base_set=frozenset(expanded),
+                base_pairs=base_pairs,
+                dynamic_inputs=tuple(dyn_inputs),
+            )
+
+        group_key_to_id: dict[tuple[tuple[str, int], ...], str] = {}
+        group_id_to_pairs: dict[str, tuple[tuple[str, int], ...]] = {}
+        variant_cache: dict[tuple[str, tuple[tuple[str, int], ...]], str | None] = {}
+        write_db_rows: list[tuple[str, str, int, int | None, int, str | None]] = []
+
+        for art_rel, art_vid, _, _, _, art_w_ns in write_rows:
+            raw_gid = art_to_raw_gid.get(art_rel)
+            if raw_gid is None:
+                write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 0, None))
+                continue
+
+            raw_info = prepared_raw_groups.get(raw_gid) if raw_gid else None
+            if (
+                raw_info is None
+                or not raw_info.base_pairs
+                or (len(raw_info.base_pairs) == 1 and art_rel in raw_info.base_set)
+            ):
+                write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 1, None))
+                continue
+
+            overrides_list: list[tuple[str, int]] = []
+            if art_w_ns is not None and raw_info.dynamic_inputs:
+                for in_rel, in_ts_list in raw_info.dynamic_inputs:
+                    if in_rel == art_rel:
+                        continue
+                    idx = bisect_right(in_ts_list, art_w_ns)
+                    if idx > 0:
+                        eff_ts = in_ts_list[idx - 1]
+                        in_vid = _resolve_in_vid_at_ts(in_rel, eff_ts)
+                        if in_vid != read_vid_by_path[in_rel]:
+                            overrides_list.append((in_rel, in_vid))
+            overrides = tuple(overrides_list)
+
+            # Share the group intact across all artifacts with identical resolved pairs; readers
+            # (`staleness.py`, `reconcile.py`) project out `input_path == artifact_path`, preventing
+            # O(W^2) group shattering when one unit reads & rewrites W pre-existing files.
+            vkey = (raw_gid, overrides)
+            if vkey in variant_cache:
+                assigned_group = variant_cache[vkey]
+            else:
+                if not overrides:
+                    resolved_pairs = raw_info.base_pairs
+                else:
+                    ovr_map = dict(overrides)
+                    resolved_pairs = tuple((p, ovr_map.get(p, v)) for p, v in raw_info.base_pairs)
+                assigned_group = group_key_to_id.get(resolved_pairs)
+                if assigned_group is None:
+                    assigned_group = f"g{len(group_key_to_id) + 1}"
+                    group_key_to_id[resolved_pairs] = assigned_group
+                    group_id_to_pairs[assigned_group] = resolved_pairs
+                variant_cache[vkey] = assigned_group
+
+            write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 1, assigned_group))
+
+        artifact_group_rows: list[tuple[str, str, str, int]] = [
+            (scope.act_id, gid, in_rel, in_vid)
+            for gid, pairs in group_id_to_pairs.items()
+            for in_rel, in_vid in pairs
+        ]
+        read_db_rows: list[tuple[str, str, int, int | None]] = [
+            (scope.act_id, rel, vid, r_ns) for rel, vid, _, _, _, r_ns in read_rows
+        ]
+
+        read_refs: list[ActivityFileRef] = [
+            ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=r_ns)
+            for rel, vid, vnum, tier, sha, r_ns in read_rows
+        ]
+        write_refs: list[ActivityFileRef] = [
+            ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=w_ns)
+            for rel, vid, vnum, tier, sha, w_ns in write_rows
+        ]
+
+        # Optional TestParserPlugin refinement & test_input_rows preparation (pure Python, outside write lock).
+        parse_extra: dict[str, Any] = dict(extra) if extra else {}
+        parse_extra.setdefault("policy", policy)
+        parse_extra.setdefault("is_derived_path", policy.is_derived)
+        parse_extra.setdefault("is_policy_test_path", policy.is_test_script)
+        parse_extra["explicit_check"] = bool(parse_extra.get("explicit_check"))
+        parse_extra.setdefault(
+            "explicit_check_unit_ids",
+            extract_explicit_check_unit_ids(exec_units),
+        )
+        parse_extra.setdefault("workspace_root", workspace_root)
+        parse_ctx = TestParseContext(
+            act_id=scope.act_id,
+            cmd=scope.cmd,
+            cwd=scope.cwd,
+            exit_code=eff_exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            read_paths=tuple(r.path for r in read_refs),
+            write_paths=tuple(w.path for w in write_refs),
+            exec_paths=tuple(sorted(obs_execs)),
+            extra=parse_extra,
+            exec_units=exec_units,
+            has_stdio_capture=has_stdio_capture,
+        )
+        parsed_test = self.plugins.parse_test_activity(parse_ctx)
+        test_input_rows: list[tuple[str, str, str, int]] = []
+        if parsed_test is not None and parsed_test.cases:
+            if resolved_read_targets and not parsed_test.resolved_reads:
+                parsed_test = TestParseResult(
+                    framework=parsed_test.framework,
+                    act_id=parsed_test.act_id,
+                    cases=parsed_test.cases,
+                    resolved_reads=tuple(sorted(resolved_read_targets)),
+                )
+
+            unit_by_group = {f"u{u.unit_id}": u for u in exec_units}
+            seen_groups: dict[str, None] = {}
+            for case in parsed_test.cases:
+                if case.test_group and case.test_group in unit_by_group:
+                    seen_groups.setdefault(case.test_group, None)
+
+            for group in seen_groups:
+                unit = unit_by_group[group]
+                unit_end_ns = unit.ended_ns if unit.ended_ns > 0 else None
+                unit_written = {_safe_relpath(p) for p in unit.written_paths if _safe_relpath(p)}
+                unit_explicit_written = {
+                    _safe_relpath(p) for p in unit.explicit_written_paths if _safe_relpath(p)
+                }
+                unit_inputs: set[str] = set()
+                for raw_in in unit.causal_read_paths:
+                    in_rel = _safe_relpath(raw_in)
+                    if not in_rel:
+                        continue
+                    unit_inputs.add(in_rel)
+                    for mapped_target in resolved_read_map.get(in_rel, ()):
+                        unit_inputs.add(mapped_target)
+
+                for in_rel in sorted(unit_inputs):
+                    if in_rel in excluded_scratch or in_rel in pruned_ephemeral:
+                        continue
+                    if in_rel in unit_explicit_written or (
+                        in_rel in unit_written
+                        and (
+                            in_rel in write_candidates
+                            or in_rel in pruned_ephemeral
+                            or in_rel not in rw_only_paths
+                        )
+                    ):
+                        continue
+                    in_vid = read_vid_by_path.get(in_rel)
+                    if in_vid is None:
+                        continue
+                    in_trs = transitions_by_path.get(in_rel)
+                    if in_trs and trace_uses_wall_clock and unit_end_ns is not None:
+                        in_ts_list = read_ts_by_path.get(in_rel, ())
+                        idx = bisect_right(in_ts_list, unit_end_ns)
+                        eff_ts = in_ts_list[idx - 1] if idx > 0 else unit_end_ns
+                        in_vid = _resolve_in_vid_at_ts(in_rel, eff_ts)
+                    test_input_rows.append((scope.act_id, group, in_rel, in_vid))
+
+        # Persist atomically: ONLY pure SQL writes inside BEGIN IMMEDIATE.
         with self.store.transaction():
-            write_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
-            for rel in sorted(write_candidates):
-                post_node = post_snapshot[rel]
-                vid = int(post_node["version_id"])
-                vnum = int(post_node["version"])
-                tier = Tier(int(post_node["tier"]))
-                sha = post_node["sha256"]
-                write_rows.append((rel, vid, vnum, tier, sha, effective_write_done_ns.get(rel)))
-
-            # Complete producer -> consumer lineage edges across independent commands (without mutating Tier).
-            read_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
-            backfill_writes: list[tuple[str, str, int]] = []
-            for rel in sorted(resolved_reads):
-                read_node, recorded_read_ns = resolved_reads[rel]
-                vid = int(read_node["version_id"])
-                vnum = int(read_node["version"])
-                tier = Tier(int(read_node["tier"]))
-                sha = read_node["sha256"]
-
-                prior_act = self._find_prior_producer_act(rel, vid, scope.act_id)
-                if prior_act is not None:
-                    backfill_writes.append((prior_act, rel, vid))
-                    if tier == Tier.ARTIFACT and rel not in linked_cross_command:
-                        linked_cross_command.append(rel)
-
-                read_rows.append((rel, vid, vnum, tier, sha, recorded_read_ns))
-
-            # 3. Update activities row and insert edges atomically.
             self.store.db.execute(
                 """
                 UPDATE activities
@@ -1454,169 +1856,35 @@ class ActivityRecorder:
                     "INSERT OR IGNORE INTO pf_activity_writes(act_id, path, version) VALUES(?, ?, ?)",
                     backfill_writes,
                 )
-            if read_rows:
+            if read_db_rows:
                 self.store.db.executemany(
                     "INSERT OR IGNORE INTO pf_activity_reads(act_id, path, version, first_read_ns) VALUES(?, ?, ?, ?)",
-                    [(scope.act_id, rel, vid, r_ns) for rel, vid, _, _, _, r_ns in read_rows],
+                    read_db_rows,
                 )
-            if write_rows:
+            if write_db_rows:
                 self.store.db.executemany(
                     """
                     INSERT OR IGNORE INTO pf_activity_writes(
-                        act_id, path, version, write_done_ns, exact_causal
-                    ) VALUES(?, ?, ?, ?, ?)
+                        act_id, path, version, write_done_ns, exact_causal, input_group
+                    ) VALUES(?, ?, ?, ?, ?, ?)
                     """,
-                    [
-                        (scope.act_id, rel, vid, w_ns, 1 if rel in exact_causal_by_art else 0)
-                        for rel, vid, _, _, _, w_ns in write_rows
-                    ],
+                    write_db_rows,
                 )
-            artifact_input_rows: list[tuple[str, str, int, str, int]] = []
-            read_vid_by_path = {rel: vid for rel, vid, _, _, _, _ in read_rows}
-            for art_rel, art_vid, _, _, _, art_w_ns in write_rows:
-                if art_rel not in exact_causal_by_art:
-                    continue
-                for in_rel in sorted(exact_causal_by_art[art_rel]):
-                    if in_rel == art_rel or in_rel not in read_vid_by_path:
-                        continue
-                    in_vid = read_vid_by_path[in_rel]
-                    in_trs = transitions_by_path.get(in_rel)
-                    if in_trs and trace_uses_wall_clock and art_w_ns is not None:
-                        in_ts_list = read_ts_by_path.get(in_rel, ())
-                        causal_ts = [t for t in in_ts_list if t <= art_w_ns]
-                        if causal_ts:
-                            art_in_node, _ = self._resolve_read_node_and_ts(
-                                rel=in_rel,
-                                pre_node=scope.pre_snapshot.get(in_rel),
-                                post_node=post_snapshot.get(in_rel),
-                                transitions=in_trs,
-                                read_ts_list=(causal_ts[-1],),
-                                raw_first_read_ns=causal_ts[-1],
-                                cmd_write_anchors=cmd_write_anchors,
-                                effective_write_done_ns={art_rel: art_w_ns},
-                                pre_basis=scope.pre_basis,
-                                externally_introduced=(in_rel in externally_introduced_paths),
-                            )
-                            if art_in_node is not None and _is_file_mode(int(art_in_node["mode"])):
-                                in_vid = int(art_in_node["version_id"])
-                    artifact_input_rows.append((scope.act_id, art_rel, art_vid, in_rel, in_vid))
-            if artifact_input_rows:
+            if artifact_group_rows:
                 self.store.db.executemany(
                     """
-                    INSERT OR IGNORE INTO pf_artifact_inputs(
-                        act_id, artifact_path, artifact_version, input_path, input_version
-                    ) VALUES(?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO pf_artifact_input_groups(
+                        act_id, input_group, input_path, input_version
+                    ) VALUES(?, ?, ?, ?)
                     """,
-                    artifact_input_rows,
+                    artifact_group_rows,
                 )
             if stdout or stderr:
                 self.store.record_activity_output(scope.act_id, stdout, stderr)
-
-            for rel, vid, vnum, tier, sha, r_ns in read_rows:
-                read_refs.append(
-                    ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=r_ns)
-                )
-            for rel, vid, vnum, tier, sha, w_ns in write_rows:
-                write_refs.append(
-                    ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=w_ns)
-                )
-
-            # 4. Optional TestParserPlugin refinement (never fails or blocks base activity recording).
-            parse_extra: dict[str, Any] = dict(extra) if extra else {}
-            parse_extra.setdefault("policy", policy)
-            parse_extra.setdefault("is_derived_path", policy.is_derived)
-            parse_extra.setdefault("is_policy_test_path", policy.is_test_script)
-            parse_extra["explicit_check"] = bool(parse_extra.get("explicit_check"))
-            parse_extra.setdefault(
-                "explicit_check_unit_ids",
-                extract_explicit_check_unit_ids(exec_units),
-            )
-            parse_extra.setdefault("workspace_root", workspace_root)
-            parse_ctx = TestParseContext(
-                act_id=scope.act_id,
-                cmd=scope.cmd,
-                cwd=scope.cwd,
-                exit_code=eff_exit_code,
-                stdout=stdout,
-                stderr=stderr,
-                read_paths=tuple(r.path for r in read_refs),
-                write_paths=tuple(w.path for w in write_refs),
-                exec_paths=tuple(sorted(obs_execs)),
-                extra=parse_extra,
-                exec_units=exec_units,
-                has_stdio_capture=has_stdio_capture,
-            )
-            parsed_test = self.plugins.parse_test_activity(parse_ctx)
             if parsed_test is not None and parsed_test.cases:
-                if resolved_read_targets and not parsed_test.resolved_reads:
-                    parsed_test = TestParseResult(
-                        framework=parsed_test.framework,
-                        act_id=parsed_test.act_id,
-                        cases=parsed_test.cases,
-                        resolved_reads=tuple(sorted(resolved_read_targets)),
-                    )
                 self.store.record_activity_test_cases(scope.act_id, parsed_test)
-
-                unit_by_group = {f"u{u.unit_id}": u for u in exec_units}
-                seen_groups: dict[str, None] = {}
-                for case in parsed_test.cases:
-                    if case.test_group and case.test_group in unit_by_group:
-                        seen_groups.setdefault(case.test_group, None)
-
-                test_input_rows: list[tuple[str, str, str, int]] = []
-                for group in seen_groups:
-                    unit = unit_by_group[group]
-                    unit_end_ns = unit.ended_ns if unit.ended_ns > 0 else None
-                    unit_written = {_safe_relpath(p) for p in unit.written_paths if _safe_relpath(p)}
-                    unit_explicit_written = {
-                        _safe_relpath(p) for p in unit.explicit_written_paths if _safe_relpath(p)
-                    }
-                    unit_inputs: set[str] = set()
-                    for raw_in in unit.causal_read_paths:
-                        in_rel = _safe_relpath(raw_in)
-                        if not in_rel:
-                            continue
-                        unit_inputs.add(in_rel)
-                        for mapped_target in resolved_read_map.get(in_rel, ()):
-                            unit_inputs.add(mapped_target)
-
-                    for in_rel in sorted(unit_inputs):
-                        if in_rel in excluded_scratch or in_rel in pruned_ephemeral:
-                            continue
-                        if in_rel in unit_explicit_written or (
-                            in_rel in unit_written
-                            and (
-                                in_rel in write_candidates
-                                or in_rel in pruned_ephemeral
-                                or in_rel not in rw_only_paths
-                            )
-                        ):
-                            continue
-                        in_vid = read_vid_by_path.get(in_rel)
-                        if in_vid is None:
-                            continue
-                        in_trs = transitions_by_path.get(in_rel)
-                        if in_trs and trace_uses_wall_clock and unit_end_ns is not None:
-                            in_ts_list = read_ts_by_path.get(in_rel, ())
-                            causal_ts = [t for t in in_ts_list if t <= unit_end_ns]
-                            eff_ts = causal_ts[-1] if causal_ts else unit_end_ns
-                            unit_in_node, _ = self._resolve_read_node_and_ts(
-                                rel=in_rel,
-                                pre_node=scope.pre_snapshot.get(in_rel),
-                                post_node=post_snapshot.get(in_rel),
-                                transitions=in_trs,
-                                read_ts_list=(eff_ts,),
-                                raw_first_read_ns=eff_ts,
-                                cmd_write_anchors=cmd_write_anchors,
-                                effective_write_done_ns={},
-                                pre_basis=scope.pre_basis,
-                                externally_introduced=(in_rel in externally_introduced_paths),
-                            )
-                            if unit_in_node is not None and _is_file_mode(int(unit_in_node["mode"])):
-                                in_vid = int(unit_in_node["version_id"])
-                        test_input_rows.append((scope.act_id, group, in_rel, in_vid))
-                if test_input_rows:
-                    self.store.record_test_inputs(test_input_rows)
+            if test_input_rows:
+                self.store.record_test_inputs(test_input_rows)
 
         return ActivityRecord(
             act_id=scope.act_id,
