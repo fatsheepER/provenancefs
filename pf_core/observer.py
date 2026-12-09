@@ -139,6 +139,10 @@ class ExecutionUnitSummary:
     stdio_stdout: str = ""
     stdio_stderr: str = ""
     stdio_combined: str = ""
+    parent_unit_id: int | None = None
+    replaces_unit_id: int | None = None
+    written_paths: tuple[str, ...] = ()
+    explicit_written_paths: tuple[str, ...] = ()
 
     @property
     def effective_exit_code(self) -> int | None:
@@ -165,6 +169,10 @@ class ExecutionUnitSummary:
             "causal_read_paths": list(self.causal_read_paths),
             "stdio_stdout": self.stdio_stdout,
             "stdio_stderr": self.stdio_stderr,
+            "parent_unit_id": self.parent_unit_id,
+            "replaces_unit_id": self.replaces_unit_id,
+            "written_paths": list(self.written_paths),
+            "explicit_written_paths": list(self.explicit_written_paths),
         }
 
 
@@ -762,6 +770,7 @@ def _compute_exact_causal_graph(
     unit_is_exec: set[int] = set()
     exec_unit_order: list[int] = []
     replaced_by_unit: dict[int, int] = {}
+    replaces_unit: dict[int, int] = {}
     unit_has_syscall: set[int] = set()
     unit_parent_unit: dict[int, int | None] = {}
     unit_no_exec_parent: dict[int, int] = {}
@@ -914,6 +923,7 @@ def _compute_exact_causal_graph(
             unit_has_syscall.add(new_u)
             if prev_u is not None and prev_u in unit_is_exec:
                 replaced_by_unit[prev_u] = new_u
+                replaces_unit[new_u] = prev_u
 
             unit_exec_path[new_u] = posixpath.normpath(ev.path) if ev.path else ""
             raw_argv = ev.extra.get("argv")
@@ -1070,6 +1080,8 @@ def _compute_exact_causal_graph(
     # Pass 3: Build per-unit read lists and filtered intra-command file write timelines.
     # unit_reads[u]: list of (raw_norm, scoped_or_None, ts_ns, eidx)
     unit_reads: dict[int, list[tuple[str, str | None, int, int]]] = {}
+    unit_writes: dict[int, set[str]] = {}
+    unit_explicit_writes: dict[int, set[str]] = {}
     # file_write_log[raw_norm]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_or_None)
     file_write_log: dict[str, list[tuple[int, int, int, bool, bool, str | None]]] = {}
     # target_write_log[scoped_dst]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_elig, scoped_src)
@@ -1091,6 +1103,10 @@ def _compute_exact_causal_graph(
                     file_write_log.setdefault(raw, []).append((ev.ts_ns, eidx, u, is_ow, False, None))
                 if scoped is not None:
                     target_write_log.setdefault(scoped, []).append((ev.ts_ns, eidx, u, is_ow, False, None, None))
+                    if not (root is None and (scoped in _PSEUDO_FS_EXACT or scoped.startswith(_PSEUDO_FS_PREFIXES))):
+                        unit_writes.setdefault(u, set()).add(scoped)
+                        if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+                            unit_explicit_writes.setdefault(u, set()).add(scoped)
         elif ev.kind == TraceEventKind.RENAME:
             assert ev.path is not None and ev.dst_path is not None
             raw_src = posixpath.normpath(ev.path)
@@ -1104,6 +1120,12 @@ def _compute_exact_causal_graph(
                 target_write_log.setdefault(scoped_dst, []).append(
                     (ev.ts_ns, eidx, u, True, True, src_elig, scoped_src)
                 )
+                if not (
+                    root is None
+                    and (scoped_dst in _PSEUDO_FS_EXACT or scoped_dst.startswith(_PSEUDO_FS_PREFIXES))
+                ):
+                    unit_writes.setdefault(u, set()).add(scoped_dst)
+                    unit_explicit_writes.setdefault(u, set()).add(scoped_dst)
         elif ev.kind == TraceEventKind.EXEC:
             assert ev.path is not None
             raw = posixpath.normpath(ev.path)
@@ -1447,11 +1469,26 @@ def _compute_exact_causal_graph(
                     reads_set.add(scoped_r)
         return tuple(sorted(reads_set))
 
+    def _resolve_exec_parent_id(u: int) -> int | None:
+        cur = unit_parent_unit.get(u)
+        seen: set[int] = {u}
+        while cur is not None and cur not in seen:
+            if cur in unit_is_exec:
+                return cur
+            seen.add(cur)
+            cur = unit_parent_unit.get(cur)
+        return None
+
     exec_summaries: list[ExecutionUnitSummary] = []
     for u in exec_unit_order:
         is_terminal = u not in replaced_by_unit
         desc_list = _descendants_of(u)
         causal_reads = _unit_causal_read_paths(u, desc_list)
+        subtree_writes: set[str] = set(unit_writes.get(u, ()))
+        subtree_explicit_writes: set[str] = set(unit_explicit_writes.get(u, ()))
+        for desc_u in desc_list:
+            subtree_writes.update(unit_writes.get(desc_u, ()))
+            subtree_explicit_writes.update(unit_explicit_writes.get(desc_u, ()))
         if is_terminal:
             s_out, s_err, s_comb = _stitch_unit_stdio(u, set(desc_list))
         else:
@@ -1478,6 +1515,10 @@ def _compute_exact_causal_graph(
                 stdio_stdout=s_out,
                 stdio_stderr=s_err,
                 stdio_combined=s_comb,
+                parent_unit_id=_resolve_exec_parent_id(u),
+                replaces_unit_id=replaces_unit.get(u),
+                written_paths=tuple(sorted(subtree_writes)),
+                explicit_written_paths=tuple(sorted(subtree_explicit_writes)),
             )
         )
 
