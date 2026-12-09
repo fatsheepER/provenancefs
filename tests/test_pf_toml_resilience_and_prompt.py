@@ -564,7 +564,7 @@ def test_symmetric_workspace_prompts_and_red_lines() -> None:
     # Symmetric ignore-file and test-tracking exposure.
     assert "`pf run --check -- <cmd>`" in pf_lines[2]
     assert pf_lines[3] == (
-        '- Optional: `pf note <path> "<caveat>"`; '
+        '- Optional: `pf note <path> "<caveat>"` (per-file note, peer read/edit); '
         "`pf.toml` `[scratch] ignore`, `[tests] include`."
     )
     assert git_lines[3].endswith("(use root `.gitignore` to ignore local scratch).")
