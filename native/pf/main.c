@@ -19,8 +19,8 @@
 #include <unistd.h>
 
 #define PF_RUN_USAGE_HELP \
-    "usage: pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n" \
-    "flags: --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help"
+    "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n" \
+    "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help"
 
 #define PF_PASSTHROUGH_KILL_GRACE_MS 1000
 
@@ -124,9 +124,10 @@ static void parse_global_prefix(int argc, char *const *argv, pf_global_parse_t *
 }
 
 static void scan_run_flags_for_rpc(int run_argc, char *const *run_argv,
-                                   bool *has_help, bool *has_at_base) {
+                                   bool *has_help, bool *has_at_base, bool *has_check) {
     *has_help = false;
     *has_at_base = false;
+    *has_check = false;
     int j = 0;
     while (j < run_argc) {
         const char *tok = run_argv[j];
@@ -140,7 +141,10 @@ static void scan_run_flags_for_rpc(int run_argc, char *const *run_argv,
             *has_help = true;
             return;
         }
-        if (strcmp(tok, "--at-base") == 0 || strncmp(tok, "--at=", 5) == 0) {
+        if (strcmp(tok, "--check") == 0) {
+            *has_check = true;
+            j += 1;
+        } else if (strcmp(tok, "--at-base") == 0 || strncmp(tok, "--at=", 5) == 0) {
             *has_at_base = true;
             j += 1;
         } else if (strcmp(tok, "--at") == 0) {
@@ -545,6 +549,7 @@ static int run_local_passthrough(int run_argc, char **run_argv,
     const char *cwd_opt = gp->global_cwd;
     bool has_timeout = false;
     double timeout_sec = 0.0;
+    bool is_check = false;
 
     int j = 0;
     while (j < run_argc) {
@@ -558,6 +563,9 @@ static int run_local_passthrough(int run_argc, char **run_argv,
         }
         if (strcmp(tok, "--json") == 0) {
             json_mode = true;
+            j += 1;
+        } else if (strcmp(tok, "--check") == 0) {
+            is_check = true;
             j += 1;
         } else if (strcmp(tok, "--cwd") == 0) {
             if (j + 1 >= run_argc) {
@@ -628,8 +636,10 @@ static int run_local_passthrough(int run_argc, char **run_argv,
         }
     }
 
-    const char diag[] = "pf run: already inside traced shell; executing directly under active trace\n";
-    (void)pf_write_all(STDERR_FILENO, diag, sizeof(diag) - 1);
+    if (!is_check) {
+        const char diag[] = "pf run: already inside traced shell; executing directly under active trace\n";
+        (void)pf_write_all(STDERR_FILENO, diag, sizeof(diag) - 1);
+    }
 
     char **cmd_argv = run_argv + j;
     if (!has_timeout) {
@@ -696,12 +706,20 @@ int main(int argc, char **argv) {
     pf_global_parse_t gp;
     parse_global_prefix(argc - 1, argv + 1, &gp);
 
+    bool json_mode = has_json_flag_before_dd(argc - 1, argv + 1);
+
     bool run_has_help = false;
     bool run_has_at_base = false;
+    bool run_has_check = false;
     if (gp.is_run) {
         int run_argc = (argc - 1) - (gp.subcmd_idx + 1);
         char **run_argv = argv + 1 + gp.subcmd_idx + 1;
-        scan_run_flags_for_rpc(run_argc, run_argv, &run_has_help, &run_has_at_base);
+        scan_run_flags_for_rpc(run_argc, run_argv, &run_has_help, &run_has_at_base, &run_has_check);
+
+        if (run_has_at_base && run_has_check && !run_has_help) {
+            emit_axi_usage_error("cannot combine --check with --at-base or --at", json_mode);
+            return 2;
+        }
 
         const char *trace_active = getenv(PF_TRACE_ACTIVE_ENV);
         if (trace_active != NULL && strcmp(trace_active, "1") == 0 &&
@@ -714,8 +732,6 @@ int main(int argc, char **argv) {
     if (sock_path == NULL || sock_path[0] == '\0') {
         sock_path = PF_RPC_DEFAULT_SOCK;
     }
-
-    bool json_mode = has_json_flag_before_dd(argc - 1, argv + 1);
 
     pf_buf_t stdin_buf;
     pf_buf_init(&stdin_buf);

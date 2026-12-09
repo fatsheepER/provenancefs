@@ -12,7 +12,7 @@ Supports:
 - `pf cat <path>[@vN] [--json]`
 - `pf impact [paths...] [--json]`
 - `pf check [paths...] [--json]`
-- `pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>`
+- `pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>`
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ commands:
   cat <path>[@vN]         Print raw contents of a file version
   impact [paths...]       Show artifacts, commands, and tests affected by paths
   check [paths...]        Non-blocking freshness & activity health summary
-  run [opts] [--] <cmd>   Run at baseline/snapshot (--at-base / --at PUB); normal bash is already traced
+  run [opts] [--] <cmd>   Track explicit check (--check) or run at baseline (--at-base / --at PUB); normal bash is already traced
 
 examples:
   pf status
@@ -108,6 +108,7 @@ examples:
   pf log
   pf log src/app.py --dead-ends
   pf show d1
+  pf run --check -- python3 verify.py
   pf run --at-base -- pytest tests/
 
 config:
@@ -177,14 +178,16 @@ _SUB_HELP: dict[str, str] = {
         "flags: --json, --help\n"
     ),
     "run": (
-        "usage: pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
+        "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
         "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
+        "Use `--check` to track a custom verification command as an explicit test run.\n"
         "Use `--at-base` or `--at PUB` for read-only baseline/publication inspection; "
         "it does not modify drafts or refresh current session staleness.\n"
         "examples:\n"
+        "  pf run --check -- python3 verify.py\n"
         "  pf run --at-base -- pytest tests/\n"
         "  pf run --at 2 -- pytest tests/\n"
-        "flags: --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
+        "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
     ),
 }
 
@@ -1123,6 +1126,7 @@ class PFCliDispatcher:
         cancel_event: threading.Event | None,
     ) -> RpcResponseFrame:
         at_base = False
+        explicit_check = False
         publication: int | None = None
         timeout: float | None = DEFAULT_COMMAND_TIMEOUT_SEC
         run_cwd = rel_cwd
@@ -1139,6 +1143,9 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["run"])
             if tok == "--json":
                 json_mode = True
+                i += 1
+            elif tok == "--check":
+                explicit_check = True
                 i += 1
             elif tok == "--at-base":
                 at_base = True
@@ -1186,6 +1193,9 @@ class PFCliDispatcher:
             else:
                 return _subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=json_mode)
 
+        if at_base and explicit_check:
+            return _subcmd_usage("run", "cannot combine --check with --at-base or --at", json_mode=json_mode)
+
         cmd_argv = rest[i:]
         if not cmd_argv:
             return _subcmd_usage("run", "missing command to execute", json_mode=json_mode)
@@ -1219,6 +1229,7 @@ class PFCliDispatcher:
                 timeout=timeout,
                 stdin_bytes=stdin_bytes,
                 cancel_event=cancel_event,
+                explicit_check=explicit_check,
             )
             if json_mode:
                 return RpcResponseFrame(
