@@ -72,7 +72,7 @@ def freeze_boundary_if_possible(boundary: Any) -> None:
         from .mount import send_control_request
 
         with suppress(Exception):
-            send_control_request(sock_path, {"op": "freeze"}, timeout=10.0)
+            send_control_request(sock_path, {"op": "freeze"}, timeout=60.0)
 
 
 @dataclass(frozen=True, slots=True)

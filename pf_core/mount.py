@@ -18,6 +18,7 @@ import argparse
 import errno
 import fcntl
 import json
+import logging
 import os
 import shutil
 import socket
@@ -35,6 +36,8 @@ from mfusepy import FUSE, Operations, fuse_get_context, fuse_version_major
 from .policy import PolicyLayer
 from .store import Store, fail
 from .view import View
+
+logger = logging.getLogger(__name__)
 
 FUSE_CAP_ATOMIC_O_TRUNC = 1 << 3  # libfuse3 FUSE_CAP_ATOMIC_O_TRUNC
 DEFAULT_FUSE_CONF = Path("/etc/fuse.conf")
@@ -175,13 +178,12 @@ class Workspace(Operations):
         return int(fi_or_fh) if fi_or_fh else None
 
     def getattr(self, path: str, fh: Any = None) -> dict[str, int]:
-        row = self.view.node(path, self._extract_fh(fh))
-        links = self.view.directory_links(row["live_path"]) if stat.S_ISDIR(row["mode"]) and row["live_path"] else 1
+        row, nlink = self.view.getattr_info(path, self._extract_fh(fh))
         return {
             "st_ino": int(row["inode"]),
             "st_mode": int(row["mode"]),
             "st_size": int(row["size"]),
-            "st_nlink": int(links if row["live_path"] is not None else 0),
+            "st_nlink": int(nlink),
             "st_uid": self.uid,
             "st_gid": self.gid,
             "st_mtime": int(row["mtime_ns"]),
@@ -358,6 +360,7 @@ class _ControlServer:
                 self._handle_conn(conn)
 
     def _handle_conn(self, conn: socket.socket) -> None:
+        op: Any = None
         try:
             raw = b""
             while b"\n" not in raw and len(raw) < 65536:
@@ -388,12 +391,13 @@ class _ControlServer:
             else:
                 resp = {"ok": False, "error": f"unknown control op: {op!r}"}
         except Exception as exc:
+            logger.exception("FUSE control request %r failed (session=%s)", op, self.view.session)
             resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         with suppress(OSError):
             conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
-def send_control_request(sock_path: str | Path, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
+def send_control_request(sock_path: str | Path, payload: dict[str, Any], *, timeout: float = 120.0) -> dict[str, Any]:
     """Send a single JSON-line control request to a running `pf_core.mount` daemon."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
@@ -503,14 +507,31 @@ class MountedSession:
         self.fallback_to_private = fallback_to_private
         self.host_task_policy_path = Path(host_task_policy_path).resolve() if host_task_policy_path else None
         self.sessions_root = Path(sessions_root).resolve() if sessions_root else None
+        effective_sessions_root = (
+            self.sessions_root if self.sessions_root is not None else (self.database.parent / "sessions")
+        )
         self.control_sock = (
             Path(control_sock).resolve()
             if control_sock is not None
             else (self.database.parent / "sessions" / session / "mount-ctl.sock")
         )
+        self.log_path: Path = effective_sessions_root / session / "mount.log"
         self.auto_gc = auto_gc
         self.ready_timeout = ready_timeout
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    def _read_log_tail(self, *, start_offset: int = 0, max_bytes: int = 8192) -> str:
+        try:
+            with self.log_path.open("rb") as fp:
+                fp.seek(0, os.SEEK_END)
+                size = fp.tell()
+                begin = max(start_offset, size - max_bytes)
+                if begin < 0 or begin > size:
+                    begin = max(0, size - max_bytes)
+                fp.seek(begin)
+                return fp.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
 
     def start(self) -> MountedSession:
         effective_allow, _ = resolve_allow_other(self.allow_other, fallback_to_private=self.fallback_to_private)
@@ -544,49 +565,61 @@ class MountedSession:
         if not self.auto_gc:
             cmd.append("--no-auto-gc")
 
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + self.ready_timeout
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                out, err = self._proc.communicate(timeout=2.0)
-                raise RuntimeError(
-                    f"pf_core.mount exited prematurely (rc={self._proc.returncode}): stdout={out!r} stderr={err!r}"
-                )
-            try:
-                cur_dev = os.stat(self.mountpoint).st_dev
-            except OSError:
-                cur_dev = parent_dev
-            if cur_dev != parent_dev and self.control_sock.exists():
-                try:
-                    ping = send_control_request(self.control_sock, {"op": "ping"}, timeout=1.0)
-                    if ping.get("ok"):
-                        return self
-                except OSError:
-                    pass
-            time.sleep(0.05)
+        self.log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.log_path.open("ab") as log_fh:
+            log_offset = log_fh.tell()
+            self._proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
 
-        self.stop()
-        raise TimeoutError(f"Timed out waiting for libfuse3 mount at {self.mountpoint}")
+        try:
+            deadline = time.monotonic() + self.ready_timeout
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    rc = self._proc.returncode
+                    tail = self._read_log_tail(start_offset=log_offset)
+                    self._proc = None
+                    raise RuntimeError(
+                        f"pf_core.mount exited prematurely (rc={rc}): log={self.log_path} output={tail!r}"
+                    )
+                try:
+                    cur_dev = os.stat(self.mountpoint).st_dev
+                except OSError:
+                    cur_dev = parent_dev
+                if cur_dev != parent_dev and self.control_sock.exists():
+                    try:
+                        ping = send_control_request(self.control_sock, {"op": "ping"}, timeout=1.0)
+                        if ping.get("ok"):
+                            return self
+                    except OSError:
+                        pass
+                time.sleep(0.05)
+
+            tail = self._read_log_tail(start_offset=log_offset)
+            self.stop()
+            raise TimeoutError(
+                f"Timed out waiting for libfuse3 mount at {self.mountpoint} (log={self.log_path})"
+                + (f": output={tail!r}" if tail else "")
+            )
+        except BaseException:
+            if self._proc is not None:
+                self.stop()
+            raise
 
     def stop(self) -> None:
-        if self._proc is None:
+        proc = self._proc
+        if proc is None:
             return
         try:
             unmount_path(self.mountpoint, lazy_fallback=True)
             try:
-                self._proc.wait(timeout=10.0)
+                proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
-                self._proc.terminate()
+                proc.terminate()
                 try:
-                    self._proc.wait(timeout=5.0)
+                    proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    self._proc.wait(timeout=5.0)
+                    proc.kill()
+                    proc.wait(timeout=5.0)
         finally:
-            if self._proc.stdout:
-                self._proc.stdout.close()
-            if self._proc.stderr:
-                self._proc.stderr.close()
             self._proc = None
 
     def __enter__(self) -> MountedSession:
@@ -619,6 +652,10 @@ class MountedSession:
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     parser = argparse.ArgumentParser(
         prog="python -m pf_core.mount",
         description="Mount a ProvenanceFS v2 session via Linux libfuse3.",
