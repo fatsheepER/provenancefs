@@ -35,7 +35,13 @@ from .contracts import (
     validate_identifier,
 )
 from .observer import ExecutionUnitSummary, StdioWriteFrame, parse_trace_file, read_stdio_frames, summarize_trace
-from .plugin_api import PluginRegistry, TestCaseOutcome, TestCaseStatus, TestParseContext
+from .plugin_api import (
+    PluginRegistry,
+    TestCaseOutcome,
+    TestCaseStatus,
+    TestParseContext,
+    extract_explicit_check_unit_ids,
+)
 from .policy import PolicyEngine
 from .store import Store, parent_path
 
@@ -346,10 +352,35 @@ class StaleTestRecord:
     direct_drifts: tuple[InputDrift, ...] = ()
     transitive_via: tuple[str, ...] = ()
     root_drifts: tuple[InputDrift, ...] = ()
+    in_trunk: bool = False
+    in_trunk_dir: bool = True
 
     @property
     def is_transitive(self) -> bool:
         return not self.direct_drifts and bool(self.transitive_via)
+
+    @property
+    def scope_rank(self) -> int:
+        """Objective trunk-membership & script/framework scoping rank.
+
+        0 (Tier A): tracked on trunk (`in_trunk == True`).
+        1 (Tier A): unpublished test inside an existing trunk subdir (`in_trunk_dir` with `/`).
+        2 (Tier A): root-level test, `file_path=None`, or structured framework test in new dir.
+        3 (Tier B): standalone script (`framework == "script"`) in unpublished private subdir.
+        """
+        if self.in_trunk:
+            return 0
+        if not self.file_path or "/" not in self.file_path:
+            return 2
+        if self.in_trunk_dir:
+            return 1
+        if self.framework == "script":
+            return 3
+        return 2
+
+    @property
+    def tier(self) -> str:
+        return "A" if self.scope_rank < 3 else "B"
 
     def format_compact(self) -> str:
         badge = f"[{self.last_status}, {self.act_id}]"
@@ -374,6 +405,10 @@ class StaleTestRecord:
             "direct_drifts": [d.to_dict() for d in self.direct_drifts],
             "transitive_via": list(self.transitive_via),
             "root_drifts": [d.to_dict() for d in self.root_drifts],
+            "in_trunk": self.in_trunk,
+            "in_trunk_dir": self.in_trunk_dir,
+            "scope_rank": self.scope_rank,
+            "tier": self.tier,
             "compact": self.format_compact(),
         }
 
@@ -1348,28 +1383,10 @@ class StalenessEngine:
             is_scratch=policy.is_scratch,
             stdio_frames=stdio_frames,
         )
+        # Compute explicit --check unit IDs on unfiltered exec_units BEFORE dropping non-terminal `u_pf`.
+        explicit_check_unit_ids = extract_explicit_check_unit_ids(obs.exec_units)
         exited_units = self._filter_exited_terminal_units(parsed.events, obs.exec_units)
         if not exited_units:
-            return True
-
-        all_unit_reads = sorted({p for u in exited_units for p in u.causal_read_paths})
-        all_unit_execs = sorted({u.exec_path for u in exited_units if u.exec_path})
-        parse_ctx = TestParseContext(
-            act_id=active_trace.act_id,
-            cmd=active_trace.cmd,
-            cwd=active_trace.cwd,
-            exit_code=None,
-            stdout="",
-            stderr="",
-            read_paths=tuple(all_unit_reads),
-            write_paths=(),
-            exec_paths=tuple(all_unit_execs),
-            extra={},
-            exec_units=exited_units,
-            has_stdio_capture=obs.has_stdio_capture,
-        )
-        parsed_test = self.plugins.parse_test_activity(parse_ctx)
-        if parsed_test is None or not parsed_test.cases:
             return True
 
         # Build pre-snapshot version map and mid-command transitions (strictly read-only).
@@ -1393,6 +1410,52 @@ class StalenessEngine:
             live=live,
         )
 
+        all_trace_ts: list[int] = [int(ev.ts_ns) for ev in parsed.events]
+        now_ns = time.time_ns()
+        clock_slack_ns = 60_000_000_000  # 60 s slack
+        trace_uses_wall_clock = bool(all_trace_ts) and (
+            (int(active_trace.started_ns) - clock_slack_ns) <= min(all_trace_ts)
+            and max(all_trace_ts) <= (max(now_ns, int(active_trace.started_ns)) + clock_slack_ns)
+        )
+
+        in_flight_writes: set[str] = set()
+        for u in exited_units:
+            for raw_w in u.explicit_written_paths:
+                w_rel = _safe_relpath(raw_w)
+                if w_rel:
+                    in_flight_writes.add(w_rel)
+            for raw_w in u.written_paths:
+                w_rel = _safe_relpath(raw_w)
+                if w_rel and any(tr.source == "self_write" for tr in transitions_by_path.get(w_rel, ())):
+                    in_flight_writes.add(w_rel)
+
+        all_unit_reads = sorted({p for u in exited_units for p in u.causal_read_paths})
+        all_unit_execs = sorted({u.exec_path for u in exited_units if u.exec_path})
+        parse_ctx = TestParseContext(
+            act_id=active_trace.act_id,
+            cmd=active_trace.cmd,
+            cwd=active_trace.cwd,
+            exit_code=None,
+            stdout="",
+            stderr="",
+            read_paths=tuple(all_unit_reads),
+            write_paths=tuple(sorted(in_flight_writes)),
+            exec_paths=tuple(all_unit_execs),
+            extra={
+                "policy": policy,
+                "is_derived_path": policy.is_derived,
+                "is_policy_test_path": policy.is_test_script,
+                "explicit_check": bool(active_trace.explicit_check),
+                "explicit_check_unit_ids": explicit_check_unit_ids,
+                "workspace_root": active_trace.workspace_root,
+            },
+            exec_units=exited_units,
+            has_stdio_capture=obs.has_stdio_capture,
+        )
+        parsed_test = self.plugins.parse_test_activity(parse_ctx)
+        if parsed_test is None or not parsed_test.cases:
+            return True
+
         # Resolve indirect artifact reads (e.g. `.pyc -> .py`, `.so -> .pyx`) before Tier-3 filtering.
         known_read_paths = set(pre_versions) | externally_introduced | set(live) | set(transitions_by_path)
         resolved_read_map = self.plugins.resolve_read_paths(all_unit_reads, known_read_paths)
@@ -1413,14 +1476,6 @@ class StalenessEngine:
         for rel in list(read_ts_by_path):
             read_ts_by_path[rel] = sorted(set(read_ts_by_path[rel]))
 
-        all_trace_ts: list[int] = [int(ev.ts_ns) for ev in parsed.events]
-        now_ns = time.time_ns()
-        clock_slack_ns = 60_000_000_000  # 60 s slack
-        trace_uses_wall_clock = bool(all_trace_ts) and (
-            (int(active_trace.started_ns) - clock_slack_ns) <= min(all_trace_ts)
-            and max(all_trace_ts) <= (max(now_ns, int(active_trace.started_ns)) + clock_slack_ns)
-        )
-
         unit_by_group = {f"u{u.unit_id}": u for u in exited_units}
         seen_groups: dict[str, None] = {}
         for case in parsed_test.cases:
@@ -1432,6 +1487,10 @@ class StalenessEngine:
         for group in seen_groups:
             unit = unit_by_group[group]
             unit_end_ns = int(unit.ended_ns)
+            unit_written = {_safe_relpath(p) for p in unit.written_paths if _safe_relpath(p)}
+            unit_explicit_written = {
+                _safe_relpath(p) for p in unit.explicit_written_paths if _safe_relpath(p)
+            }
             unit_input_paths: set[str] = set()
             for raw_in in unit.causal_read_paths:
                 in_rel = _safe_relpath(raw_in)
@@ -1443,6 +1502,8 @@ class StalenessEngine:
 
             group_map: dict[str, tuple[int, int, Tier]] = {}
             for in_rel in sorted(unit_input_paths):
+                if in_rel in unit_explicit_written:
+                    continue
                 live_node = live.get(in_rel)
                 mode = (
                     live_node.mode
@@ -1453,6 +1514,20 @@ class StalenessEngine:
                     continue
                 pre_ver = pre_versions.get(in_rel)
                 trs = transitions_by_path.get(in_rel, ())
+                if in_rel in unit_written and (
+                    (pre_ver is None and in_rel not in externally_introduced)
+                    or any(
+                        tr.source == "self_write"
+                        and (
+                            tr.ts_ns is None
+                            or not trace_uses_wall_clock
+                            or unit.started_ns <= 0
+                            or (unit.started_ns <= tr.ts_ns <= unit_end_ns)
+                        )
+                        for tr in trs
+                    )
+                ):
+                    continue
                 if pre_ver is None and in_rel not in externally_introduced and not trs:
                     continue
 
@@ -2247,6 +2322,34 @@ class StalenessEngine:
             return case.file_path in paths
         return True
 
+    def _keep_test_input_drift(
+        self,
+        drift: InputDrift,
+        *,
+        case_file_path: str | None,
+        active_inputs: Mapping[str, tuple[int, int, Tier]],
+        live: Mapping[str, LiveFileNode],
+        trunk_paths: set[str],
+        trunk_dirs: set[str],
+        policy: PolicyEngine,
+    ) -> bool:
+        """Keep trunk, self-script, tracked-derived, or live trunk-dir inputs; drop private/deleted scratch."""
+        p = drift.input_path
+        if p in trunk_paths:
+            return True
+        if case_file_path is not None and p == case_file_path:
+            return True
+        live_node = live.get(p)
+        if live_node is not None:
+            if is_tracked_derived(live_node, policy, in_trunk=(p in trunk_paths), store=self.store):
+                return True
+        else:
+            entry = active_inputs.get(p)
+            read_tier = entry[2] if entry is not None else None
+            if not policy.is_scratch(p) and (policy.is_derived(p) or read_tier == Tier.ARTIFACT):
+                return True
+        return bool(not drift.deleted and parent_path(p) in trunk_dirs)
+
     def _compute_stale_tests(
         self,
         live: dict[str, LiveFileNode],
@@ -2254,7 +2357,30 @@ class StalenessEngine:
         producers: dict[str, _ActivityInfo],
         stale_artifacts: dict[str, StaleArtifactDetail],
         known_paths: set[str] | None = None,
+        trunk_paths: set[str] | None = None,
+        trunk_dirs: set[str] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> list[StaleTestRecord]:
+        trunk_path_set = trunk_paths or set()
+        trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
+        eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
+
+        def _build_case_roots(
+            direct_drifts: Sequence[InputDrift],
+            via_paths: Sequence[str],
+        ) -> tuple[InputDrift, ...]:
+            return _dedupe_drifts(
+                [
+                    *direct_drifts,
+                    *(
+                        d
+                        for p in via_paths
+                        if p in stale_artifacts
+                        for d in stale_artifacts[p].root_drifts
+                    ),
+                ]
+            )
+
         latest_cases = self._latest_test_cases(activities, producers, live=live)
         stale_tests: list[StaleTestRecord] = []
         act_cache: dict[
@@ -2272,21 +2398,48 @@ class StalenessEngine:
                     test_group=case.test_group,
                     test_ended_ns=case.test_ended_ns,
                 )
-            direct, via, roots = act_cache[cache_key]
-            if not direct and not via:
+            direct, via, _roots = act_cache[cache_key]
+            norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
+            group_inputs = act.test_inputs.get(case.test_group) if case.test_group is not None else None
+            active_inputs = group_inputs if group_inputs is not None else act.reads
+            filtered_direct = tuple(
+                d
+                for d in direct
+                if self._keep_test_input_drift(
+                    d,
+                    case_file_path=norm_case_fp,
+                    active_inputs=active_inputs,
+                    live=live,
+                    trunk_paths=trunk_path_set,
+                    trunk_dirs=trunk_dir_set,
+                    policy=eff_policy,
+                )
+            )
+            if not filtered_direct and not via:
                 continue
-            drift_paths = {d.input_path for d in (direct if direct else roots)}
+            filtered_roots = _build_case_roots(filtered_direct, via)
+            drift_paths = {d.input_path for d in (filtered_direct if filtered_direct else filtered_roots)}
             if not self._case_matches_paths(act, case, drift_paths):
                 continue
             siblings = self._sibling_case_files(act, case)
             if siblings:
-                case_direct = tuple(d for d in direct if d.input_path not in siblings)
+                case_direct = tuple(d for d in filtered_direct if d.input_path not in siblings)
                 case_via = tuple(p for p in via if p not in siblings)
-                case_roots = tuple(d for d in roots if d.input_path not in siblings)
+                case_roots = _build_case_roots(case_direct, case_via)
             else:
-                case_direct, case_via, case_roots = direct, via, roots
+                case_direct, case_via, case_roots = filtered_direct, via, filtered_roots
             if not case_direct and not case_via:
                 continue
+            if norm_case_fp is not None:
+                in_trunk = norm_case_fp in trunk_path_set
+                in_trunk_dir = (
+                    in_trunk
+                    or ("/" not in norm_case_fp)
+                    or (parent_path(norm_case_fp) in trunk_dir_set)
+                )
+            else:
+                in_trunk = False
+                in_trunk_dir = True
             stale_tests.append(
                 StaleTestRecord(
                     act_id=act.act_id,
@@ -2298,8 +2451,11 @@ class StalenessEngine:
                     direct_drifts=case_direct,
                     transitive_via=case_via,
                     root_drifts=case_roots,
+                    in_trunk=in_trunk,
+                    in_trunk_dir=in_trunk_dir,
                 )
             )
+        stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
         return stale_tests
 
     def analyze(
@@ -2326,6 +2482,9 @@ class StalenessEngine:
             producers,
             stale_artifacts_map,
             known_paths=known_paths,
+            trunk_paths=trunk_paths,
+            trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         ordered_artifacts = tuple(
             sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
@@ -2385,6 +2544,9 @@ class StalenessEngine:
             producers,
             stale_artifacts_map,
             known_paths=known_paths,
+            trunk_paths=trunk_paths,
+            trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         targets = self._resolve_target_paths(paths, cwd=cwd)
 
@@ -2487,6 +2649,7 @@ class StalenessEngine:
                 )
 
         impacted_stale_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
+        impacted_stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
 
         return ImpactReport(
             session_id=self.session,

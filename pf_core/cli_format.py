@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from .contracts import Tier
@@ -73,17 +73,86 @@ def _stale_artifact_sort_key(art: Any) -> tuple[int, str]:
     return (3, path)
 
 
-def _split_stale_artifacts_by_tier(stale_artifacts: Sequence[Any]) -> tuple[list[Any], list[Any]]:
-    ordered = sorted(stale_artifacts, key=_stale_artifact_sort_key)
+def _stale_test_sort_key(test: Any) -> tuple[int, str, str]:
+    rank = getattr(test, "scope_rank", None)
+    nodeid = str(getattr(test, "nodeid", ""))
+    framework = str(getattr(test, "framework", ""))
+    if rank is not None:
+        return (int(rank), nodeid, framework)
+    file_path = getattr(test, "file_path", None)
+    if not file_path or "/" not in str(file_path):
+        return (2, nodeid, framework)
+    if getattr(test, "in_trunk", False):
+        return (0, nodeid, framework)
+    if getattr(test, "in_trunk_dir", True):
+        return (1, nodeid, framework)
+    if framework == "script":
+        return (3, nodeid, framework)
+    return (2, nodeid, framework)
+
+
+def _split_by_tier(
+    items: Sequence[Any],
+    sort_key_fn: Callable[[Any], tuple[Any, ...]],
+) -> tuple[list[Any], list[Any]]:
+    ordered = sorted(items, key=sort_key_fn)
     tier_a: list[Any] = []
     tier_b: list[Any] = []
-    for art in ordered:
-        t = getattr(art, "tier", None)
-        if t == "B" or (t is None and _stale_artifact_sort_key(art)[0] >= 3):
-            tier_b.append(art)
+    for item in ordered:
+        t = getattr(item, "tier", None)
+        if t == "B" or (t is None and int(sort_key_fn(item)[0]) >= 3):
+            tier_b.append(item)
         else:
-            tier_a.append(art)
+            tier_a.append(item)
     return tier_a, tier_b
+
+
+def _split_stale_artifacts_by_tier(stale_artifacts: Sequence[Any]) -> tuple[list[Any], list[Any]]:
+    return _split_by_tier(stale_artifacts, _stale_artifact_sort_key)
+
+
+def _split_stale_tests_by_tier(stale_tests: Sequence[Any]) -> tuple[list[Any], list[Any]]:
+    return _split_by_tier(stale_tests, _stale_test_sort_key)
+
+
+def _append_tiered_stale_section(
+    lines: list[str],
+    header: str,
+    tier_a: Sequence[Any],
+    tier_b: Sequence[Any],
+    *,
+    show_all: bool,
+    limit: int,
+    zero_tier_a_msg: str,
+    tier_b_footer_noun: str,
+    emit_when_empty: bool,
+) -> None:
+    if show_all:
+        if not tier_a and not tier_b and not emit_when_empty:
+            return
+        _append_section_lines(
+            lines,
+            header,
+            [item.format_compact() for item in (*tier_a, *tier_b)],
+            limit=None,
+        )
+    elif not tier_a and not tier_b:
+        if emit_when_empty:
+            lines.append(f"{header}: none")
+    elif not tier_a and tier_b:
+        lines.append(f"{header} (0): +{len(tier_b)} {zero_tier_a_msg}")
+    elif len(tier_a) == 1 and not tier_b:
+        lines.append(f"{header}: {tier_a[0].format_compact()}")
+    else:
+        lines.append(f"{header} ({len(tier_a)}):")
+        for item in tier_a[:limit]:
+            lines.append(f"  {item.format_compact()}")
+        if len(tier_a) > limit:
+            lines.append(f"  ... (+{len(tier_a) - limit} more; run `pf status --all`)")
+        if tier_b:
+            lines.append(
+                f"  +{len(tier_b)} unpublished local {tier_b_footer_noun} outside trunk dirs (pf status --all)"
+            )
 
 
 def _append_section_lines(
@@ -232,12 +301,18 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         if tier_b_stale
         else str(len(tier_a_stale))
     )
+    tier_a_tests, tier_b_tests = _split_stale_tests_by_tier(report.staleness.stale_tests)
+    stale_test_summary = (
+        f"{len(tier_a_tests)} (+{len(tier_b_tests)} local)"
+        if tier_b_tests
+        else str(len(tier_a_tests))
+    )
     behind = f" (behind by {report.trunk_head - report.basis})" if report.behind_trunk else ""
     lines: list[str] = [
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
             f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
-            f"| stale_tests: {len(report.staleness.stale_tests)}"
+            f"| stale_tests: {stale_test_summary}"
         ),
     ]
 
@@ -254,33 +329,17 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         _append_section_lines(lines, "CONFLICTS", conf_items)
 
     # 2. STALE ARTIFACTS (Tier A default max 5 + Tier B collapsed summary; lossless on --all).
-    if show_all:
-        _append_section_lines(
-            lines,
-            "STALE ARTIFACTS",
-            [a.format_compact() for a in (*tier_a_stale, *tier_b_stale)],
-            limit=None,
-        )
-    elif not tier_a_stale and not tier_b_stale:
-        lines.append("STALE ARTIFACTS: none")
-    elif not tier_a_stale and tier_b_stale:
-        lines.append(
-            f"STALE ARTIFACTS (0): +{len(tier_b_stale)} unpublished local outside trunk dirs (pf status --all)"
-        )
-    elif len(tier_a_stale) == 1 and not tier_b_stale:
-        lines.append(f"STALE ARTIFACTS: {tier_a_stale[0].format_compact()}")
-    else:
-        lines.append(f"STALE ARTIFACTS ({len(tier_a_stale)}):")
-        for art in tier_a_stale[:DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT]:
-            lines.append(f"  {art.format_compact()}")
-        if len(tier_a_stale) > DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT:
-            lines.append(
-                f"  ... (+{len(tier_a_stale) - DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT} more; run `pf status --all`)"
-            )
-        if tier_b_stale:
-            lines.append(
-                f"  +{len(tier_b_stale)} unpublished local stale artifact(s) outside trunk dirs (pf status --all)"
-            )
+    _append_tiered_stale_section(
+        lines,
+        "STALE ARTIFACTS",
+        tier_a_stale,
+        tier_b_stale,
+        show_all=show_all,
+        limit=DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
+        zero_tier_a_msg="unpublished local outside trunk dirs (pf status --all)",
+        tier_b_footer_noun="stale artifact(s)",
+        emit_when_empty=True,
+    )
 
     # 3. PEER UPDATES (default max 5; collapse non-overlapping unsynced peer files).
     peer_updates = tuple(getattr(report, "peer_updates", ()) or ())
@@ -378,14 +437,18 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     else:
         lines.append("DRAFTS: none")
 
-    # 6. STALE TESTS (case-level outcomes from test_parsers plugins, default max 10).
-    if report.staleness.stale_tests:
-        _append_section_lines(
-            lines,
-            "STALE TESTS",
-            [t.format_compact() for t in report.staleness.stale_tests],
-            limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
-        )
+    # 6. STALE TESTS (Tier A default max 10 + Tier B collapsed summary; lossless on --all).
+    _append_tiered_stale_section(
+        lines,
+        "STALE TESTS",
+        tier_a_tests,
+        tier_b_tests,
+        show_all=show_all,
+        limit=DEFAULT_STATUS_STALE_TESTS_LIMIT,
+        zero_tier_a_msg="unpublished local stale test(s) outside trunk dirs (pf status --all)",
+        tier_b_footer_noun="stale test(s)",
+        emit_when_empty=False,
+    )
 
     # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
     raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
@@ -446,10 +509,11 @@ def format_impact_text(report: ImpactReport) -> str:
         [a.format_compact() for a in ordered_stale],
     )
     if report.stale_tests:
+        ordered_stale_tests = sorted(report.stale_tests, key=_stale_test_sort_key)
         _append_section_lines(
             lines,
             "STALE TESTS",
-            [t.format_compact() for t in report.stale_tests],
+            [t.format_compact() for t in ordered_stale_tests],
         )
     if report.fresh_artifacts:
         _append_section_lines(
@@ -480,10 +544,11 @@ def format_check_text(report: Any) -> str:
         [a.format_compact() for a in ordered_stale],
     )
     if report.staleness.stale_tests:
+        ordered_stale_tests = sorted(report.staleness.stale_tests, key=_stale_test_sort_key)
         _append_section_lines(
             lines,
             "STALE TESTS",
-            [t.format_compact() for t in report.staleness.stale_tests],
+            [t.format_compact() for t in ordered_stale_tests],
         )
     if report.recent_activities:
         act_items = [

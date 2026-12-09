@@ -29,6 +29,7 @@ from typing import Any
 from .cli_format import (
     PF_CLI_VERSION,
     _split_stale_artifacts_by_tier,
+    _split_stale_tests_by_tier,
     format_check_text,
     format_cli_error,
     format_diff_drafts_text,
@@ -585,11 +586,12 @@ class PFCliDispatcher:
             dead_ends_limit=None if show_all else 5,
         )
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
+        tier_a_tests, _ = _split_stale_tests_by_tier(report.staleness.stale_tests)
         self._record_stale_notice(
             "status",
             attempt_id=attempt_id,
             stale_artifacts_count=len(tier_a_stale),
-            stale_tests_count=len(report.staleness.stale_tests),
+            stale_tests_count=len(tier_a_tests),
         )
         policy_warning = self._policy_warning()
         if json_mode:
