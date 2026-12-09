@@ -179,6 +179,11 @@ BUILTIN_DERIVED_INCLUDE: tuple[str, ...] = (
     "*.arrow",
 )
 
+# Built-in `[tests]` patterns: strictly empty (zero directory/filename heuristics).
+# Custom standalone test scripts must be explicitly declared via `pf.toml` `[tests]`
+# or executed with `pf run --check -- <cmd>`.
+BUILTIN_TESTS_INCLUDE: tuple[str, ...] = ()
+
 
 @dataclass(frozen=True, slots=True)
 class PolicyLayer:
@@ -189,11 +194,13 @@ class PolicyLayer:
     tier2_include: tuple[str, ...] = ()
     tier1_include: tuple[str, ...] = ()
     derived_include: tuple[str, ...] = ()
+    tests_include: tuple[str, ...] = ()
     max_text_bytes: int | None = None
     sample_bytes: int | None = None
     replace_tier3_ignore: bool = False
     replace_tier2_include: bool = False
     replace_derived_include: bool = False
+    replace_tests_include: bool = False
     origin_label: str = ""
 
     def __post_init__(self) -> None:
@@ -215,6 +222,7 @@ class PolicyDecision:
     is_derived: bool = False
     derived_source: PolicySource | None = None
     explicit_not_derived: bool = False
+    is_test_script: bool = False
 
 
 _WORKSPACE_ROOT_DECISION = PolicyDecision(
@@ -288,8 +296,13 @@ def parse_pf_toml(
         include = ["output/report.sql", "output/summary.json"]
         replace = false
 
+        [tests]
+        include = ["tests/*.py", "probe/w3_*.py"]
+        replace = false
+
     Also accepts convenient aliases:
-      - top-level `max_text_bytes`, `sample_bytes`, `tier1_include`, `tier2_include`, `tier3_ignore`, `derived_include`
+      - top-level `max_text_bytes`, `sample_bytes`, `tier1_include`, `tier2_include`, `tier3_ignore`,
+        `derived_include`, `tests_include`
       - `[artifacts] include = [...]` (alias for `[tier2]`)
       - `[scratch] ignore = [...]` or `[ignore] patterns = [...]` (alias for `[tier3]`)
     """
@@ -322,6 +335,9 @@ def parse_pf_toml(
     derived_tbl = data.get("derived") or {}
     if not isinstance(derived_tbl, dict):
         raise ValueError("pf.toml [derived] must be a table")
+    tests_tbl = data.get("tests") or {}
+    if not isinstance(tests_tbl, dict):
+        raise ValueError("pf.toml [tests] must be a table")
 
     max_text_bytes = _extract_optional_int(
         limits.get("max_text_bytes", data.get("max_text_bytes")),
@@ -352,6 +368,10 @@ def parse_pf_toml(
         *_extract_str_tuple(data.get("derived_include"), field_name="derived_include"),
         *_extract_str_tuple(derived_tbl.get("include"), field_name="derived.include"),
     )
+    tests_include = (
+        *_extract_str_tuple(data.get("tests_include"), field_name="tests_include"),
+        *_extract_str_tuple(tests_tbl.get("include"), field_name="tests.include"),
+    )
 
     replace_tier2 = _extract_bool(
         tier2_tbl.get("replace", artifacts_tbl.get("replace")),
@@ -365,6 +385,10 @@ def parse_pf_toml(
         derived_tbl.get("replace"),
         field_name="derived.replace",
     )
+    replace_tests = _extract_bool(
+        tests_tbl.get("replace"),
+        field_name="tests.replace",
+    )
 
     return PolicyLayer(
         source=source,
@@ -372,11 +396,13 @@ def parse_pf_toml(
         tier2_include=tier2_include,
         tier1_include=tier1_include,
         derived_include=derived_include,
+        tests_include=tests_include,
         max_text_bytes=max_text_bytes,
         sample_bytes=sample_bytes,
         replace_tier3_ignore=replace_tier3,
         replace_tier2_include=replace_tier2,
         replace_derived_include=replace_derived,
+        replace_tests_include=replace_tests,
         origin_label=origin_label,
     )
 
@@ -395,6 +421,7 @@ def builtin_policy_layer() -> PolicyLayer:
         tier2_include=BUILTIN_TIER2_INCLUDE,
         tier1_include=BUILTIN_TIER1_INCLUDE,
         derived_include=BUILTIN_DERIVED_INCLUDE,
+        tests_include=BUILTIN_TESTS_INCLUDE,
         max_text_bytes=DEFAULT_MAX_TEXT_BYTES,
         sample_bytes=DEFAULT_SAMPLE_BYTES,
         origin_label="builtin",
@@ -538,20 +565,19 @@ def _match_path_direct_source(
     return None
 
 
-def _match_derived_rule(
+def _match_layered_rule(
     spec: pathspec.GitIgnoreSpec | None,
-    pattern_sources: tuple[PolicySource, ...],
     relpath: str,
-) -> tuple[bool | None, PolicySource | None]:
-    """Resolve `[derived]` match outcome across ancestor directories and `relpath`.
+) -> tuple[bool | None, int]:
+    """Resolve layered GitIgnoreSpec match outcome across ancestor directories and `relpath`.
 
-    Returns `(True, source)` for a positive match, `(False, source)` for an explicit
-    negation (`!pattern`), or `(None, None)` when no `[derived]` pattern matched.
-    Highest pattern index wins so later layers (`BUILTIN < HOST_TASK < REPO_PF_TOML`)
-    and later rules cleanly override earlier directory or file rules.
+    Returns `(True, index)` for a positive match, `(False, index)` for an explicit
+    negation (`!pattern`), or `(None, -1)` when no pattern matched. Highest pattern
+    index wins so later layers (`BUILTIN < HOST_TASK < REPO_PF_TOML`) and later rules
+    cleanly override earlier directory or file rules.
     """
     if spec is None:
-        return None, None
+        return None, -1
     best_idx = -1
     best_include: bool | None = None
     parts = relpath.split("/")
@@ -565,6 +591,22 @@ def _match_derived_rule(
     if res.include is not None and res.index is not None and res.index > best_idx:
         best_idx = res.index
         best_include = res.include
+    return best_include, best_idx
+
+
+def _match_derived_rule(
+    spec: pathspec.GitIgnoreSpec | None,
+    pattern_sources: tuple[PolicySource, ...],
+    relpath: str,
+) -> tuple[bool | None, PolicySource | None]:
+    """Resolve `[derived]` match outcome across ancestor directories and `relpath`.
+
+    Returns `(True, source)` for a positive match, `(False, source)` for an explicit
+    negation (`!pattern`), or `(None, None)` when no `[derived]` pattern matched.
+    Highest pattern index wins so later layers (`BUILTIN < HOST_TASK < REPO_PF_TOML`)
+    and later rules cleanly override earlier directory or file rules.
+    """
+    best_include, best_idx = _match_layered_rule(spec, relpath)
     if best_include is None:
         return None, None
     src = (
@@ -606,10 +648,12 @@ class PolicyEngine:
         self._tier2_patterns: tuple[str, ...] = ()
         self._tier1_patterns: tuple[str, ...] = ()
         self._derived_patterns: tuple[str, ...] = ()
+        self._tests_patterns: tuple[str, ...] = ()
         self._tier3_spec: pathspec.GitIgnoreSpec | None = None
         self._tier2_spec: pathspec.GitIgnoreSpec | None = None
         self._tier1_spec: pathspec.GitIgnoreSpec | None = None
         self._derived_spec: pathspec.GitIgnoreSpec | None = None
+        self._tests_spec: pathspec.GitIgnoreSpec | None = None
         self._tier3_pattern_sources: tuple[PolicySource, ...] = ()
         self._tier2_pattern_sources: tuple[PolicySource, ...] = ()
         self._tier1_pattern_sources: tuple[PolicySource, ...] = ()
@@ -641,6 +685,7 @@ class PolicyEngine:
         t2: list[str] = []
         t1: list[str] = []
         derived: list[str] = []
+        tests: list[str] = []
         t3_compiled: list[pathspec.Pattern] = []
         t3_sources: list[PolicySource] = []
         t2_compiled: list[pathspec.Pattern] = []
@@ -649,6 +694,7 @@ class PolicyEngine:
         t1_sources: list[PolicySource] = []
         derived_compiled: list[pathspec.Pattern] = []
         derived_sources: list[PolicySource] = []
+        tests_compiled: list[pathspec.Pattern] = []
         layer_specs: list[
             tuple[
                 PolicySource,
@@ -675,14 +721,19 @@ class PolicyEngine:
                 derived.clear()
                 derived_compiled.clear()
                 derived_sources.clear()
+            if layer.replace_tests_include:
+                tests.clear()
+                tests_compiled.clear()
             t3.extend(layer.tier3_ignore)
             t2.extend(layer.tier2_include)
             t1.extend(layer.tier1_include)
             derived.extend(layer.derived_include)
+            tests.extend(layer.tests_include)
             layer_t3 = _compile_spec(layer.tier3_ignore)
             layer_t2 = _compile_spec(layer.tier2_include)
             layer_t1 = _compile_spec(layer.tier1_include)
             layer_derived = _compile_spec(layer.derived_include)
+            layer_tests = _compile_spec(layer.tests_include)
             if layer_t3 is not None:
                 t3_compiled.extend(layer_t3.patterns)
                 t3_sources.extend([layer.source] * len(layer_t3.patterns))
@@ -695,6 +746,8 @@ class PolicyEngine:
             if layer_derived is not None:
                 derived_compiled.extend(layer_derived.patterns)
                 derived_sources.extend([layer.source] * len(layer_derived.patterns))
+            if layer_tests is not None:
+                tests_compiled.extend(layer_tests.patterns)
             layer_specs.append((layer.source, layer_t3, layer_t2, layer_t1))
 
         self._max_text_bytes = max_text
@@ -703,10 +756,12 @@ class PolicyEngine:
         self._tier2_patterns = tuple(t2)
         self._tier1_patterns = tuple(t1)
         self._derived_patterns = tuple(derived)
+        self._tests_patterns = tuple(tests)
         self._tier3_spec = pathspec.GitIgnoreSpec(t3_compiled) if t3_compiled else None
         self._tier2_spec = pathspec.GitIgnoreSpec(t2_compiled) if t2_compiled else None
         self._tier1_spec = pathspec.GitIgnoreSpec(t1_compiled) if t1_compiled else None
         self._derived_spec = pathspec.GitIgnoreSpec(derived_compiled) if derived_compiled else None
+        self._tests_spec = pathspec.GitIgnoreSpec(tests_compiled) if tests_compiled else None
         self._tier3_pattern_sources = tuple(t3_sources)
         self._tier2_pattern_sources = tuple(t2_sources)
         self._tier1_pattern_sources = tuple(t1_sources)
@@ -721,6 +776,7 @@ class PolicyEngine:
         tier1_pattern_sources = self._tier1_pattern_sources
         derived_spec = self._derived_spec
         derived_pattern_sources = self._derived_pattern_sources
+        tests_spec = self._tests_spec
 
         @lru_cache(maxsize=CLASSIFY_PATH_CACHE_MAXSIZE)
         def _classify_cached(rel: str, is_dir: bool, is_reg: bool) -> PolicyDecision:
@@ -728,7 +784,7 @@ class PolicyEngine:
             if rel == REPO_POLICY_RELPATH and is_reg:
                 return _PF_TOML_DECISION
 
-            # Conflict rule #1: Tier 3 ignore beats everything (including Tier 2 include and [derived]).
+            # Conflict rule #1: Tier 3 ignore beats everything (including Tier 2 include, [derived], and [tests]).
             t3_src = _match_path_with_ancestors_source(tier3_spec, tier3_pattern_sources, rel, is_dir=is_dir)
             if t3_src is not None:
                 return PolicyDecision(
@@ -749,6 +805,10 @@ class PolicyEngine:
             eff_derived_src = derived_src if is_derived else None
             explicit_not_derived = derived_match is False
 
+            # Orthogonal `[tests]`: explicit custom test scripts tracked by standalone script parser.
+            tests_match, _ = _match_layered_rule(tests_spec, rel)
+            is_test_script = tests_match is True
+
             # Conflict rule #2: Tier 2 include beats Tier 1 default/include.
             t2_src = _match_path_direct_source(tier2_spec, tier2_pattern_sources, rel, is_dir=False)
             if t2_src is not None:
@@ -761,6 +821,7 @@ class PolicyEngine:
                     is_derived=is_derived,
                     derived_source=eff_derived_src,
                     explicit_not_derived=explicit_not_derived,
+                    is_test_script=is_test_script,
                 )
 
             # Explicit `[tier1] include`: pins path as explicit Tier 1 while still requiring
@@ -776,6 +837,7 @@ class PolicyEngine:
                     is_derived=is_derived,
                     derived_source=eff_derived_src,
                     explicit_not_derived=explicit_not_derived,
+                    is_test_script=is_test_script,
                 )
 
             # Otherwise provisionally Tier 1, pending content safety valve.
@@ -788,6 +850,7 @@ class PolicyEngine:
                 is_derived=is_derived,
                 derived_source=eff_derived_src,
                 explicit_not_derived=explicit_not_derived,
+                is_test_script=is_test_script,
             )
 
         self._classify_path_cached = _classify_cached
@@ -811,6 +874,10 @@ class PolicyEngine:
     @property
     def derived_patterns(self) -> tuple[str, ...]:
         return self._derived_patterns
+
+    @property
+    def tests_patterns(self) -> tuple[str, ...]:
+        return self._tests_patterns
 
     @classmethod
     def from_sources(
@@ -908,6 +975,7 @@ class PolicyEngine:
                 is_derived=decision.is_derived,
                 derived_source=decision.derived_source,
                 explicit_not_derived=decision.explicit_not_derived,
+                is_test_script=decision.is_test_script,
             )
         return PolicyDecision(
             tier=Tier.ARTIFACT,
@@ -918,6 +986,7 @@ class PolicyEngine:
             is_derived=decision.is_derived,
             derived_source=decision.derived_source,
             explicit_not_derived=decision.explicit_not_derived,
+            is_test_script=decision.is_test_script,
         )
 
     def classify_file(
@@ -943,6 +1012,7 @@ class PolicyEngine:
                 is_derived=decision.is_derived,
                 derived_source=decision.derived_source,
                 explicit_not_derived=decision.explicit_not_derived,
+                is_test_script=decision.is_test_script,
             )
         with file_path.open("rb") as fh:
             return self.classify_content(path, fh, mode=mode, size=file_size)
@@ -968,3 +1038,7 @@ class PolicyEngine:
     def is_derived(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
         """Return True iff `path` is classified as derived (`is_explicit_derived or is_builtin_derived`)."""
         return self.classify_path(path, mode=mode).is_derived
+
+    def is_test_script(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
+        """Return True iff `path` matches an active `[tests]` rule (not Tier 3 ignored or non-regular)."""
+        return self.classify_path(path, mode=mode).is_test_script

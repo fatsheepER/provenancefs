@@ -121,11 +121,13 @@ def build_effective_policy_layer(
             tier2_include=user_layer.tier2_include,
             tier1_include=user_layer.tier1_include,
             derived_include=merged_derived,
+            tests_include=user_layer.tests_include,
             max_text_bytes=user_layer.max_text_bytes,
             sample_bytes=user_layer.sample_bytes,
             replace_tier3_ignore=user_layer.replace_tier3_ignore,
             replace_tier2_include=user_layer.replace_tier2_include,
             replace_derived_include=user_layer.replace_derived_include,
+            replace_tests_include=user_layer.replace_tests_include,
             origin_label=EFFECTIVE_POLICY_FILENAME,
         ),
         auto_derived,
@@ -185,6 +187,13 @@ def render_effective_policy_toml(
         derived_lines.append("replace = true")
     derived_lines.append(f"include = {_toml_str_list(layer.derived_include)}")
     blocks.append("\n".join(derived_lines))
+
+    if layer.tests_include or layer.replace_tests_include:
+        tests_lines = ["[tests]"]
+        if layer.replace_tests_include:
+            tests_lines.append("replace = true")
+        tests_lines.append(f"include = {_toml_str_list(layer.tests_include)}")
+        blocks.append("\n".join(tests_lines))
 
     return "\n\n".join(blocks) + "\n"
 
