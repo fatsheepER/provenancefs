@@ -247,6 +247,7 @@ def test_pf_context_capture_after_cap_and_six_level_priority(tmp_path: Path) -> 
             "p4_note.py": "Z = 1\n",
             "p5_dead.py": "def dead_fn():\n    return 1\n",
             "src_up.py": "UP = 1\n",
+            "results/.keep": "",
         },
     )
     try:

@@ -335,16 +335,16 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
                     f"  +{len(tier_b)} unpublished peer draft(s) outside trunk dirs (pf status --all)"
                 )
 
-    # 5. DRAFTS (default max 8, prioritizing existing trunk paths/dirs & Tier 2 artifacts).
+    # 5. DRAFTS (default max 8, prioritizing trunk edits, explicit derived, and trunk-dir/root drafts).
     draft_evo: dict[str, dict[str, Any]] = getattr(report, "draft_evolution", {}) or {}
     if visible_drafts:
         def _draft_sort_key(d: Any) -> tuple[int, str]:
             evo = draft_evo.get(d.path) or {}
             if getattr(d, "base_version", None) is not None:
                 return (0, d.path)
-            if getattr(d, "tier", None) == Tier.ARTIFACT:
+            if bool(evo.get("is_explicit_derived")):
                 return (1, d.path)
-            if evo.get("in_trunk_dir"):
+            if evo.get("in_trunk_dir") or "/" not in str(getattr(d, "path", "")):
                 return (2, d.path)
             return (3, d.path)
 
@@ -355,16 +355,19 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             evo_parts: list[str] = [d.tier.label]
             if d.deleted:
                 evo_parts.append("deleted")
-            elif evo:
-                cl = evo.get("changed_lines")
-                syms = evo.get("symbols") or []
-                if cl:
-                    evo_parts.append(str(cl))
-                if syms:
-                    shown_s = " ".join(str(s) for s in syms[:4])
-                    if len(syms) > 4:
-                        shown_s += f" (+{len(syms) - 4})"
-                    evo_parts.append(shown_s)
+            else:
+                if d.tier == Tier.SOURCE and evo and evo.get("is_explicit_derived"):
+                    evo_parts.append("derived")
+                if evo:
+                    cl = evo.get("changed_lines")
+                    syms = evo.get("symbols") or []
+                    if cl:
+                        evo_parts.append(str(cl))
+                    if syms:
+                        shown_s = " ".join(str(s) for s in syms[:4])
+                        if len(syms) > 4:
+                            shown_s += f" (+{len(syms) - 4})"
+                        evo_parts.append(shown_s)
             draft_items.append(f"{d.handle} [{', '.join(evo_parts)}]")
         _append_section_lines(
             lines,
@@ -562,6 +565,26 @@ def _format_freshness_summary(freshness: dict[str, Any] | None) -> str | None:
     return f"fresh vs {head_tag} ({total}/{total} input(s) match trunk: {', '.join(shown)}{more})"
 
 
+def _append_conflict_producer_lines(
+    lines: list[str],
+    side: str,
+    producer: dict[str, Any],
+    *,
+    fallback_ver: dict[str, Any] | None = None,
+) -> None:
+    cmd = compact_text(producer.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
+    lines.append(
+        f"  {side} producer: {producer.get('version') or 'absent'} "
+        f"({producer.get('size', 0)}B, sha256={producer.get('sha256_short', 'none')}) "
+        f"cmd={cmd} exit={producer.get('exit_code')} "
+        f"at={producer.get('timestamp') or 'unknown'}"
+    )
+    lines.append(f"    {side} validation: {_format_validation_summary(producer.get('verification') or fallback_ver)}")
+    fresh = _format_freshness_summary(producer.get("freshness"))
+    if fresh:
+        lines.append(f"    {side} freshness: {fresh}")
+
+
 def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     kind = str(item.get("kind") or "conflict")
@@ -583,31 +606,24 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     ver = peer.get("verification") or {}
     lines.append(f"  peer verification: {_format_validation_summary(ver)}")
 
-    if kind in ("artifact", "binary"):
-        ours_p = item.get("ours_producer") or {}
-        peer_p = item.get("peer_producer") or {}
-        ours_cmd = compact_text(ours_p.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
-        peer_cmd = compact_text(peer_p.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
-        lines.append(
-            f"  ours producer: {ours_p.get('version') or 'absent'} "
-            f"({ours_p.get('size', 0)}B, sha256={ours_p.get('sha256_short', 'none')}) "
-            f"cmd={ours_cmd} exit={ours_p.get('exit_code')} "
-            f"at={ours_p.get('timestamp') or 'unknown'}"
-        )
-        lines.append(f"    ours validation: {_format_validation_summary(ours_p.get('verification'))}")
-        ours_fresh = _format_freshness_summary(ours_p.get("freshness"))
-        if ours_fresh:
-            lines.append(f"    ours freshness: {ours_fresh}")
-        lines.append(
-            f"  peer producer: {peer_p.get('version') or 'absent'} "
-            f"({peer_p.get('size', 0)}B, sha256={peer_p.get('sha256_short', 'none')}) "
-            f"cmd={peer_cmd} exit={peer_p.get('exit_code')} "
-            f"at={peer_p.get('timestamp') or 'unknown'}"
-        )
-        lines.append(f"    peer validation: {_format_validation_summary(peer_p.get('verification') or ver)}")
-        peer_fresh = _format_freshness_summary(peer_p.get("freshness"))
-        if peer_fresh:
-            lines.append(f"    peer freshness: {peer_fresh}")
+    ours_raw = item.get("ours_producer")
+    peer_raw = item.get("peer_producer")
+    has_ours = isinstance(ours_raw, dict) and bool(ours_raw)
+    has_peer = isinstance(peer_raw, dict) and bool(peer_raw)
+    if kind in ("artifact", "binary") or has_ours or has_peer:
+        if kind in ("artifact", "binary") or has_ours:
+            _append_conflict_producer_lines(
+                lines,
+                "ours",
+                ours_raw if isinstance(ours_raw, dict) else {},
+            )
+        if kind in ("artifact", "binary") or has_peer:
+            _append_conflict_producer_lines(
+                lines,
+                "peer",
+                peer_raw if isinstance(peer_raw, dict) else {},
+                fallback_ver=ver,
+            )
 
     diff_slice = item.get("diff") or []
     if diff_slice:
