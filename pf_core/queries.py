@@ -1203,24 +1203,65 @@ class FileQueries:
                 raise ValueError(f"unknown activity handle: {clean!r}")
             out = self.store.get_activity_output(clean) or {"stdout": "", "stderr": ""}
             return "activity", {"activity": act.to_dict(), "stdout": out["stdout"], "stderr": out["stderr"]}
-        row = self.resolve(clean, cwd=cwd)
-        vid = int(row["id"])
-        sem = self.store.get_version_semantics([vid]).get(vid)
-        notes = self.store.get_file_notes([vid]).get(vid, [])
+        with self.store.read_transaction():
+            _, explicit_ver = parse_file_ref(clean, cwd=cwd)
+            explicit_version = explicit_ver is not None
+            row = self.resolve(clean, cwd=cwd)
+            vid = int(row["id"])
+            resolved_path = str(row["path"])
+            sess = self.store.session(self.session)
+            basis_pub = int(sess["basis"])
+            change_row = self.db.execute(
+                "SELECT version FROM changes WHERE session = ? AND path = ?",
+                (self.session, resolved_path),
+            ).fetchone()
+            is_local_draft = bool(change_row is not None and int(change_row["version"]) == vid)
+            latest_pub = self._query_latest_trunk_pub_in_tx(resolved_path)
+            if latest_pub is not None:
+                latest_vid = int(latest_pub["id"])
+                trunk_head_handle: str | None = f"{resolved_path}@v{int(latest_pub['version'])}"
+                trunk_head_pub: int | None = int(latest_pub["publication"])
+                trunk_head_author: str | None = short_session_label(
+                    latest_pub["pub_session"], latest_pub["worker_id"]
+                )
+                trunk_head_deleted = int(latest_pub["mode"]) == 0
+                behind_trunk = (
+                    not explicit_version
+                    and latest_vid != vid
+                    and trunk_head_pub > basis_pub
+                )
+            else:
+                trunk_head_handle = None
+                trunk_head_pub = None
+                trunk_head_author = None
+                trunk_head_deleted = False
+                behind_trunk = False
+            sem = self.store.get_version_semantics([vid]).get(vid)
+            notes = self.store.get_file_notes([vid]).get(vid, [])
+            merge_parents = lineage(self.store, vid)
+            content = self.cat(clean, cwd=cwd)
         return (
             "version",
             {
-                "handle": f"{row['path']}@v{row['version']}",
+                "handle": f"{resolved_path}@v{row['version']}",
                 "version_id": vid,
-                "path": str(row["path"]),
+                "path": resolved_path,
                 "version": int(row["version"]),
                 "tier": int(row["tier"]),
                 "size": int(row["size"]),
                 "sha256_short": str(row["sha256"])[:7] if row["sha256"] else "none",
+                "explicit_version": explicit_version,
+                "is_local_draft": is_local_draft,
+                "basis_pub": basis_pub,
+                "trunk_head_handle": trunk_head_handle,
+                "trunk_head_pub": trunk_head_pub,
+                "trunk_head_author": trunk_head_author,
+                "trunk_head_deleted": trunk_head_deleted,
+                "behind_trunk": behind_trunk,
                 "symbols": list(format_symbol_tokens(sem)),
-                "merge_parents": lineage(self.store, vid),
+                "merge_parents": merge_parents,
                 "notes": notes,
-                "content": self.cat(clean, cwd=cwd),
+                "content": content,
             },
         )
 
@@ -1392,9 +1433,10 @@ class FileQueries:
         """Return read-only metadata for active peers with recent unpublished drafts (ZERO draft content leak).
 
         Filters to Tier 1 (`Tier.SOURCE`) drafts by default and enforces a 30-minute active window
-        (`max_idle_sec = 1800`). Classifies peers with zero directory hardcoding into:
-        - Tier A: (a) overlaps this session's drafts/touched paths, (b) editing/deleting an existing
-          trunk file (`base IS NOT NULL`), or (c) creating a file whose parent directory exists in trunk `history`.
+        (`max_idle_sec = 1800`). Classifies peers symmetrically with `DEAD_END` trunk-scope gating
+        (zero directory hardcoding) into:
+        - Tier A: (a) editing/deleting an existing trunk file (`base IS NOT NULL`), or
+          (b) creating a file whose parent directory exists in trunk `history` (including workspace root).
         - Tier B: creating a file in a new unpublished private directory outside trunk dirs.
         Sorted by `(tier, -mtime_ns)`.
         """
@@ -1450,8 +1492,7 @@ class FileQueries:
         if not filtered_rows:
             return []
 
-        session_touched = self._session_touched_paths() if path_filter is None else path_filter
-        trunk_dirs = self._trunk_dirs_in_tx() if path_filter is None else set()
+        trunk_dirs = self._trunk_dirs_in_tx()
 
         vids = [int(r["version_id"]) for r in filtered_rows]
         sem_map = self.store.get_version_semantics(vids)
@@ -1463,12 +1504,7 @@ class FileQueries:
             sem = sem_map.get(int(r["version_id"]))
             sym_tokens = format_symbol_tokens(sem)
             action = "deleting" if mode == 0 else ("creating" if r["base"] is None else "editing")
-            is_tier_a = (
-                path_filter is not None
-                or rel in session_touched
-                or r["base"] is not None
-                or parent_path(rel) in trunk_dirs
-            )
+            is_tier_a = (r["base"] is not None) or (parent_path(rel) in trunk_dirs)
             peer_tier = "A" if is_tier_a else "B"
             peers.append(
                 InFlightPeer(
@@ -1773,6 +1809,8 @@ class FileQueries:
             max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
         )
         for peer in active_peers:
+            if peer.tier != "A":
+                continue
             inf_key = f"{peer.session_id}:{peer.path}"
             if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, inf_key):
                 continue

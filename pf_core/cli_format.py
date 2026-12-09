@@ -946,9 +946,48 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
 
 
 def format_show_version_text(data: dict[str, Any]) -> str:
+    explicit_version = bool(data.get("explicit_version", False))
+    behind_trunk = bool(data.get("behind_trunk", False))
+    trunk_head_handle = data.get("trunk_head_handle")
+    trunk_head_pub = data.get("trunk_head_pub")
+    trunk_head_author = data.get("trunk_head_author")
+    trunk_head_deleted = bool(data.get("trunk_head_deleted", False))
+
+    view_tag = ""
+    if not explicit_version and behind_trunk:
+        basis_pub = data.get("basis_pub")
+        if data.get("is_local_draft"):
+            view_tag = f" [local draft, basis pub #{basis_pub}]"
+        else:
+            view_tag = f" [local basis, pub #{basis_pub}]"
+
     lines = [
-        f"version: {data['handle']} | tier={data['tier']} | size={data['size']}B | sha256={data['sha256_short']}"
+        f"version: {data['handle']}{view_tag} | tier={data['tier']} | size={data['size']}B | sha256={data['sha256_short']}"
     ]
+
+    head_meta_parts: list[str] = []
+    if trunk_head_author:
+        head_meta_parts.append(str(trunk_head_author))
+    if trunk_head_pub is not None:
+        head_meta_parts.append(f"pub #{trunk_head_pub}")
+    head_meta = f" [{', '.join(head_meta_parts)}]" if head_meta_parts else ""
+
+    if not explicit_version and behind_trunk and trunk_head_handle:
+        if trunk_head_deleted:
+            lines.append(
+                f"warning: trunk head deleted this path at {trunk_head_handle}{head_meta} (run `pf sync`)"
+            )
+        else:
+            lines.append(
+                f"warning: trunk head is ahead at {trunk_head_handle}{head_meta} "
+                f"(run `pf show {trunk_head_handle}` or `pf sync`)"
+            )
+    elif explicit_version and trunk_head_handle and trunk_head_handle != data.get("handle"):
+        if trunk_head_deleted:
+            lines.append(f"note: trunk head deleted this path at {trunk_head_handle}{head_meta}")
+        else:
+            lines.append(f"note: trunk head is {trunk_head_handle}{head_meta}")
+
     if data.get("symbols"):
         lines.append(f"symbols: {', '.join(data['symbols'])}")
     if data.get("merge_parents"):
