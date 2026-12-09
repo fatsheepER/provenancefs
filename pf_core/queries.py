@@ -1805,8 +1805,9 @@ class FileQueries:
         record_touch: bool = True,
         order_counter: list[int],
         include_artifact_upstream: bool = True,
+        pending_touches: list[tuple[str, int]] | None = None,
     ) -> list[_PendingNotice]:
-        """Collect all eligible passive-notice candidates for `path` WITHOUT claiming deliveries."""
+        """Collect all eligible passive-notice candidates for `path` WITHOUT writing to SQLite."""
         candidates: list[_PendingNotice] = []
 
         def _next_order() -> int:
@@ -1827,11 +1828,17 @@ class FileQueries:
             """,
             (self.session, path),
         ).fetchone()
-        if record_touch and local_row is not None:
-            self.db.execute(
-                "INSERT OR IGNORE INTO named_touches(session, path, version) VALUES(?, ?, ?)",
-                (self.session, path, int(local_row["id"])),
+        if record_touch and local_row is not None and pending_touches is not None:
+            vid = int(local_row["id"])
+            already_touched = (
+                self.db.execute(
+                    "SELECT 1 FROM named_touches WHERE session = ? AND path = ? AND version = ?",
+                    (self.session, path, vid),
+                ).fetchone()
+                is not None
             )
+            if not already_touched:
+                pending_touches.append((path, vid))
 
         # ------------------------------------------------------------------
         # Priority 1 — Channel 1 Branch A: Conflict rescue (live `pf_conflicts`)
@@ -2178,6 +2185,16 @@ class FileQueries:
 
         return candidates
 
+    def _persist_pending_touches_in_tx(self, pending_touches: Sequence[tuple[str, int]]) -> None:
+        """Batch-persist collected `(path, version_id)` touches idempotently inside a write tx."""
+        if not pending_touches:
+            return
+        deduped_rows = list(dict.fromkeys((self.session, path, vid) for path, vid in pending_touches))
+        self.db.executemany(
+            "INSERT OR IGNORE INTO named_touches(session, path, version) VALUES(?, ?, ?)",
+            deduped_rows,
+        )
+
     def _finalize_candidates_in_tx(
         self,
         candidates: Sequence[_PendingNotice],
@@ -2196,9 +2213,14 @@ class FileQueries:
         for cand in ordered:
             if cand.delivery_key in seen_keys or cand.delivery_key in covered_inline_keys:
                 continue
+            if self._is_notice_delivered_in_tx(cand.delivery_key[0], cand.delivery_key[1]):
+                continue
             seen_keys.add(cand.delivery_key)
             covered_inline_keys.update(cand.extra_claim_keys)
             deduped.append(cand)
+
+        if not deduped:
+            return PassiveContextResult(notices=(), text="")
 
         kept_indices, text = _cap_pf_context_indices(
             [c.notice.line for c in deduped],
@@ -2208,10 +2230,10 @@ class FileQueries:
         rendered: list[PassiveNotice] = []
         for idx in kept_indices:
             cand = deduped[idx]
-            self._claim_notice_delivery_in_tx(cand.delivery_key[0], cand.delivery_key[1])
-            for extra_kind, extra_key in cand.extra_claim_keys:
-                self._claim_notice_delivery_in_tx(extra_kind, extra_key)
-            rendered.append(cand.notice)
+            if self._claim_notice_delivery_in_tx(cand.delivery_key[0], cand.delivery_key[1]):
+                for extra_kind, extra_key in cand.extra_claim_keys:
+                    self._claim_notice_delivery_in_tx(extra_kind, extra_key)
+                rendered.append(cand.notice)
 
         return PassiveContextResult(notices=tuple(rendered), text=text)
 
@@ -2225,11 +2247,14 @@ class FileQueries:
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     ) -> list[PassiveNotice]:
         _ = touched_symbols
+        pending_touches: list[tuple[str, int]] = []
         candidates = self._collect_touch_candidates_in_tx(
             path,
             record_touch=record_touch,
             order_counter=[0],
+            pending_touches=pending_touches,
         )
+        self._persist_pending_touches_in_tx(pending_touches)
         res = self._finalize_candidates_in_tx(candidates, max_lines=max_lines, max_chars=max_chars)
         return list(res.notices)
 
@@ -2247,12 +2272,18 @@ class FileQueries:
         """Evaluate all high-SNR passive reminder channels when `session` reads or writes `path`."""
         _ = (op, touched_symbols)
         rel = normalize_workspace_path(path, cwd=cwd)
-        with self.store.transaction(invalidate_meta=False):
+        pending_touches: list[tuple[str, int]] = []
+        with self.store.read_transaction():
             candidates = self._collect_touch_candidates_in_tx(
                 rel,
                 record_touch=record_touch,
                 order_counter=[0],
+                pending_touches=pending_touches,
             )
+        if not pending_touches and not candidates:
+            return PassiveContextResult(notices=(), text="")
+        with self.store.transaction(invalidate_meta=False):
+            self._persist_pending_touches_in_tx(pending_touches)
             return self._finalize_candidates_in_tx(candidates, max_lines=max_lines, max_chars=max_chars)
 
     passive_context_for_path = on_file_touch
@@ -2284,9 +2315,10 @@ class FileQueries:
         if not norm_paths:
             return PassiveContextResult(notices=(), text="")
 
-        with self.store.transaction(invalidate_meta=False):
+        pending_touches: list[tuple[str, int]] = []
+        all_candidates: list[_PendingNotice] = []
+        with self.store.read_transaction():
             order_counter = [0]
-            all_candidates: list[_PendingNotice] = []
             for rel in norm_paths:
                 all_candidates.extend(
                     self._collect_touch_candidates_in_tx(
@@ -2294,6 +2326,7 @@ class FileQueries:
                         record_touch=record_touch,
                         order_counter=order_counter,
                         include_artifact_upstream=False,
+                        pending_touches=pending_touches,
                     )
                 )
 
@@ -2337,6 +2370,11 @@ class FileQueries:
                     )
                 )
 
+        if not pending_touches and not all_candidates:
+            return PassiveContextResult(notices=(), text="")
+
+        with self.store.transaction(invalidate_meta=False):
+            self._persist_pending_touches_in_tx(pending_touches)
             return self._finalize_candidates_in_tx(
                 all_candidates,
                 max_lines=max_lines,
