@@ -40,7 +40,12 @@ from .contracts import (
 )
 from .mount import MountedSession, send_control_request
 from .observer import CommandObservation, ExecutionUnitSummary, StdioWriteFrame, summarize_trace
-from .plugin_api import PluginRegistry, TestParseContext, TestParseResult
+from .plugin_api import (
+    PluginRegistry,
+    TestParseContext,
+    TestParseResult,
+    extract_explicit_check_unit_ids,
+)
 from .store import Store
 from .view import CommandFreezeResult, View
 
@@ -1517,6 +1522,16 @@ class ActivityRecorder:
                 )
 
             # 4. Optional TestParserPlugin refinement (never fails or blocks base activity recording).
+            parse_extra: dict[str, Any] = dict(extra) if extra else {}
+            parse_extra.setdefault("policy", policy)
+            parse_extra.setdefault("is_derived_path", policy.is_derived)
+            parse_extra.setdefault("is_policy_test_path", policy.is_test_script)
+            parse_extra["explicit_check"] = bool(parse_extra.get("explicit_check"))
+            parse_extra.setdefault(
+                "explicit_check_unit_ids",
+                extract_explicit_check_unit_ids(exec_units),
+            )
+            parse_extra.setdefault("workspace_root", workspace_root)
             parse_ctx = TestParseContext(
                 act_id=scope.act_id,
                 cmd=scope.cmd,
@@ -1527,7 +1542,7 @@ class ActivityRecorder:
                 read_paths=tuple(r.path for r in read_refs),
                 write_paths=tuple(w.path for w in write_refs),
                 exec_paths=tuple(sorted(obs_execs)),
-                extra=extra or {},
+                extra=parse_extra,
                 exec_units=exec_units,
                 has_stdio_capture=has_stdio_capture,
             )
@@ -1552,6 +1567,10 @@ class ActivityRecorder:
                 for group in seen_groups:
                     unit = unit_by_group[group]
                     unit_end_ns = unit.ended_ns if unit.ended_ns > 0 else None
+                    unit_written = {_safe_relpath(p) for p in unit.written_paths if _safe_relpath(p)}
+                    unit_explicit_written = {
+                        _safe_relpath(p) for p in unit.explicit_written_paths if _safe_relpath(p)
+                    }
                     unit_inputs: set[str] = set()
                     for raw_in in unit.causal_read_paths:
                         in_rel = _safe_relpath(raw_in)
@@ -1563,6 +1582,15 @@ class ActivityRecorder:
 
                     for in_rel in sorted(unit_inputs):
                         if in_rel in excluded_scratch or in_rel in pruned_ephemeral:
+                            continue
+                        if in_rel in unit_explicit_written or (
+                            in_rel in unit_written
+                            and (
+                                in_rel in write_candidates
+                                or in_rel in pruned_ephemeral
+                                or in_rel not in rw_only_paths
+                            )
+                        ):
                             continue
                         in_vid = read_vid_by_path.get(in_rel)
                         if in_vid is None:
