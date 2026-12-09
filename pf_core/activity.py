@@ -95,7 +95,7 @@ class MountedSessionBoundary:
 class ControlSockBoundary:
     """Raw AF_UNIX mount control socket adapter implementing `CommandBoundary`."""
 
-    def __init__(self, sock_path: str | Path, *, timeout: float = 30.0) -> None:
+    def __init__(self, sock_path: str | Path, *, timeout: float = 120.0) -> None:
         self._sock_path = Path(sock_path)
         self._timeout = timeout
 
