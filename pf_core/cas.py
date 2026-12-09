@@ -22,11 +22,13 @@ import os
 import shutil
 import stat
 import struct
+import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, overload
 
 from .contracts import CAS_ROOT_RELPATH, cas_relpath_for_sha256, validate_sha256
 
@@ -39,6 +41,25 @@ FIEMAP_EXTENT_SHARED = 0x00002000
 
 STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming buffer
 _TMP_PREFIX = ".pf-cas-tmp-"
+_LOCK_STATE = threading.local()
+
+
+def _thread_sh_locks() -> dict[str, list[int]]:
+    """Per-thread map of canonical lock path -> [fd, nesting_depth] for re-entrant LOCK_SH."""
+    locks: dict[str, list[int]] | None = getattr(_LOCK_STATE, "sh_locks", None)
+    if locks is None:
+        locks = {}
+        _LOCK_STATE.sh_locks = locks
+    return locks
+
+
+def _thread_ex_depths() -> dict[str, int]:
+    """Per-thread map of canonical lock path -> nesting_depth for LOCK_EX self-deadlock guard."""
+    depths: dict[str, int] | None = getattr(_LOCK_STATE, "ex_depths", None)
+    if depths is None:
+        depths = {}
+        _LOCK_STATE.ex_depths = depths
+    return depths
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,10 +190,127 @@ class CasStore:
     def __init__(self, state_dir: str | Path) -> None:
         self.state_dir = Path(state_dir).resolve()
         self.root = self.state_dir / CAS_ROOT_RELPATH
+        self.lock_path = self.root.parent / ".cas.lock"
+        self._lock_key = os.path.realpath(self.lock_path)
         self.stats = CasStats()
 
     def ensure_initialized(self) -> None:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _open_lock_fd(self) -> int:
+        self.root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+
+    @contextlib.contextmanager
+    def ingest_lock(self) -> Iterator[None]:
+        """Acquire shared cross-process/cross-thread CAS lock (`LOCK_SH`, re-entrant per thread)."""
+        key = self._lock_key
+        sh_locks = _thread_sh_locks()
+        existing = sh_locks.get(key)
+        if existing is not None:
+            existing[1] += 1
+            try:
+                yield
+            finally:
+                existing[1] -= 1
+                if existing[1] <= 0:
+                    sh_locks.pop(key, None)
+                    try:
+                        fcntl.flock(existing[0], fcntl.LOCK_UN)
+                    finally:
+                        os.close(existing[0])
+            return
+
+        if _thread_ex_depths().get(key, 0) > 0:
+            raise RuntimeError(f"cannot acquire CAS ingest_lock while current thread holds gc_lock on {key}")
+
+        fd = self._open_lock_fd()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        except BaseException:
+            os.close(fd)
+            raise
+
+        entry = [fd, 1]
+        sh_locks[key] = entry
+        try:
+            yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                sh_locks.pop(key, None)
+                try:
+                    fcntl.flock(entry[0], fcntl.LOCK_UN)
+                finally:
+                    os.close(entry[0])
+
+    @contextlib.contextmanager
+    def gc_lock(self, blocking: bool = True) -> Iterator[bool]:
+        """Acquire exclusive cross-process/cross-thread CAS GC lock (`LOCK_EX`).
+
+        Yields `True` when acquired. Yields `False` when `blocking=False` and the lock is busy
+        or the current thread already holds a CAS lock. Raises `RuntimeError` immediately when
+        `blocking=True` and the current thread already holds `ingest_lock` or `gc_lock` to
+        prevent `LOCK_SH -> LOCK_EX` self-deadlock.
+        """
+        key = self._lock_key
+        if key in _thread_sh_locks():
+            if not blocking:
+                yield False
+                return
+            raise RuntimeError(
+                f"cannot acquire blocking CAS gc_lock while current thread holds ingest_lock on {key}"
+            )
+        ex_depths = _thread_ex_depths()
+        if ex_depths.get(key, 0) > 0:
+            if not blocking:
+                yield False
+                return
+            raise RuntimeError(
+                f"cannot acquire blocking CAS gc_lock while current thread already holds gc_lock on {key}"
+            )
+
+        fd = self._open_lock_fd()
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, flags)
+        except BlockingIOError:
+            os.close(fd)
+            yield False
+            return
+        except OSError as exc:
+            os.close(fd)
+            if not blocking and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                yield False
+                return
+            raise
+        except BaseException:
+            os.close(fd)
+            raise
+
+        ex_depths[key] = 1
+        try:
+            yield True
+        finally:
+            ex_depths.pop(key, None)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _open_temp_file(self, parent: Path) -> tuple[Path, int]:
+        """Create a unique temp file in `parent`, retrying once on transient FileNotFoundError."""
+        for attempt in range(2):
+            parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            tmp = parent / f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:12]}"
+            try:
+                fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+                return tmp, fd
+            except FileNotFoundError:
+                if attempt == 0:
+                    continue
+                raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def object_path(self, sha256: str) -> Path:
         """Return canonical host path for a 64-hex SHA-256 digest."""
@@ -208,27 +346,28 @@ class CasStore:
         sha = hashlib.sha256(data).hexdigest()
         size = len(data)
         target = self.object_path(sha)
-        if target.is_file() and not target.is_symlink() and target.stat().st_size == size:
-            self.stats.dedup_hits += 1
-            return CasPutResult(sha256=sha, size=size, path=target, method="existing", deduplicated=True)
+        with self.ingest_lock():
+            if target.is_file() and not target.is_symlink():
+                try:
+                    if target.stat().st_size == size:
+                        self.stats.dedup_hits += 1
+                        return CasPutResult(sha256=sha, size=size, path=target, method="existing", deduplicated=True)
+                except OSError:
+                    pass
 
-        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        tmp = target.parent / f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:12]}"
-        try:
-            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+            tmp: Path | None = None
             try:
+                tmp, fd = self._open_temp_file(target.parent)
                 with os.fdopen(fd, "wb") as out:
                     out.write(data)
+                os.chmod(tmp, 0o444)
+                os.replace(tmp, target)
             except BaseException:
-                _unlink_force(tmp)
+                if tmp is not None:
+                    _unlink_force(tmp)
                 raise
-            os.chmod(tmp, 0o444)
-            os.replace(tmp, target)
-        except BaseException:
-            _unlink_force(tmp)
-            raise
-        self.stats.copy_puts += 1
-        return CasPutResult(sha256=sha, size=size, path=target, method="copy", deduplicated=False)
+            self.stats.copy_puts += 1
+            return CasPutResult(sha256=sha, size=size, path=target, method="copy", deduplicated=False)
 
     def put_file(
         self,
@@ -261,60 +400,65 @@ class CasStore:
             sha, size = stream_sha256(src)
 
         target = self.object_path(sha)
-        if target.is_file() and not target.is_symlink():
-            try:
-                if target.stat().st_size == size:
-                    self.stats.dedup_hits += 1
-                    return CasPutResult(sha256=sha, size=size, path=target, method="existing", deduplicated=True)
-            except OSError:
-                pass
-
-        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        tmp = target.parent / f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:12]}"
-        method = "copy"
-        try:
-            cloned = False
-            if prefer_reflink:
-                fd_dst = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        with self.ingest_lock():
+            if target.is_file() and not target.is_symlink():
                 try:
-                    with src.open("rb") as src_f:
-                        cloned = try_ficlone(src_f.fileno(), fd_dst)
-                finally:
-                    os.close(fd_dst)
-                if cloned:
-                    method = "ficlone"
-                else:
-                    _unlink_force(tmp)
-
-            if not cloned and immutable_src:
-                try:
-                    os.link(src, tmp)
-                    cloned = True
-                    method = "hardlink"
+                    if target.stat().st_size == size:
+                        self.stats.dedup_hits += 1
+                        return CasPutResult(sha256=sha, size=size, path=target, method="existing", deduplicated=True)
                 except OSError:
-                    cloned = False
+                    pass
 
-            if not cloned:
-                fd_dst = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
-                with os.fdopen(fd_dst, "wb") as dst_f, src.open("rb") as src_f:
-                    shutil.copyfileobj(src_f, dst_f, STREAM_CHUNK_SIZE)
-                method = "copy"
+            tmp: Path | None = None
+            method = "copy"
+            try:
+                cloned = False
+                if prefer_reflink:
+                    tmp, fd_dst = self._open_temp_file(target.parent)
+                    try:
+                        with src.open("rb") as src_f:
+                            cloned = try_ficlone(src_f.fileno(), fd_dst)
+                    finally:
+                        os.close(fd_dst)
+                    if cloned:
+                        method = "ficlone"
+                    else:
+                        _unlink_force(tmp)
+                        tmp = None
 
-            # Make CAS object read-only (for hardlink, avoid changing permissions if it would break caller?
-            # immutable_src=True explicitly opts in to read-only CAS semantics).
-            os.chmod(tmp, 0o444)
-            os.replace(tmp, target)
-        except BaseException:
-            _unlink_force(tmp)
-            raise
+                if not cloned and immutable_src:
+                    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    link_tmp = target.parent / f"{_TMP_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:12]}"
+                    try:
+                        os.link(src, link_tmp)
+                        tmp = link_tmp
+                        cloned = True
+                        method = "hardlink"
+                    except OSError:
+                        cloned = False
 
-        if method == "ficlone":
-            self.stats.ficlone_puts += 1
-        elif method == "hardlink":
-            self.stats.hardlink_puts += 1
-        else:
-            self.stats.copy_puts += 1
-        return CasPutResult(sha256=sha, size=size, path=target, method=method, deduplicated=False)
+                if not cloned:
+                    tmp, fd_dst = self._open_temp_file(target.parent)
+                    with os.fdopen(fd_dst, "wb") as dst_f, src.open("rb") as src_f:
+                        shutil.copyfileobj(src_f, dst_f, STREAM_CHUNK_SIZE)
+                    method = "copy"
+
+                assert tmp is not None
+                # Make CAS object read-only (`immutable_src=True` explicitly opts in to read-only CAS semantics).
+                os.chmod(tmp, 0o444)
+                os.replace(tmp, target)
+            except BaseException:
+                if tmp is not None:
+                    _unlink_force(tmp)
+                raise
+
+            if method == "ficlone":
+                self.stats.ficlone_puts += 1
+            elif method == "hardlink":
+                self.stats.hardlink_puts += 1
+            else:
+                self.stats.copy_puts += 1
+            return CasPutResult(sha256=sha, size=size, path=target, method=method, deduplicated=False)
 
     def materialize(
         self,
@@ -387,26 +531,87 @@ class CasStore:
         if not self.root.is_dir():
             return []
         hashes: list[str] = []
-        for aa in sorted(self.root.iterdir()):
+        try:
+            aa_dirs = sorted(self.root.iterdir())
+        except FileNotFoundError:
+            return []
+        for aa in aa_dirs:
             if not aa.is_dir() or len(aa.name) != 2:
                 continue
-            for bb in sorted(aa.iterdir()):
+            try:
+                bb_dirs = sorted(aa.iterdir())
+            except FileNotFoundError:
+                continue
+            for bb in bb_dirs:
                 if not bb.is_dir() or len(bb.name) != 2:
                     continue
-                for entry in sorted(bb.iterdir()):
+                try:
+                    entries = sorted(bb.iterdir())
+                except FileNotFoundError:
+                    continue
+                for entry in entries:
                     if entry.name.startswith(_TMP_PREFIX):
                         continue
-                    if len(entry.name) == 64 and entry.is_file() and not entry.is_symlink():
+                    try:
+                        is_valid = len(entry.name) == 64 and entry.is_file() and not entry.is_symlink()
+                    except FileNotFoundError:
+                        continue
+                    if is_valid:
                         hashes.append(entry.name)
         return hashes
+
+    @overload
+    def gc(
+        self,
+        referenced_hashes: Iterable[str],
+        *,
+        stale_temp_age_sec: float = 300.0,
+        blocking: Literal[True] = True,
+        _lock_held: bool = False,
+    ) -> CasGcResult: ...
+
+    @overload
+    def gc(
+        self,
+        referenced_hashes: Iterable[str],
+        *,
+        stale_temp_age_sec: float = 300.0,
+        blocking: Literal[False],
+        _lock_held: bool = False,
+    ) -> CasGcResult | None: ...
+
+    @overload
+    def gc(
+        self,
+        referenced_hashes: Iterable[str],
+        *,
+        stale_temp_age_sec: float = 300.0,
+        blocking: bool = True,
+        _lock_held: bool = False,
+    ) -> CasGcResult | None: ...
 
     def gc(
         self,
         referenced_hashes: Iterable[str],
         *,
         stale_temp_age_sec: float = 300.0,
+        blocking: bool = True,
+        _lock_held: bool = False,
+    ) -> CasGcResult | None:
+        """Delete all CAS objects not in `referenced_hashes`."""
+        if not _lock_held:
+            with self.gc_lock(blocking=blocking) as acquired:
+                if not acquired:
+                    return None
+                return self._gc_locked(referenced_hashes, stale_temp_age_sec=stale_temp_age_sec)
+        return self._gc_locked(referenced_hashes, stale_temp_age_sec=stale_temp_age_sec)
+
+    def _gc_locked(
+        self,
+        referenced_hashes: Iterable[str],
+        *,
+        stale_temp_age_sec: float = 300.0,
     ) -> CasGcResult:
-        """Delete all CAS objects not in `referenced_hashes` and prune empty shards."""
         if not self.root.is_dir():
             self.stats.gc_runs += 1
             return CasGcResult(kept_objects=0, removed_objects=0, bytes_freed=0, stale_temps_removed=0)
@@ -418,13 +623,25 @@ class CasStore:
         stale_temps = 0
         now = time.time()
 
-        for aa in list(self.root.iterdir()):
+        try:
+            aa_dirs = list(self.root.iterdir())
+        except FileNotFoundError:
+            aa_dirs = []
+        for aa in aa_dirs:
             if not aa.is_dir():
                 continue
-            for bb in list(aa.iterdir()):
+            try:
+                bb_dirs = list(aa.iterdir())
+            except FileNotFoundError:
+                continue
+            for bb in bb_dirs:
                 if not bb.is_dir():
                     continue
-                for entry in list(bb.iterdir()):
+                try:
+                    entries = list(bb.iterdir())
+                except FileNotFoundError:
+                    continue
+                for entry in entries:
                     name = entry.name
                     if name.startswith(_TMP_PREFIX):
                         try:
@@ -447,16 +664,6 @@ class CasStore:
                     _unlink_force(entry)
                     removed += 1
                     bytes_freed += size
-                try:
-                    if not any(bb.iterdir()):
-                        bb.rmdir()
-                except OSError:
-                    pass
-            try:
-                if not any(aa.iterdir()):
-                    aa.rmdir()
-            except OSError:
-                pass
 
         self.stats.gc_runs += 1
         self.stats.gc_removed_objects += removed

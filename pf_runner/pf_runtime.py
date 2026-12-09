@@ -1346,7 +1346,12 @@ class PFRuntime:
 
         if isolated:
             with contextlib.suppress(Exception):
-                handle.tool_store.set_session_status(handle.session_id, "superseded", run_gc=True)
+                handle.tool_store.set_session_status(
+                    handle.session_id,
+                    "superseded",
+                    run_gc=True,
+                    gc_blocking=False,
+                )
 
         with contextlib.suppress(Exception):
             handle.tool_store.close()
