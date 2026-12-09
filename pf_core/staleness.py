@@ -95,6 +95,72 @@ class LiveFileNode:
         return f"{self.path}@v{self.version}"
 
 
+_NATIVE_EXEC_MAGICS: tuple[bytes, ...] = (b"\x7fELF", b"\x00asm")
+
+
+def is_tracked_derived(
+    node: LiveFileNode,
+    policy: PolicyEngine,
+    *,
+    in_trunk: bool,
+    store: Store,
+) -> bool:
+    """Canonical Axis-2 derived predicate: return True iff live regular file `node` is tracked as derived.
+
+    Resolution order:
+      1. Highest priority exclude: Tier 3 ignore or explicit `[derived]` `!pattern` -> False.
+      2. Condition 1 (explicit policy): `HOST_TASK` or `REPO_PF_TOML` `[derived]` -> True (Tier 1 or Tier 2).
+      3. Condition 2 (unambiguous builtin): `BUILTIN_DERIVED_INCLUDE` -> True.
+      4. Condition 3 (native compiled executable binary): `Tier.ARTIFACT`, executable bit (`mode & 0o111`),
+         and CAS object magic bytes match `b"\\x7fELF"` or `b"\\x00asm"` -> True (missing CAS -> False).
+      5. Condition 4 (published trunk Tier 2 artifact): `in_trunk and node.tier == Tier.ARTIFACT` -> True.
+      6. Otherwise -> False.
+    """
+    if not stat.S_ISREG(node.mode):
+        return False
+    if node.tier == Tier.SCRATCH or policy.is_scratch(node.path, mode=node.mode):
+        return False
+    if policy.is_explicit_not_derived(node.path, mode=node.mode):
+        return False
+    if policy.is_explicit_derived(node.path, mode=node.mode):
+        return True
+    if policy.is_builtin_derived(node.path, mode=node.mode):
+        return True
+    if node.tier == Tier.ARTIFACT and bool(node.mode & 0o111) and node.sha256:
+        try:
+            magic = store.cas.read_range(node.sha256, 0, 4)
+        except (OSError, ValueError):
+            magic = b""
+        if magic in _NATIVE_EXEC_MAGICS:
+            return True
+    return bool(in_trunk and node.tier == Tier.ARTIFACT)
+
+
+def compute_scope_rank(
+    path: str,
+    *,
+    in_trunk: bool,
+    in_trunk_dir: bool,
+    is_explicit_derived: bool = False,
+) -> int:
+    """Compute objective Tier A/B scope rank for a derived workspace file.
+
+    0 (Tier A): tracked on trunk (`in_trunk == True`).
+    1 (Tier A): explicit `[derived]` deliverable OR unpublished file inside an existing trunk subdir.
+    2 (Tier A): unpublished file at workspace root (no directory slash, not explicit derived).
+    3 (Tier B): unpublished non-explicit file inside a private subdirectory never tracked on trunk.
+    """
+    if in_trunk:
+        return 0
+    if is_explicit_derived:
+        return 1
+    if "/" not in path:
+        return 2
+    if in_trunk_dir:
+        return 1
+    return 3
+
+
 @dataclass(frozen=True, slots=True)
 class InputDrift:
     """An upstream input whose live version has moved (or been deleted) since an activity ran."""
@@ -138,6 +204,7 @@ class StaleArtifactDetail:
     root_drifts: tuple[InputDrift, ...] = ()
     in_trunk: bool = False
     in_trunk_dir: bool = True
+    is_explicit_derived: bool = False
 
     @property
     def handle(self) -> str:
@@ -149,20 +216,19 @@ class StaleArtifactDetail:
 
     @property
     def scope_rank(self) -> int:
-        """Objective trunk-membership ranking (zero hardcoded directory/filename rules).
+        """Objective trunk-membership & explicit-policy ranking.
 
         0 (Tier A): tracked on trunk (`in_trunk == True`).
-        1 (Tier A): unpublished artifact inside an existing trunk subdirectory.
-        2 (Tier A): unpublished artifact at workspace root (no directory slash).
-        3 (Tier B): unpublished artifact inside a private subdirectory never tracked on trunk.
+        1 (Tier A): explicit `[derived]` deliverable OR unpublished artifact inside an existing trunk subdir.
+        2 (Tier A): unpublished artifact at workspace root (no directory slash, not explicit derived).
+        3 (Tier B): unpublished non-explicit artifact inside a private subdirectory never tracked on trunk.
         """
-        if self.in_trunk:
-            return 0
-        if "/" not in self.artifact_path:
-            return 2
-        if self.in_trunk_dir:
-            return 1
-        return 3
+        return compute_scope_rank(
+            self.artifact_path,
+            in_trunk=self.in_trunk,
+            in_trunk_dir=self.in_trunk_dir,
+            is_explicit_derived=self.is_explicit_derived,
+        )
 
     @property
     def tier(self) -> str:
@@ -212,10 +278,27 @@ class StaleArtifactDetail:
             "root_drifts": [d.to_dict() for d in self.root_drifts],
             "in_trunk": self.in_trunk,
             "in_trunk_dir": self.in_trunk_dir,
+            "is_explicit_derived": self.is_explicit_derived,
             "scope_rank": self.scope_rank,
             "tier": self.tier,
             "compact": self.format_compact(),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class LiveArtifactUpstreamInfo:
+    """Causal upstream read paths and objective scope rank for a live tracked derived file."""
+
+    artifact_path: str
+    upstream_reads: tuple[str, ...]
+    scope_rank: int
+    in_trunk: bool
+    in_trunk_dir: bool
+    is_explicit_derived: bool
+
+    @property
+    def tier(self) -> str:
+        return "A" if self.scope_rank < 3 else "B"
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,11 +682,6 @@ class StalenessEngine:
             return resolved
         return fallback
 
-    @staticmethod
-    def _is_tracked_artifact(node: LiveFileNode, policy: PolicyEngine) -> bool:
-        """Return True iff `node` enters `STALE ARTIFACTS` (Tier 2 or orthogonal `[derived]`)."""
-        return node.tier == Tier.ARTIFACT or policy.is_derived(node.path, mode=node.mode)
-
     def _overlay_in_flight_producers_in_tx(
         self,
         *,
@@ -612,8 +690,9 @@ class StalenessEngine:
         producers: dict[str, _ActivityInfo],
         latest_prior_producer_by_path: dict[str, _ActivityInfo],
         policy: PolicyEngine,
+        trunk_paths: Collection[str] = (),
     ) -> None:
-        """Overlay live tracked artifacts (Tier 2 or `[derived]`) flushed during an active in-flight command.
+        """Overlay live tracked derived files flushed during an active in-flight command.
 
         Inside compound shell commands (e.g. `python build.py && pf publish && pf status`),
         `View.freeze_all()` flushes newly generated or byte-identically rewritten artifacts
@@ -655,12 +734,15 @@ class StalenessEngine:
         if not ev_rows:
             return
 
+        trunk_path_set = trunk_paths if isinstance(trunk_paths, set) else set(trunk_paths)
         in_flight_writes: dict[str, _InFlightWrite] = {}
         draft_parent_cache: dict[int, int | None] = {}
         for er in ev_rows:
             path = str(er["path"])
             live_node = live.get(path)
-            if live_node is None or not self._is_tracked_artifact(live_node, policy):
+            if live_node is None or not is_tracked_derived(
+                live_node, policy, in_trunk=(path in trunk_path_set), store=self.store
+            ):
                 continue
             ev_vid = int(er["version"])
             if live_node.version_id != ev_vid:
@@ -1456,8 +1538,9 @@ class StalenessEngine:
         set[str],
         set[str],
         str | None,
+        PolicyEngine,
     ]:
-        """Load live files, activities, live-artifact producers, known/trunk paths, trunk dirs & enclosing note."""
+        """Load live files, activities, derived producers, known/trunk paths, trunk dirs, enclosing note & policy."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
             session_basis = int(sess_row["basis"])
@@ -1710,11 +1793,10 @@ class StalenessEngine:
                     for test_in_map in act.test_inputs.values():
                         known_paths.update(test_in_map)
 
-            # 3. For each live tracked artifact (Tier 2 or orthogonal `[derived]`), identify
-            #    the latest producer activity that wrote its current version_id. Prefer
-            #    activities from this session when tied, otherwise latest ended_ns / rowid.
-            #    Non-derived Tier-1 source files edited via shell commands are human-authored
-            #    sources, not derived artifacts.
+            # 3. For each live tracked derived file (explicit `[derived]`, `BUILTIN_DERIVED_INCLUDE`,
+            #    native ELF/wasm binary, or published trunk Tier 2 artifact), identify the latest
+            #    producer activity that wrote its current version_id. Prefer activities from this
+            #    session when tied, otherwise latest ended_ns / rowid.
             policy = self.store.resolve_policy(self.session)
             producers: dict[str, _ActivityInfo] = {}
             latest_prior_producer_by_path: dict[str, _ActivityInfo] = {}
@@ -1729,12 +1811,14 @@ class StalenessEngine:
             for act in ordered_acts:
                 for wpath, (wvid, _, _) in act.writes.items():
                     node = live.get(wpath)
-                    if node is not None and self._is_tracked_artifact(node, policy):
+                    if node is not None and is_tracked_derived(
+                        node, policy, in_trunk=(wpath in trunk_paths), store=self.store
+                    ):
                         latest_prior_producer_by_path[wpath] = act
                         if node.version_id == wvid:
                             producers[wpath] = act
 
-            # 3b. Incorporate live tracked artifact writes flushed inside an active in-flight
+            # 3b. Incorporate live tracked derived writes flushed inside an active in-flight
             #     compound command (same atomic read transaction).
             self._overlay_in_flight_producers_in_tx(
                 session_basis=session_basis,
@@ -1742,6 +1826,7 @@ class StalenessEngine:
                 producers=producers,
                 latest_prior_producer_by_path=latest_prior_producer_by_path,
                 policy=policy,
+                trunk_paths=trunk_paths,
             )
 
             # 3c. Read-only in-memory overlay of already-exited terminal test units from the
@@ -1778,21 +1863,38 @@ class StalenessEngine:
                     if open_act is not None:
                         enclosing_in_flight_act_id = str(open_act["act_id"])
 
-        return live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_in_flight_act_id
+        return live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_in_flight_act_id, policy
 
-    def live_artifact_upstream_reads(
+    def live_artifact_upstream_details(
         self,
         artifact_paths: Collection[str] | None = None,
-    ) -> dict[str, tuple[str, ...]]:
-        """Map live Tier 2 artifact path -> sorted causal upstream read paths (direct + transitive)."""
-        _, _, producers, _, _, _, _ = self._load_graph_state()
+        *,
+        tier_a_only: bool = False,
+    ) -> dict[str, LiveArtifactUpstreamInfo]:
+        """Map live tracked derived path -> `LiveArtifactUpstreamInfo` ordered by `(scope_rank, path)`."""
+        live, _, producers, _, trunk_paths, trunk_dirs, _, policy = self._load_graph_state()
         targets = (
-            [p for p in artifact_paths if p in producers]
+            list(dict.fromkeys(p for p in artifact_paths if p in producers))
             if artifact_paths is not None
             else sorted(producers)
         )
-        result: dict[str, tuple[str, ...]] = {}
+        items: list[LiveArtifactUpstreamInfo] = []
         for art_path in targets:
+            node = live.get(art_path)
+            if node is None:
+                continue
+            in_trunk = art_path in trunk_paths
+            in_trunk_dir = in_trunk or (parent_path(art_path) in trunk_dirs)
+            is_explicit = policy.is_explicit_derived(art_path, mode=node.mode)
+            rank = compute_scope_rank(
+                art_path,
+                in_trunk=in_trunk,
+                in_trunk_dir=in_trunk_dir,
+                is_explicit_derived=is_explicit,
+            )
+            if tier_a_only and rank >= 3:
+                continue
+
             visited: set[str] = {art_path}
             upstream: set[str] = set()
             stack: list[str] = [art_path]
@@ -1807,8 +1909,28 @@ class StalenessEngine:
                         visited.add(in_path)
                         stack.append(in_path)
             if upstream:
-                result[art_path] = tuple(sorted(upstream))
-        return result
+                items.append(
+                    LiveArtifactUpstreamInfo(
+                        artifact_path=art_path,
+                        upstream_reads=tuple(sorted(upstream)),
+                        scope_rank=rank,
+                        in_trunk=in_trunk,
+                        in_trunk_dir=in_trunk_dir,
+                        is_explicit_derived=is_explicit,
+                    )
+                )
+        items.sort(key=lambda item: (item.scope_rank, item.artifact_path))
+        return {item.artifact_path: item for item in items}
+
+    def live_artifact_upstream_reads(
+        self,
+        artifact_paths: Collection[str] | None = None,
+        *,
+        tier_a_only: bool = False,
+    ) -> dict[str, tuple[str, ...]]:
+        """Map live tracked derived path -> sorted causal upstream read paths (direct + transitive)."""
+        details = self.live_artifact_upstream_details(artifact_paths, tier_a_only=tier_a_only)
+        return {path: info.upstream_reads for path, info in details.items()}
 
     def _direct_drifts_for_activity(
         self,
@@ -1884,14 +2006,17 @@ class StalenessEngine:
         known_paths: set[str] | None = None,
         trunk_paths: set[str] | None = None,
         trunk_dirs: set[str] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> dict[str, StaleArtifactDetail]:
         trunk_path_set = trunk_paths or set()
         trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
+        eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
 
-        def _scope_flags(path: str) -> tuple[bool, bool]:
+        def _scope_flags(path: str, mode: int) -> tuple[bool, bool, bool]:
             in_trunk = path in trunk_path_set
             in_trunk_dir = in_trunk or (parent_path(path) in trunk_dir_set)
-            return in_trunk, in_trunk_dir
+            is_explicit = eff_policy.is_explicit_derived(path, mode=mode)
+            return in_trunk, in_trunk_dir, is_explicit
 
         # Pass 1: Direct artifact staleness (OS-level happens-before filtered).
         stale_artifacts: dict[str, StaleArtifactDetail] = {}
@@ -1906,7 +2031,7 @@ class StalenessEngine:
             )
             if direct:
                 deduped = _dedupe_drifts(direct)
-                in_trunk, in_trunk_dir = _scope_flags(art_path)
+                in_trunk, in_trunk_dir, is_explicit = _scope_flags(art_path, node.mode)
                 stale_artifacts[art_path] = StaleArtifactDetail(
                     artifact_path=art_path,
                     artifact_version_id=node.version_id,
@@ -1920,6 +2045,7 @@ class StalenessEngine:
                     root_drifts=deduped,
                     in_trunk=in_trunk,
                     in_trunk_dir=in_trunk_dir,
+                    is_explicit_derived=is_explicit,
                 )
 
         # Pass 2: Transitive artifact staleness propagation (fixed-point, happens-before filtered).
@@ -1938,7 +2064,7 @@ class StalenessEngine:
                         via.append(in_path)
                         roots.extend(upstream_stale.root_drifts)
                 if via:
-                    in_trunk, in_trunk_dir = _scope_flags(art_path)
+                    in_trunk, in_trunk_dir, is_explicit = _scope_flags(art_path, node.mode)
                     stale_artifacts[art_path] = StaleArtifactDetail(
                         artifact_path=art_path,
                         artifact_version_id=node.version_id,
@@ -1952,6 +2078,7 @@ class StalenessEngine:
                         root_drifts=_dedupe_drifts(roots),
                         in_trunk=in_trunk,
                         in_trunk_dir=in_trunk_dir,
+                        is_explicit_derived=is_explicit,
                     )
                     changed = True
 
@@ -2182,7 +2309,7 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS` and `STALE TESTS` for the session."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id = (
+        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id, policy = (
             self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
         )
         stale_artifacts_map = self._compute_stale_artifacts(
@@ -2191,6 +2318,7 @@ class StalenessEngine:
             known_paths=known_paths,
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         stale_tests = self._compute_stale_tests(
             live,
@@ -2240,7 +2368,7 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> ImpactReport:
         """Compute impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id = (
+        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id, policy = (
             self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
         )
         stale_artifacts_map = self._compute_stale_artifacts(
@@ -2249,6 +2377,7 @@ class StalenessEngine:
             known_paths=known_paths,
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         all_stale_tests = self._compute_stale_tests(
             live,

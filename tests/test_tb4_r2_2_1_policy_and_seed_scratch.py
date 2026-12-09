@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from pf_core.activity import ActivityRecorder, _should_promote_tier1_intermediate
+from pf_core.activity import ActivityRecorder
 from pf_core.cas import files_share_physical_extents
 from pf_core.contracts import PolicySource, Tier
 from pf_core.observer import CommandObservation
@@ -141,7 +141,7 @@ def test_builtin_tier3_build_and_dist_ignore() -> None:
     assert engine.classify_path("build/solver.bin").tier == Tier.ARTIFACT
 
 
-def test_tier1_include_wires_explicit_tier1_while_preserving_safety_valve_and_loggc_guard(
+def test_tier1_include_wires_explicit_tier1_while_preserving_safety_valve_and_tier_immutability(
     tmp_path: Path,
 ) -> None:
     toml = """
@@ -182,26 +182,51 @@ include = ["outputs/*.dat", "custom.raw"]
     assert dec_big.reason == "exceeds_max_text_bytes"
     assert dec_big.explicit_tier1 is False
 
-    # LogGC Rule 2 respects `explicit_tier1=True` and does NOT auto-promote pinned Tier 1 intermediates,
-    # while unpinned `.dat` intermediates still promote.
-    assert (
-        _should_promote_tier1_intermediate(
-            "outputs/report.dat",
-            mode=stat.S_IFREG | 0o644,
-            was_executed=False,
-            policy=engine,
+    # Axis 1: Neither `[tier1] include` nor unpinned UTF-8 intermediates promote across commands (`promoted_to_tier2 == ()`).
+    seed_dir = tmp_path / "seed_tier1"
+    (seed_dir / "outputs").mkdir(parents=True)
+    (seed_dir / "other").mkdir(parents=True)
+    (seed_dir / "src.txt").write_text("seed\n", encoding="utf-8")
+    host_toml_path = tmp_path / "host_tier1.toml"
+    host_toml_path.write_text(toml, encoding="utf-8")
+    with Store.initialize(
+        tmp_path / "state_tier1" / "store.sqlite3",
+        seed_dir,
+        origin="tier1-immutability",
+        host_task_policy=host_toml_path,
+    ) as t1_store:
+        t1_store.dispatch("w1", worker_id="w1")
+        v1 = View(t1_store, "w1")
+        rec = ActivityRecorder(t1_store, "w1", boundary=v1)
+        s1 = rec.begin_activity("gen intermediates", ".")
+        for rel, payload in (
+            ("outputs/report.dat", b"hello utf8\n"),
+            ("other/intermediate.dat", b"mid utf8\n"),
+        ):
+            fh = v1.create(rel, stat.S_IFREG | 0o644, pid=101)
+            v1.write(fh, payload, 0, pid=101)
+            v1.flush(fh, pid=101)
+            v1.release(fh, pid=101)
+        rec.finish_activity(
+            s1,
+            observation=CommandObservation(
+                read_paths=("src.txt",),
+                write_paths=("outputs/report.dat", "other/intermediate.dat"),
+                exit_code=0,
+            ),
         )
-        is False
-    )
-    assert (
-        _should_promote_tier1_intermediate(
-            "other/intermediate.dat",
-            mode=stat.S_IFREG | 0o644,
-            was_executed=False,
-            policy=engine,
+        s2 = rec.begin_activity("consume intermediates", ".")
+        r2 = rec.finish_activity(
+            s2,
+            observation=CommandObservation(
+                read_paths=("outputs/report.dat", "other/intermediate.dat"),
+                exit_code=0,
+            ),
         )
-        is True
-    )
+        assert r2.promoted_to_tier2 == ()
+        assert t1_store.versions_for_path("outputs/report.dat")[-1]["tier"] == int(Tier.SOURCE)
+        assert t1_store.versions_for_path("other/intermediate.dat")[-1]["tier"] == int(Tier.SOURCE)
+        v1.destroy()
 
     # Tier 3 ignore and Tier 2 include still outrank `[tier1] include`.
     conflict_engine = PolicyEngine(

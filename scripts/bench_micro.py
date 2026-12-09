@@ -1564,6 +1564,8 @@ def run_suite3_posix_lineage(work_root: Path) -> dict[str, Any]:
         seed = cdir / "seed"
         seed.mkdir(parents=True, exist_ok=True)
         seed_builder(seed)
+        if not (seed / "pf.toml").exists():
+            (seed / "pf.toml").write_text('[derived]\ninclude = ["*.bin"]\n', encoding="utf-8")
 
         # Untraced baseline timing on bare copy
         bare_dir = cdir / "bare_timing"
