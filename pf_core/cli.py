@@ -582,13 +582,11 @@ class PFCliDispatcher:
             dead_ends_limit=None if show_all else 5,
         )
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
-        surfaced_art_cnt = len(report.staleness.stale_artifacts) if show_all else len(tier_a_stale)
-        surfaced_test_cnt = len(report.staleness.stale_tests)
         self._record_stale_notice(
             "status",
             attempt_id=attempt_id,
-            stale_artifacts_count=surfaced_art_cnt,
-            stale_tests_count=surfaced_test_cnt,
+            stale_artifacts_count=len(tier_a_stale),
+            stale_tests_count=len(report.staleness.stale_tests),
         )
         policy_warning = self._policy_warning()
         if json_mode:
