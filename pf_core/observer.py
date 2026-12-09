@@ -23,6 +23,7 @@ import subprocess
 import threading
 import time
 import uuid
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -176,6 +177,40 @@ class ExecutionUnitSummary:
         }
 
 
+def _materialize_artifact_causal_inputs(
+    artifact_input_groups: tuple[tuple[str, tuple[str, ...]], ...],
+    artifact_to_input_group: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Expand compact grouped causal inputs into per-artifact tuples on demand.
+
+    Reuses the immutable group tuple directly whenever `artifact_path` is not a
+    member of its own group, and slices out self-references only on overlap.
+    """
+    if not artifact_to_input_group:
+        return ()
+    groups_by_id: dict[str, tuple[str, ...]] = dict(artifact_input_groups)
+    group_index_cache: dict[str, dict[str, int]] = {}
+    out: list[tuple[str, tuple[str, ...]]] = []
+    for art_path, gid in artifact_to_input_group:
+        if not gid:
+            out.append((art_path, ()))
+            continue
+        grp_tuple = groups_by_id.get(gid, ())
+        if not grp_tuple:
+            out.append((art_path, ()))
+            continue
+        idx_map = group_index_cache.get(gid)
+        if idx_map is None:
+            idx_map = {p: i for i, p in enumerate(grp_tuple)}
+            group_index_cache[gid] = idx_map
+        self_idx = idx_map.get(art_path)
+        if self_idx is None:
+            out.append((art_path, grp_tuple))
+        else:
+            out.append((art_path, grp_tuple[:self_idx] + grp_tuple[self_idx + 1 :]))
+    return tuple(out)
+
+
 @dataclass(frozen=True, slots=True)
 class CommandObservation:
     """Aggregated command execution and filesystem lineage summary from `pf-trace`."""
@@ -192,6 +227,8 @@ class CommandObservation:
     read_first_ns: tuple[tuple[str, int], ...] = ()
     write_done_ns: tuple[tuple[str, int], ...] = ()
     artifact_causal_inputs: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    artifact_input_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    artifact_to_input_group: tuple[tuple[str, str], ...] = ()
     exec_units: tuple[ExecutionUnitSummary, ...] = ()
     has_stdio_capture: bool = False
     exit_code: int | None = None
@@ -202,6 +239,19 @@ class CommandObservation:
     malformed_lines: int = 0
     event_count: int = 0
     warnings: tuple[str, ...] = ()
+
+    def __getattribute__(self, name: str) -> Any:
+        val = object.__getattribute__(self, name)
+        if name == "artifact_causal_inputs" and not val:
+            art_to_grp = object.__getattribute__(self, "artifact_to_input_group")
+            if art_to_grp:
+                materialized = _materialize_artifact_causal_inputs(
+                    object.__getattribute__(self, "artifact_input_groups"),
+                    art_to_grp,
+                )
+                object.__setattr__(self, "artifact_causal_inputs", materialized)
+                return materialized
+        return val
 
     @property
     def effective_exit_code(self) -> int | None:
@@ -240,6 +290,16 @@ class CommandObservation:
         """Return mapping of written/renamed target path -> exact causal input paths."""
         return dict(self.artifact_causal_inputs)
 
+    @property
+    def artifact_input_groups_map(self) -> dict[str, tuple[str, ...]]:
+        """Return mapping of causal input group ID -> sorted raw closure input paths."""
+        return dict(self.artifact_input_groups)
+
+    @property
+    def artifact_to_input_group_map(self) -> dict[str, str]:
+        """Return mapping of written/renamed target path -> group ID ('' for empty)."""
+        return dict(self.artifact_to_input_group)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "attempt_id": self.attempt_id,
@@ -254,6 +314,8 @@ class CommandObservation:
             "read_first_ns": dict(self.read_first_ns),
             "write_done_ns": dict(self.write_done_ns),
             "artifact_causal_inputs": {k: list(v) for k, v in self.artifact_causal_inputs},
+            "artifact_input_groups": {gid: list(paths) for gid, paths in self.artifact_input_groups},
+            "artifact_to_input_group": dict(self.artifact_to_input_group),
             "exec_units": [u.to_dict() for u in self.exec_units],
             "has_stdio_capture": self.has_stdio_capture,
             "exit_code": self.exit_code,
@@ -544,11 +606,45 @@ def _scope_cwd(raw_cwd: str | None, root: PurePosixPath | None) -> str | None:
     return norm
 
 
+def _make_scoped_path_lookup(
+    root: PurePosixPath | None,
+    cache: dict[str, str | None] | None = None,
+) -> Callable[[str], str | None]:
+    scoped_cache = cache if cache is not None else {}
+    root_str = root.as_posix() if root is not None else None
+    root_prefix = ("/" if root_str == "/" else root_str + "/") if root_str is not None else None
+    prefix_len = len(root_prefix) if root_prefix is not None else 0
+
+    def _lookup(path: str) -> str | None:
+        if path in scoped_cache:
+            return scoped_cache[path]
+        if root is None:
+            res: str | None = posixpath.normpath(path)
+        else:
+            assert root_prefix is not None
+            norm = posixpath.normpath(path)
+            if not norm.startswith("/"):
+                res = None
+            elif not norm.startswith("//") and "\x00" not in norm:
+                if norm.startswith(root_prefix):
+                    rel = norm[prefix_len:]
+                    res = rel if rel and rel not in (".", "..") else None
+                else:
+                    res = None
+            else:
+                res = _scope_path(path, root)
+        scoped_cache[path] = res
+        return res
+
+    return _lookup
+
+
 def _compute_causal_timestamps(
     events: Sequence[TraceEventFrame],
     *,
     root: PurePosixPath | None,
     root_pid: int | None,
+    scope_cache: dict[str, str | None] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Compute OS-level happens-before timestamps from `pf-trace` syscall events.
 
@@ -654,11 +750,12 @@ def _compute_causal_timestamps(
 
     read_first_ns: dict[str, int] = {}
     write_done_ns: dict[str, int] = {}
+    scope_path = _make_scoped_path_lookup(root, scope_cache)
 
     for ev in events:
         if ev.kind == TraceEventKind.OPEN:
             assert ev.path is not None
-            scoped = _scope_path(ev.path, root)
+            scoped = scope_path(ev.path)
             if scoped is None:
                 continue
             if ev.mode in (AccessMode.READ, AccessMode.READ_WRITE, AccessMode.EXEC):
@@ -672,7 +769,7 @@ def _compute_causal_timestamps(
                     write_done_ns[scoped] = done_ts
         elif ev.kind == TraceEventKind.RENAME:
             assert ev.dst_path is not None
-            dst_scoped = _scope_path(ev.dst_path, root)
+            dst_scoped = scope_path(ev.dst_path)
             if dst_scoped is not None:
                 done_ts = _write_completion_ts(ev.pid, ev.ts_ns)
                 prev_w = write_done_ns.get(dst_scoped)
@@ -680,7 +777,7 @@ def _compute_causal_timestamps(
                     write_done_ns[dst_scoped] = done_ts
         elif ev.kind == TraceEventKind.EXEC:
             assert ev.path is not None
-            scoped = _scope_path(ev.path, root)
+            scoped = scope_path(ev.path)
             if scoped is not None:
                 prev_r = read_first_ns.get(scoped)
                 if prev_r is None or ev.ts_ns < prev_r:
@@ -714,7 +811,12 @@ def _compute_exact_causal_graph(
     is_scratch: Callable[[str], bool] | None = None,
     write_mtime_ns: Mapping[str, int] | None = None,
     stdio_frames: Sequence[StdioWriteFrame] | None = None,
-) -> tuple[dict[str, tuple[str, ...]], tuple[ExecutionUnitSummary, ...]]:
+    scope_cache: dict[str, str | None] | None = None,
+) -> tuple[
+    tuple[tuple[str, tuple[str, ...]], ...],
+    tuple[tuple[str, str], ...],
+    tuple[ExecutionUnitSummary, ...],
+]:
     """Reconstruct exact OS-level per-artifact causal inputs and per-exec execution units.
 
     Implements four strict POSIX causality rules plus execution-unit lineage & stdio stitching:
@@ -751,9 +853,27 @@ def _compute_exact_causal_graph(
          stitches `.stdio` frames matching `U`'s stdout/stderr `(dev, ino)` strictly.
     """
     if not events:
-        return {}, ()
+        return (), (), ()
 
     is_scratch_fn = is_scratch if is_scratch is not None else _default_is_scratch
+    scope_path = _make_scoped_path_lookup(root, scope_cache)
+    norm_cache: dict[str, str] = {}
+    elig_cache: dict[str, bool] = {}
+
+    def _norm_path(raw_path: str) -> str:
+        res = norm_cache.get(raw_path)
+        if res is None:
+            res = posixpath.normpath(raw_path)
+            norm_cache[raw_path] = res
+        return res
+
+    def _is_eligible_cached(raw_norm: str, scoped: str | None) -> bool:
+        res = elig_cache.get(raw_norm)
+        if res is None:
+            res = _is_dataflow_eligible(raw_norm, scoped, is_scratch_fn)
+            elig_cache[raw_norm] = res
+        return res
+
     ordered = [ev for _, ev in sorted(enumerate(events), key=lambda pair: (pair[1].ts_ns, pair[0]))]
 
     # Pass 0: Build complete tid -> tgid map across ALL frames (including `proc_exit`) so
@@ -1022,7 +1142,7 @@ def _compute_exact_causal_graph(
             elif ev.kind == TraceEventKind.RENAME:
                 target_raw = ev.dst_path
             if target_raw:
-                scoped_w = _scope_path(target_raw, root)
+                scoped_w = scope_path(target_raw)
                 if scoped_w is not None and scoped_w in write_mtime_ns:
                     mt = int(write_mtime_ns[scoped_w])
                     if mt > unit_exit_ns[u]:
@@ -1064,7 +1184,12 @@ def _compute_exact_causal_graph(
         if pu is not None:
             all_children.setdefault(pu, []).append(u)
 
-    def _descendants_of(root_u: int) -> list[int]:
+    desc_cache: dict[int, tuple[int, ...]] = {}
+
+    def _descendants_of(root_u: int) -> tuple[int, ...]:
+        cached = desc_cache.get(root_u)
+        if cached is not None:
+            return cached
         out: list[int] = []
         stack = list(all_children.get(root_u, ()))
         seen: set[int] = {root_u}
@@ -1075,7 +1200,9 @@ def _compute_exact_causal_graph(
             seen.add(cur)
             out.append(cur)
             stack.extend(all_children.get(cur, ()))
-        return out
+        res = tuple(out)
+        desc_cache[root_u] = res
+        return res
 
     # Pass 3: Build per-unit read lists and filtered intra-command file write timelines.
     # unit_reads[u]: list of (raw_norm, scoped_or_None, ts_ns, eidx)
@@ -1084,6 +1211,7 @@ def _compute_exact_causal_graph(
     unit_explicit_writes: dict[int, set[str]] = {}
     # file_write_log[raw_norm]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_or_None)
     file_write_log: dict[str, list[tuple[int, int, int, bool, bool, str | None]]] = {}
+    file_write_eidxs: dict[str, list[int]] = {}
     # target_write_log[scoped_dst]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_elig, scoped_src)
     target_write_log: dict[str, list[tuple[int, int, int, bool, bool, str | None, str | None]]] = {}
 
@@ -1093,14 +1221,15 @@ def _compute_exact_causal_graph(
             continue
         if ev.kind == TraceEventKind.OPEN:
             assert ev.path is not None
-            raw = posixpath.normpath(ev.path)
-            scoped = _scope_path(ev.path, root)
+            raw = _norm_path(ev.path)
+            scoped = scope_path(ev.path)
             if ev.mode in (AccessMode.READ, AccessMode.READ_WRITE, AccessMode.EXEC):
                 unit_reads.setdefault(u, []).append((raw, scoped, ev.ts_ns, eidx))
             if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
                 is_ow = ev.mode == AccessMode.TRUNCATE
-                if _is_dataflow_eligible(raw, scoped, is_scratch_fn):
+                if _is_eligible_cached(raw, scoped):
                     file_write_log.setdefault(raw, []).append((ev.ts_ns, eidx, u, is_ow, False, None))
+                    file_write_eidxs.setdefault(raw, []).append(eidx)
                 if scoped is not None:
                     target_write_log.setdefault(scoped, []).append((ev.ts_ns, eidx, u, is_ow, False, None, None))
                     if not (root is None and (scoped in _PSEUDO_FS_EXACT or scoped.startswith(_PSEUDO_FS_PREFIXES))):
@@ -1109,13 +1238,14 @@ def _compute_exact_causal_graph(
                             unit_explicit_writes.setdefault(u, set()).add(scoped)
         elif ev.kind == TraceEventKind.RENAME:
             assert ev.path is not None and ev.dst_path is not None
-            raw_src = posixpath.normpath(ev.path)
-            raw_dst = posixpath.normpath(ev.dst_path)
-            scoped_src = _scope_path(ev.path, root)
-            scoped_dst = _scope_path(ev.dst_path, root)
-            src_elig = raw_src if _is_dataflow_eligible(raw_src, scoped_src, is_scratch_fn) else None
-            if _is_dataflow_eligible(raw_dst, scoped_dst, is_scratch_fn):
+            raw_src = _norm_path(ev.path)
+            raw_dst = _norm_path(ev.dst_path)
+            scoped_src = scope_path(ev.path)
+            scoped_dst = scope_path(ev.dst_path)
+            src_elig = raw_src if _is_eligible_cached(raw_src, scoped_src) else None
+            if _is_eligible_cached(raw_dst, scoped_dst):
                 file_write_log.setdefault(raw_dst, []).append((ev.ts_ns, eidx, u, True, True, src_elig))
+                file_write_eidxs.setdefault(raw_dst, []).append(eidx)
             if scoped_dst is not None:
                 target_write_log.setdefault(scoped_dst, []).append(
                     (ev.ts_ns, eidx, u, True, True, src_elig, scoped_src)
@@ -1128,16 +1258,16 @@ def _compute_exact_causal_graph(
                     unit_explicit_writes.setdefault(u, set()).add(scoped_dst)
         elif ev.kind == TraceEventKind.EXEC:
             assert ev.path is not None
-            raw = posixpath.normpath(ev.path)
-            scoped = _scope_path(ev.path, root)
+            raw = _norm_path(ev.path)
+            scoped = scope_path(ev.path)
             unit_reads.setdefault(u, []).append((raw, scoped, ev.ts_ns, eidx))
 
     for u, oeidx_list in extra_read_bindings.items():
         for oeidx in oeidx_list:
             oev = ordered[oeidx]
             assert oev.path is not None
-            raw = posixpath.normpath(oev.path)
-            scoped = _scope_path(oev.path, root)
+            raw = _norm_path(oev.path)
+            scoped = scope_path(oev.path)
             unit_reads.setdefault(u, []).append((raw, scoped, oev.ts_ns, oeidx))
 
     def _contributing_writers_of_file(
@@ -1151,22 +1281,75 @@ def _compute_exact_causal_graph(
         log = file_write_log.get(raw_path)
         if not log:
             return []
-        prior = [entry for entry in log if entry[1] < before_eidx]
-        if not prior:
+        pos_end = bisect_left(file_write_eidxs[raw_path], before_eidx)
+        if pos_end == 0:
             return []
         # Find latest full overwrite (`O_TRUNC` or `RENAME`).
         start_pos = 0
-        for pos in range(len(prior) - 1, -1, -1):
-            if prior[pos][3]:
+        for pos in range(pos_end - 1, -1, -1):
+            if log[pos][3]:
                 start_pos = pos
                 break
         visited_files.add(raw_path)
         writers: list[tuple[int, int]] = []
-        for w_ts, w_idx, w_u, _is_ow, is_ren, src_elig in prior[start_pos:]:
+        for pos in range(start_pos, pos_end):
+            w_ts, w_idx, w_u, _is_ow, is_ren, src_elig = log[pos]
             writers.append((w_u, w_ts))
             if is_ren and src_elig is not None:
                 writers.extend(_contributing_writers_of_file(src_elig, w_idx, visited_files))
         return writers
+
+    contrib_cache: dict[tuple[str, int], tuple[tuple[int, int], ...]] = {}
+
+    def _contributing_writers_cached(raw_path: str, before_eidx: int) -> tuple[tuple[int, int], ...]:
+        eidxs = file_write_eidxs.get(raw_path)
+        if not eidxs:
+            return ()
+        pos_end = bisect_left(eidxs, before_eidx)
+        if pos_end == 0:
+            return ()
+        ckey = (raw_path, pos_end)
+        cached = contrib_cache.get(ckey)
+        if cached is not None:
+            return cached
+        res = tuple(_contributing_writers_of_file(raw_path, before_eidx, set()))
+        contrib_cache[ckey] = res
+        return res
+
+    # Pre-index per-unit scoped reads (minimum ts per path) and Rule 2(d) dataflow edges.
+    unit_scoped_reads: dict[int, tuple[tuple[int, str], ...]] = {}
+    unit_scoped_max_ts: dict[int, int] = {}
+    unit_all_scoped_reads: dict[int, frozenset[str]] = {}
+    unit_dataflow_edges: dict[int, tuple[tuple[int, int, int], ...]] = {}
+
+    for u, rlist in unit_reads.items():
+        min_ts_by_scoped: dict[str, int] = {}
+        df_candidates: list[tuple[int, int, str]] = []
+        for raw_r, scoped_r, r_ts, r_idx in rlist:
+            if scoped_r is not None:
+                prev_ts = min_ts_by_scoped.get(scoped_r)
+                if prev_ts is None or r_ts < prev_ts:
+                    min_ts_by_scoped[scoped_r] = r_ts
+            if raw_r in file_write_log:
+                df_candidates.append((r_ts, r_idx, raw_r))
+        if min_ts_by_scoped:
+            sorted_scoped = tuple(sorted((ts, path) for path, ts in min_ts_by_scoped.items()))
+            unit_scoped_reads[u] = sorted_scoped
+            unit_scoped_max_ts[u] = sorted_scoped[-1][0]
+            unit_all_scoped_reads[u] = frozenset(min_ts_by_scoped)
+        if df_candidates:
+            df_candidates.sort()
+            best_bound_by_prod: dict[int, int] = {}
+            edges: list[tuple[int, int, int]] = []
+            for r_ts, r_idx, raw_r in df_candidates:
+                for prod_u, _prod_w_ts in _contributing_writers_cached(raw_r, r_idx):
+                    prod_bound = min(unit_exit_ns[prod_u], r_ts)
+                    prev_pb = best_bound_by_prod.get(prod_u)
+                    if prev_pb is None or prod_bound > prev_pb:
+                        best_bound_by_prod[prod_u] = prod_bound
+                        edges.append((r_ts, prod_u, prod_bound))
+            if edges:
+                unit_dataflow_edges[u] = tuple(edges)
 
     def _enqueue_unit(
         causal_bounds: dict[int, int],
@@ -1187,8 +1370,27 @@ def _compute_exact_causal_graph(
             downward_expanded.add(u)
         worklist.append((u, eff_bound, allow_downward))
 
-    # Pass 4: Fixed-point causal closure for each written/renamed workspace target.
-    artifact_causal: dict[str, tuple[str, ...]] = {}
+    def _collect_reads_from_bounds(bounds: Mapping[int, int]) -> set[str]:
+        collected: set[str] = set()
+        for member_u, m_bound in bounds.items():
+            max_ts = unit_scoped_max_ts.get(member_u)
+            if max_ts is None:
+                continue
+            if m_bound >= max_ts:
+                collected.update(unit_all_scoped_reads[member_u])
+            else:
+                for r_ts, scoped_r in unit_scoped_reads[member_u]:
+                    if r_ts > m_bound:
+                        break
+                    collected.add(scoped_r)
+        return collected
+
+    # Pass 4: Deduplicated fixed-point causal closure for written/renamed workspace targets.
+    closure_cache: dict[tuple[tuple[int, int], ...], tuple[tuple[str, ...], frozenset[str]]] = {}
+    group_tuple_to_id: dict[tuple[str, ...], str] = {}
+    artifact_groups: list[tuple[str, tuple[str, ...]]] = []
+    artifact_to_group: list[tuple[str, str]] = []
+
     for target_path, wlog in sorted(target_write_log.items()):
         # Start from the latest full overwrite of `target_path` (or all appends if none).
         start_pos = 0
@@ -1197,79 +1399,97 @@ def _compute_exact_causal_graph(
                 start_pos = pos
                 break
 
-        causal_bounds: dict[int, int] = {}
-        downward_expanded: set[int] = set()
-        worklist: list[tuple[int, int, bool]] = []
+        seed_bounds: dict[int, int] = {}
         direct_inputs: set[str] = set()
 
         for w_ts, w_idx, w_u, _is_ow, is_ren, src_elig, scoped_src in wlog[start_pos:]:
             if is_ren:
-                _enqueue_unit(causal_bounds, downward_expanded, worklist, w_u, w_ts, True)
+                prev_b = seed_bounds.get(w_u)
+                if prev_b is None or w_ts > prev_b:
+                    seed_bounds[w_u] = w_ts
                 if scoped_src is not None and scoped_src != target_path:
                     direct_inputs.add(scoped_src)
                 if src_elig is not None:
-                    for src_u, _src_w_ts in _contributing_writers_of_file(src_elig, w_idx, set()):
-                        _enqueue_unit(
-                            causal_bounds,
-                            downward_expanded,
-                            worklist,
-                            src_u,
-                            min(unit_exit_ns[src_u], w_ts),
-                            True,
-                        )
+                    for src_u, _src_w_ts in _contributing_writers_cached(src_elig, w_idx):
+                        sb = min(unit_exit_ns[src_u], w_ts)
+                        prev_sb = seed_bounds.get(src_u)
+                        if prev_sb is None or sb > prev_sb:
+                            seed_bounds[src_u] = sb
             else:
-                _enqueue_unit(causal_bounds, downward_expanded, worklist, w_u, max(w_ts, unit_exit_ns[w_u]), True)
+                wb = max(w_ts, unit_exit_ns[w_u])
+                prev_b = seed_bounds.get(w_u)
+                if prev_b is None or wb > prev_b:
+                    seed_bounds[w_u] = wb
 
-        while worklist:
-            cur_u, cur_bound, allow_down = worklist.pop()
+        seed_key = tuple(sorted(seed_bounds.items()))
+        cached_closure = closure_cache.get(seed_key)
+        if cached_closure is None:
+            causal_bounds: dict[int, int] = dict(seed_bounds)
+            downward_expanded: set[int] = set(seed_bounds)
+            worklist: list[tuple[int, int, bool]] = [(u, b, True) for u, b in seed_bounds.items()]
 
-            # Rule 2(a) upward: non-exec child inherits reads from non-exec ancestor chain.
-            np = unit_no_exec_parent.get(cur_u)
-            if np is not None:
-                _enqueue_unit(causal_bounds, downward_expanded, worklist, np, min(unit_exit_ns[np], cur_bound), False)
+            while worklist:
+                cur_u, cur_bound, allow_down = worklist.pop()
 
-            # Rule 2(a) downward: writing parent inherits reads from its non-exec worker children.
-            if allow_down and cur_u in unit_has_syscall:
-                for nkid in unit_no_exec_children.get(cur_u, ()):
-                    if unit_first_ns[nkid] <= cur_bound:
-                        _enqueue_unit(
-                            causal_bounds,
-                            downward_expanded,
-                            worklist,
-                            nkid,
-                            min(unit_exit_ns[nkid], cur_bound),
-                            True,
-                        )
+                # Rule 2(a) upward: non-exec child inherits reads from non-exec ancestor chain.
+                np = unit_no_exec_parent.get(cur_u)
+                if np is not None:
+                    _enqueue_unit(
+                        causal_bounds, downward_expanded, worklist, np, min(unit_exit_ns[np], cur_bound), False
+                    )
 
-            # Rule 2(c): same-parent concurrent sibling pipeline connectivity.
-            peers = pipeline_peers.get(cur_u)
-            if peers:
-                for peer in peers:
-                    if peer == cur_u:
-                        continue
-                    peer_bound = max(unit_exit_ns[peer], cur_bound)
-                    _enqueue_unit(causal_bounds, downward_expanded, worklist, peer, peer_bound, True)
-                    for desc in _descendants_of(peer):
-                        if unit_first_ns[desc] <= peer_bound:
-                            _enqueue_unit(causal_bounds, downward_expanded, worklist, desc, unit_exit_ns[desc], True)
+                # Rule 2(a) downward: writing parent inherits reads from its non-exec worker children.
+                if allow_down and cur_u in unit_has_syscall:
+                    for nkid in unit_no_exec_children.get(cur_u, ()):
+                        if unit_first_ns[nkid] <= cur_bound:
+                            _enqueue_unit(
+                                causal_bounds,
+                                downward_expanded,
+                                worklist,
+                                nkid,
+                                min(unit_exit_ns[nkid], cur_bound),
+                                True,
+                            )
 
-            # Rule 2(d): filtered intra-command file dataflow transitive closure.
-            for raw_r, scoped_r, r_ts, r_idx in unit_reads.get(cur_u, ()):
-                if r_ts > cur_bound:
-                    continue
-                if not _is_dataflow_eligible(raw_r, scoped_r, is_scratch_fn):
-                    continue
-                for prod_u, _prod_w_ts in _contributing_writers_of_file(raw_r, r_idx, set()):
-                    prod_bound = min(unit_exit_ns[prod_u], r_ts)
+                # Rule 2(c): same-parent concurrent sibling pipeline connectivity.
+                peers = pipeline_peers.get(cur_u)
+                if peers:
+                    for peer in peers:
+                        if peer == cur_u:
+                            continue
+                        peer_bound = max(unit_exit_ns[peer], cur_bound)
+                        _enqueue_unit(causal_bounds, downward_expanded, worklist, peer, peer_bound, True)
+                        for desc in _descendants_of(peer):
+                            if unit_first_ns[desc] <= peer_bound:
+                                _enqueue_unit(causal_bounds, downward_expanded, worklist, desc, unit_exit_ns[desc], True)
+
+                # Rule 2(d): filtered intra-command file dataflow transitive closure.
+                for r_ts, prod_u, prod_bound in unit_dataflow_edges.get(cur_u, ()):
+                    if r_ts > cur_bound:
+                        break
                     _enqueue_unit(causal_bounds, downward_expanded, worklist, prod_u, prod_bound, True)
 
-        inputs: set[str] = set(direct_inputs)
-        for u, u_bound in causal_bounds.items():
-            for _raw_r, scoped_r, r_ts, _r_idx in unit_reads.get(u, ()):
-                if scoped_r is not None and scoped_r != target_path and r_ts <= u_bound:
-                    inputs.add(scoped_r)
-        inputs.discard(target_path)
-        artifact_causal[target_path] = tuple(sorted(inputs))
+            closure_reads = _collect_reads_from_bounds(causal_bounds)
+            cached_closure = (tuple(sorted(closure_reads)), frozenset(closure_reads))
+            closure_cache[seed_key] = cached_closure
+
+        closure_tuple, closure_frozenset = cached_closure
+        if not direct_inputs or direct_inputs.issubset(closure_frozenset):
+            group_tuple = closure_tuple
+            group_set = closure_frozenset
+        else:
+            group_set = closure_frozenset | direct_inputs
+            group_tuple = tuple(sorted(group_set))
+
+        if not group_set or (len(group_set) == 1 and target_path in group_set):
+            artifact_to_group.append((target_path, ""))
+        else:
+            gid = group_tuple_to_id.get(group_tuple)
+            if gid is None:
+                gid = f"g{len(artifact_groups) + 1}"
+                group_tuple_to_id[group_tuple] = gid
+                artifact_groups.append((gid, group_tuple))
+            artifact_to_group.append((target_path, gid))
 
     # Pass 5: Build ordered ExecutionUnitSummary list with per-unit causal read closures
     # and strict POSIX `(dev, ino)` stdio stitching.
@@ -1399,7 +1619,7 @@ def _compute_exact_causal_graph(
             b"".join(comb_chunks).decode("utf-8", errors="replace"),
         )
 
-    def _unit_causal_read_paths(u: int, desc_list: list[int]) -> tuple[str, ...]:
+    def _unit_causal_read_paths(u: int, desc_list: tuple[int, ...]) -> tuple[str, ...]:
         u_bounds: dict[int, int] = {}
         u_downward: set[int] = set()
         u_pipeline_expanded: set[int] = set()
@@ -1453,21 +1673,12 @@ def _compute_exact_causal_graph(
                             if unit_first_ns[pdesc] <= peer_bound:
                                 _enqueue_for_unit(pdesc, unit_exit_ns[pdesc], True, True)
 
-            for raw_r, scoped_r, r_ts, r_idx in unit_reads.get(cur_u, ()):
+            for r_ts, prod_u, prod_bound in unit_dataflow_edges.get(cur_u, ()):
                 if r_ts > cur_bound:
-                    continue
-                if not _is_dataflow_eligible(raw_r, scoped_r, is_scratch_fn):
-                    continue
-                for prod_u, _prod_w_ts in _contributing_writers_of_file(raw_r, r_idx, set()):
-                    prod_bound = min(unit_exit_ns[prod_u], r_ts)
-                    _enqueue_for_unit(prod_u, prod_bound, True, True)
+                    break
+                _enqueue_for_unit(prod_u, prod_bound, True, True)
 
-        reads_set: set[str] = set()
-        for member_u, m_bound in u_bounds.items():
-            for _raw_r, scoped_r, r_ts, _r_idx in unit_reads.get(member_u, ()):
-                if scoped_r is not None and r_ts <= m_bound:
-                    reads_set.add(scoped_r)
-        return tuple(sorted(reads_set))
+        return tuple(sorted(_collect_reads_from_bounds(u_bounds)))
 
     def _resolve_exec_parent_id(u: int) -> int | None:
         cur = unit_parent_unit.get(u)
@@ -1522,7 +1733,7 @@ def _compute_exact_causal_graph(
             )
         )
 
-    return artifact_causal, tuple(exec_summaries)
+    return tuple(artifact_groups), tuple(artifact_to_group), tuple(exec_summaries)
 
 
 def summarize_trace(
@@ -1532,11 +1743,16 @@ def summarize_trace(
     is_scratch: Callable[[str], bool] | None = None,
     write_mtime_ns: Mapping[str, int] | None = None,
     stdio_frames: Sequence[StdioWriteFrame] | None = None,
+    compute_causal: bool = True,
 ) -> CommandObservation:
     """Aggregate parsed `pf-trace` events into a `CommandObservation` summary.
 
     When `workspace_root` is provided, observed file paths are filtered to that
     directory and normalized to workspace-relative POSIX paths.
+    When `compute_causal=False`, skips the exact causal graph and execution-unit
+    passes (leaving `artifact_causal_inputs`, `artifact_input_groups`,
+    `artifact_to_input_group`, and `exec_units` empty) so callers that pass raw
+    `events` into `finish_activity()` avoid duplicate causal graph computation.
     """
     if isinstance(source, TraceParseResult):
         events = source.events
@@ -1548,6 +1764,8 @@ def summarize_trace(
         warnings = ()
 
     root = _normalize_workspace_root(workspace_root)
+    scope_cache: dict[str, str | None] = {}
+    scope_path = _make_scoped_path_lookup(root, scope_cache)
 
     attempt_id: str | None = None
     cmd: str | None = None
@@ -1578,7 +1796,7 @@ def summarize_trace(
                 root_pid = ev.pid
         elif ev.kind == TraceEventKind.OPEN:
             assert ev.path is not None
-            scoped = _scope_path(ev.path, root)
+            scoped = scope_path(ev.path)
             if scoped is None:
                 continue
             if ev.mode == AccessMode.READ:
@@ -1592,8 +1810,8 @@ def summarize_trace(
                 exec_seen.setdefault(scoped, None)
         elif ev.kind == TraceEventKind.RENAME:
             assert ev.path is not None and ev.dst_path is not None
-            src_scoped = _scope_path(ev.path, root)
-            dst_scoped = _scope_path(ev.dst_path, root)
+            src_scoped = scope_path(ev.path)
+            dst_scoped = scope_path(ev.dst_path)
             if root is not None:
                 if src_scoped is None and dst_scoped is None:
                     continue
@@ -1607,12 +1825,12 @@ def summarize_trace(
             renames.append(rec)
         elif ev.kind == TraceEventKind.UNLINK:
             assert ev.path is not None
-            scoped = _scope_path(ev.path, root)
+            scoped = scope_path(ev.path)
             if scoped is not None:
                 unlink_seen.setdefault(scoped, None)
         elif ev.kind == TraceEventKind.EXEC:
             assert ev.path is not None
-            scoped = _scope_path(ev.path, root)
+            scoped = scope_path(ev.path)
             if scoped is not None:
                 exec_seen.setdefault(scoped, None)
         elif ev.kind == TraceEventKind.TRUNCATED:
@@ -1639,14 +1857,21 @@ def summarize_trace(
         events,
         root=root,
         root_pid=root_pid,
+        scope_cache=scope_cache,
     )
-    artifact_causal_map, exec_units = _compute_exact_causal_graph(
-        events,
-        root=root,
-        is_scratch=is_scratch,
-        write_mtime_ns=write_mtime_ns,
-        stdio_frames=stdio_frames,
-    )
+    if compute_causal:
+        artifact_input_groups, artifact_to_input_group, exec_units = _compute_exact_causal_graph(
+            events,
+            root=root,
+            is_scratch=is_scratch,
+            write_mtime_ns=write_mtime_ns,
+            stdio_frames=stdio_frames,
+            scope_cache=scope_cache,
+        )
+    else:
+        artifact_input_groups = ()
+        artifact_to_input_group = ()
+        exec_units = ()
 
     return CommandObservation(
         attempt_id=attempt_id,
@@ -1660,7 +1885,9 @@ def summarize_trace(
         exec_paths=tuple(exec_seen),
         read_first_ns=tuple(read_first_map.items()),
         write_done_ns=tuple(write_done_map.items()),
-        artifact_causal_inputs=tuple(artifact_causal_map.items()),
+        artifact_causal_inputs=(),
+        artifact_input_groups=artifact_input_groups,
+        artifact_to_input_group=artifact_to_input_group,
         exec_units=exec_units,
         has_stdio_capture=bool(stdio_frames),
         exit_code=exit_code,
@@ -1681,6 +1908,7 @@ def load_command_observation(
     max_warnings: int = DEFAULT_MAX_WARNINGS,
     stdio_path: str | Path | None = None,
     stdio_frames: Sequence[StdioWriteFrame] | None = None,
+    compute_causal: bool = True,
 ) -> CommandObservation:
     """Parse a `pf-trace` JSONL file (and optional sibling `.stdio`) into a `CommandObservation`."""
     parsed = parse_trace_file(path, max_warnings=max_warnings)
@@ -1689,7 +1917,12 @@ def load_command_observation(
         candidate = Path(stdio_path) if stdio_path is not None else Path(derive_stdio_path(path))
         if candidate.is_file():
             resolved_stdio = read_stdio_frames(candidate)
-    return summarize_trace(parsed, workspace_root=workspace_root, stdio_frames=resolved_stdio)
+    return summarize_trace(
+        parsed,
+        workspace_root=workspace_root,
+        stdio_frames=resolved_stdio,
+        compute_causal=compute_causal,
+    )
 
 
 def _drain_stream(stream: Any, chunks: list[bytes]) -> None:
@@ -1837,6 +2070,7 @@ def run_observed_command(
     reap_fn: Callable[[], None] | None = None,
     fsop_bin: str = CONTAINER_FSOP_BIN,
     skip_prefixes: Sequence[str | Path] = (),
+    compute_causal: bool = True,
 ) -> ObservedCommandResult:
     """Execute a command under `pf-trace` with unified two-layer timeout & cancellation.
 
@@ -2007,7 +2241,12 @@ def run_observed_command(
             if not cancelled:
                 raise
 
-    obs = summarize_trace(parsed, workspace_root=workspace_root, stdio_frames=stdio_frames)
+    obs = summarize_trace(
+        parsed,
+        workspace_root=workspace_root,
+        stdio_frames=stdio_frames,
+        compute_causal=compute_causal,
+    )
     if (not reaped) and (cancelled or host_timed_out or (obs.truncated and obs.truncation_reason == "timeout")):
         _trigger_reap()
 
