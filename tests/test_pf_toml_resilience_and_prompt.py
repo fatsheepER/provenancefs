@@ -369,6 +369,12 @@ def test_same_command_pf_toml_routes_all_new_scratch_entries_with_zero_db_or_cas
             ).fetchone()[0]
             == 0
         )
+        assert (
+            store.db.execute(
+                "SELECT COUNT(*) FROM pf_artifact_input_groups WHERE input_path LIKE '.audit%'"
+            ).fetchone()[0]
+            == 0
+        )
         assert _count_cas_objects(store) == 0
 
         # Meanwhile `pf.toml` itself IS tracked in Tier 1 and `src/move_me.txt` is deleted cleanly.

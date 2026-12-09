@@ -529,11 +529,13 @@ class Reconciliation:
         act_id: str | None,
         write_done_ns: int | None = None,
         exact_causal: bool | None = None,
+        input_group: str | None = None,
     ) -> dict[str, Any]:
         """Compare a binary/artifact version's upstream inputs against current trunk (`self.head`).
 
-        Strictly reports objective facts (using `pf_artifact_inputs` when present with graceful
-        fallback to `pf_activity_reads`), never making an automated resolution decision.
+        Strictly reports objective facts (using `pf_artifact_input_groups` and legacy
+        `pf_artifact_inputs` when present with graceful fallback to `pf_activity_reads`),
+        never making an automated resolution decision.
         """
         if version.id is None or act_id is None:
             return {
@@ -553,6 +555,54 @@ class Reconciliation:
         input_rows: list[tuple[str, int, int, str | None, int]] = []
         source = "activity_reads"
         used_exact_table = False
+        exact_rows_by_path: dict[str, tuple[str, int, int, str | None, int]] = {}
+        has_exact_table = False
+
+        try:
+            if input_group is not None:
+                g_rows = self.db.execute(
+                    """
+                    SELECT g.input_path, v.id AS input_version_id, v.version AS input_version_num,
+                           v.sha256 AS input_sha256, v.mode AS input_mode
+                    FROM pf_artifact_input_groups g
+                    JOIN versions v ON v.id = g.input_version
+                    WHERE g.act_id = ? AND g.input_group = ? AND g.input_path != ?
+                    ORDER BY g.input_path ASC
+                    """,
+                    (act_id, input_group, version.path),
+                ).fetchall()
+                has_exact_table = True
+            elif "input_group" in self._table_columns("pf_activity_writes"):
+                g_rows = self.db.execute(
+                    """
+                    SELECT g.input_path, v.id AS input_version_id, v.version AS input_version_num,
+                           v.sha256 AS input_sha256, v.mode AS input_mode
+                    FROM pf_activity_writes w
+                    JOIN pf_artifact_input_groups g
+                      ON g.act_id = w.act_id AND g.input_group = w.input_group
+                    JOIN versions v ON v.id = g.input_version
+                    WHERE w.act_id = ? AND w.path = ? AND w.version = ?
+                      AND w.input_group IS NOT NULL
+                      AND g.input_path != ?
+                    ORDER BY g.input_path ASC
+                    """,
+                    (act_id, version.path, int(version.id), version.path),
+                ).fetchall()
+                has_exact_table = True
+            else:
+                g_rows = []
+            for r in g_rows:
+                in_path = str(r["input_path"])
+                exact_rows_by_path[in_path] = (
+                    in_path,
+                    int(r["input_version_id"]),
+                    int(r["input_version_num"]),
+                    r["input_sha256"],
+                    int(r["input_mode"]),
+                )
+        except sqlite3.OperationalError:
+            pass
+
         try:
             ai_rows = self.db.execute(
                 """
@@ -566,21 +616,26 @@ class Reconciliation:
                 """,
                 (act_id, version.path, int(version.id), version.path),
             ).fetchall()
-            if exact_causal or ai_rows:
-                used_exact_table = True
-                source = "pf_artifact_inputs"
-                input_rows = [
+            has_exact_table = True
+            for r in ai_rows:
+                in_path = str(r["input_path"])
+                exact_rows_by_path.setdefault(
+                    in_path,
                     (
-                        str(r["input_path"]),
+                        in_path,
                         int(r["input_version_id"]),
                         int(r["input_version_num"]),
                         r["input_sha256"],
                         int(r["input_mode"]),
-                    )
-                    for r in ai_rows
-                ]
+                    ),
+                )
         except sqlite3.OperationalError:
-            used_exact_table = False
+            pass
+
+        if has_exact_table and (exact_causal or exact_rows_by_path):
+            used_exact_table = True
+            source = "pf_artifact_inputs"
+            input_rows = [exact_rows_by_path[p] for p in sorted(exact_rows_by_path)]
 
         if not used_exact_table:
             read_cols = self._table_columns("pf_activity_reads")
@@ -731,10 +786,11 @@ class Reconciliation:
         write_cols = self._table_columns("pf_activity_writes")
         write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
         exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
+        group_select = "w.input_group" if "input_group" in write_cols else "NULL AS input_group"
         act_row = self.db.execute(
             f"""
             SELECT a.act_id, a.session_id, a.cmd, a.cwd, a.exit_code, a.duration_ms,
-                   a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}
+                   a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}, {group_select}
             FROM pf_activity_writes w
             JOIN activities a ON a.act_id = w.act_id
             WHERE w.path = ? AND w.version = ?
@@ -745,11 +801,14 @@ class Reconciliation:
         ).fetchone()
         write_done_ns: int | None = None
         exact_causal: bool | None = None
+        input_group: str | None = None
         if act_row is not None:
             if act_row["write_done_ns"] is not None:
                 write_done_ns = int(act_row["write_done_ns"])
             if act_row["exact_causal"] is not None:
                 exact_causal = bool(act_row["exact_causal"])
+            if act_row["input_group"]:
+                input_group = str(act_row["input_group"])
         else:
             act_row = self.db.execute(
                 """
@@ -780,6 +839,7 @@ class Reconciliation:
             act_id=act_id,
             write_done_ns=write_done_ns,
             exact_causal=exact_causal,
+            input_group=input_group,
         )
         return {
             "version": version.handle,

@@ -195,6 +195,7 @@ CREATE TABLE pf_activity_writes(
     version INTEGER NOT NULL REFERENCES versions(id),
     write_done_ns INTEGER,
     exact_causal INTEGER,
+    input_group TEXT,
     PRIMARY KEY(act_id, path, version)
 );
 CREATE INDEX pf_activity_writes_path ON pf_activity_writes(path, version);
@@ -209,6 +210,16 @@ CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
     ON pf_artifact_inputs(input_path, input_version);
+
+CREATE TABLE IF NOT EXISTS pf_artifact_input_groups(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    input_group TEXT NOT NULL,
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, input_group, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_input_groups_input
+    ON pf_artifact_input_groups(input_path, input_version);
 
 CREATE TABLE IF NOT EXISTS pf_test_inputs(
     act_id TEXT NOT NULL,
@@ -470,6 +481,16 @@ CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
     ON pf_artifact_inputs(input_path, input_version);
+
+CREATE TABLE IF NOT EXISTS pf_artifact_input_groups(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    input_group TEXT NOT NULL,
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, input_group, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_input_groups_input
+    ON pf_artifact_input_groups(input_path, input_version);
 
 CREATE TABLE IF NOT EXISTS pf_test_inputs(
     act_id TEXT NOT NULL,
@@ -860,6 +881,7 @@ class Store:
             ("pf_activity_reads", "first_read_ns", "INTEGER"),
             ("pf_activity_writes", "write_done_ns", "INTEGER"),
             ("pf_activity_writes", "exact_causal", "INTEGER"),
+            ("pf_activity_writes", "input_group", "TEXT"),
             ("pf_activity_test_cases", "test_group", "TEXT"),
             ("pf_activity_test_cases", "test_ended_ns", "INTEGER"),
             ("pf_activity_test_cases", "file_complete", "INTEGER"),

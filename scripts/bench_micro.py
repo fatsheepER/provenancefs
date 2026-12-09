@@ -1417,15 +1417,35 @@ def run_suite2_concurrency(
 
 
 def _artifact_inputs_in_db(store: Store, act_id: str, artifact_path: str) -> set[str]:
-    rows = store.db.execute(
-        """
-        SELECT input_path
-        FROM pf_artifact_inputs
-        WHERE act_id = ? AND artifact_path = ?
-        """,
-        (act_id, artifact_path),
-    ).fetchall()
-    return {str(r["input_path"]) for r in rows}
+    out: set[str] = set()
+    try:
+        g_rows = store.db.execute(
+            """
+            SELECT g.input_path
+            FROM pf_activity_writes w
+            JOIN pf_artifact_input_groups g
+              ON g.act_id = w.act_id AND g.input_group = w.input_group
+            WHERE w.act_id = ? AND w.path = ? AND w.input_group IS NOT NULL
+              AND g.input_path != w.path
+            """,
+            (act_id, artifact_path),
+        ).fetchall()
+        out.update(str(r["input_path"]) for r in g_rows)
+    except sqlite3.OperationalError:
+        pass
+    try:
+        rows = store.db.execute(
+            """
+            SELECT input_path
+            FROM pf_artifact_inputs
+            WHERE act_id = ? AND artifact_path = ? AND input_path != ?
+            """,
+            (act_id, artifact_path, artifact_path),
+        ).fetchall()
+        out.update(str(r["input_path"]) for r in rows)
+    except sqlite3.OperationalError:
+        pass
+    return out
 
 
 def _score_case(
