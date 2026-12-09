@@ -93,7 +93,8 @@ BUILTIN_TIER3_IGNORE: tuple[str, ...] = (
     ".DS_Store",
 )
 
-# Built-in Tier 2 (Artifact) patterns: derived scientific, ML, compiled, and binary outputs.
+# Built-in Tier 2 (Artifact) CAS storage patterns: binary, archive, media, database, and compiled outputs.
+# Serves purely as storage hints (CAS vs Tier 1 SQLite); does NOT automatically make generic binaries derived.
 BUILTIN_TIER2_INCLUDE: tuple[str, ...] = (
     # Scientific / ML / tabular artifacts
     "*.npz",
@@ -143,7 +144,40 @@ BUILTIN_TIER2_INCLUDE: tuple[str, ...] = (
 )
 
 BUILTIN_TIER1_INCLUDE: tuple[str, ...] = ()
-BUILTIN_DERIVED_INCLUDE: tuple[str, ...] = ()
+
+# Built-in unambiguous derived outputs tracked in `STALE ARTIFACTS` (overridable via
+# `pf.toml` `[derived]` `!pattern` or `replace = true`).
+# Excludes generic binary formats (`*.bin`, `*.zip`, `*.tar`, `*.gz`, `*.sqlite`, `*.png`,
+# `*.pdf`, etc.) which remain Tier 2 CAS storage only unless declared in `[derived]` or published.
+BUILTIN_DERIVED_INCLUDE: tuple[str, ...] = (
+    # Compiled / packaged outputs
+    "*.so",
+    "*.so.*",
+    "*.dylib",
+    "*.dll",
+    "*.a",
+    "*.lib",
+    "*.wasm",
+    "*.elf",
+    "*.exe",
+    "*.whl",
+    "*.jar",
+    "*.class",
+    "*.FCStd",
+    # ML / scientific outputs
+    "*.pt",
+    "*.pth",
+    "*.ckpt",
+    "*.onnx",
+    "*.safetensors",
+    "*.npz",
+    "*.npy",
+    "*.h5",
+    "*.hdf5",
+    "*.parquet",
+    "*.feather",
+    "*.arrow",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +213,8 @@ class PolicyDecision:
     needs_content_check: bool = False
     explicit_tier1: bool = False
     is_derived: bool = False
+    derived_source: PolicySource | None = None
+    explicit_not_derived: bool = False
 
 
 _WORKSPACE_ROOT_DECISION = PolicyDecision(
@@ -502,6 +538,43 @@ def _match_path_direct_source(
     return None
 
 
+def _match_derived_rule(
+    spec: pathspec.GitIgnoreSpec | None,
+    pattern_sources: tuple[PolicySource, ...],
+    relpath: str,
+) -> tuple[bool | None, PolicySource | None]:
+    """Resolve `[derived]` match outcome across ancestor directories and `relpath`.
+
+    Returns `(True, source)` for a positive match, `(False, source)` for an explicit
+    negation (`!pattern`), or `(None, None)` when no `[derived]` pattern matched.
+    Highest pattern index wins so later layers (`BUILTIN < HOST_TASK < REPO_PF_TOML`)
+    and later rules cleanly override earlier directory or file rules.
+    """
+    if spec is None:
+        return None, None
+    best_idx = -1
+    best_include: bool | None = None
+    parts = relpath.split("/")
+    for depth in range(1, len(parts)):
+        anc = "/".join(parts[:depth]) + "/"
+        res = spec.check_file(anc)
+        if res.include is not None and res.index is not None and res.index > best_idx:
+            best_idx = res.index
+            best_include = res.include
+    res = spec.check_file(relpath)
+    if res.include is not None and res.index is not None and res.index > best_idx:
+        best_idx = res.index
+        best_include = res.include
+    if best_include is None:
+        return None, None
+    src = (
+        pattern_sources[best_idx]
+        if 0 <= best_idx < len(pattern_sources)
+        else PolicySource.BUILTIN
+    )
+    return best_include, src
+
+
 class PolicyEngine:
     """Effective 3-tier classifier merging BUILTIN < HOST_TASK < REPO_PF_TOML layers.
 
@@ -540,6 +613,7 @@ class PolicyEngine:
         self._tier3_pattern_sources: tuple[PolicySource, ...] = ()
         self._tier2_pattern_sources: tuple[PolicySource, ...] = ()
         self._tier1_pattern_sources: tuple[PolicySource, ...] = ()
+        self._derived_pattern_sources: tuple[PolicySource, ...] = ()
         # Keep per-layer specs for attribution of which layer triggered a rule.
         self._layer_specs: list[
             tuple[
@@ -573,6 +647,8 @@ class PolicyEngine:
         t2_sources: list[PolicySource] = []
         t1_compiled: list[pathspec.Pattern] = []
         t1_sources: list[PolicySource] = []
+        derived_compiled: list[pathspec.Pattern] = []
+        derived_sources: list[PolicySource] = []
         layer_specs: list[
             tuple[
                 PolicySource,
@@ -597,6 +673,8 @@ class PolicyEngine:
                 t2_sources.clear()
             if layer.replace_derived_include:
                 derived.clear()
+                derived_compiled.clear()
+                derived_sources.clear()
             t3.extend(layer.tier3_ignore)
             t2.extend(layer.tier2_include)
             t1.extend(layer.tier1_include)
@@ -604,6 +682,7 @@ class PolicyEngine:
             layer_t3 = _compile_spec(layer.tier3_ignore)
             layer_t2 = _compile_spec(layer.tier2_include)
             layer_t1 = _compile_spec(layer.tier1_include)
+            layer_derived = _compile_spec(layer.derived_include)
             if layer_t3 is not None:
                 t3_compiled.extend(layer_t3.patterns)
                 t3_sources.extend([layer.source] * len(layer_t3.patterns))
@@ -613,6 +692,9 @@ class PolicyEngine:
             if layer_t1 is not None:
                 t1_compiled.extend(layer_t1.patterns)
                 t1_sources.extend([layer.source] * len(layer_t1.patterns))
+            if layer_derived is not None:
+                derived_compiled.extend(layer_derived.patterns)
+                derived_sources.extend([layer.source] * len(layer_derived.patterns))
             layer_specs.append((layer.source, layer_t3, layer_t2, layer_t1))
 
         self._max_text_bytes = max_text
@@ -624,10 +706,11 @@ class PolicyEngine:
         self._tier3_spec = pathspec.GitIgnoreSpec(t3_compiled) if t3_compiled else None
         self._tier2_spec = pathspec.GitIgnoreSpec(t2_compiled) if t2_compiled else None
         self._tier1_spec = pathspec.GitIgnoreSpec(t1_compiled) if t1_compiled else None
-        self._derived_spec = _compile_spec(self._derived_patterns)
+        self._derived_spec = pathspec.GitIgnoreSpec(derived_compiled) if derived_compiled else None
         self._tier3_pattern_sources = tuple(t3_sources)
         self._tier2_pattern_sources = tuple(t2_sources)
         self._tier1_pattern_sources = tuple(t1_sources)
+        self._derived_pattern_sources = tuple(derived_sources)
         self._layer_specs = layer_specs
 
         tier3_spec = self._tier3_spec
@@ -637,6 +720,7 @@ class PolicyEngine:
         tier1_spec = self._tier1_spec
         tier1_pattern_sources = self._tier1_pattern_sources
         derived_spec = self._derived_spec
+        derived_pattern_sources = self._derived_pattern_sources
 
         @lru_cache(maxsize=CLASSIFY_PATH_CACHE_MAXSIZE)
         def _classify_cached(rel: str, is_dir: bool, is_reg: bool) -> PolicyDecision:
@@ -652,14 +736,18 @@ class PolicyEngine:
                     source=t3_src,
                     reason="tier3_ignore",
                     needs_content_check=False,
+                    explicit_not_derived=True,
                 )
 
             # Directories and symlinks that are not Tier 3 stay Tier 1 tree metadata.
             if not is_reg:
                 return _NON_REGULAR_METADATA_DECISION
 
-            # Orthogonal `[derived] include`: tracked for staleness regardless of Tier 1 vs Tier 2.
-            derived = _match_path_direct(derived_spec, rel, is_dir=False)
+            # Orthogonal `[derived]`: tracked for staleness regardless of Tier 1 vs Tier 2.
+            derived_match, derived_src = _match_derived_rule(derived_spec, derived_pattern_sources, rel)
+            is_derived = derived_match is True
+            eff_derived_src = derived_src if is_derived else None
+            explicit_not_derived = derived_match is False
 
             # Conflict rule #2: Tier 2 include beats Tier 1 default/include.
             t2_src = _match_path_direct_source(tier2_spec, tier2_pattern_sources, rel, is_dir=False)
@@ -670,7 +758,9 @@ class PolicyEngine:
                     reason="tier2_include",
                     needs_content_check=False,
                     explicit_tier1=False,
-                    is_derived=derived,
+                    is_derived=is_derived,
+                    derived_source=eff_derived_src,
+                    explicit_not_derived=explicit_not_derived,
                 )
 
             # Explicit `[tier1] include`: pins path as explicit Tier 1 while still requiring
@@ -683,7 +773,9 @@ class PolicyEngine:
                     reason="tier1_include",
                     needs_content_check=True,
                     explicit_tier1=True,
-                    is_derived=derived,
+                    is_derived=is_derived,
+                    derived_source=eff_derived_src,
+                    explicit_not_derived=explicit_not_derived,
                 )
 
             # Otherwise provisionally Tier 1, pending content safety valve.
@@ -693,7 +785,9 @@ class PolicyEngine:
                 reason="default_text_candidate",
                 needs_content_check=True,
                 explicit_tier1=False,
-                is_derived=derived,
+                is_derived=is_derived,
+                derived_source=eff_derived_src,
+                explicit_not_derived=explicit_not_derived,
             )
 
         self._classify_path_cached = _classify_cached
@@ -812,6 +906,8 @@ class PolicyEngine:
                 needs_content_check=False,
                 explicit_tier1=decision.explicit_tier1,
                 is_derived=decision.is_derived,
+                derived_source=decision.derived_source,
+                explicit_not_derived=decision.explicit_not_derived,
             )
         return PolicyDecision(
             tier=Tier.ARTIFACT,
@@ -820,6 +916,8 @@ class PolicyEngine:
             needs_content_check=False,
             explicit_tier1=False,
             is_derived=decision.is_derived,
+            derived_source=decision.derived_source,
+            explicit_not_derived=decision.explicit_not_derived,
         )
 
     def classify_file(
@@ -843,14 +941,30 @@ class PolicyEngine:
                 needs_content_check=False,
                 explicit_tier1=False,
                 is_derived=decision.is_derived,
+                derived_source=decision.derived_source,
+                explicit_not_derived=decision.explicit_not_derived,
             )
         with file_path.open("rb") as fh:
             return self.classify_content(path, fh, mode=mode, size=file_size)
 
-    def is_scratch(self, path: str, *, mode: int = stat.S_IFREG | 0o644) -> bool:
+    def is_scratch(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
         """Convenience predicate returning True iff `path` is classified as Tier 3 Scratch."""
         return self.classify_path(path, mode=mode).tier == Tier.SCRATCH
 
-    def is_derived(self, path: str, *, mode: int = stat.S_IFREG | 0o644) -> bool:
-        """Return True iff `path` is an orthogonal `[derived] include` regular file (not Tier 3)."""
+    def is_explicit_derived(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
+        """Return True iff `path` matches a positive `[derived]` rule from HOST_TASK or REPO_PF_TOML."""
+        dec = self.classify_path(path, mode=mode)
+        return dec.is_derived and dec.derived_source in (PolicySource.HOST_TASK, PolicySource.REPO_PF_TOML)
+
+    def is_explicit_not_derived(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
+        """Return True iff `path` is explicitly negated via `[derived]` `!pattern` or Tier 3 ignore."""
+        return self.classify_path(path, mode=mode).explicit_not_derived
+
+    def is_builtin_derived(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
+        """Return True iff `path` matches `BUILTIN_DERIVED_INCLUDE` (not overridden by replace, `!pattern`, or Tier 3)."""
+        dec = self.classify_path(path, mode=mode)
+        return dec.is_derived and dec.derived_source == PolicySource.BUILTIN
+
+    def is_derived(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
+        """Return True iff `path` is classified as derived (`is_explicit_derived or is_builtin_derived`)."""
         return self.classify_path(path, mode=mode).is_derived

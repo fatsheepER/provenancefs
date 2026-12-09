@@ -1,4 +1,4 @@
-"""First-class universal command activity lineage and LogGC rules for ProvenanceFS v2.
+"""First-class universal command activity lineage and LogGC Rule 1 for ProvenanceFS v2.
 
 Responsibilities:
 - Manage the command execution lifecycle across in-process `View`, subprocess
@@ -6,13 +6,11 @@ Responsibilities:
 - Consume `pf-trace` `CommandObservation` / `TraceEventFrame` streams together with
   CPR `CommandFreezeResult` to persist first-class activity records in SQLite:
   `(act_id, session_id, cmd, cwd, exit_code, duration_ms, read_set@versions, write_set@versions)`.
-- Enforce the two LogGC rules:
-  1. Ephemeral create+unlink / `.tmp -> rename` files within a single command are
-     pruned completely (0 read/write lineage edges).
-  2. Newly created non-Tier-3 intermediate files produced by one command and read or
-     executed by a subsequent independent command are automatically promoted to
-     first-class Tier 2 Artifacts (ingested into host CAS if still Tier 1) with
-     complete producer -> artifact -> consumer lineage edges.
+- Enforce LogGC Rule 1:
+  Ephemeral create+unlink / `.tmp -> rename` files within a single command are
+  pruned completely (0 read/write lineage edges).
+- Preserve `Tier` as an immutable storage axis (determined solely at creation/freeze by
+  policy + content safety valve, with zero cross-command Tier 1 -> Tier 2 promotion).
 - Exclude all Tier 3 (Scratch / Ignored) paths from `pf_activity_reads` and
   `pf_activity_writes`.
 """
@@ -43,121 +41,10 @@ from .contracts import (
 from .mount import MountedSession, send_control_request
 from .observer import CommandObservation, ExecutionUnitSummary, StdioWriteFrame, summarize_trace
 from .plugin_api import PluginRegistry, TestParseContext, TestParseResult
-from .policy import PolicyEngine
 from .store import Store
 from .view import CommandFreezeResult, View
 
 _ACT_ID_NUM_RE = re.compile(r"^a([1-9][0-9]*)$")
-
-# Recognized human-authored source/config/doc extensions that should stay Tier 1
-# even when created via a shell command (e.g. `cat > app.py <<EOF`) and later read
-# by another command (e.g. `python3 app.py`), unless executed directly as a binary
-# or already classified as Tier 2 by policy/content safety valve.
-_RECOGNIZED_SOURCE_EXTENSIONS = frozenset(
-    {
-        ".py",
-        ".pyi",
-        ".pyx",
-        ".pxd",
-        ".c",
-        ".h",
-        ".cc",
-        ".cpp",
-        ".cxx",
-        ".hh",
-        ".hpp",
-        ".hxx",
-        ".rs",
-        ".go",
-        ".js",
-        ".jsx",
-        ".mjs",
-        ".cjs",
-        ".ts",
-        ".tsx",
-        ".mts",
-        ".cts",
-        ".java",
-        ".kt",
-        ".kts",
-        ".scala",
-        ".rb",
-        ".php",
-        ".lua",
-        ".pl",
-        ".r",
-        ".jl",
-        ".m",
-        ".mm",
-        ".swift",
-        ".cs",
-        ".fs",
-        ".hs",
-        ".ml",
-        ".mli",
-        ".ex",
-        ".exs",
-        ".erl",
-        ".zig",
-        ".nim",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".fish",
-        ".ps1",
-        ".bat",
-        ".cmd",
-        ".md",
-        ".markdown",
-        ".rst",
-        ".txt",
-        ".toml",
-        ".yaml",
-        ".yml",
-        ".json",
-        ".jsonc",
-        ".jsonl",
-        ".ini",
-        ".cfg",
-        ".conf",
-        ".env",
-        ".xml",
-        ".html",
-        ".htm",
-        ".css",
-        ".scss",
-        ".sass",
-        ".less",
-        ".sql",
-        ".graphql",
-        ".proto",
-        ".cmake",
-        ".mk",
-        ".tex",
-        ".bib",
-    }
-)
-
-_RECOGNIZED_SOURCE_BASENAMES = frozenset(
-    {
-        "makefile",
-        "gnumakefile",
-        "dockerfile",
-        "containerfile",
-        "cmakelists.txt",
-        "pf.toml",
-        "readme",
-        "license",
-        "notice",
-        "authors",
-        "justfile",
-        "rakefile",
-        "gemfile",
-        "procfile",
-        "vagrantfile",
-        "pipfile",
-    }
-)
 
 
 @runtime_checkable
@@ -418,46 +305,6 @@ def _is_file_mode(mode: int) -> bool:
     return bool(mode) and (stat.S_ISREG(mode) or stat.S_ISLNK(mode))
 
 
-def _is_recognized_source_path(relpath: str) -> bool:
-    p = PurePosixPath(relpath)
-    name_lower = p.name.lower()
-    if name_lower in _RECOGNIZED_SOURCE_BASENAMES:
-        return True
-    suffix_lower = p.suffix.lower()
-    return bool(suffix_lower and suffix_lower in _RECOGNIZED_SOURCE_EXTENSIONS)
-
-
-def _should_promote_tier1_intermediate(
-    relpath: str,
-    *,
-    mode: int,
-    was_executed: bool,
-    policy: PolicyEngine,
-) -> bool:
-    """Decide whether a command-generated newly created Tier 1 file should promote to Tier 2.
-
-    Guardrails:
-    - Never promote Tier 3 scratch files, files explicitly pinned to `[tier1] include`,
-      or files tracked orthogonally via `[derived] include` (derived text outputs stay
-      Tier 1 for text diff / 3-way merge while entering `STALE ARTIFACTS`).
-    - Promote when:
-      1. The file is executed directly (`execve`) and is extensionless or non-source (e.g. `./solver`), OR
-      2. The file has no recognized human source/config extension (e.g. extensionless `./solver`,
-         `stage1.out`, `results/table.dat`, `build/intermediate.raw`).
-    """
-    dec = policy.classify_path(relpath, mode=mode)
-    if dec.tier == Tier.SCRATCH:
-        return False
-    if dec.explicit_tier1 or dec.is_derived:
-        # Explicitly pinned to Tier 1 (`[tier1] include`) or orthogonal `[derived] include`.
-        return False
-    if dec.tier == Tier.ARTIFACT:
-        return True
-    if not _is_recognized_source_path(relpath):
-        return True
-    return bool(was_executed and not PurePosixPath(relpath).suffix)
-
-
 def _extract_event_access_sets(
     events: Sequence[TraceEventFrame],
     workspace_root: str | Path | None,
@@ -548,11 +395,6 @@ class ActivityRecorder:
                 continue
             result[path] = row
         return result
-
-    def _dispatch_paths(self) -> set[str]:
-        dispatch_pub = int(self.store.session(self.session)["dispatch"])
-        rows = self.store.publication_snapshot(dispatch_pub)
-        return {str(r["path"]) for r in rows if r["path"] != "/"}
 
     def _allocate_act_id_in_tx(self) -> str:
         rows = self.store.db.execute("SELECT act_id FROM activities WHERE act_id LIKE 'a%'").fetchall()
@@ -1231,47 +1073,6 @@ class ActivityRecorder:
             return str(ev_row["command_id"])
         return None
 
-    def _promote_version_to_tier2_in_tx(self, version_id: int) -> dict[str, Any]:
-        """Promote a Tier 1 regular file version row to Tier 2 CAS in-place (preserving version id/num)."""
-        row = self.store.db.execute(
-            "SELECT id, path, version, tier, mode, sha256, size FROM versions WHERE id=?",
-            (int(version_id),),
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"unknown version id for promotion: {version_id}")
-        if int(row["tier"]) == int(Tier.ARTIFACT):
-            return dict(row)
-        if not stat.S_ISREG(int(row["mode"])):
-            return dict(row)
-
-        raw = self.store.read_version_bytes(int(version_id))
-        put = self.store.ingest_tier2_bytes(raw)
-        self.store.db.execute(
-            "UPDATE versions SET tier = ?, sha256 = ?, size = ? WHERE id = ?",
-            (int(Tier.ARTIFACT), put.sha256, int(put.size), int(version_id)),
-        )
-        return {
-            "id": int(row["id"]),
-            "path": str(row["path"]),
-            "version": int(row["version"]),
-            "tier": int(Tier.ARTIFACT),
-            "mode": int(row["mode"]),
-            "sha256": put.sha256,
-            "size": int(put.size),
-        }
-
-    def _previous_version_was_artifact(self, version_id: int) -> bool:
-        row = self.store.db.execute(
-            """
-            SELECT p.tier
-            FROM versions c
-            JOIN versions p ON p.id = c.previous
-            WHERE c.id = ?
-            """,
-            (int(version_id),),
-        ).fetchone()
-        return row is not None and int(row["tier"]) == int(Tier.ARTIFACT)
-
     def finish_activity(
         self,
         scope: ActivityScope,
@@ -1312,7 +1113,6 @@ class ActivityRecorder:
                 eff_duration_ms = max(0, (ended_ns - scope.started_ns) // 1_000_000)
 
         policy = self.store.resolve_policy(self.session)
-        dispatch_paths = self._dispatch_paths()
 
         # Collect paths reported by CPR freeze and by pf-trace.
         cpr_created = dict(freeze_result.get("created_versions") or {}) if freeze_result else {}
@@ -1603,13 +1403,11 @@ class ActivityRecorder:
                 continue
             resolved_reads[rel] = (read_node, recorded_read_ns)
 
-        promoted_to_tier2: list[str] = []
         linked_cross_command: list[str] = []
         read_refs: list[ActivityFileRef] = []
         write_refs: list[ActivityFileRef] = []
 
         with self.store.transaction():
-            # 1. Sticky Tier 2 preservation on rebuilt paths whose previous version was already Tier 2.
             write_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
             for rel in sorted(write_candidates):
                 post_node = post_snapshot[rel]
@@ -1617,23 +1415,9 @@ class ActivityRecorder:
                 vnum = int(post_node["version"])
                 tier = Tier(int(post_node["tier"]))
                 sha = post_node["sha256"]
-                mode = int(post_node["mode"])
-
-                if (
-                    tier == Tier.SOURCE
-                    and stat.S_ISREG(mode)
-                    and self._previous_version_was_artifact(vid)
-                    and _should_promote_tier1_intermediate(rel, mode=mode, was_executed=False, policy=policy)
-                ):
-                    promoted = self._promote_version_to_tier2_in_tx(vid)
-                    tier = Tier(int(promoted["tier"]))
-                    sha = promoted["sha256"]
-                    if rel not in promoted_to_tier2:
-                        promoted_to_tier2.append(rel)
-
                 write_rows.append((rel, vid, vnum, tier, sha, effective_write_done_ns.get(rel)))
 
-            # 2. LogGC Rule 2: Cross-command dynamic promotion & producer->consumer edge completion.
+            # Complete producer -> consumer lineage edges across independent commands (without mutating Tier).
             read_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
             backfill_writes: list[tuple[str, str, int]] = []
             for rel in sorted(resolved_reads):
@@ -1642,28 +1426,10 @@ class ActivityRecorder:
                 vnum = int(read_node["version"])
                 tier = Tier(int(read_node["tier"]))
                 sha = read_node["sha256"]
-                mode = int(read_node["mode"])
 
                 prior_act = self._find_prior_producer_act(rel, vid, scope.act_id)
                 if prior_act is not None:
                     backfill_writes.append((prior_act, rel, vid))
-                    is_newly_created = rel not in dispatch_paths
-                    if (
-                        tier == Tier.SOURCE
-                        and is_newly_created
-                        and stat.S_ISREG(mode)
-                        and _should_promote_tier1_intermediate(
-                            rel,
-                            mode=mode,
-                            was_executed=(rel in obs_execs),
-                            policy=policy,
-                        )
-                    ):
-                        promoted = self._promote_version_to_tier2_in_tx(vid)
-                        tier = Tier(int(promoted["tier"]))
-                        sha = promoted["sha256"]
-                        if rel not in promoted_to_tier2:
-                            promoted_to_tier2.append(rel)
                     if tier == Tier.ARTIFACT and rel not in linked_cross_command:
                         linked_cross_command.append(rel)
 
@@ -1836,7 +1602,7 @@ class ActivityRecorder:
             reads=tuple(read_refs),
             writes=tuple(write_refs),
             pruned_ephemeral_paths=tuple(sorted(pruned_ephemeral)),
-            promoted_to_tier2=tuple(sorted(promoted_to_tier2)),
+            promoted_to_tier2=(),
             linked_cross_command_artifacts=tuple(sorted(linked_cross_command)),
             excluded_scratch_paths=tuple(sorted(excluded_scratch)),
             freeze_result=freeze_result,

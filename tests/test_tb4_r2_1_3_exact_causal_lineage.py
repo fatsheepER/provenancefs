@@ -311,6 +311,7 @@ def test_posix_cat3_pipeline_and_redirection_real_fuse(
     """Category (3a/3b): `cat in | python3 tr.py > out` and `python3 tr.py < in > out` over real libfuse3."""
     seed = fuse_workdir / "seed"
     (seed / "out").mkdir(parents=True)
+    (seed / "pf.toml").write_text('[derived]\ninclude = ["*.bin"]\n', encoding="utf-8")
     (seed / "in_pipe.txt").write_text("hello pipe\n", encoding="utf-8")
     (seed / "in_redir.txt").write_text("hello redir\n", encoding="utf-8")
     (seed / "unrelated.txt").write_text("ignore me\n", encoding="utf-8")
@@ -375,6 +376,7 @@ def test_posix_cat3_no_python_busybox_docker_container_e2e(
     """
     seed = fuse_workdir / "seed"
     seed.mkdir(parents=True)
+    (seed / "pf.toml").write_text('[derived]\ninclude = ["*.bin"]\n', encoding="utf-8")
     (seed / "in_pipe.txt").write_text("alpha\n", encoding="utf-8")
     (seed / "in_r1.txt").write_text("beta\n", encoding="utf-8")
     (seed / "in_r2.txt").write_text("gamma\n", encoding="utf-8")
@@ -486,6 +488,7 @@ def test_posix_cat4_multithreading_and_no_exec_fork_full_recall(
     """Category (4): `ThreadPoolExecutor` (`CLONE_THREAD`) and no-exec `os.fork()` (child-writes & parent-writes)."""
     seed = fuse_workdir / "seed"
     (seed / "out").mkdir(parents=True)
+    (seed / "pf.toml").write_text('[derived]\ninclude = ["*.bin"]\n', encoding="utf-8")
     (seed / "in_thread_a.txt").write_text("TA", encoding="utf-8")
     (seed / "in_thread_b.txt").write_text("TB", encoding="utf-8")
     (seed / "in_fork_parent.txt").write_text("FP", encoding="utf-8")
@@ -655,6 +658,7 @@ def test_posix_cat6_pseudo_fs_and_pycache_scratch_no_graph_collapse(
     seed = fuse_workdir / "seed"
     (seed / "pkg").mkdir(parents=True)
     (seed / "out").mkdir(parents=True)
+    (seed / "pf.toml").write_text('[derived]\ninclude = ["*.bin"]\n', encoding="utf-8")
     (seed / "pkg" / "__init__.py").write_text("", encoding="utf-8")
     (seed / "pkg" / "shared_util.py").write_text("def tag(b): return b'\\x00U:' + b\n", encoding="utf-8")
     (seed / "in_a.txt").write_text("AAA", encoding="utf-8")
@@ -732,6 +736,7 @@ def test_empty_exact_causal_set_does_not_fallback_and_in_flight_overlay_converge
     """
     seed = fuse_workdir / "seed"
     (seed / "out").mkdir(parents=True)
+    (seed / "pf.toml").write_text('[derived]\ninclude = ["*.bin"]\n', encoding="utf-8")
     (seed / "unrelated.py").write_text("X = 1\n", encoding="utf-8")
     (seed / "src.txt").write_text("V1\n", encoding="utf-8")
     (seed / "build.py").write_text(
@@ -792,6 +797,7 @@ def test_store_required_tables_and_legacy_db_offline_read_compat(tmp_path: Path)
 
     seed = tmp_path / "seed"
     seed.mkdir()
+    (seed / "pf.toml").write_text('[derived]\ninclude = ["*.bin"]\n', encoding="utf-8")
     (seed / "solve.py").write_text("V = 1\n", encoding="utf-8")
 
     db_path = tmp_path / "pf-state" / "store.sqlite3"
