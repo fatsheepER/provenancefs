@@ -407,16 +407,38 @@ def _resolve_explicit_check_ids(ctx: TestParseContext) -> frozenset[int]:
     return extract_explicit_check_unit_ids(ctx.exec_units)
 
 
+def _normalize_written_path(raw_w: str, ws_root: PurePosixPath | None) -> str | None:
+    return (
+        _resolve_raw_path(raw_w, None, ws_root)
+        if raw_w.startswith("/")
+        else _resolve_raw_path(raw_w, ".", None)
+    )
+
+
 def _unit_writes_derived(
     unit: ExecutionUnitSummary,
+    ctx: TestParseContext,
     ws_root: PurePosixPath | None,
     is_derived_fn: Callable[[str], bool],
 ) -> bool:
-    written = unit.explicit_written_paths or unit.written_paths
-    for raw_w in written:
-        w_rel = _resolve_raw_path(raw_w, None, ws_root) if raw_w.startswith("/") else _resolve_raw_path(raw_w, ".", None)
-        if w_rel is not None and is_derived_fn(w_rel):
-            return True
+    explicit_set: set[str] = set()
+    for raw_w in unit.explicit_written_paths:
+        w_rel = _normalize_written_path(raw_w, ws_root)
+        if w_rel is not None:
+            if is_derived_fn(w_rel):
+                return True
+            explicit_set.add(w_rel)
+
+    if ctx.write_paths:
+        ctx_writes = {
+            w_rel
+            for raw_w in ctx.write_paths
+            if (w_rel := _normalize_written_path(raw_w, ws_root)) is not None
+        }
+        for raw_w in unit.written_paths:
+            w_rel = _normalize_written_path(raw_w, ws_root)
+            if w_rel is not None and w_rel not in explicit_set and w_rel in ctx_writes and is_derived_fn(w_rel):
+                return True
     return False
 
 
@@ -459,7 +481,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
         if is_derived_fn is not None:
             if script_rel is not None and bool(is_derived_fn(script_rel)):
                 return None
-            if _unit_writes_derived(unit, ws_root, is_derived_fn):
+            if _unit_writes_derived(unit, ctx, ws_root, is_derived_fn):
                 return None
 
         rc = unit.effective_exit_code if unit.effective_exit_code is not None else ctx.exit_code
@@ -534,11 +556,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
         # If `is_derived_fn` is present, refuse when any workspace write target is derived.
         if is_derived_fn is not None:
             for raw_w in ctx.write_paths:
-                w_rel = (
-                    _resolve_raw_path(raw_w, None, ws_root)
-                    if raw_w.startswith("/")
-                    else _resolve_raw_path(raw_w, ".", None)
-                )
+                w_rel = _normalize_written_path(raw_w, ws_root)
                 if w_rel is not None and is_derived_fn(w_rel):
                     return ()
 

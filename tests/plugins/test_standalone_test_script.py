@@ -748,23 +748,34 @@ def test_standalone_script_refuses_derived_deliverables_and_build_units() -> Non
         is None
     )
 
-    # 2. Refuses build unit writing a `[derived]` artifact (via `explicit_written_paths` or `written_paths`).
-    for write_kwargs in (
-        {"explicit_written_paths": ("lib/core.so",), "written_paths": ("lib/core.so",)},
-        {"written_paths": ("archive-clone",)},
+    # 2. Refuses build unit writing a `[derived]` artifact:
+    #    (a) explicit WRITE/TRUNCATE/RENAME (`explicit_written_paths`), even without `ctx.write_paths`
+    #    (b) in-place O_RDWR derived write alongside an unrelated O_WRONLY log (`written_paths` + `ctx.write_paths`)
+    #    (c) O_RDWR-only derived write confirmed in `ctx.write_paths`
+    for unit_kwargs, ctx_writes in (
+        ({"explicit_written_paths": ("lib/core.so",), "written_paths": ("lib/core.so",)}, ()),
+        (
+            {
+                "explicit_written_paths": ("tmp/build.log",),
+                "written_paths": ("archive-clone", "tmp/build.log"),
+            },
+            ("archive-clone", "tmp/build.log"),
+        ),
+        ({"written_paths": ("archive-clone",)}, ("archive-clone",)),
     ):
         u_build = ExecutionUnitSummary(
             unit_id=3,
             exec_path="/usr/bin/python3",
             argv=("python3", "build.py"),
             exit_code=0,
-            **write_kwargs,
+            **unit_kwargs,
         )
         assert (
             reg.parse_test_activity(
                 TestParseContext(
                     act_id="d2",
                     cmd="python3 build.py",
+                    write_paths=ctx_writes,
                     exec_units=(u_build,),
                     extra={"policy": policy, "explicit_check": True},
                 )
@@ -772,27 +783,44 @@ def test_standalone_script_refuses_derived_deliverables_and_build_units() -> Non
             is None
         )
 
-    # 3. Allows a test script reading `archive-clone` (not writing it) and writing non-derived log,
-    #    and preserves O_RDWR probe when `explicit_written_paths` shows only non-derived writes.
-    u_verify = ExecutionUnitSummary(
-        unit_id=4,
-        exec_path="/usr/bin/python3",
-        argv=("python3", "tests/verify.py"),
-        exit_code=0,
-        causal_read_paths=("archive-clone", "tests/verify.py"),
-        written_paths=("out/report.sqlite", "tmp/test.log"),
-        explicit_written_paths=("tmp/test.log",),
-    )
-    res_ok = reg.parse_test_activity(
-        TestParseContext(
-            act_id="d3",
-            cmd="python3 tests/verify.py",
-            exec_units=(u_verify,),
-            extra={"is_policy_test_path": policy.is_test_script, "is_derived_path": policy.is_derived},
+    # 3. Allows a test script reading `archive-clone` (not writing it), and preserves read-only
+    #    O_RDWR probes to `[derived]` files (`ctx.write_paths` omits unchanged probes), both with
+    #    and without unrelated `explicit_written_paths`.
+    for unit_kwargs, ctx_writes in (
+        (
+            {
+                "written_paths": ("out/report.sqlite", "tmp/test.log"),
+                "explicit_written_paths": ("tmp/test.log",),
+            },
+            ("tmp/test.log",),
+        ),
+        (
+            {
+                "written_paths": ("out/report.sqlite",),
+                "explicit_written_paths": (),
+            },
+            (),
+        ),
+    ):
+        u_verify = ExecutionUnitSummary(
+            unit_id=4,
+            exec_path="/usr/bin/python3",
+            argv=("python3", "tests/verify.py"),
+            exit_code=0,
+            causal_read_paths=("archive-clone", "tests/verify.py"),
+            **unit_kwargs,
         )
-    )
-    assert res_ok is not None
-    assert [(c.nodeid, c.status) for c in res_ok.cases] == [("tests/verify.py", TestCaseStatus.PASS)]
+        res_ok = reg.parse_test_activity(
+            TestParseContext(
+                act_id="d3",
+                cmd="python3 tests/verify.py",
+                write_paths=ctx_writes,
+                exec_units=(u_verify,),
+                extra={"is_policy_test_path": policy.is_test_script, "is_derived_path": policy.is_derived},
+            )
+        )
+        assert res_ok is not None
+        assert [(c.nodeid, c.status) for c in res_ok.cases] == [("tests/verify.py", TestCaseStatus.PASS)]
 
 
 @pytest.mark.parametrize(
