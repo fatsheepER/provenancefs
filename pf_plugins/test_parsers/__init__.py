@@ -8,6 +8,7 @@ from .cargo_test import CargoTestParserPlugin
 from .go_test import GoTestParserPlugin
 from .js_tests import JestParserPlugin, VitestParserPlugin
 from .python_tests import PytestParserPlugin, UnittestParserPlugin, resolve_python_artifact_reads
+from .standalone_script import StandaloneTestScriptPlugin
 
 
 def default_test_parsers() -> tuple[TestParserPlugin, ...]:
@@ -19,6 +20,7 @@ def default_test_parsers() -> tuple[TestParserPlugin, ...]:
         JestParserPlugin(),
         CargoTestParserPlugin(),
         GoTestParserPlugin(),
+        StandaloneTestScriptPlugin(),
     )
 
 
@@ -27,6 +29,7 @@ __all__ = [
     "GoTestParserPlugin",
     "JestParserPlugin",
     "PytestParserPlugin",
+    "StandaloneTestScriptPlugin",
     "UnittestParserPlugin",
     "VitestParserPlugin",
     "default_test_parsers",
