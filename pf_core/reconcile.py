@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import Tier
+from .policy import PolicyEngine
 from .store import Store, parent_path
 
 
@@ -307,6 +308,51 @@ class Reconciliation:
         self.merged_text = merged_text
         self.marker_sizes: dict[str, int | None] = {}
         self._table_cols_cache: dict[str, set[str]] = {}
+        self._policy: PolicyEngine | None = None
+
+    @property
+    def policy(self) -> PolicyEngine:
+        if self._policy is None:
+            self._policy = self.store.resolve_policy(self.session)
+        return self._policy
+
+    def _should_attach_freshness(
+        self,
+        path: str,
+        kind: str,
+        ours: VersionSnapshot,
+        peer: VersionSnapshot,
+    ) -> bool:
+        if kind in ("artifact", "binary"):
+            return True
+        if kind == "directory/file":
+            return False
+        mode = ours.mode or peer.mode or (stat.S_IFREG | 0o644)
+        return self.policy.is_derived(path, mode=mode)
+
+    def _attach_producer_freshness(
+        self,
+        detail: dict[str, Any],
+        ours: VersionSnapshot,
+        peer: VersionSnapshot,
+        why: dict[str, Any],
+    ) -> None:
+        ours_prod = self.producer_provenance(ours, session_hint=self.session)
+        peer_prod = self.producer_provenance(peer, session_hint=why.get("author"))
+        peer_prod["author"] = why.get("author")
+        peer_prod["author_label"] = why.get("author_label")
+        peer_prod["publication"] = why.get("publication")
+        peer_prod["reason"] = why.get("reason")
+        peer_prod["note"] = why.get("note")
+        if why.get("verification") is not None:
+            peer_prod["verification"] = why["verification"]
+        detail["ours_producer"] = ours_prod
+        detail["peer_producer"] = peer_prod
+        detail["freshness_comparison"] = {
+            "trunk_head": self.head,
+            "ours": ours_prod["freshness"],
+            "peer": peer_prod["freshness"],
+        }
 
     def _table_columns(self, table: str) -> set[str]:
         cached = self._table_cols_cache.get(table)
@@ -1013,23 +1059,8 @@ class Reconciliation:
         }
         if kind == "text":
             detail["marker_size"] = self.marker_sizes.get(path) or 7
-        if kind in ("artifact", "binary"):
-            ours_prod = self.producer_provenance(ours, session_hint=self.session)
-            peer_prod = self.producer_provenance(peer, session_hint=why.get("author"))
-            peer_prod["author"] = why.get("author")
-            peer_prod["author_label"] = why.get("author_label")
-            peer_prod["publication"] = why.get("publication")
-            peer_prod["reason"] = why.get("reason")
-            peer_prod["note"] = why.get("note")
-            if why.get("verification") is not None:
-                peer_prod["verification"] = why["verification"]
-            detail["ours_producer"] = ours_prod
-            detail["peer_producer"] = peer_prod
-            detail["freshness_comparison"] = {
-                "trunk_head": self.head,
-                "ours": ours_prod["freshness"],
-                "peer": peer_prod["freshness"],
-            }
+        if self._should_attach_freshness(path, kind, ours, peer):
+            self._attach_producer_freshness(detail, ours, peer, why)
 
         self.db.execute(
             """
@@ -1181,30 +1212,18 @@ def reconcile(
             peer_ver = state.public_version(root)
             detail["public"] = peer_ver.handle
             detail["next"] = "Trunk advanced since this conflict was reported. Review the latest peer state and resolve again."
-            if detail.get("kind") == "text":
+            kind_str = str(detail.get("kind", ""))
+            if kind_str == "text":
                 ours_c, base_c, peer_c = state.conflict_inputs(root, detail)
                 detail["diff"] = []
                 if stat.S_ISREG(peer_c.mode) and len({ours_c.sha256, base_c.sha256, peer_c.sha256}) == 3:
                     _, _, detail["diff"], _ = state.text_result(ours_c, base_c, peer_c)
-            elif detail.get("kind") in ("artifact", "binary"):
+                ours_for_freshness = ours_c if ours_c.id is not None else state.local(root)
+            else:
                 draft_row = drafts.get(root)
-                ours_ver = state.version(draft_row["version"]) if draft_row is not None else state.local(root)
-                ours_prod = state.producer_provenance(ours_ver, session_hint=session)
-                peer_prod = state.producer_provenance(peer_ver, session_hint=latest.get("author"))
-                peer_prod["author"] = latest.get("author")
-                peer_prod["author_label"] = latest.get("author_label")
-                peer_prod["publication"] = latest.get("publication")
-                peer_prod["reason"] = latest.get("reason")
-                peer_prod["note"] = latest.get("note")
-                if latest.get("verification") is not None:
-                    peer_prod["verification"] = latest["verification"]
-                detail["ours_producer"] = ours_prod
-                detail["peer_producer"] = peer_prod
-                detail["freshness_comparison"] = {
-                    "trunk_head": head,
-                    "ours": ours_prod["freshness"],
-                    "peer": peer_prod["freshness"],
-                }
+                ours_for_freshness = state.version(draft_row["version"]) if draft_row is not None else state.local(root)
+            if state._should_attach_freshness(root, kind_str, ours_for_freshness, peer_ver):
+                state._attach_producer_freshness(detail, ours_for_freshness, peer_ver, latest)
             db.execute(
                 "UPDATE pf_conflicts SET peer=?, detail=? WHERE session=? AND path=?",
                 (peer_ver.id, json.dumps(detail, ensure_ascii=False), session, root),
@@ -1259,6 +1278,15 @@ def reconcile(
                 if has_markers or (path not in resolved_set and not fixed_text):
                     detail["op"] = op
                     detail["next"] = state._conflict_advice(path, kind_prev)
+                    ours_for_freshness = ours
+                    if not fixed_text:
+                        ours_c, _, _ = state.conflict_inputs(path, detail)
+                        if ours_c.id is not None:
+                            ours_for_freshness = ours_c
+                    if state._should_attach_freshness(path, kind_prev, ours_for_freshness, peer):
+                        state._attach_producer_freshness(
+                            detail, ours_for_freshness, peer, detail.get("peer") or {}
+                        )
                     conflicts[path] = detail
                     continue
             else:
@@ -1266,24 +1294,8 @@ def reconcile(
                 if not explicitly_resolved and not recomputed:
                     detail["op"] = op
                     detail["next"] = state._conflict_advice(path, kind_prev)
-                    if is_binary_or_artifact:
-                        ours_prod = state.producer_provenance(ours, session_hint=session)
-                        peer_prod = state.producer_provenance(peer, session_hint=(detail.get("peer") or {}).get("author"))
-                        why = detail.get("peer") or {}
-                        peer_prod["author"] = why.get("author")
-                        peer_prod["author_label"] = why.get("author_label")
-                        peer_prod["publication"] = why.get("publication")
-                        peer_prod["reason"] = why.get("reason")
-                        peer_prod["note"] = why.get("note")
-                        if why.get("verification") is not None:
-                            peer_prod["verification"] = why["verification"]
-                        detail["ours_producer"] = ours_prod
-                        detail["peer_producer"] = peer_prod
-                        detail["freshness_comparison"] = {
-                            "trunk_head": head,
-                            "ours": ours_prod["freshness"],
-                            "peer": peer_prod["freshness"],
-                        }
+                    if state._should_attach_freshness(path, kind_prev, ours, peer):
+                        state._attach_producer_freshness(detail, ours, peer, detail.get("peer") or {})
                     conflicts[path] = detail
                     continue
                 if explicitly_resolved or recomputed:
