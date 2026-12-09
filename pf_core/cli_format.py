@@ -26,6 +26,9 @@ DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
 DEFAULT_STATUS_DEAD_END_PATHS_LIMIT = 3
 DEFAULT_STATUS_HELP_LIMIT = 2
 DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT = 3
+_TRACK_TESTS_HINT = (
+    "Use `pf run --check -- <cmd>` or `pf.toml [tests]` to track custom verification scripts"
+)
 
 _TOON_SCALAR_UNSAFE_RE = re.compile(r'[:\"\\\n\r\t]')
 _TOON_CELL_UNSAFE_RE = re.compile(r'[,:\"\\\n\r\t]')
@@ -41,6 +44,19 @@ def compact_text(text: Any, limit: int = 160) -> str:
 def _is_bare_dir_draft(draft: Any) -> bool:
     mode = getattr(draft, "mode", 0)
     return bool(mode) and stat.S_ISDIR(int(mode))
+
+
+def _report_has_tracked_tests(report: Any) -> bool:
+    explicit = getattr(report, "has_tracked_tests", None)
+    if explicit is not None:
+        return bool(explicit)
+    staleness = getattr(report, "staleness", None)
+    if staleness is not None and getattr(staleness, "stale_tests", ()):
+        return True
+    return any(
+        getattr(act, "test_result", None) is not None
+        for act in (getattr(report, "recent_activities", ()) or ())
+    )
 
 
 def _is_silent_dead_end(item: dict[str, Any]) -> bool:
@@ -487,6 +503,10 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         hints.append("Rebuild stale artifacts or re-run stale tests directly to refresh lineage")
     if recent_de:
         hints.append("Run `pf show <dN>` to inspect a dead-end diff and failed output")
+    if not _report_has_tracked_tests(report) and (
+        visible_drafts or getattr(report, "recent_activities", ())
+    ):
+        hints.append(_TRACK_TESTS_HINT)
     hints = hints[:DEFAULT_STATUS_HELP_LIMIT]
     if hints:
         lines.append("help:")
@@ -565,6 +585,8 @@ def format_check_text(report: Any) -> str:
     )
     if enclosing_act_id:
         lines.append(f"note: enclosing activity {enclosing_act_id} is still running")
+    if not _report_has_tracked_tests(report):
+        lines.append(f"help: {_TRACK_TESTS_HINT}")
     return "\n".join(lines) + "\n"
 
 
