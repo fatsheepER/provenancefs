@@ -8,7 +8,7 @@ Provides:
   `status`, `check`, and `impact` reports.
 - `PfCommandDispatcher`: AXI-compliant CLI command dispatcher supporting
   `pf`, `pf status`, `pf impact [paths...]`, `pf check [paths...]`, and
-  `pf run [--at-base|--at PUB] [--cwd DIR] [--timeout SEC] [--] <cmd...>`.
+  `pf run [--check|--at-base|--at PUB] [--cwd DIR] [--timeout SEC] [--] <cmd...>`.
 - `PfRpcServer`: AF_UNIX JSONL RPC server speaking `pf.rpc.v2` (`RpcRequestFrame`,
   `RpcCancelFrame`, `RpcResponseFrame`) directly compatible with the C11 static
   `native/build/pf` binary.
@@ -478,6 +478,7 @@ class ValidationRunner:
         stdin_bytes: bytes | None = None,
         cancel_event: threading.Event | None = None,
         cmd_label: str | None = None,
+        explicit_check: bool = False,
     ) -> RunCommandResult:
         """Execute a command under `pf-trace` + CPR window and persist full activity lineage."""
         if timeout is not None and float(timeout) <= 0:
@@ -527,6 +528,7 @@ class ValidationRunner:
                     workspace_root=self.workspace_root,
                     pre_snapshot=scope.pre_snapshot,
                     started_ns=scope.started_ns,
+                    explicit_check=bool(explicit_check),
                 )
             )
 
@@ -570,6 +572,7 @@ class ValidationRunner:
                             workspace_root=self.workspace_root,
                             stdout=stdout_text,
                             stderr=stderr_text,
+                            extra={"explicit_check": True} if explicit_check else None,
                         )
                         self.store.record_activity_output(activity.act_id, stdout_text, stderr_text)
                     else:

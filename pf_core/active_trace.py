@@ -73,6 +73,7 @@ class ActiveTraceEntry:
     workspace_root: str | None
     pre_snapshot: Mapping[str, Mapping[str, Any]]
     started_ns: int
+    explicit_check: bool = False
 
     def __post_init__(self) -> None:
         norm_store = _normalize_store_path(self.store_path)
@@ -88,6 +89,7 @@ class ActiveTraceEntry:
             object.__setattr__(self, "host_stdio_path", Path(self.host_stdio_path).resolve())
         object.__setattr__(self, "pre_snapshot", MappingProxyType(dict(self.pre_snapshot)))
         object.__setattr__(self, "started_ns", int(self.started_ns))
+        object.__setattr__(self, "explicit_check", bool(self.explicit_check))
 
     @property
     def key(self) -> TraceRegistryKey:
