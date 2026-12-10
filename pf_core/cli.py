@@ -157,6 +157,7 @@ _SUB_HELP: dict[str, str] = {
     "show": (
         "usage: pf show <dN | aN | path@vN> [--json]\n"
         "Inspect a dead-end record (full diff + failed command output), activity, or file version.\n"
+        "Use 'pf cat <path>[@vN]' for raw file contents without metadata headers.\n"
         "flags: --json, --help\n"
     ),
     "diff": (
@@ -385,6 +386,33 @@ class PFCliDispatcher:
         if not callable(validator):
             return None
         return validator(self.session)
+
+    def _at_base_basis_behind_note(self, res: Any) -> str | None:
+        store = self.store
+        if store is None:
+            return None
+        db = getattr(store, "db", None)
+        if db is None:
+            return None
+        basis_raw = getattr(res, "basis", None)
+        if isinstance(basis_raw, int) and not isinstance(basis_raw, bool):
+            basis = basis_raw
+        else:
+            session_fn = getattr(store, "session", None)
+            if not callable(session_fn):
+                return None
+            info = session_fn(self.session)
+            basis = int(info["basis"])
+        head_row = db.execute("SELECT MAX(id) FROM publications").fetchone()
+        if head_row is None or head_row[0] is None:
+            return None
+        trunk_head = int(head_row[0])
+        if basis >= trunk_head:
+            return None
+        return (
+            f"note: --at-base ran at session basis #{basis} "
+            f"(behind trunk head #{trunk_head}; use --at {trunk_head} or pf sync first)"
+        )
 
     def _record_stale_notice(
         self,
@@ -1237,9 +1265,16 @@ class PFCliDispatcher:
                         stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
                         cancelled=res.cancelled,
                     )
+                stdout = res.stdout
+                if publication is None:
+                    note = self._at_base_basis_behind_note(res)
+                    if note is not None:
+                        if stdout and not stdout.endswith("\n"):
+                            stdout += "\n"
+                        stdout += note + "\n"
                 return RpcResponseFrame(
                     exit_code=res.returncode,
-                    stdout=res.stdout,
+                    stdout=stdout,
                     stderr=res.stderr,
                     cancelled=res.cancelled,
                 )
