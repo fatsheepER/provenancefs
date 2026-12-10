@@ -181,6 +181,8 @@ class Workspace(Operations):
         row, nlink = self.view.getattr_info(path, self._extract_fh(fh))
         mode = int(row["mode"])
         size = int(row["size"])
+        mtime_ns = int(row["mtime_ns"])
+        ctime_ns = int(row.get("ctime_ns", mtime_ns))
         return {
             "st_ino": int(row["inode"]),
             "st_mode": mode,
@@ -190,9 +192,9 @@ class Workspace(Operations):
             "st_nlink": int(nlink),
             "st_uid": self.uid,
             "st_gid": self.gid,
-            "st_mtime": int(row["mtime_ns"]),
-            "st_ctime": int(row["mtime_ns"]),
-            "st_atime": int(row["mtime_ns"]),
+            "st_mtime": mtime_ns,
+            "st_ctime": ctime_ns,
+            "st_atime": mtime_ns,
         }
 
     def readdir(self, path: str, fh: Any) -> list[tuple[str, dict[str, int], int]]:
@@ -231,7 +233,8 @@ class Workspace(Operations):
         return 0
 
     def create(self, path: str, mode: int, fi: Any = None) -> int:
-        fh = self.view.create(path, stat.S_IFREG | stat.S_IMODE(mode), self.pid())
+        flags = int(fi.flags) if (fi is not None and hasattr(fi, "flags")) else 0
+        fh = self.view.create(path, stat.S_IFREG | stat.S_IMODE(mode), self.pid(), flags=flags)
         if fi is not None and hasattr(fi, "fh"):
             fi.fh = fh
             fi.keep_cache = 0
@@ -435,6 +438,7 @@ def serve(
     control_sock: str | Path | None = None,
     auto_gc: bool = True,
     prefer_reflink: bool = True,
+    shared_target_prefix: str | Path | None = None,
 ) -> None:
     """Serve `session` from `store` on `mountpoint` using Linux libfuse3 (blocking)."""
     if fuse_version_major != 3 or not sys.platform.startswith("linux"):
@@ -447,7 +451,13 @@ def serve(
     mp = validate_mountpoint(store, mountpoint, allow_other=effective_allow_other)
     eff_uid = os.getuid() if uid is None else int(uid)
     eff_gid = os.getgid() if gid is None else int(gid)
-    view = View(store, session, auto_gc=auto_gc, prefer_reflink=prefer_reflink)
+    view = View(
+        store,
+        session,
+        auto_gc=auto_gc,
+        prefer_reflink=prefer_reflink,
+        shared_target_prefix=shared_target_prefix,
+    )
 
     ctl: _ControlServer | None = None
     lock_path = store.mount_lock_path(session)
@@ -501,6 +511,7 @@ class MountedSession:
         control_sock: str | Path | None = None,
         auto_gc: bool = True,
         ready_timeout: float = 10.0,
+        shared_target_prefix: str | Path | None = None,
     ) -> None:
         self.database = Path(database).resolve()
         self.session = session
@@ -511,6 +522,9 @@ class MountedSession:
         self.fallback_to_private = fallback_to_private
         self.host_task_policy_path = Path(host_task_policy_path).resolve() if host_task_policy_path else None
         self.sessions_root = Path(sessions_root).resolve() if sessions_root else None
+        self.shared_target_prefix: str | None = (
+            os.fspath(shared_target_prefix) if shared_target_prefix is not None else None
+        )
         effective_sessions_root = (
             self.sessions_root if self.sessions_root is not None else (self.database.parent / "sessions")
         )
@@ -566,6 +580,8 @@ class MountedSession:
             cmd.extend(["--policy-file", str(self.host_task_policy_path)])
         if self.sessions_root is not None:
             cmd.extend(["--sessions-root", str(self.sessions_root)])
+        if self.shared_target_prefix is not None:
+            cmd.extend(["--shared-target-prefix", self.shared_target_prefix])
         if not self.auto_gc:
             cmd.append("--no-auto-gc")
 
@@ -676,6 +692,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--policy-file", type=Path, default=None, help="Host-injected task pf.toml path")
     parser.add_argument("--sessions-root", type=Path, default=None, help="Override sessions root directory")
     parser.add_argument("--control-sock", type=Path, default=None, help="Optional AF_UNIX control socket for CPR commands")
+    parser.add_argument(
+        "--shared-target-prefix",
+        type=str,
+        default=None,
+        help="Override virtual symlink target prefix for [shared] paths (e.g. container bind-mount path)",
+    )
     parser.add_argument("--no-auto-gc", action="store_true", help="Disable automatic CAS GC on freeze/unlink")
     args = parser.parse_args(argv)
 
@@ -692,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             fallback_to_private=not args.strict_allow_other,
             control_sock=args.control_sock,
             auto_gc=not args.no_auto_gc,
+            shared_target_prefix=args.shared_target_prefix,
         )
     return 0
 
