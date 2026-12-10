@@ -2460,7 +2460,7 @@ def _format_help_text(subcmd: str | None = None, *, max_note_chars: int = DEFAUL
         "  claim     Claim ONE open task (max 1 in_progress task per worker)\n"
         "  done      Mark a claimed task as done\n"
         "  cancel    Cancel an open or self-claimed duplicate/withdrawn task\n"
-        '  note      Broadcast a concise note (`board note "<msg>"`) or attach to a task\n'
+        f'  note      Broadcast a concise note (`board note "<msg>"`) or attach to a task (max {max_note_chars} chars)\n'
         "  release   Release a claimed task back to open\n"
         "  finalize  Finalize the board after all tasks are complete\n"
         "rules:\n"

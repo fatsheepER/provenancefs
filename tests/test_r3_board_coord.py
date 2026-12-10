@@ -250,6 +250,7 @@ def test_peer_prompts_board_help_and_list_enforce_single_claim_and_no_false_broa
     assert "announce unclaimed tasks" in c11_top.stdout
     assert "`&&` (not `;`)" in c11_top.stdout
     assert "500" not in c11_top.stdout
+    assert "(max 1200 chars)" in c11_top.stdout
 
     c11_claim_help = _run_c11_board(None, ["claim", "--help"])
     assert c11_claim_help.returncode == 0
@@ -261,16 +262,17 @@ def test_peer_prompts_board_help_and_list_enforce_single_claim_and_no_false_broa
     c11_note_help = _run_c11_board(None, ["note", "--help"])
     assert c11_note_help.returncode == 0
     assert "500" not in c11_note_help.stdout
-    assert "800" in c11_note_help.stdout
+    assert "1200" in c11_note_help.stdout
     assert "`&&`, not `;`" in c11_note_help.stdout
 
     # Python `dispatch_board_cli` `--help` and `board list` hints
-    with BoardService(tmp_path / BOARD_DB_FILENAME, max_note_chars=800) as board:
+    with BoardService(tmp_path / BOARD_DB_FILENAME, max_note_chars=1200) as board:
         py_top = dispatch_board_cli(board, ["--help"])
         assert py_top.exit_code == 0
         assert "at most 1 in_progress task per worker" in py_top.stdout
         assert "announce unclaimed tasks" in py_top.stdout
         assert "`&&` (not `;`)" in py_top.stdout
+        assert "(max 1200 chars)" in py_top.stdout
 
         py_claim_help = dispatch_board_cli(board, ["claim", "--help"])
         assert py_claim_help.exit_code == 0
@@ -279,7 +281,7 @@ def test_peer_prompts_board_help_and_list_enforce_single_claim_and_no_false_broa
 
         py_note_help = dispatch_board_cli(board, ["note", "--help"])
         assert py_note_help.exit_code == 0
-        assert "max 800 chars" in py_note_help.stdout
+        assert "max 1200 chars" in py_note_help.stdout
         assert "500" not in py_note_help.stdout
 
         board.post_task("Open task", desc="Work", worker_id="w1")
@@ -296,7 +298,7 @@ def test_peer_prompts_board_help_and_list_enforce_single_claim_and_no_false_broa
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("limit", [800, 123])
+@pytest.mark.parametrize("limit", [1200, 123])
 def test_dynamic_max_note_chars_formatting_without_hardcoded_500(tmp_path: Path, limit: int) -> None:
     with BoardService(tmp_path / f"board-{limit}.sqlite3", max_note_chars=limit) as board:
         # Exact limit passes

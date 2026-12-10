@@ -494,6 +494,8 @@ def _build_worker_initial_prompt(
         f"{spec.instruction_text.strip()}\n\n"
         f"## Expected Deliverables\n"
         f"Artifacts verified from trunk after completion: `{artifacts_block}` (workspace root: `{spec.workdir}`). "
+        f"Each worker runs in an isolated container with its own workspace copy of {spec.workdir}; "
+        "local edits to any file remain private to that worker until synchronized via trunk. "
         f"Keep persistent source code, helper scripts, and intermediate artifacts inside `{spec.workdir}` (NOT `/tmp`), "
         f"as ephemeral paths outside `{spec.workdir}` are lost if the container is recreated on resume; "
         f"place throwaway high-churn test/soak scratch directories under `/tmp`.\n\n"
