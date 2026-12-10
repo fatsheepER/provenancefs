@@ -1656,6 +1656,19 @@ class StalenessEngine:
             known_paths: set[str] = set(live)
             trunk_paths: set[str] = set()
             trunk_dirs: set[str] = {"/"}
+            published_min_pub: dict[int, int] = {}
+            for pvr in self.store.db.execute(
+                "SELECT version, MIN(publication) AS min_pub FROM history GROUP BY version"
+            ).fetchall():
+                published_min_pub[int(pvr["version"])] = int(pvr["min_pub"])
+            merge_parents: dict[int, list[int]] = {}
+            try:
+                for mpr in self.store.db.execute(
+                    "SELECT version, parent FROM pf_merge_parents"
+                ).fetchall():
+                    merge_parents.setdefault(int(mpr["version"]), []).append(int(mpr["parent"]))
+            except sqlite3.OperationalError:
+                pass
             for hr in self.store.db.execute(
                 """
                 SELECT DISTINCT h.path
@@ -1991,12 +2004,20 @@ class StalenessEngine:
                         known_paths.update(test_in_map)
 
             # 3. For each live tracked derived file (explicit `[derived]`, `BUILTIN_DERIVED_INCLUDE`,
-            #    native ELF/wasm binary, or published trunk Tier 2 artifact), identify the latest
-            #    producer activity that wrote its current version_id. Prefer activities from this
-            #    session when tied, otherwise latest ended_ns / rowid.
+            #    native ELF/wasm binary, or published trunk Tier 2 artifact), identify the best
+            #    producer activity that wrote its current `version_id` (or a content+exec-equivalent
+            #    merge ancestor recorded in `pf_merge_parents`, e.g. a `--ours` conflict resolution
+            #    carrying an artifact forward unchanged). When multiple activities qualify (e.g. a
+            #    peer later re-ran with an unpublished private draft input and wrote byte-identical
+            #    output that reused the published `version_id`), prefer producers whose visible
+            #    inputs are published/in-basis and produce zero drift against this session's live
+            #    workspace before breaking ties by own-session priority, exact version_id match,
+            #    and recency.
             policy = self.store.resolve_policy(self.session)
             producers: dict[str, _ActivityInfo] = {}
             latest_prior_producer_by_path: dict[str, _ActivityInfo] = {}
+            producer_candidates: dict[str, list[tuple[_ActivityInfo, int]]] = {}
+            lineage_vids_cache: dict[str, set[int]] = {}
             ordered_acts = sorted(
                 activities.values(),
                 key=lambda a: (
@@ -2012,8 +2033,29 @@ class StalenessEngine:
                         node, policy, in_trunk=(wpath in trunk_paths), store=self.store
                     ):
                         latest_prior_producer_by_path[wpath] = act
-                        if node.version_id == wvid:
-                            producers[wpath] = act
+                        lineage_vids = lineage_vids_cache.get(wpath)
+                        if lineage_vids is None:
+                            lineage_vids = self._same_content_merge_lineage_vids(
+                                node, merge_parents, version_meta
+                            )
+                            lineage_vids_cache[wpath] = lineage_vids
+                        if wvid in lineage_vids:
+                            producer_candidates.setdefault(wpath, []).append((act, wvid))
+
+            for wpath, cands in producer_candidates.items():
+                if len(cands) == 1:
+                    producers[wpath] = cands[0][0]
+                else:
+                    producers[wpath] = self._select_best_producer(
+                        wpath,
+                        cands,
+                        live=live,
+                        known_paths=known_paths,
+                        version_meta=version_meta,
+                        policy=policy,
+                        published_min_pub=published_min_pub,
+                        max_pub=max_pub,
+                    )
 
             # 3b. Incorporate live tracked derived writes flushed inside an active in-flight
             #     compound command (same atomic read transaction).
@@ -2176,6 +2218,124 @@ class StalenessEngine:
             and stat.S_IFMT(live_node.mode) == stat.S_IFMT(target_mode)
             and (live_node.mode & 0o111) == (target_mode & 0o111)
         )
+
+    def _producer_input_visibility_level(
+        self,
+        act: _ActivityInfo,
+        artifact_path: str,
+        *,
+        live: Mapping[str, LiveFileNode],
+        known_paths: set[str],
+        version_meta: dict[int, tuple[str | None, int]],
+        policy: PolicyEngine,
+        published_min_pub: Mapping[int, int],
+        max_pub: int,
+    ) -> int:
+        """Rank how visible a candidate producer's causal inputs are to `self.session`.
+
+        Returns:
+          2: own-session activity, or foreign activity whose causal inputs on paths known to
+             this session were all published at or before `max_pub`.
+          1: foreign activity whose causal inputs on known paths are all published to trunk,
+             but at least one was first published strictly after `max_pub`.
+          0: foreign activity referencing at least one unpublished private draft version on a
+             path known to this session.
+        """
+        if act.session_id == self.session:
+            return 2
+        exact_inputs = act.exact_artifact_inputs.get(artifact_path)
+        input_items = exact_inputs.items() if exact_inputs is not None else act.reads.items()
+        max_read_ns = act.write_done_ns.get(artifact_path)
+        level = 2
+        for in_path, (read_vid, _, _) in input_items:
+            if in_path == artifact_path or policy.is_shared(in_path):
+                continue
+            if exact_inputs is None and max_read_ns is not None:
+                read_ns = act.read_first_ns.get(in_path)
+                if read_ns is not None and read_ns > max_read_ns:
+                    continue
+            live_node = live.get(in_path)
+            written = act.writes.get(in_path)
+            if (
+                written is not None
+                and live_node is not None
+                and self._is_content_and_exec_equivalent(live_node, written[0], version_meta)
+            ):
+                in_write_ns = act.write_done_ns.get(in_path)
+                if max_read_ns is None or in_write_ns is None or in_write_ns <= max_read_ns:
+                    continue
+            if live_node is None and in_path not in known_paths:
+                continue
+            min_pub = published_min_pub.get(read_vid)
+            if min_pub is None:
+                return 0
+            if min_pub > max_pub:
+                level = min(level, 1)
+        return level
+
+    def _same_content_merge_lineage_vids(
+        self,
+        node: LiveFileNode,
+        merge_parents: Mapping[int, Sequence[int]],
+        version_meta: dict[int, tuple[str | None, int]],
+    ) -> set[int]:
+        """Return `{node.version_id}` plus content+exec-equivalent merge ancestors from `pf_merge_parents`."""
+        lineage: set[int] = {node.version_id}
+        if node.version_id not in merge_parents:
+            return lineage
+        stack: list[int] = [node.version_id]
+        while stack:
+            cur = stack.pop()
+            for pvid in merge_parents.get(cur, ()):
+                if pvid in lineage:
+                    continue
+                if self._is_content_and_exec_equivalent(node, pvid, version_meta):
+                    lineage.add(pvid)
+                    stack.append(pvid)
+        return lineage
+
+    def _select_best_producer(
+        self,
+        artifact_path: str,
+        candidates: Sequence[tuple[_ActivityInfo, int]],
+        *,
+        live: dict[str, LiveFileNode],
+        known_paths: set[str],
+        version_meta: dict[int, tuple[str | None, int]],
+        policy: PolicyEngine,
+        published_min_pub: Mapping[int, int],
+        max_pub: int,
+    ) -> _ActivityInfo:
+        """Disambiguate multiple activities matching the live artifact's version lineage."""
+        live_vid = live[artifact_path].version_id
+
+        def _score(item: tuple[_ActivityInfo, int]) -> tuple[int, int, int, int, int, int]:
+            act, wvid = item
+            vis = self._producer_input_visibility_level(
+                act,
+                artifact_path,
+                live=live,
+                known_paths=known_paths,
+                version_meta=version_meta,
+                policy=policy,
+                published_min_pub=published_min_pub,
+                max_pub=max_pub,
+            )
+            drifts = self._direct_drifts_for_activity(
+                act,
+                live,
+                exclude_self_path=artifact_path,
+                known_paths=known_paths,
+                max_read_ns=act.write_done_ns.get(artifact_path),
+                version_meta=version_meta,
+                policy=policy,
+            )
+            is_zero_drift = 1 if not drifts else 0
+            is_own = 1 if act.session_id == self.session else 0
+            is_exact_vid = 1 if wvid == live_vid else 0
+            return (vis, is_zero_drift, is_own, is_exact_vid, act.ended_ns or act.started_ns, act.rowid)
+
+        return max(candidates, key=_score)[0]
 
     def _direct_drifts_for_activity(
         self,

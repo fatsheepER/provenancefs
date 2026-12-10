@@ -233,6 +233,7 @@ def build_git_workspace_prompt() -> str:
         "never paste file contents into `board note`.\n"
         "- Commands: `git status`, `git add <paths> && git commit -m \"<msg>\"`, "
         "`git pull`, `git push`, `git diff`, `git log`, `git show <ref>:<path>`, "
+        "`git checkout --theirs/--ours <paths>` (conflicts), "
         "`git restore <paths>` (discard local edits).\n"
         "- Pull before resolving conflicts or running `[INTEGRATION]` checks, and push "
         "verified work so isolated worktrees and final verification stay in sync on `main` "

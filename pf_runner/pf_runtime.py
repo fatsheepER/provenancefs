@@ -387,7 +387,8 @@ def build_pf_workspace_prompt() -> str:
         "`pf run --at-base -- <cmd>` (read-only; freshness), "
         "`pf run --check -- <cmd>` (track test).\n"
         "- Optional: `pf note <path> \"<caveat>\"` (per-file note, peer read/edit); "
-        "`pf.toml` `[scratch] ignore`, `[tests] include`, `[shared] paths`."
+        "`pf.toml` `[scratch] ignore`, `[tests] include`, "
+        "`[shared] paths` (live-shared across workers on publish, no merge)."
     )
 
 
