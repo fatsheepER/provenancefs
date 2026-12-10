@@ -37,6 +37,7 @@ from .store import (
     parent_path,
     path_key,
 )
+from .view import compute_st_blocks
 
 FUSE_CAP_ATOMIC_O_TRUNC = 1 << 3  # libfuse3 FUSE_CAP_ATOMIC_O_TRUNC
 
@@ -752,11 +753,15 @@ def _make_fuse_classes():
 
         def getattr(self, path: str, fh: Any = None) -> dict[str, int]:
             row = self.view.node(path, fh or None)
-            links = self.view.directory_links(row["live_path"]) if stat.S_ISDIR(row["mode"]) and row["live_path"] else 1
+            mode = int(row["mode"])
+            size = int(row["size"])
+            links = self.view.directory_links(row["live_path"]) if stat.S_ISDIR(mode) and row["live_path"] else 1
             return {
                 "st_ino": int(row["inode"]),
-                "st_mode": int(row["mode"]),
-                "st_size": int(row["size"]),
+                "st_mode": mode,
+                "st_size": size,
+                "st_blocks": compute_st_blocks(mode, size),
+                "st_blksize": 4096,
                 "st_nlink": int(links if row["live_path"] is not None else 0),
                 "st_uid": self.uid,
                 "st_gid": self.gid,
