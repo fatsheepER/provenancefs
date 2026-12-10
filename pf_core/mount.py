@@ -35,7 +35,7 @@ from mfusepy import FUSE, Operations, fuse_get_context, fuse_version_major
 
 from .policy import PolicyLayer
 from .store import Store, fail
-from .view import View
+from .view import View, compute_st_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -179,10 +179,14 @@ class Workspace(Operations):
 
     def getattr(self, path: str, fh: Any = None) -> dict[str, int]:
         row, nlink = self.view.getattr_info(path, self._extract_fh(fh))
+        mode = int(row["mode"])
+        size = int(row["size"])
         return {
             "st_ino": int(row["inode"]),
-            "st_mode": int(row["mode"]),
-            "st_size": int(row["size"]),
+            "st_mode": mode,
+            "st_size": size,
+            "st_blocks": compute_st_blocks(mode, size, raw_blocks=row.get("st_blocks")),
+            "st_blksize": 4096,
             "st_nlink": int(nlink),
             "st_uid": self.uid,
             "st_gid": self.gid,

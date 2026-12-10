@@ -180,6 +180,28 @@ def _ensure_parent_dirs(path: Path) -> None:
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
 
 
+def compute_st_blocks(mode: int, size: int, *, raw_blocks: int | None = None) -> int:
+    """Compute POSIX 512-byte `st_blocks` for FUSE `getattr()`.
+
+    - Directories and symlinks always return `0`.
+    - When `raw_blocks` is provided (Tier 3 scratch regular files passing through host
+      `os.lstat().st_blocks` / `os.fstat().st_blocks`), return `int(raw_blocks)` so
+      sparse files preserve their actual allocated block count.
+    - Regular files without `raw_blocks` return `0` when `size <= 0`, otherwise
+      `((int(size) + 4095) // 4096) * 8` (POSIX 512B block units aligned to 4 KiB).
+    """
+    if stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
+        return 0
+    if raw_blocks is not None:
+        return int(raw_blocks)
+    if stat.S_ISREG(mode):
+        nbytes = int(size)
+        if nbytes <= 0:
+            return 0
+        return ((nbytes + 4095) // 4096) * 8
+    return 0
+
+
 class View:
     """Durable per-session POSIX view supporting libfuse3, 3-Tier storage, CAS, and CPR."""
 
@@ -435,6 +457,7 @@ class View:
             "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
             "mtime_ns": st.st_mtime_ns,
             "st_nlink": st.st_nlink,
+            "st_blocks": int(st.st_blocks),
             "tier": int(Tier.SCRATCH),
             "is_scratch": True,
         }
@@ -481,6 +504,7 @@ class View:
             fail(errno.EBADF, inode)
             raise AssertionError
         record = dict(row)
+        record["st_blocks"] = None
         if not self.db.in_transaction:
             self._node_by_inode_cache[inode] = record
             if record["live_path"] is not None:
@@ -512,6 +536,7 @@ class View:
                 self._missing_paths.add(key)
             return None
         record = dict(row)
+        record["st_blocks"] = None
         if not self.db.in_transaction:
             self._node_by_inode_cache[record["inode"]] = record
             self._node_by_path[key] = record
@@ -535,6 +560,7 @@ class View:
             "mode": entry.mode,
             "size": 0 if stat.S_ISDIR(entry.mode) else entry.size,
             "mtime_ns": entry.mtime_ns,
+            "st_blocks": None,
             "is_scratch": False,
         }
 
@@ -699,6 +725,7 @@ class View:
                     "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
                     "mtime_ns": st.st_mtime_ns,
                     "st_nlink": st.st_nlink,
+                    "st_blocks": int(st.st_blocks),
                     "is_scratch": True,
                 }
             if self._cmd is not None and handle.inode in self._cmd.inodes:
@@ -712,12 +739,18 @@ class View:
             return self._node_unlocked(path, fh, sync=True)
 
     def getattr_info(self, path: str | None = None, fh: int | None = None) -> tuple[dict[str, Any], int]:
-        """Return `(node_row, st_nlink)` under a single lock and single cache sync."""
+        """Return `(node_row, st_nlink)` under a single lock and single cache sync.
+
+        `node_row["st_blocks"]` passes through host `st_blocks` for Tier 3 scratch nodes
+        and is `None` when no real host stat is present.
+        """
         with self._lock:
             can_cache = not self.db.in_transaction
             if can_cache:
                 self._sync_cache()
             row = self._node_unlocked(path, fh, sync=False)
+            if "st_blocks" not in row:
+                row = {**row, "st_blocks": None}
             live_path = row["live_path"]
             if live_path is None:
                 return row, 0
