@@ -235,7 +235,7 @@ def build_git_workspace_prompt() -> str:
         "`git pull`, `git push`, `git diff`, `git log`, `git show <ref>:<path>`, "
         "`git restore <paths>` (discard local edits).\n"
         "- Pull before resolving conflicts or running `[INTEGRATION]` checks, and push "
-        "verified work so peers and final verification see it on `main` "
+        "verified work so isolated worktrees and final verification stay in sync on `main` "
         "(use root `.gitignore` to ignore local scratch)."
     )
 

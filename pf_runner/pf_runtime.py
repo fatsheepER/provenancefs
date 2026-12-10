@@ -54,13 +54,21 @@ from pf_core.contracts import (
     PF_RPC_SOCK,
     PF_RPC_SOCK_ENV,
     PF_SESSION_ENV,
+    PF_SHARED_DIR,
+    PF_SHARED_DIR_ENV,
     PF_TRACE_DIR,
     PF_WORKSPACE_ROOT_ENV,
+    SHARED_DIRNAME,
     STORE_DB_FILENAME,
     RpcRequestFrame,
     RpcResponseFrame,
 )
-from pf_core.mount import MountedSession, ensure_private_mount_parent, is_user_allow_other_enabled
+from pf_core.mount import (
+    MountedSession,
+    ensure_private_mount_parent,
+    is_user_allow_other_enabled,
+    send_control_request,
+)
 from pf_core.observer import MAX_PF_TRACE_SKIP_PREFIXES
 from pf_core.queries import FileQueries
 from pf_core.rpc import PFRpcServer
@@ -92,6 +100,114 @@ logger = logging.getLogger(__name__)
 _COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
 _PF_WRITE_SUBCOMMANDS = frozenset({"publish", "sync", "discard", "note", "run"})
 _PASSTHROUGH_DEP_DIRNAMES = frozenset({"node_modules", ".venv", "venv"})
+_SHARED_TMP_PREFIX = ".pf-shared-tmp."
+
+
+def _ensure_shared_dir(
+    shared_dir: Path,
+    *,
+    allow_other: bool,
+    recursive_allow_other: bool = False,
+) -> Path:
+    """Create `pf-state/shared/` with explicit permissions (0o777 for allow_other, 0o755 otherwise)."""
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(shared_dir, 0o777 if allow_other else 0o755)
+    if allow_other and recursive_allow_other:
+        for dirpath, dirnames, filenames in os.walk(shared_dir, followlinks=False):
+            cur = Path(dirpath)
+            for dname in dirnames:
+                dp = cur / dname
+                if not dp.is_symlink():
+                    with contextlib.suppress(OSError):
+                        os.chmod(dp, 0o777)
+            for fname in filenames:
+                fp = cur / fname
+                if not fp.is_symlink():
+                    with contextlib.suppress(OSError):
+                        st_mode = stat.S_IMODE(os.lstat(fp).st_mode)
+                        os.chmod(fp, st_mode | 0o666)
+    return shared_dir
+
+
+def _chmod_shared_dir_best_effort(
+    container: AgentContainer,
+    *,
+    allow_other: bool,
+    fuse_uid: int | None,
+    timeout_sec: float = 3.0,
+) -> bool:
+    """Best-effort `chmod -R a+rwX PF_SHARED_DIR` inside non-root allow_other containers."""
+    if not allow_other or fuse_uid is None:
+        return False
+    host_uid = os.getuid()
+    if fuse_uid == 0 or fuse_uid == host_uid:
+        return False
+    with contextlib.suppress(Exception):
+        res = container.exec(
+            ["chmod", "-R", "a+rwX", PF_SHARED_DIR],
+            timeout_sec=timeout_sec,
+        )
+        return not res.timed_out
+    return False
+
+
+def _overlay_shared_dir_to_target(shared_root: Path, target: Path) -> None:
+    """Overlay all non-temp entries from `store.shared_dir` onto `target` preserving relative paths and modes."""
+    if not shared_root.is_dir():
+        return
+    dir_modes: list[tuple[Path, int]] = []
+    for dirpath, dirnames, filenames in os.walk(shared_root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(shared_root)
+        dst_dir = target if rel_dir == Path(".") else (target / rel_dir)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname.startswith(_SHARED_TMP_PREFIX):
+                continue
+            sp = cur / dname
+            dp = dst_dir / dname
+            if sp.is_symlink():
+                if dp.exists() or dp.is_symlink():
+                    if dp.is_dir() and not dp.is_symlink():
+                        shutil.rmtree(dp)
+                    else:
+                        dp.unlink()
+                os.symlink(os.readlink(sp), dp)
+            else:
+                if dp.is_symlink() or (dp.exists() and not dp.is_dir()):
+                    dp.unlink()
+                dp.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(OSError):
+                    dir_modes.append((dp, stat.S_IMODE(os.lstat(sp).st_mode)))
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname.startswith(_SHARED_TMP_PREFIX):
+                continue
+            sp = cur / fname
+            dp = dst_dir / fname
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            if dp.exists() or dp.is_symlink():
+                if dp.is_dir() and not dp.is_symlink():
+                    shutil.rmtree(dp)
+                else:
+                    dp.unlink()
+            if sp.is_symlink():
+                os.symlink(os.readlink(sp), dp)
+            else:
+                st_mode = stat.S_IMODE(os.lstat(sp).st_mode)
+                shutil.copy2(sp, dp)
+                with contextlib.suppress(OSError):
+                    os.chmod(dp, st_mode)
+
+    for dpath, dmode in sorted(dir_modes, key=lambda item: len(item[0].parts), reverse=True):
+        with contextlib.suppress(OSError):
+            os.chmod(dpath, dmode | 0o700)
 
 
 def _is_passthrough_dep_entry(rel: str) -> bool:
@@ -271,7 +387,7 @@ def build_pf_workspace_prompt() -> str:
         "`pf run --at-base -- <cmd>` (read-only; freshness), "
         "`pf run --check -- <cmd>` (track test).\n"
         "- Optional: `pf note <path> \"<caveat>\"` (per-file note, peer read/edit); "
-        "`pf.toml` `[scratch] ignore`, `[tests] include`."
+        "`pf.toml` `[scratch] ignore`, `[tests] include`, `[shared] paths`."
     )
 
 
@@ -568,6 +684,8 @@ class PFWorkerHandle:
     ctl_sock_tmp_dir: Path | None = None
     docker_bin: str = "docker"
     runs_as_root: bool = False
+    allow_other: bool = False
+    fuse_uid: int | None = None
     passthrough_targets: tuple[str, ...] = ()
     rpc_lock: threading.RLock = field(default_factory=threading.RLock)
 
@@ -620,6 +738,9 @@ def materialize_pf_trunk(store_db_path: Path, dest_dir: Path, *, publication: in
             with contextlib.suppress(OSError):
                 os.chmod(dpath, dmode | 0o700)
 
+        if publication is None and store.shared_dir.is_dir():
+            _overlay_shared_dir_to_target(store.shared_dir, target)
+
     return target
 
 
@@ -666,6 +787,7 @@ class PFRuntime:
         self.store_db_path = self.pf_state_dir / STORE_DB_FILENAME
         self.seed_dir = self.pf_state_dir / "seed"
         self.mounts_dir = self.pf_state_dir / "mounts"
+        self.shared_dir = self.pf_state_dir / SHARED_DIRNAME
 
         self.runtime_dir = self.run_dir / "runtime"
         self.bin_dir = self.runtime_dir / "bin"
@@ -706,6 +828,7 @@ class PFRuntime:
 
     def _init_store(self, worker_ids: Sequence[str]) -> None:
         self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.pf_state_dir, 0o700)
         self.mounts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.mounts_dir, 0o700)
 
@@ -776,6 +899,27 @@ class PFRuntime:
                     exists = store.db.execute("SELECT 1 FROM sessions WHERE id = ?", (wid,)).fetchone()
                     if exists is None:
                         store.dispatch(wid, worker_id=wid)
+
+        _ensure_shared_dir(
+            self.shared_dir,
+            allow_other=self.effective_allow_other,
+            recursive_allow_other=True,
+        )
+
+    def _broadcast_reload_policy(self) -> None:
+        """Broadcast `reload_policy` over UDS to every active worker's FUSE control socket."""
+        with self._lock:
+            socks = [
+                handle.mounted.control_sock
+                for handle in self._workers.values()
+                if getattr(handle, "mounted", None) is not None
+                and getattr(handle.mounted, "control_sock", None) is not None
+            ]
+        for sock_path in socks:
+            try:
+                send_control_request(sock_path, {"op": "reload_policy"}, timeout=2.0)
+            except (OSError, ValueError, RuntimeError):
+                logger.debug("Ignored reload_policy broadcast error for %s", sock_path, exc_info=True)
 
     def prepare(self, worker_ids: Sequence[str]) -> None:
         """Initialize or reattach PF Store, bin dir, and `PFRpcServer`."""
@@ -1016,6 +1160,12 @@ class PFRuntime:
             assert self._rpc_server is not None
 
             session_id = worker_id
+            self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _ensure_shared_dir(
+                self.shared_dir,
+                allow_other=self.effective_allow_other,
+                recursive_allow_other=False,
+            )
             mountpoint = self.mounts_dir / worker_id
             ensure_private_mount_parent(mountpoint)
             mountpoint.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -1052,6 +1202,7 @@ class PFRuntime:
                 fallback_to_private=True,
                 host_task_policy_path=self._active_policy_path,
                 control_sock=ctl_sock,
+                shared_target_prefix=PF_SHARED_DIR,
             )
 
             extra_mounts = (
@@ -1059,6 +1210,7 @@ class PFRuntime:
                 MountSpec(source=str(self.pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
                 MountSpec(source=str(self.board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
                 MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                MountSpec(source=str(self.shared_dir), target=PF_SHARED_DIR, read_only=False),
             )
             extra_env: dict[str, str] = {
                 "PATH": f"{CONTAINER_BIN_DIR}:{self._image_path}",
@@ -1067,6 +1219,7 @@ class PFRuntime:
                 PF_RPC_SOCK_ENV: PF_RPC_SOCK,
                 BOARD_RPC_SOCK_ENV: BOARD_RPC_SOCK,
                 PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
+                PF_SHARED_DIR_ENV: PF_SHARED_DIR,
             }
             if effective_home is not None:
                 extra_env["HOME"] = effective_home
@@ -1195,7 +1348,7 @@ class PFRuntime:
                 )
 
                 dispatcher = _LockedDispatcher(
-                    PFCliDispatcher(rpc_runner),
+                    PFCliDispatcher(rpc_runner, on_policy_published=self._broadcast_reload_policy),
                     frozen_event=self._trunk_frozen,
                     freeze_reason_fn=lambda: self.freeze_reason,
                 )
@@ -1245,6 +1398,8 @@ class PFRuntime:
                     ctl_sock_tmp_dir=ctl_tmp_dir,
                     docker_bin=self.adapter.docker_bin,
                     runs_as_root=runs_as_root,
+                    allow_other=self.effective_allow_other,
+                    fuse_uid=fuse_uid,
                     passthrough_targets=passthrough_targets,
                     rpc_lock=dispatcher.lock,
                 )
@@ -1256,11 +1411,20 @@ class PFRuntime:
                 if self._rpc_server is not None:
                     self._rpc_server.unregister_session(session_id)
                 if ctr is not None:
+                    no_active_peers = len(self._workers) == 0
+                    cleanup_paths = (PF_TRACE_DIR, PF_SHARED_DIR) if no_active_peers else (PF_TRACE_DIR,)
                     _chown_container_paths_best_effort(
                         ctr,
-                        (PF_TRACE_DIR,),
+                        cleanup_paths,
                         runs_as_root=runs_as_root,
                     )
+                    if no_active_peers:
+                        _chmod_shared_dir_best_effort(
+                            ctr,
+                            allow_other=self.effective_allow_other,
+                            fuse_uid=fuse_uid,
+                            timeout_sec=3.0,
+                        )
                     if passthrough_targets:
                         _chown_root_owned_best_effort(
                             ctr,
@@ -1305,8 +1469,14 @@ class PFRuntime:
             if handle.is_container_alive():
                 _chown_container_paths_best_effort(
                     handle.container,
-                    (PF_TRACE_DIR,),
+                    (PF_TRACE_DIR, PF_SHARED_DIR),
                     runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+                _chmod_shared_dir_best_effort(
+                    handle.container,
+                    allow_other=handle.allow_other,
+                    fuse_uid=handle.fuse_uid,
                     timeout_sec=3.0,
                 )
                 if handle.passthrough_targets:
@@ -1325,6 +1495,7 @@ class PFRuntime:
         with self._lock:
             handle = self._workers.pop(worker_id, None)
             rpc_srv = self._rpc_server
+            is_last_worker = len(self._workers) == 0
 
         if handle is None:
             return
@@ -1334,12 +1505,21 @@ class PFRuntime:
 
         if not getattr(handle, "_container_stopped", False):
             # Best-effort reclaim ownership of root-created trace and passthrough cache files before removing container.
+            # NEVER touch PF_SHARED_DIR while peer workers are still active (avoids permission race on shared DB/WAL).
+            cleanup_paths = (PF_TRACE_DIR, PF_SHARED_DIR) if is_last_worker else (PF_TRACE_DIR,)
             _chown_container_paths_best_effort(
                 handle.container,
-                (PF_TRACE_DIR,),
+                cleanup_paths,
                 runs_as_root=handle.runs_as_root,
                 timeout_sec=3.0,
             )
+            if is_last_worker:
+                _chmod_shared_dir_best_effort(
+                    handle.container,
+                    allow_other=handle.allow_other,
+                    fuse_uid=handle.fuse_uid,
+                    timeout_sec=3.0,
+                )
             if handle.passthrough_targets:
                 _chown_root_owned_best_effort(
                     handle.container,
@@ -1427,8 +1607,14 @@ class PFRuntime:
             if not getattr(handle, "_container_stopped", False):
                 _chown_container_paths_best_effort(
                     handle.container,
-                    (PF_TRACE_DIR,),
+                    (PF_TRACE_DIR, PF_SHARED_DIR),
                     runs_as_root=handle.runs_as_root,
+                    timeout_sec=3.0,
+                )
+                _chmod_shared_dir_best_effort(
+                    handle.container,
+                    allow_other=handle.allow_other,
+                    fuse_uid=handle.fuse_uid,
                     timeout_sec=3.0,
                 )
                 if handle.passthrough_targets:

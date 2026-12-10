@@ -25,7 +25,7 @@ import pytest
 
 import pf_runner.orchestrator as orch_mod
 from pf_core.activity import ActivityRecorder
-from pf_core.contracts import PF_TRACE_DIR
+from pf_core.contracts import PF_SHARED_DIR, PF_TRACE_DIR
 from pf_core.observer import TimeoutBudget, run_observed_command
 from pf_core.store import Store
 from pf_plugins.harbor.results import VerificationResult
@@ -573,7 +573,7 @@ def test_stop_worker_containers_keeps_pf_fuse_and_stores_alive_and_git_rpc_alive
 
     pf_rt.stop_worker_containers(["w1"])
 
-    assert chown_calls[-1] == ((PF_TRACE_DIR,), 3.0)
+    assert chown_calls[-1] == ((PF_TRACE_DIR, PF_SHARED_DIR), 3.0)
     pf_ctr.remove.assert_called_once_with(force=True)
     pf_mounted.stop.assert_not_called()
     pf_tool_store.close.assert_not_called()
