@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from pf_core.contracts import PF_TRACE_DIR, STORE_DB_FILENAME, PassiveNoticeKind
+from pf_core.contracts import PF_SHARED_DIR, PF_TRACE_DIR, STORE_DB_FILENAME, PassiveNoticeKind
 from pf_core.store import Store
 from pf_plugins.harbor.docker import ExecResult
 from pf_plugins.harbor.results import VerificationResult
@@ -579,7 +579,7 @@ def test_chown_container_paths_best_effort_and_teardown_hooks(tmp_path: Path) ->
     }
     pf_rt.stop_worker("w1")
     assert len(pf_order) == 3
-    assert pf_order[0].startswith("exec:chown -Rh ") and pf_order[0].endswith(f" {PF_TRACE_DIR}")
+    assert pf_order[0].startswith("exec:chown -Rh ") and pf_order[0].endswith(f" {PF_TRACE_DIR} {PF_SHARED_DIR}")
     assert pf_order[1] == "remove"
     assert pf_order[2] == "unmount"
 
