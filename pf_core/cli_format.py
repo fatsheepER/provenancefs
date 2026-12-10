@@ -1181,6 +1181,8 @@ def format_show_version_text(data: dict[str, Any]) -> str:
     for n in data.get("notes") or ():
         lines.append(f'note [{n["session"]}]: "{n["note"]}"')
     if data.get("content"):
+        if int(data.get("tier", 1)) == 1:
+            lines.append(f"hint: raw content without headers -> pf cat {data['handle']}")
         lines.append("CONTENT:")
         lines.append(str(data["content"]).rstrip("\n"))
     return "\n".join(lines) + "\n"
