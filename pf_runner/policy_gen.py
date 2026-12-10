@@ -122,12 +122,14 @@ def build_effective_policy_layer(
             tier1_include=user_layer.tier1_include,
             derived_include=merged_derived,
             tests_include=user_layer.tests_include,
+            shared_paths=user_layer.shared_paths,
             max_text_bytes=user_layer.max_text_bytes,
             sample_bytes=user_layer.sample_bytes,
             replace_tier3_ignore=user_layer.replace_tier3_ignore,
             replace_tier2_include=user_layer.replace_tier2_include,
             replace_derived_include=user_layer.replace_derived_include,
             replace_tests_include=user_layer.replace_tests_include,
+            replace_shared_paths=user_layer.replace_shared_paths,
             origin_label=EFFECTIVE_POLICY_FILENAME,
         ),
         auto_derived,
@@ -194,6 +196,13 @@ def render_effective_policy_toml(
             tests_lines.append("replace = true")
         tests_lines.append(f"include = {_toml_str_list(layer.tests_include)}")
         blocks.append("\n".join(tests_lines))
+
+    if layer.shared_paths or layer.replace_shared_paths:
+        shared_lines = ["[shared]"]
+        if layer.replace_shared_paths:
+            shared_lines.append("replace = true")
+        shared_lines.append(f"paths = {_toml_str_list(layer.shared_paths)}")
+        blocks.append("\n".join(shared_lines))
 
     return "\n\n".join(blocks) + "\n"
 

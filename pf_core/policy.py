@@ -4,7 +4,7 @@ Layer precedence (lowest to highest):
     PolicySource.BUILTIN < PolicySource.HOST_TASK < PolicySource.REPO_PF_TOML
 
 Tier conflict resolution:
-    Tier.SCRATCH (Tier 3 ignore) > Tier.ARTIFACT (Tier 2 include) > Tier.SOURCE (Tier 1 text)
+    [shared] > Tier.SCRATCH (Tier 3 ignore) > Tier.ARTIFACT (Tier 2 include) > Tier.SOURCE (Tier 1 text)
 
 Content safety valve:
     Any regular file not matched by Tier 3 ignore or explicit Tier 2 include is
@@ -186,6 +186,46 @@ BUILTIN_DERIVED_INCLUDE: tuple[str, ...] = (
 # or executed with `pf run --check -- <cmd>`.
 BUILTIN_TESTS_INCLUDE: tuple[str, ...] = ()
 
+# Built-in `[shared]` patterns: strictly empty (zero extension/path heuristics).
+# Shared mutable paths must be explicitly declared via operator `--policy` (`HOST_TASK`)
+# or published repo `pf.toml` `[shared]`.
+BUILTIN_SHARED_PATHS: tuple[str, ...] = ()
+
+_GLOB_METACHARS = frozenset("*?[]")
+
+
+def validate_shared_pattern(pattern: str) -> str:
+    """Validate a single `[shared]` gitignore-style pattern.
+
+    Rejects empty/whitespace patterns, control characters, workspace-root matches,
+    bare root negations, whole-workspace wildcards, and any `..` path traversal segment.
+    """
+    if not isinstance(pattern, str):
+        raise ValueError(f"invalid [shared] pattern: expected string, got {type(pattern).__name__}")
+    if "\x00" in pattern or "\n" in pattern or "\r" in pattern:
+        raise ValueError(f"invalid [shared] pattern {pattern!r}: control characters are not allowed")
+    stripped = pattern.strip()
+    if not stripped:
+        raise ValueError(f"invalid [shared] pattern {pattern!r}: empty or whitespace-only pattern is not allowed")
+
+    body = stripped[1:] if stripped.startswith("!") else stripped
+    body_stripped = body.strip()
+    if not body_stripped:
+        raise ValueError(f"invalid [shared] pattern {pattern!r}: bare negation is not allowed")
+
+    raw_segments = body_stripped.split("/")
+    if ".." in raw_segments:
+        raise ValueError(f"invalid [shared] pattern {pattern!r}: '..' path traversal segment is not allowed")
+
+    norm_segments = [seg for seg in raw_segments if seg not in ("", ".")]
+    if not norm_segments:
+        raise ValueError(f"invalid [shared] pattern {pattern!r}: workspace root pattern is not allowed")
+
+    if all(set(seg) == {"*"} for seg in norm_segments):
+        raise ValueError(f"invalid [shared] pattern {pattern!r}: whole-workspace wildcard is not allowed")
+
+    return stripped
+
 
 @dataclass(frozen=True, slots=True)
 class PolicyLayer:
@@ -197,12 +237,14 @@ class PolicyLayer:
     tier1_include: tuple[str, ...] = ()
     derived_include: tuple[str, ...] = ()
     tests_include: tuple[str, ...] = ()
+    shared_paths: tuple[str, ...] = ()
     max_text_bytes: int | None = None
     sample_bytes: int | None = None
     replace_tier3_ignore: bool = False
     replace_tier2_include: bool = False
     replace_derived_include: bool = False
     replace_tests_include: bool = False
+    replace_shared_paths: bool = False
     origin_label: str = ""
 
     def __post_init__(self) -> None:
@@ -210,6 +252,8 @@ class PolicyLayer:
             raise ValueError(f"max_text_bytes must be >= 0: {self.max_text_bytes}")
         if self.sample_bytes is not None and self.sample_bytes <= 0:
             raise ValueError(f"sample_bytes must be > 0: {self.sample_bytes}")
+        for pat in self.shared_paths:
+            validate_shared_pattern(pat)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +269,7 @@ class PolicyDecision:
     derived_source: PolicySource | None = None
     explicit_not_derived: bool = False
     is_test_script: bool = False
+    is_shared: bool = False
 
 
 _WORKSPACE_ROOT_DECISION = PolicyDecision(
@@ -252,6 +297,14 @@ def _extract_str_tuple(raw: object, *, field_name: str) -> tuple[str, ...]:
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
         raise ValueError(f"pf.toml field {field_name!r} must be a list of strings")
     return tuple(item.strip() for item in raw if item.strip())
+
+
+def _extract_shared_patterns(raw: object, *, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"pf.toml field {field_name!r} must be a list of strings")
+    return tuple(validate_shared_pattern(item) for item in raw)
 
 
 def _extract_optional_int(raw: object, *, field_name: str) -> int | None:
@@ -302,11 +355,16 @@ def parse_pf_toml(
         include = ["tests/*.py", "probe/w3_*.py"]
         replace = false
 
+        [shared]
+        paths = ["data/erp.db", "output/audit.log"]
+        replace = false
+
     Also accepts convenient aliases:
       - top-level `max_text_bytes`, `sample_bytes`, `tier1_include`, `tier2_include`, `tier3_ignore`,
-        `derived_include`, `tests_include`
+        `derived_include`, `tests_include`, `shared_paths`
       - `[artifacts] include = [...]` (alias for `[tier2]`)
       - `[scratch] ignore = [...]` or `[ignore] patterns = [...]` (alias for `[tier3]`)
+      - `[shared] include = [...]` (alias for `[shared] paths = [...]`)
     """
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
     data = tomllib.loads(text)
@@ -340,6 +398,9 @@ def parse_pf_toml(
     tests_tbl = data.get("tests") or {}
     if not isinstance(tests_tbl, dict):
         raise ValueError("pf.toml [tests] must be a table")
+    shared_tbl = data.get("shared") or {}
+    if not isinstance(shared_tbl, dict):
+        raise ValueError("pf.toml [shared] must be a table")
 
     max_text_bytes = _extract_optional_int(
         limits.get("max_text_bytes", data.get("max_text_bytes")),
@@ -374,6 +435,11 @@ def parse_pf_toml(
         *_extract_str_tuple(data.get("tests_include"), field_name="tests_include"),
         *_extract_str_tuple(tests_tbl.get("include"), field_name="tests.include"),
     )
+    shared_paths = (
+        *_extract_shared_patterns(data.get("shared_paths"), field_name="shared_paths"),
+        *_extract_shared_patterns(shared_tbl.get("paths"), field_name="shared.paths"),
+        *_extract_shared_patterns(shared_tbl.get("include"), field_name="shared.include"),
+    )
 
     replace_tier2 = _extract_bool(
         tier2_tbl.get("replace", artifacts_tbl.get("replace")),
@@ -391,6 +457,10 @@ def parse_pf_toml(
         tests_tbl.get("replace"),
         field_name="tests.replace",
     )
+    replace_shared = _extract_bool(
+        shared_tbl.get("replace"),
+        field_name="shared.replace",
+    )
 
     return PolicyLayer(
         source=source,
@@ -399,12 +469,14 @@ def parse_pf_toml(
         tier1_include=tier1_include,
         derived_include=derived_include,
         tests_include=tests_include,
+        shared_paths=shared_paths,
         max_text_bytes=max_text_bytes,
         sample_bytes=sample_bytes,
         replace_tier3_ignore=replace_tier3,
         replace_tier2_include=replace_tier2,
         replace_derived_include=replace_derived,
         replace_tests_include=replace_tests,
+        replace_shared_paths=replace_shared,
         origin_label=origin_label,
     )
 
@@ -424,6 +496,7 @@ def builtin_policy_layer() -> PolicyLayer:
         tier1_include=BUILTIN_TIER1_INCLUDE,
         derived_include=BUILTIN_DERIVED_INCLUDE,
         tests_include=BUILTIN_TESTS_INCLUDE,
+        shared_paths=BUILTIN_SHARED_PATHS,
         max_text_bytes=DEFAULT_MAX_TEXT_BYTES,
         sample_bytes=DEFAULT_SAMPLE_BYTES,
         origin_label="builtin",
@@ -570,6 +643,8 @@ def _match_path_direct_source(
 def _match_layered_rule(
     spec: pathspec.GitIgnoreSpec | None,
     relpath: str,
+    *,
+    is_dir: bool = False,
 ) -> tuple[bool | None, int]:
     """Resolve layered GitIgnoreSpec match outcome across ancestor directories and `relpath`.
 
@@ -589,11 +664,28 @@ def _match_layered_rule(
         if res.include is not None and res.index is not None and res.index > best_idx:
             best_idx = res.index
             best_include = res.include
-    res = spec.check_file(relpath)
+    target = relpath + ("/" if is_dir else "")
+    res = spec.check_file(target)
     if res.include is not None and res.index is not None and res.index > best_idx:
         best_idx = res.index
         best_include = res.include
     return best_include, best_idx
+
+
+def _match_shared_rule(
+    spec: pathspec.GitIgnoreSpec | None,
+    pattern_sources: tuple[PolicySource, ...],
+    relpath: str,
+    *,
+    is_dir: bool,
+) -> PolicySource | None:
+    """Resolve `[shared]` match outcome across ancestor directories and `relpath`."""
+    best_include, best_idx = _match_layered_rule(spec, relpath, is_dir=is_dir)
+    if best_include is not True:
+        return None
+    if 0 <= best_idx < len(pattern_sources):
+        return pattern_sources[best_idx]
+    return PolicySource.BUILTIN
 
 
 def _match_derived_rule(
@@ -628,7 +720,7 @@ class PolicyEngine:
          (`BUILTIN` -> `HOST_TASK` -> `REPO_PF_TOML`), so later layers can add
          rules or negate earlier rules with `!pattern` (or set `replace = true`).
       3. Tier conflict resolution:
-         `Tier 3 ignore > Tier 2 include > Tier 1 default text`.
+         `[shared] > Tier 3 ignore > Tier 2 include > Tier 1 default text`.
       4. Content safety valve for regular files provisionally in Tier 1:
          `> max_text_bytes` OR contains NUL OR invalid UTF-8 -> `Tier.ARTIFACT` (Tier 2).
     """
@@ -639,10 +731,12 @@ class PolicyEngine:
         builtin: PolicyLayer | None = None,
         host_task: PolicyLayer | None = None,
         repo_pf_toml: PolicyLayer | None = None,
+        trunk_shared_layer: PolicyLayer | None = None,
     ) -> None:
         self._builtin = builtin if builtin is not None else builtin_policy_layer()
         self._host_task = host_task
         self._repo_pf_toml = repo_pf_toml
+        self._trunk_shared_layer = trunk_shared_layer
 
         self._max_text_bytes = DEFAULT_MAX_TEXT_BYTES
         self._sample_bytes = DEFAULT_SAMPLE_BYTES
@@ -651,15 +745,19 @@ class PolicyEngine:
         self._tier1_patterns: tuple[str, ...] = ()
         self._derived_patterns: tuple[str, ...] = ()
         self._tests_patterns: tuple[str, ...] = ()
+        self._shared_patterns: tuple[str, ...] = ()
+        self._shared_dir_prefixes: tuple[str, ...] = ()
         self._tier3_spec: pathspec.GitIgnoreSpec | None = None
         self._tier2_spec: pathspec.GitIgnoreSpec | None = None
         self._tier1_spec: pathspec.GitIgnoreSpec | None = None
         self._derived_spec: pathspec.GitIgnoreSpec | None = None
         self._tests_spec: pathspec.GitIgnoreSpec | None = None
+        self._shared_spec: pathspec.GitIgnoreSpec | None = None
         self._tier3_pattern_sources: tuple[PolicySource, ...] = ()
         self._tier2_pattern_sources: tuple[PolicySource, ...] = ()
         self._tier1_pattern_sources: tuple[PolicySource, ...] = ()
         self._derived_pattern_sources: tuple[PolicySource, ...] = ()
+        self._shared_pattern_sources: tuple[PolicySource, ...] = ()
         # Keep per-layer specs for attribution of which layer triggered a rule.
         self._layer_specs: list[
             tuple[
@@ -678,6 +776,15 @@ class PolicyEngine:
             layers.append(self._host_task)
         if self._repo_pf_toml is not None:
             layers.append(self._repo_pf_toml)
+        return tuple(layers)
+
+    def _active_shared_layers(self) -> tuple[PolicyLayer, ...]:
+        layers: list[PolicyLayer] = [self._builtin]
+        if self._host_task is not None:
+            layers.append(self._host_task)
+        shared_repo = self._trunk_shared_layer if self._trunk_shared_layer is not None else self._repo_pf_toml
+        if shared_repo is not None:
+            layers.append(shared_repo)
         return tuple(layers)
 
     def _rebuild(self) -> None:
@@ -752,6 +859,20 @@ class PolicyEngine:
                 tests_compiled.extend(layer_tests.patterns)
             layer_specs.append((layer.source, layer_t3, layer_t2, layer_t1))
 
+        shared: list[str] = []
+        shared_compiled: list[pathspec.Pattern] = []
+        shared_sources: list[PolicySource] = []
+        for layer in self._active_shared_layers():
+            if layer.replace_shared_paths:
+                shared.clear()
+                shared_compiled.clear()
+                shared_sources.clear()
+            shared.extend(layer.shared_paths)
+            layer_shared = _compile_spec(layer.shared_paths)
+            if layer_shared is not None:
+                shared_compiled.extend(layer_shared.patterns)
+                shared_sources.extend([layer.source] * len(layer_shared.patterns))
+
         self._max_text_bytes = max_text
         self._sample_bytes = sample
         self._tier3_patterns = tuple(t3)
@@ -759,17 +880,40 @@ class PolicyEngine:
         self._tier1_patterns = tuple(t1)
         self._derived_patterns = tuple(derived)
         self._tests_patterns = tuple(tests)
+        self._shared_patterns = tuple(shared)
         self._tier3_spec = pathspec.GitIgnoreSpec(t3_compiled) if t3_compiled else None
         self._tier2_spec = pathspec.GitIgnoreSpec(t2_compiled) if t2_compiled else None
         self._tier1_spec = pathspec.GitIgnoreSpec(t1_compiled) if t1_compiled else None
         self._derived_spec = pathspec.GitIgnoreSpec(derived_compiled) if derived_compiled else None
         self._tests_spec = pathspec.GitIgnoreSpec(tests_compiled) if tests_compiled else None
+        self._shared_spec = pathspec.GitIgnoreSpec(shared_compiled) if shared_compiled else None
         self._tier3_pattern_sources = tuple(t3_sources)
         self._tier2_pattern_sources = tuple(t2_sources)
         self._tier1_pattern_sources = tuple(t1_sources)
         self._derived_pattern_sources = tuple(derived_sources)
+        self._shared_pattern_sources = tuple(shared_sources)
         self._layer_specs = layer_specs
 
+        shared_dir_prefixes: list[str] = []
+        seen_prefixes: set[str] = set()
+        for pat in self._shared_patterns:
+            if pat.startswith("!") or not pat.endswith("/"):
+                continue
+            if any(ch in pat for ch in _GLOB_METACHARS):
+                continue
+            try:
+                norm = normalize_relpath(pat)
+            except ValueError:
+                continue
+            if norm == REPO_POLICY_RELPATH or norm in seen_prefixes:
+                continue
+            if _match_shared_rule(self._shared_spec, self._shared_pattern_sources, norm, is_dir=True) is not None:
+                seen_prefixes.add(norm)
+                shared_dir_prefixes.append(norm)
+        self._shared_dir_prefixes = tuple(shared_dir_prefixes)
+
+        shared_spec = self._shared_spec
+        shared_pattern_sources = self._shared_pattern_sources
         tier3_spec = self._tier3_spec
         tier3_pattern_sources = self._tier3_pattern_sources
         tier2_spec = self._tier2_spec
@@ -782,11 +926,27 @@ class PolicyEngine:
 
         @lru_cache(maxsize=CLASSIFY_PATH_CACHE_MAXSIZE)
         def _classify_cached(rel: str, is_dir: bool, is_reg: bool) -> PolicyDecision:
-            # Repo-native `pf.toml` itself is always Tier 1 config source.
-            if rel == REPO_POLICY_RELPATH and is_reg:
-                return _PF_TOML_DECISION
+            # Repo-native `pf.toml` itself is hardcoded protected (never `[shared]` or Tier 3 scratch).
+            if rel == REPO_POLICY_RELPATH:
+                return _PF_TOML_DECISION if is_reg else _NON_REGULAR_METADATA_DECISION
 
-            # Conflict rule #1: Tier 3 ignore beats everything (including Tier 2 include, [derived], and [tests]).
+            # Conflict rule #0: `[shared]` beats Tier 3 ignore, Tier 2 include, Tier 1, `[derived]`, and `[tests]`.
+            shared_src = _match_shared_rule(shared_spec, shared_pattern_sources, rel, is_dir=is_dir)
+            if shared_src is not None:
+                return PolicyDecision(
+                    tier=Tier.SCRATCH,
+                    source=shared_src,
+                    reason="shared_path",
+                    needs_content_check=False,
+                    explicit_tier1=False,
+                    is_derived=False,
+                    derived_source=None,
+                    explicit_not_derived=True,
+                    is_test_script=False,
+                    is_shared=True,
+                )
+
+            # Conflict rule #1: Tier 3 ignore beats Tier 2 include, Tier 1, `[derived]`, and `[tests]`.
             t3_src = _match_path_with_ancestors_source(tier3_spec, tier3_pattern_sources, rel, is_dir=is_dir)
             if t3_src is not None:
                 return PolicyDecision(
@@ -881,6 +1041,14 @@ class PolicyEngine:
     def tests_patterns(self) -> tuple[str, ...]:
         return self._tests_patterns
 
+    @property
+    def shared_patterns(self) -> tuple[str, ...]:
+        return self._shared_patterns
+
+    @property
+    def shared_dir_prefixes(self) -> tuple[str, ...]:
+        return self._shared_dir_prefixes
+
     @classmethod
     def from_sources(
         cls,
@@ -909,8 +1077,17 @@ class PolicyEngine:
 
         return cls(host_task=host_layer, repo_pf_toml=repo_layer)
 
-    def with_repo_toml(self, raw: str | bytes | None) -> PolicyEngine:
-        """Return a new PolicyEngine keeping BUILTIN and HOST_TASK layers with updated repo `pf.toml`."""
+    def with_repo_toml(
+        self,
+        raw: str | bytes | None,
+        trunk_shared_layer: PolicyLayer | None = None,
+    ) -> PolicyEngine:
+        """Return a new PolicyEngine keeping BUILTIN and HOST_TASK layers with updated repo `pf.toml`.
+
+        When `trunk_shared_layer` is supplied, the `[shared]` section is locked to
+        `BUILTIN < HOST_TASK < trunk_shared_layer` while `raw` evaluates Tier 1/2/3,
+        `[derived]`, `[tests]`, and `[limits]`.
+        """
         repo_layer = (
             parse_pf_toml(raw, source=PolicySource.REPO_PF_TOML, origin_label="pf.toml")
             if raw is not None
@@ -920,6 +1097,7 @@ class PolicyEngine:
             builtin=self._builtin,
             host_task=self._host_task,
             repo_pf_toml=repo_layer,
+            trunk_shared_layer=trunk_shared_layer,
         )
 
     def _attribute_source(self, relpath: str, *, tier: Tier, is_dir: bool) -> PolicySource:
@@ -940,9 +1118,9 @@ class PolicyEngine:
         """Classify a workspace path before inspecting file content.
 
         Accepts either relative paths (`"results/walk.npz"`) or leading-slash
-        paths (`"/results/walk.npz"`). Root directory `"/"` is always Tier 1.
+        paths (`"/results/walk.npz"`). Workspace root (`""` / `"/"`) is always Tier 1.
         """
-        if path == "/":
+        if path in ("", "/"):
             return _WORKSPACE_ROOT_DECISION
 
         rel = normalize_relpath(path)
@@ -1019,9 +1197,46 @@ class PolicyEngine:
         with file_path.open("rb") as fh:
             return self.classify_content(path, fh, mode=mode, size=file_size)
 
-    def is_scratch(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
-        """Convenience predicate returning True iff `path` is classified as Tier 3 Scratch."""
-        return self.classify_path(path, mode=mode).tier == Tier.SCRATCH
+    @staticmethod
+    def _effective_mode(mode: int, is_dir: bool | None) -> int:
+        if is_dir is None:
+            return mode
+        return (stat.S_IFDIR | 0o755) if is_dir else (stat.S_IFREG | 0o644)
+
+    def is_shared(
+        self,
+        path: str,
+        mode: int = stat.S_IFREG | 0o644,
+        *,
+        is_dir: bool | None = None,
+    ) -> bool:
+        """Convenience predicate returning True iff `path` matches an active `[shared]` rule."""
+        if path in ("", "/"):
+            return False
+        return self.classify_path(path, mode=self._effective_mode(mode, is_dir)).is_shared
+
+    def is_scratch(
+        self,
+        path: str,
+        mode: int = stat.S_IFREG | 0o644,
+        *,
+        is_dir: bool | None = None,
+    ) -> bool:
+        """Convenience predicate returning True iff `path` is classified as Tier 3 Scratch (not `[shared]`)."""
+        if path in ("", "/"):
+            return False
+        dec = self.classify_path(path, mode=self._effective_mode(mode, is_dir))
+        return dec.tier == Tier.SCRATCH and not dec.is_shared
+
+    def is_untracked(
+        self,
+        path: str,
+        mode: int = stat.S_IFREG | 0o644,
+        *,
+        is_dir: bool | None = None,
+    ) -> bool:
+        """Convenience predicate returning True iff `path` is untracked (`is_shared` or `is_scratch`)."""
+        return self.is_shared(path, mode=mode, is_dir=is_dir) or self.is_scratch(path, mode=mode, is_dir=is_dir)
 
     def is_explicit_derived(self, path: str, mode: int = stat.S_IFREG | 0o644) -> bool:
         """Return True iff `path` matches a positive `[derived]` rule from HOST_TASK or REPO_PF_TOML."""
