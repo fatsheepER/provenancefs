@@ -44,6 +44,7 @@ PF_RPC_SOCK = f"{PF_RPC_DIR}/pf.sock"
 BOARD_RPC_DIR = "/e2e_workspace/board-rpc"
 BOARD_RPC_SOCK = f"{BOARD_RPC_DIR}/board.sock"
 PF_TRACE_DIR = "/e2e_workspace/pf-trace"
+PF_SHARED_DIR = "/e2e_workspace/pf-shared"
 
 PF_RPC_SOCK_ENV = "PF_RPC_SOCK"
 BOARD_RPC_SOCK_ENV = "PF_BOARD_SOCK"
@@ -52,6 +53,7 @@ PF_SESSION_ENV = "PF_SESSION_ID"
 PF_EXEC_TOKEN_ENV = "PF_EXEC_TOKEN"
 PF_TRACE_ACTIVE_ENV = "PF_TRACE_ACTIVE"
 PF_WORKSPACE_ROOT_ENV = "PF_WORKSPACE_ROOT"
+PF_SHARED_DIR_ENV = "PF_SHARED_DIR"
 
 DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024  # 2 MiB Tier 1 vs Tier 2 boundary
 MAX_AT_BASE_STDIN_BYTES = 512 * 1024  # 512 KiB bounded stdin for `pf run --at-base`
@@ -61,6 +63,7 @@ DEAD_END_AUTOSILENCE_TRUNK_ADVANCES = 2
 
 STORE_DB_FILENAME = "store.sqlite3"
 CAS_ROOT_RELPATH = "cas/sha256"
+SHARED_DIRNAME = "shared"
 
 # Required store.sqlite3 tables verified by read-only monitors (swe-watch).
 STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {

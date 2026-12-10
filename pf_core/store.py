@@ -37,6 +37,7 @@ from typing import Any, BinaryIO, Literal, overload
 
 from .cas import CasGcResult, CasPutResult, CasStore, try_ficlone
 from .contracts import (
+    SHARED_DIRNAME,
     STORE_SCHEMA_VERSION,
     CasObjectRef,
     PolicySource,
@@ -916,6 +917,11 @@ class Store:
         return self.state_dir / SEED_SCRATCH_DIRNAME
 
     @property
+    def shared_dir(self) -> Path:
+        """Trunk-global host directory backing `[shared]` pass-through paths."""
+        return self.state_dir / SHARED_DIRNAME
+
+    @property
     def seed_scratch_manifest_path(self) -> Path:
         return self.state_dir / SEED_SCRATCH_MANIFEST_FILENAME
 
@@ -995,6 +1001,17 @@ class Store:
         if key == "/":
             return self.session_scratch_dir(session)
         base = self.session_scratch_dir(session)
+        target = base / key
+        if not target.is_relative_to(base):
+            fail(errno.EINVAL, relpath)
+        return target
+
+    def shared_file_path(self, relpath: str) -> Path:
+        """Return the host path inside `self.shared_dir` for a workspace-relative `[shared]` path."""
+        key = path_key(relpath)
+        if key == "/":
+            return self.shared_dir
+        base = self.shared_dir
         target = base / key
         if not target.is_relative_to(base):
             fail(errno.EINVAL, relpath)
@@ -1110,9 +1127,21 @@ class Store:
         store.cas.ensure_initialized()
         now_iso = _utc_now_iso()
         seed_scratch_entries: list[str] = []
+        seed_shared_entries: list[str] = []
+        seed_shared_dirs: list[tuple[str, int, int, int]] = []
         seed_scratch_dir = db_path.parent / SEED_SCRATCH_DIRNAME
         seed_scratch_manifest = db_path.parent / SEED_SCRATCH_MANIFEST_FILENAME
+        shared_dir = db_path.parent / SHARED_DIRNAME
+        created_shared_dir = False
         linked_final_db = False
+        has_shared_negations = any(pat.startswith("!") for pat in policy.shared_patterns)
+        positive_shared_prefixes = tuple(
+            pat.lstrip("/") for pat in policy.shared_patterns if not pat.startswith("!")
+        )
+
+        def _dir_may_have_shared_descendants(rel_dir_path: str) -> bool:
+            prefix = f"{rel_dir_path}/"
+            return any(pat.startswith(prefix) for pat in positive_shared_prefixes)
 
         try:
             store.db.execute("PRAGMA journal_mode=WAL")
@@ -1132,6 +1161,9 @@ class Store:
                     ("initial seed", origin, now_iso),
                 ).lastrowid
                 assert pub is not None
+
+                seeded_paths: set[str] = set()
+                root_mtime_ns = src_root.stat().st_mtime_ns
 
                 def _add_seeded(
                     key: str,
@@ -1155,6 +1187,26 @@ class Store:
                         "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
                         (pub, key, vid),
                     )
+                    seeded_paths.add(key)
+
+                def _ensure_seeded_ancestors(rel_path: str, *, skip_untracked: bool = False) -> None:
+                    missing: list[str] = []
+                    cur = parent_path(rel_path)
+                    while cur is not None and cur != "/" and cur not in seeded_paths:
+                        if skip_untracked and policy.is_untracked(cur, mode=stat.S_IFDIR | 0o755):
+                            break
+                        missing.append(cur)
+                        cur = parent_path(cur)
+                    for anc in reversed(missing):
+                        anc_src = src_root / anc
+                        if anc_src.is_dir() and not anc_src.is_symlink():
+                            anc_st = anc_src.stat()
+                            anc_mode = stat.S_IFDIR | stat.S_IMODE(anc_st.st_mode)
+                            anc_mtime = anc_st.st_mtime_ns
+                        else:
+                            anc_mode = stat.S_IFDIR | 0o755
+                            anc_mtime = root_mtime_ns
+                        _add_seeded(anc, Tier.SOURCE, anc_mode, anc_mtime)
 
                 def _raise_err(err: OSError) -> None:
                     raise err
@@ -1163,10 +1215,11 @@ class Store:
                     rel_dir = Path(dirpath).relative_to(src_root)
                     if rel_dir == Path("."):
                         root_st = os.fstat(dirfd)
+                        root_mtime_ns = root_st.st_mtime_ns
                         _add_seeded("/", Tier.SOURCE, stat.S_IFDIR | stat.S_IMODE(root_st.st_mode), root_st.st_mtime_ns)
 
-                    # Prune Tier 3 directories from traversal so scratch trees are never indexed
-                    # in SQLite, while recording non-`.git` subtrees for zero-copy dispatch init.
+                    # Prune `[shared]` and Tier 3 directories from traversal so untracked trees are never
+                    # indexed in SQLite, while recording `[shared]` and non-`.git` scratch subtrees.
                     kept_dirs: list[str] = []
                     for dname in sorted(dirnames):
                         rel = dname if rel_dir == Path(".") else f"{rel_dir.as_posix()}/{dname}"
@@ -1176,10 +1229,21 @@ class Store:
                             filenames.append(dname)
                             continue
                         decision = policy.classify_path(rel, mode=st.st_mode)
+                        if decision.is_shared:
+                            if not has_shared_negations:
+                                seed_shared_entries.append(rel)
+                                continue
+                            seed_shared_dirs.append((rel, st.st_mode, st.st_atime_ns, st.st_mtime_ns))
+                            kept_dirs.append(dname)
+                            continue
                         if decision.tier == Tier.SCRATCH:
+                            if _dir_may_have_shared_descendants(rel):
+                                kept_dirs.append(dname)
+                                continue
                             if not _is_vcs_git_path(rel):
                                 seed_scratch_entries.append(rel)
                             continue
+                        _ensure_seeded_ancestors(rel)
                         _add_seeded(rel, Tier.SOURCE, stat.S_IFDIR | stat.S_IMODE(st.st_mode), st.st_mtime_ns)
                         kept_dirs.append(dname)
                     dirnames[:] = kept_dirs
@@ -1188,6 +1252,9 @@ class Store:
                         rel = fname if rel_dir == Path(".") else f"{rel_dir.as_posix()}/{fname}"
                         st = os.stat(fname, dir_fd=dirfd, follow_symlinks=False)
                         if stat.S_ISLNK(st.st_mode):
+                            if policy.is_shared(rel, mode=st.st_mode):
+                                seed_shared_entries.append(rel)
+                                continue
                             if policy.is_scratch(rel, mode=st.st_mode):
                                 if not _is_vcs_git_path(rel):
                                     seed_scratch_entries.append(rel)
@@ -1197,6 +1264,7 @@ class Store:
                                 check_relative_symlink(rel, target)
                             raw_target = os.fsencode(target)
                             sha, sz = store.ingest_tier1(raw_target)
+                            _ensure_seeded_ancestors(rel)
                             _add_seeded(rel, Tier.SOURCE, stat.S_IFLNK | 0o777, st.st_mtime_ns, sha256=sha, size=sz)
                             continue
 
@@ -1205,10 +1273,14 @@ class Store:
 
                         full_src = Path(dirpath) / fname
                         decision = policy.classify_file(rel, full_src, mode=st.st_mode)
+                        if decision.is_shared:
+                            seed_shared_entries.append(rel)
+                            continue
                         if decision.tier == Tier.SCRATCH:
                             if not _is_vcs_git_path(rel):
                                 seed_scratch_entries.append(rel)
                             continue
+                        _ensure_seeded_ancestors(rel)
                         if decision.tier == Tier.ARTIFACT:
                             put = store.cas.put_file(full_src, prefer_reflink=prefer_reflink)
                             _add_seeded(
@@ -1230,8 +1302,40 @@ class Store:
                                 sha256=sha,
                                 size=sz,
                             )
+
+                # Ensure non-shared parent directories of declared trailing-slash `[shared]` prefixes
+                # exist in `versions`/`history` so FUSE can traverse to the shared mount points.
+                for prefix in policy.shared_dir_prefixes:
+                    _ensure_seeded_ancestors(prefix, skip_untracked=True)
             store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             store.close()
+
+            unique_shared = sorted(set(seed_shared_entries))
+            if policy.shared_patterns or unique_shared or seed_shared_dirs or policy.shared_dir_prefixes:
+                _rmtree_force(shared_dir)
+                shared_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+                created_shared_dir = True
+                for rel, dmode, _atime_ns, _mtime_ns in seed_shared_dirs:
+                    dst_dir = shared_dir / rel
+                    dst_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    with suppress(OSError):
+                        os.chmod(dst_dir, stat.S_IMODE(dmode) | 0o700)
+                for rel in unique_shared:
+                    _clone_entry_reflink(
+                        src_root / rel,
+                        shared_dir / rel,
+                        prefer_reflink=prefer_reflink,
+                    )
+                for rel, dmode, atime_ns, mtime_ns in reversed(seed_shared_dirs):
+                    dst_dir = shared_dir / rel
+                    with suppress(OSError):
+                        os.utime(dst_dir, ns=(atime_ns, mtime_ns))
+                    with suppress(OSError):
+                        os.chmod(dst_dir, stat.S_IMODE(dmode))
+                for prefix in policy.shared_dir_prefixes:
+                    prefix_dir = shared_dir / prefix
+                    if not prefix_dir.exists() and not prefix_dir.is_symlink():
+                        prefix_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
 
             unique_scratch = sorted(set(seed_scratch_entries))
             if unique_scratch:
@@ -1265,6 +1369,8 @@ class Store:
             if not linked_final_db:
                 _rmtree_force(seed_scratch_dir)
                 _unlink_force(seed_scratch_manifest)
+                if created_shared_dir:
+                    _rmtree_force(shared_dir)
 
         return cls(db_path, sessions_root=sessions_root, host_task_policy=host_layer, plugins=plugins)
 
@@ -1942,21 +2048,62 @@ class Store:
             return f"invalid {REPO_POLICY_RELPATH}: {detail}"
         return None
 
-    def resolve_policy(self, session: str | None = None) -> PolicyEngine:
-        """Build effective PolicyEngine merging BUILTIN < HOST_TASK < live `pf.toml`."""
-        repo_bytes = self._read_repo_policy_bytes(session)
-        engine = PolicyEngine(host_task=self._host_task_layer)
-        if repo_bytes is not None:
+    def _resolve_trunk_shared_layer(self) -> PolicyLayer:
+        """Return trunk's latest published `pf.toml` layer for Trunk-Global `[shared]` resolution."""
+        trunk_bytes = self._read_repo_policy_bytes(session=None)
+        if trunk_bytes is not None:
             try:
-                return engine.with_repo_toml(repo_bytes)
+                return parse_pf_toml(
+                    trunk_bytes,
+                    source=PolicySource.REPO_PF_TOML,
+                    origin_label=REPO_POLICY_RELPATH,
+                )
             except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
                 logger.warning(
-                    "Invalid repo %s for session=%r: %s; falling back to BUILTIN + HOST_TASK policy",
+                    "Invalid trunk %s while resolving [shared] policy: %s; falling back to HOST_TASK [shared]",
                     REPO_POLICY_RELPATH,
-                    session,
+                    exc,
+                )
+        return PolicyLayer(source=PolicySource.REPO_PF_TOML, origin_label=REPO_POLICY_RELPATH)
+
+    def resolve_policy_for_draft_toml(self, draft_bytes: bytes | None) -> PolicyEngine:
+        """Evaluate `draft_bytes` for non-shared rules while locking `[shared]` to trunk's published layer."""
+        trunk_shared_layer = self._resolve_trunk_shared_layer()
+        engine = PolicyEngine(host_task=self._host_task_layer, trunk_shared_layer=trunk_shared_layer)
+        if draft_bytes is not None:
+            try:
+                return engine.with_repo_toml(draft_bytes, trunk_shared_layer=trunk_shared_layer)
+            except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    "Invalid draft %s: %s; falling back to BUILTIN + HOST_TASK policy (with trunk [shared])",
+                    REPO_POLICY_RELPATH,
                     exc,
                 )
         return engine
+
+    def resolve_policy(self, session: str | None = None) -> PolicyEngine:
+        """Build effective PolicyEngine merging BUILTIN < HOST_TASK < live `pf.toml`.
+
+        Tier 1/2/3, `[derived]`, `[tests]`, and `[limits]` resolve from `session`'s view
+        (or trunk when `session is None`). `[shared]` ALWAYS resolves strictly from
+        `HOST_TASK` + trunk's latest published `pf.toml` (`session=None`), never from
+        unpublished session drafts.
+        """
+        repo_bytes = self._read_repo_policy_bytes(session)
+        if session is None:
+            engine = PolicyEngine(host_task=self._host_task_layer)
+            if repo_bytes is not None:
+                try:
+                    return engine.with_repo_toml(repo_bytes)
+                except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
+                    logger.warning(
+                        "Invalid repo %s for session=%r: %s; falling back to BUILTIN + HOST_TASK policy",
+                        REPO_POLICY_RELPATH,
+                        session,
+                        exc,
+                    )
+            return engine
+        return self.resolve_policy_for_draft_toml(repo_bytes)
 
     # ------------------------------------------------------------------
     # Sessions, Publications, and CAS GC
