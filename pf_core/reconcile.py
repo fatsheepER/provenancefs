@@ -264,7 +264,11 @@ def precompute_merges(
         path = str(row["path"])
         if path not in selected:
             continue
-        _prepare(state.version(row["version"]), state.version(row["base"]), state.public_version(path))
+        ours_snap = state.version(row["version"])
+        eff_mode = ours_snap.mode if ours_snap.mode else (stat.S_IFREG | 0o644)
+        if path != "/" and state.policy.is_shared(path, mode=eff_mode):
+            continue
+        _prepare(ours_snap, state.version(row["base"]), state.public_version(path))
 
     try:
         conflict_rows = store.db.execute(
@@ -276,6 +280,8 @@ def precompute_merges(
     for row in conflict_rows:
         path = str(row["path"])
         if path not in selected:
+            continue
+        if path != "/" and state.policy.is_shared(path):
             continue
         prev = json.loads(row["detail"])
         if prev.get("kind") == "text":
@@ -1226,11 +1232,33 @@ def reconcile(
             (session, p, adopted_ver.id, head, os.getpid(), time.time_ns()),
         )
 
-    drafts = {str(r["path"]): r for r in db.execute("SELECT * FROM changes WHERE session=?", (session,))}
+    def _is_shared_path(rel: str, mode: int | None = None) -> bool:
+        if rel == "/":
+            return False
+        eff_mode = mode if (mode is not None and mode != 0) else (stat.S_IFREG | 0o644)
+        return state.policy.is_shared(rel, mode=eff_mode)
+
+    drafts: dict[str, sqlite3.Row] = {}
+    for r in db.execute("SELECT * FROM changes WHERE session=?", (session,)):
+        p = str(r["path"])
+        v_snap = state.version(r["version"])
+        if _is_shared_path(p, v_snap.mode):
+            continue
+        drafts[p] = r
+
+    pending: dict[str, sqlite3.Row] = {}
     try:
-        pending = {str(r["path"]): r for r in db.execute("SELECT * FROM pf_conflicts WHERE session=?", (session,))}
+        for r in db.execute("SELECT * FROM pf_conflicts WHERE session=?", (session,)):
+            p = str(r["path"])
+            c_snap = state.version(r["work"]) if r["work"] is not None else state.version(r["peer"])
+            if _is_shared_path(p, c_snap.mode):
+                continue
+            pending[p] = r
     except sqlite3.OperationalError:
         pending = {}
+
+    selected = {p for p in selected if not _is_shared_path(p)}
+    resolved_set = {p for p in resolved_set if not _is_shared_path(p)}
 
     if resolved_set - pending.keys():
         extra = sorted(resolved_set - pending.keys())
@@ -1255,6 +1283,8 @@ def reconcile(
             path = str(raw_path)
             if path not in drafts and path not in pending:
                 peer = state.public_version(path)
+                if _is_shared_path(path, peer.mode):
+                    continue
                 old = state.local(path)
                 updates[path] = peer
                 if summary is not None and peer.value != old.value and not _is_dir_only_change(old, peer):

@@ -17,15 +17,24 @@ Design principles (VISION.md):
 from __future__ import annotations
 
 import json
+import logging
+import os
 import posixpath
+import shutil
 import sqlite3
 import stat
-from collections.abc import Iterable, Mapping, Sequence
+import tempfile
+import time
+import tomllib
+import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .contracts import Tier, normalize_relpath, validate_identifier
+from .policy import REPO_POLICY_RELPATH, PolicyEngine
 from .reconcile import (
     MergeInputsChanged,
     VersionSnapshot,
@@ -35,6 +44,16 @@ from .reconcile import (
     short_session_label,
 )
 from .store import Store, _utc_now_iso, parent_path, path_key
+
+logger = logging.getLogger(__name__)
+
+_SHARED_TMP_PREFIX = ".pf-shared-tmp."
+_DB_COMPANION_SUFFIXES = ("-wal", "-shm", "-journal")
+_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+
+
+class PublishError(ValueError):
+    """Raised when an atomic publication is rejected by a pre-commit safety gate."""
 
 
 def normalize_workspace_path(raw_path: str, *, cwd: str = ".") -> str:
@@ -514,6 +533,633 @@ def sync(
             continue
 
 
+def _resolve_trunk_policy_from_version(
+    store: Store,
+    old_policy: PolicyEngine,
+    version_id: int,
+) -> PolicyEngine:
+    """Resolve post-publish trunk `PolicyEngine` from the candidate `pf.toml` version."""
+    base = PolicyEngine(host_task=old_policy.host_task_layer)
+    v_row = store.db.execute(
+        "SELECT id, tier, mode, sha256, size FROM versions WHERE id=?",
+        (int(version_id),),
+    ).fetchone()
+    if v_row is None or not stat.S_ISREG(int(v_row["mode"])):
+        return base
+    raw_bytes = (
+        store.read_version_range(v_row, 0, int(v_row["size"]))
+        if int(v_row["size"]) > 0 and v_row["sha256"] is not None
+        else b""
+    )
+    try:
+        return base.with_repo_toml(raw_bytes)
+    except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError):
+        return base
+
+
+def _check_peer_shared_promotion_gate(
+    store: Store,
+    publisher_session: str,
+    old_policy: PolicyEngine,
+    new_policy: PolicyEngine,
+) -> None:
+    """Option A Peer Draft Safety Gate: abort promote if any active peer holds drafts/conflicts on promoted paths."""
+    if not new_policy.shared_patterns:
+        return
+
+    blocking: dict[str, set[str]] = {}
+
+    def _record_if_newly_shared(session_id: str, worker_id: Any, rel: str, mode: int) -> None:
+        if rel == "/":
+            return
+        eff_mode = mode if mode else (stat.S_IFREG | 0o644)
+        if new_policy.is_shared(rel, mode=eff_mode) and not old_policy.is_shared(rel, mode=eff_mode):
+            peer_label = short_session_label(session_id, worker_id)
+            blocking.setdefault(peer_label, set()).add(rel)
+
+    change_rows = store.db.execute(
+        """
+        SELECT c.session, s.worker_id, c.path, v.mode
+        FROM changes c
+        JOIN sessions s ON s.id = c.session
+        JOIN versions v ON v.id = c.version
+        WHERE s.status = 'active' AND c.session != ? AND c.path != '/'
+        """,
+        (publisher_session,),
+    ).fetchall()
+    for r in change_rows:
+        _record_if_newly_shared(str(r["session"]), r["worker_id"], str(r["path"]), int(r["mode"]))
+
+    with suppress(sqlite3.OperationalError):
+        conflict_rows = store.db.execute(
+            """
+            SELECT pc.session, s.worker_id, pc.path, COALESCE(v.mode, 0) AS mode
+            FROM pf_conflicts pc
+            JOIN sessions s ON s.id = pc.session
+            LEFT JOIN versions v ON v.id = COALESCE(pc.work, pc.peer)
+            WHERE s.status = 'active' AND pc.session != ? AND pc.path != '/'
+            """,
+            (publisher_session,),
+        ).fetchall()
+        for r in conflict_rows:
+            _record_if_newly_shared(str(r["session"]), r["worker_id"], str(r["path"]), int(r["mode"]))
+
+    if blocking:
+        details = ", ".join(
+            f"{peer} ({', '.join(sorted(paths))})"
+            for peer, paths in sorted(blocking.items())
+        )
+        raise PublishError(
+            f"cannot promote to [shared]: uncommitted peer drafts block activation: {details}; "
+            "coordinate via board note to publish or discard them first, then retry pf publish"
+        )
+
+
+def _ensure_shared_dir_tree(
+    shared_root: Path,
+    target_dir: Path,
+    *,
+    world_writable: bool,
+    created_dirs: list[Path],
+) -> None:
+    """Create `shared_root` and any missing subdirectories up to `target_dir`."""
+    if not shared_root.exists():
+        shared_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        created_dirs.append(shared_root)
+    if target_dir == shared_root:
+        return
+    rel = target_dir.relative_to(shared_root)
+    cur = shared_root
+    for part in rel.parts:
+        cur = cur / part
+        if not cur.exists() and not cur.is_symlink():
+            cur.mkdir(mode=0o777 if world_writable else 0o755)
+            if world_writable:
+                os.chmod(cur, 0o777)
+            created_dirs.append(cur)
+
+
+def _rollback_promoted_host_entries(created_files: list[Path], created_dirs: list[Path]) -> None:
+    """Best-effort cleanup of newly created host entries when a promote aborts before commit."""
+    for fpath in reversed(created_files):
+        with suppress(OSError):
+            fpath.unlink()
+    for dpath in reversed(created_dirs):
+        with suppress(OSError):
+            dpath.rmdir()
+
+
+def _promote_to_shared_dir(
+    store: Store,
+    publisher_session: str,
+    head: int,
+    candidate: Mapping[str, int],
+    old_policy: PolicyEngine,
+    new_policy: PolicyEngine,
+) -> tuple[list[Path], list[Path]]:
+    """Materialize newly promoted `[shared]` paths into `store.shared_dir` without overwriting live files.
+
+    Returns `(created_files, created_dirs)` for rollback cleanup if the transaction aborts.
+    """
+    if not new_policy.shared_patterns:
+        return [], []
+
+    shared_root = store.shared_dir
+    world_writable = shared_root.exists() and (os.stat(shared_root).st_mode & 0o002) != 0
+
+    # Gather authoritative version rows for candidate promotion:
+    # precedence: merged/selected `candidate` > publisher uncommitted `changes` > trunk snapshot at `head`.
+    sources: dict[str, dict[str, Any]] = {}
+    for snap in store.publication_snapshot(head):
+        rel = str(snap["path"])
+        if rel != "/":
+            sources[rel] = snap
+
+    pub_change_rows = store.db.execute(
+        """
+        SELECT c.path, v.id AS version_id, v.version, v.tier, v.mode, v.sha256, v.size, v.mtime_ns
+        FROM changes c
+        JOIN versions v ON v.id = c.version
+        WHERE c.session = ? AND c.path != '/'
+        """,
+        (publisher_session,),
+    ).fetchall()
+    for r in pub_change_rows:
+        sources[str(r["path"])] = dict(r)
+
+    for rel, vid in candidate.items():
+        if rel == "/":
+            continue
+        v_row = store.db.execute(
+            "SELECT path, id AS version_id, version, tier, mode, sha256, size, mtime_ns FROM versions WHERE id=?",
+            (int(vid),),
+        ).fetchone()
+        if v_row is not None:
+            sources[rel] = dict(v_row)
+
+    to_promote_dirs: list[str] = []
+    to_promote_files: list[tuple[str, dict[str, Any]]] = []
+    for rel in sorted(sources):
+        row = sources[rel]
+        mode = int(row["mode"])
+        if mode == 0:
+            continue
+        if not (new_policy.is_shared(rel, mode=mode) and not old_policy.is_shared(rel, mode=mode)):
+            continue
+        if stat.S_ISDIR(mode):
+            to_promote_dirs.append(rel)
+        elif stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+            to_promote_files.append((rel, row))
+
+    prefix_dirs = [
+        prefix
+        for prefix in new_policy.shared_dir_prefixes
+        if not (shared_root / prefix).exists() and not (shared_root / prefix).is_symlink()
+    ]
+
+    if not to_promote_dirs and not to_promote_files and not prefix_dirs:
+        return [], []
+
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
+    try:
+        for rel_dir in to_promote_dirs:
+            dst_dir = store.shared_file_path(rel_dir)
+            if not dst_dir.exists() and not dst_dir.is_symlink():
+                _ensure_shared_dir_tree(shared_root, dst_dir, world_writable=world_writable, created_dirs=created_dirs)
+
+        for rel, row in to_promote_files:
+            dst_path = store.shared_file_path(rel)
+            if dst_path.exists() or dst_path.is_symlink():
+                continue
+            _ensure_shared_dir_tree(
+                shared_root,
+                dst_path.parent,
+                world_writable=world_writable,
+                created_dirs=created_dirs,
+            )
+            orig_mode = int(row["mode"])
+            tmp_path = dst_path.parent / f"{_SHARED_TMP_PREFIX}{uuid.uuid4().hex}"
+            try:
+                if stat.S_ISLNK(orig_mode):
+                    target = os.fsdecode(store.read_version_range(row, 0, int(row["size"])))
+                    os.symlink(target, tmp_path)
+                else:
+                    store.copy_version_to_file(row, tmp_path, writable=True)
+                    final_mode = (
+                        (stat.S_IMODE(orig_mode) | 0o666)
+                        if world_writable
+                        else (stat.S_IMODE(orig_mode) or 0o644)
+                    )
+                    os.chmod(tmp_path, final_mode)
+                    mtime_ns = int(row.get("mtime_ns") or 0)
+                    if mtime_ns > 0:
+                        with suppress(OSError):
+                            os.utime(tmp_path, ns=(mtime_ns, mtime_ns))
+                os.replace(tmp_path, dst_path)
+                created_files.append(dst_path)
+            except BaseException:
+                with suppress(OSError):
+                    tmp_path.unlink()
+                raise
+
+        for prefix in prefix_dirs:
+            dst_prefix = store.shared_file_path(prefix)
+            if not dst_prefix.exists() and not dst_prefix.is_symlink():
+                _ensure_shared_dir_tree(
+                    shared_root,
+                    dst_prefix,
+                    world_writable=world_writable,
+                    created_dirs=created_dirs,
+                )
+    except BaseException:
+        _rollback_promoted_host_entries(created_files, created_dirs)
+        raise
+
+    return created_files, created_dirs
+
+
+def _cleanup_promoted_isolated_refs_in_tx(
+    store: Store,
+    publisher_session: str,
+    candidate: dict[str, int],
+    new_policy: PolicyEngine,
+) -> None:
+    """Remove promoted `[shared]` drafts/nodes from active isolated state while preserving historical `versions`."""
+    if not new_policy.shared_patterns:
+        return
+
+    # 1. Remove promoted `[shared]` paths from `candidate` so trunk `history` does not record stale isolated entries.
+    cand_modes: dict[str, int] = {}
+    for p, vid in candidate.items():
+        row = store.db.execute("SELECT mode FROM versions WHERE id=?", (int(vid),)).fetchone()
+        cand_modes[p] = int(row["mode"]) if row is not None else (stat.S_IFREG | 0o644)
+
+    non_shared_cand = {
+        p
+        for p, mode in cand_modes.items()
+        if p == "/"
+        or not new_policy.is_shared(p, mode=(mode if mode else (stat.S_IFREG | 0o644)))
+    }
+    for p in list(candidate):
+        if p in non_shared_cand:
+            continue
+        mode = cand_modes[p]
+        if mode and stat.S_ISDIR(mode):
+            prefix = p + "/"
+            if any(other.startswith(prefix) for other in non_shared_cand):
+                continue
+        candidate.pop(p, None)
+
+    # 2. Delete publisher's own `changes` and `pf_conflicts` for promoted `[shared]` paths.
+    pub_changes = store.db.execute(
+        """
+        SELECT c.path, v.mode
+        FROM changes c
+        JOIN versions v ON v.id = c.version
+        WHERE c.session = ? AND c.path != '/'
+        """,
+        (publisher_session,),
+    ).fetchall()
+    shared_change_paths = [
+        str(r["path"])
+        for r in pub_changes
+        if new_policy.is_shared(
+            str(r["path"]),
+            mode=(int(r["mode"]) if int(r["mode"]) else (stat.S_IFREG | 0o644)),
+        )
+    ]
+    for p in shared_change_paths:
+        store.db.execute("DELETE FROM changes WHERE session=? AND path=?", (publisher_session, p))
+
+    with suppress(sqlite3.OperationalError):
+        pub_conflicts = store.db.execute(
+            """
+            SELECT pc.path, COALESCE(v.mode, 0) AS mode
+            FROM pf_conflicts pc
+            LEFT JOIN versions v ON v.id = COALESCE(pc.work, pc.peer)
+            WHERE pc.session = ? AND pc.path != '/'
+            """,
+            (publisher_session,),
+        ).fetchall()
+        for r in pub_conflicts:
+            rel = str(r["path"])
+            eff_mode = int(r["mode"]) if int(r["mode"]) else (stat.S_IFREG | 0o644)
+            if new_policy.is_shared(rel, mode=eff_mode):
+                store.db.execute("DELETE FROM pf_conflicts WHERE session=? AND path=?", (publisher_session, rel))
+
+    # 3. Detach active isolated `nodes` for promoted `[shared]` paths across active sessions
+    #    (non-dirs first, then empty dirs deepest-first so negated non-shared children keep parent dirs).
+    active_nodes = store.db.execute(
+        """
+        SELECT n.id, n.session, n.path, v.mode
+        FROM nodes n
+        JOIN sessions s ON s.id = n.session
+        JOIN versions v ON v.id = n.version
+        WHERE s.status = 'active' AND n.path IS NOT NULL AND n.path != '/'
+        """
+    ).fetchall()
+    shared_dir_nodes: list[tuple[int, str, str]] = []
+    for r in active_nodes:
+        rel = str(r["path"])
+        mode = int(r["mode"])
+        eff_mode = mode if mode else (stat.S_IFREG | 0o644)
+        if not new_policy.is_shared(rel, mode=eff_mode):
+            continue
+        if mode and stat.S_ISDIR(mode):
+            shared_dir_nodes.append((int(r["id"]), str(r["session"]), rel))
+        else:
+            store.db.execute("UPDATE nodes SET path=NULL, parent=NULL WHERE id=?", (int(r["id"]),))
+
+    for nid, sess_id, rel_dir in sorted(shared_dir_nodes, key=lambda item: (-item[2].count("/"), item[2])):
+        has_child = store.db.execute(
+            "SELECT 1 FROM nodes WHERE session=? AND parent=? LIMIT 1",
+            (sess_id, rel_dir),
+        ).fetchone()
+        if has_child is None:
+            store.db.execute("UPDATE nodes SET path=NULL, parent=NULL WHERE id=?", (nid,))
+
+
+def _collect_demote_candidates(store: Store, new_policy: PolicyEngine) -> list[tuple[str, Path]]:
+    """Scan `store.shared_dir` for regular files no longer matching `new_policy.is_shared(...)`."""
+    shared_root = store.shared_dir
+    if not shared_root.is_dir():
+        return []
+    demoted: list[tuple[str, Path]] = []
+    for dirpath, _dirnames, filenames in os.walk(shared_root):
+        dir_p = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.startswith(_SHARED_TMP_PREFIX):
+                continue
+            if fname.endswith(_DB_COMPANION_SUFFIXES):
+                continue
+            full_path = dir_p / fname
+            if full_path.is_symlink() or not full_path.is_file():
+                continue
+            rel = normalize_relpath(full_path.relative_to(shared_root).as_posix())
+            if rel == REPO_POLICY_RELPATH:
+                continue
+            if not new_policy.is_shared(rel, mode=stat.S_IFREG | 0o644):
+                demoted.append((rel, full_path))
+    demoted.sort(key=lambda item: item[0])
+    return demoted
+
+
+def _read_demoted_file_snapshot(host_file: Path, tmp_dir: Path) -> Path:
+    """Return a consistent snapshot path for `host_file`, folding any SQLite WAL companion cleanly."""
+    wal_path = host_file.parent / f"{host_file.name}-wal"
+    if not wal_path.exists():
+        return host_file
+    try:
+        with host_file.open("rb") as fh:
+            header = fh.read(len(_SQLITE_HEADER_MAGIC))
+    except OSError:
+        return host_file
+    if header != _SQLITE_HEADER_MAGIC:
+        return host_file
+
+    def _backup_sqlite(src_path: Path, dst_path: Path) -> bool:
+        src_conn: sqlite3.Connection | None = None
+        dst_conn: sqlite3.Connection | None = None
+        try:
+            src_conn = sqlite3.connect(str(src_path), timeout=5.0)
+            dst_conn = sqlite3.connect(str(dst_path))
+            src_conn.backup(dst_conn)
+            dst_conn.execute("PRAGMA journal_mode=DELETE")
+            dst_conn.commit()
+            return True
+        except sqlite3.Error:
+            with suppress(OSError):
+                dst_path.unlink()
+            return False
+        finally:
+            if dst_conn is not None:
+                with suppress(sqlite3.Error):
+                    dst_conn.close()
+            if src_conn is not None:
+                with suppress(sqlite3.Error):
+                    src_conn.close()
+
+    dst = tmp_dir / f"demote-{uuid.uuid4().hex}.db"
+    if _backup_sqlite(host_file, dst):
+        return dst
+
+    # Fallback: copy (main, -wal, -shm) into tmp_dir if host_file could not be opened directly.
+    copy_dir = tmp_dir / f"src-{uuid.uuid4().hex}"
+    copy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        tmp_src = copy_dir / host_file.name
+        shutil.copy2(host_file, tmp_src)
+        for suffix in ("-wal", "-shm"):
+            comp = host_file.parent / f"{host_file.name}{suffix}"
+            if comp.is_file():
+                shutil.copy2(comp, copy_dir / comp.name)
+        dst2 = tmp_dir / f"demote-copy-{uuid.uuid4().hex}.db"
+        if _backup_sqlite(tmp_src, dst2):
+            return dst2
+    except OSError:
+        pass
+    return host_file
+
+
+def _ensure_demote_ancestors_in_tx(
+    store: Store,
+    publisher_session: str,
+    pub_id: int,
+    rel: str,
+    created_pub_dirs: set[str],
+    now_ns: int,
+) -> None:
+    """Ensure ancestor directories of a demoted file exist in trunk `history` and publisher `nodes`."""
+    ancestors: list[str] = []
+    anc = parent_path(rel)
+    while anc and anc != "/":
+        ancestors.append(anc)
+        anc = parent_path(anc)
+    for anc_path in reversed(ancestors):
+        pub_row = store.db.execute(
+            "SELECT h.version, v.mode FROM history h JOIN versions v ON v.id=h.version "
+            "WHERE h.path=? ORDER BY h.publication DESC LIMIT 1",
+            (anc_path,),
+        ).fetchone()
+        if pub_row is not None and stat.S_ISDIR(int(pub_row["mode"])):
+            dir_vid = int(pub_row["version"])
+        elif anc_path in created_pub_dirs:
+            cur_row = store.db.execute(
+                "SELECT version FROM history WHERE publication=? AND path=?",
+                (pub_id, anc_path),
+            ).fetchone()
+            assert cur_row is not None
+            dir_vid = int(cur_row["version"])
+        else:
+            prev_vid = int(pub_row["version"]) if pub_row is not None else None
+            dir_vid = store.create_version(
+                anc_path,
+                Tier.SOURCE,
+                stat.S_IFDIR | 0o755,
+                now_ns,
+                previous=prev_vid,
+                author=publisher_session,
+            )
+            store.db.execute(
+                "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
+                (pub_id, anc_path, dir_vid),
+            )
+            created_pub_dirs.add(anc_path)
+
+        node_row = store.db.execute(
+            "SELECT id, version FROM nodes WHERE session=? AND path=?",
+            (publisher_session, anc_path),
+        ).fetchone()
+        if node_row is None:
+            store.db.execute(
+                "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                (publisher_session, anc_path, parent_path(anc_path), dir_vid),
+            )
+
+
+def _ingest_demoted_files_in_tx(
+    store: Store,
+    publisher_session: str,
+    pub_id: int,
+    demote_items: Sequence[tuple[str, Path]],
+    new_policy: PolicyEngine,
+    already_published: set[str],
+    published_entries: list[PublishedChangeEntry],
+) -> list[Path]:
+    """Ingest demoted regular files from `store.shared_dir` as new versions in `pub_id`."""
+    if not demote_items:
+        return []
+    demoted_host_files: list[Path] = []
+    created_pub_dirs: set[str] = set()
+    now_ns = time.time_ns()
+
+    with tempfile.TemporaryDirectory(prefix="pf-demote-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        for rel, host_file in demote_items:
+            if rel in already_published:
+                demoted_host_files.append(host_file)
+                continue
+            st = os.lstat(host_file)
+            orig_mode = stat.S_IFREG | stat.S_IMODE(st.st_mode)
+            mtime_ns = st.st_mtime_ns
+            snap_path = _read_demoted_file_snapshot(host_file, tmp_dir)
+            decision = new_policy.classify_file(rel, snap_path, mode=orig_mode)
+            if decision.tier == Tier.SCRATCH:
+                demoted_host_files.append(host_file)
+                continue
+
+            _ensure_demote_ancestors_in_tx(store, publisher_session, pub_id, rel, created_pub_dirs, now_ns)
+
+            prev_row = store.db.execute(
+                "SELECT h.version, v.mode FROM history h JOIN versions v ON v.id=h.version "
+                "WHERE h.path=? ORDER BY h.publication DESC LIMIT 1",
+                (rel,),
+            ).fetchone()
+            prev_vid = int(prev_row["version"]) if prev_row is not None else None
+            prev_mode = int(prev_row["mode"]) if prev_row is not None else 0
+
+            if decision.tier == Tier.ARTIFACT:
+                put = store.ingest_tier2_file(snap_path)
+                new_vid = store.create_version(
+                    rel,
+                    Tier.ARTIFACT,
+                    orig_mode,
+                    mtime_ns,
+                    sha256=put.sha256,
+                    size=put.size,
+                    previous=prev_vid,
+                    author=publisher_session,
+                )
+            else:
+                raw_bytes = snap_path.read_bytes()
+                new_vid = store.create_version(
+                    rel,
+                    Tier.SOURCE,
+                    orig_mode,
+                    mtime_ns,
+                    data=raw_bytes,
+                    previous=prev_vid,
+                    author=publisher_session,
+                )
+
+            v_row = store.db.execute(
+                "SELECT id, version, tier, mode FROM versions WHERE id=?",
+                (new_vid,),
+            ).fetchone()
+            assert v_row is not None
+            store.db.execute(
+                "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
+                (pub_id, rel, new_vid),
+            )
+            changed_lines, sym_tokens = _ensure_trunk_semantics(store, rel, new_vid, prev_vid)
+
+            existing_node = store.db.execute(
+                "SELECT id FROM nodes WHERE session=? AND path=?",
+                (publisher_session, rel),
+            ).fetchone()
+            if existing_node is not None:
+                store.db.execute("UPDATE nodes SET version=? WHERE id=?", (new_vid, int(existing_node["id"])))
+            else:
+                store.db.execute(
+                    "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                    (publisher_session, rel, parent_path(rel), new_vid),
+                )
+            store.db.execute("DELETE FROM changes WHERE session=? AND path=?", (publisher_session, rel))
+
+            action = "modify" if prev_mode != 0 else "add"
+            published_entries.append(
+                PublishedChangeEntry(
+                    path=rel,
+                    version_id=new_vid,
+                    version=int(v_row["version"]),
+                    tier=Tier(int(v_row["tier"])),
+                    action=action,
+                    note=None,
+                    changed_lines=changed_lines,
+                    symbols=sym_tokens,
+                )
+            )
+            already_published.add(rel)
+            demoted_host_files.append(host_file)
+
+    return demoted_host_files
+
+
+def _cleanup_demoted_host_files(
+    store: Store,
+    demoted_host_files: Sequence[Path],
+    new_policy: PolicyEngine,
+) -> None:
+    """After commit, remove demoted files + DB companions (`-wal`/`-shm`/`-journal`) from `store.shared_dir`."""
+    if not demoted_host_files:
+        return
+    shared_root = store.shared_dir
+    keep_prefixes = set(new_policy.shared_dir_prefixes)
+    candidate_dirs: set[Path] = set()
+    for host_file in demoted_host_files:
+        with suppress(OSError):
+            host_file.unlink()
+        for suffix in _DB_COMPANION_SUFFIXES:
+            comp = host_file.parent / f"{host_file.name}{suffix}"
+            with suppress(OSError):
+                comp.unlink()
+        cur = host_file.parent
+        while cur != shared_root and cur.is_relative_to(shared_root):
+            candidate_dirs.add(cur)
+            cur = cur.parent
+
+    for dpath in sorted(candidate_dirs, key=lambda p: -len(p.parts)):
+        try:
+            rel_dir = normalize_relpath(dpath.relative_to(shared_root).as_posix())
+        except ValueError:
+            continue
+        if rel_dir in keep_prefixes or new_policy.is_shared(rel_dir, is_dir=True):
+            continue
+        with suppress(OSError):
+            dpath.rmdir()
+
+
 def publish(
     store: Store,
     session: str,
@@ -526,6 +1172,7 @@ def publish(
     cwd: str = ".",
     boundary: Any = None,
     run_gc: bool = True,
+    on_policy_published: Callable[[], None] | None = None,
 ) -> PublishResult:
     """Atomically publish all session drafts (or specified file group) to trunk with 3-way merge."""
     sid = validate_identifier(session, field_name="session")
@@ -550,6 +1197,12 @@ def publish(
             if extra_notes:
                 raise ValueError(f"--note references unchanged/unselected path(s): {', '.join(sorted(extra_notes))}")
             precomputed = precompute_merges(store, sid, head, selected)
+
+        promoted_created_files: list[Path] = []
+        promoted_created_dirs: list[Path] = []
+        demoted_host_files: list[Path] = []
+        pf_toml_published = False
+        new_policy: PolicyEngine | None = None
 
         try:
             with store.transaction():
@@ -611,6 +1264,31 @@ def publish(
                         conflicts=(),
                     )
 
+                pf_toml_published = REPO_POLICY_RELPATH in candidate
+                demote_items: list[tuple[str, Path]] = []
+                if pf_toml_published:
+                    old_policy = store.resolve_policy(session=None)
+                    new_policy = _resolve_trunk_policy_from_version(
+                        store,
+                        old_policy,
+                        candidate[REPO_POLICY_RELPATH],
+                    )
+                    # 1. Option A Peer Draft Safety Gate (atomic abort before touching shared_dir or trunk).
+                    _check_peer_shared_promotion_gate(store, sid, old_policy, new_policy)
+                    # 2. Promote newly shared paths into `store.shared_dir` (smooth compat for publisher drafts).
+                    promoted_created_files, promoted_created_dirs = _promote_to_shared_dir(
+                        store,
+                        sid,
+                        head,
+                        candidate,
+                        old_policy,
+                        new_policy,
+                    )
+                    # 3. Clean up promoted isolated drafts/nodes inside the same SQLite transaction.
+                    _cleanup_promoted_isolated_refs_in_tx(store, sid, candidate, new_policy)
+                    # 4. Collect any existing files in `store.shared_dir` demoted by `new_policy`.
+                    demote_items = _collect_demote_candidates(store, new_policy)
+
                 now_iso = _utc_now_iso()
                 pub_cur = store.db.execute(
                     "INSERT INTO publications(session, reason, parent_pub, origin, created_at) VALUES(?, ?, ?, NULL, ?)",
@@ -620,6 +1298,7 @@ def publish(
                 pub_id = int(pub_cur.lastrowid)
 
                 published_entries: list[PublishedChangeEntry] = []
+                already_published: set[str] = set()
                 for path in sorted(candidate):
                     vid = candidate[path]
                     prev_row = store.db.execute(
@@ -654,6 +1333,7 @@ def publish(
                         "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, ?)",
                         (pub_id, path, vid, file_note),
                     )
+                    already_published.add(path)
                     changed_lines, sym_tokens = _ensure_trunk_semantics(store, path, vid, prev_vid)
 
                     store.db.execute(
@@ -678,10 +1358,32 @@ def publish(
                             )
                         )
 
+                if pf_toml_published and new_policy is not None and demote_items:
+                    demoted_host_files = _ingest_demoted_files_in_tx(
+                        store,
+                        sid,
+                        pub_id,
+                        demote_items,
+                        new_policy,
+                        already_published,
+                        published_entries,
+                    )
+
                 store.db.execute("UPDATE sessions SET basis=? WHERE id=?", (pub_id, sid))
+
+            # Post-commit: remove demoted files (+ WAL/SHM/journal companions) from `store.shared_dir`.
+            if demoted_host_files and new_policy is not None:
+                _cleanup_demoted_host_files(store, demoted_host_files, new_policy)
 
             if run_gc:
                 store.gc_cas()
+
+            # Lock-free broadcast AFTER SQLite transaction commits and releases DB locks.
+            if pf_toml_published and callable(on_policy_published):
+                try:
+                    on_policy_published()
+                except OSError:
+                    logger.warning("on_policy_published callback failed after commit", exc_info=True)
 
             return PublishResult(
                 state="published",
@@ -696,4 +1398,8 @@ def publish(
                 conflicts=(),
             )
         except MergeInputsChanged:
+            _rollback_promoted_host_entries(promoted_created_files, promoted_created_dirs)
             continue
+        except BaseException:
+            _rollback_promoted_host_entries(promoted_created_files, promoted_created_dirs)
+            raise

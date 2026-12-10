@@ -355,17 +355,30 @@ def discard(
     with store.transaction():
         info = store.session(sid)
         basis = int(info["basis"])
+        policy = store.resolve_policy(sid)
 
         draft_rows = {
             str(r["path"]): r
-            for r in store.db.execute("SELECT path, version, base FROM changes WHERE session=?", (sid,))
+            for r in store.db.execute(
+                """
+                SELECT c.path, c.version, c.base, v.mode
+                FROM changes c
+                JOIN versions v ON v.id = c.version
+                WHERE c.session = ?
+                """,
+                (sid,),
+            )
             if str(r["path"]) != "/"
+            and not policy.is_shared(
+                str(r["path"]),
+                mode=(int(r["mode"]) if int(r["mode"]) else (stat.S_IFREG | 0o644)),
+            )
         }
         try:
             conflict_paths = {
                 str(r["path"])
                 for r in store.db.execute("SELECT path FROM pf_conflicts WHERE session=?", (sid,))
-                if str(r["path"]) != "/"
+                if str(r["path"]) != "/" and not policy.is_shared(str(r["path"]))
             }
         except sqlite3.OperationalError:
             conflict_paths = set()
@@ -648,6 +661,9 @@ def list_dead_ends(
 ) -> list[DeadEndSummary]:
     """List dead-end records newest-first, optionally filtered by `path` or `session`."""
     with store.read_transaction():
+        policy = store.resolve_policy(None)
+        if path is not None and policy.is_shared(path):
+            return []
         rows = store.db.execute(
             """
             SELECT d.*, s.worker_id, a.cmd AS failed_cmd
@@ -667,11 +683,17 @@ def list_dead_ends(
                 continue
             if path is not None and path not in rec.target_paths:
                 continue
+            if rec.target_paths:
+                non_shared_targets = tuple(p for p in rec.target_paths if not policy.is_shared(p))
+                if not non_shared_targets:
+                    continue
+            else:
+                non_shared_targets = ()
             if path is not None:
                 adv = trunk_advances_since(store, path, rec.base_pub)
                 silenced = adv > DEAD_END_AUTOSILENCE_TRUNK_ADVANCES
-            elif rec.target_paths:
-                adv_vals = [trunk_advances_since(store, p, rec.base_pub) for p in rec.target_paths]
+            elif non_shared_targets:
+                adv_vals = [trunk_advances_since(store, p, rec.base_pub) for p in non_shared_targets]
                 adv = min(adv_vals)
                 silenced = all(v > DEAD_END_AUTOSILENCE_TRUNK_ADVANCES for v in adv_vals)
             else:

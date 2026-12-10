@@ -130,7 +130,7 @@ def is_tracked_derived(
     """
     if not stat.S_ISREG(node.mode):
         return False
-    if node.tier == Tier.SCRATCH or policy.is_scratch(node.path, mode=node.mode):
+    if node.tier == Tier.SCRATCH or policy.is_untracked(node.path, mode=node.mode):
         return False
     if policy.is_explicit_not_derived(node.path, mode=node.mode):
         return False
@@ -1389,7 +1389,8 @@ class StalenessEngine:
         obs = summarize_trace(
             parsed,
             workspace_root=active_trace.workspace_root,
-            is_scratch=policy.is_scratch,
+            is_scratch=policy.is_untracked,
+            is_shared=policy.is_shared,
             stdio_frames=stdio_frames,
         )
         # Compute explicit --check unit IDs on unfiltered exec_units BEFORE dropping non-terminal `u_pf`.
@@ -1519,7 +1520,7 @@ class StalenessEngine:
                     if live_node is not None
                     else pre_modes.get(in_rel, stat.S_IFREG | 0o644)
                 )
-                if policy.is_scratch(in_rel, mode=mode):
+                if policy.is_untracked(in_rel, mode=mode):
                     continue
                 pre_ver = pre_versions.get(in_rel)
                 trs = transitions_by_path.get(in_rel, ())
@@ -2110,6 +2111,8 @@ class StalenessEngine:
                 if prod is None:
                     continue
                 for in_path in _causal_reads_for_artifact(prod, cur):
+                    if policy.is_shared(in_path):
+                        continue
                     upstream.add(in_path)
                     if in_path not in visited and in_path in producers:
                         visited.add(in_path)
@@ -2184,6 +2187,7 @@ class StalenessEngine:
         max_read_ns: int | None = None,
         input_override: Mapping[str, tuple[int, int, Tier]] | None = None,
         version_meta: dict[int, tuple[str | None, int]] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> list[InputDrift]:
         drifts: list[InputDrift] = []
         eff_version_meta = version_meta if version_meta is not None else {}
@@ -2196,6 +2200,8 @@ class StalenessEngine:
         input_items = sorted(exact_inputs.items()) if exact_inputs is not None else sorted(act.reads.items())
         for in_path, (read_vid, read_vnum, _) in input_items:
             if exclude_self_path is not None and in_path == exclude_self_path:
+                continue
+            if policy is not None and policy.is_shared(in_path):
                 continue
             if exact_inputs is None and max_read_ns is not None:
                 read_ns = act.read_first_ns.get(in_path)
@@ -2279,6 +2285,7 @@ class StalenessEngine:
                 known_paths=known_paths,
                 max_read_ns=prod_act.write_done_ns.get(art_path),
                 version_meta=eff_version_meta,
+                policy=eff_policy,
             )
             if direct:
                 deduped = _dedupe_drifts(direct)
@@ -2438,6 +2445,7 @@ class StalenessEngine:
         test_group: str | None = None,
         test_ended_ns: int | None = None,
         version_meta: dict[int, tuple[str | None, int]] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]:
         group_inputs = act.test_inputs.get(test_group) if test_group is not None else None
         active_inputs = group_inputs if group_inputs is not None else act.reads
@@ -2451,10 +2459,13 @@ class StalenessEngine:
             max_read_ns=test_ended_ns,
             input_override=group_inputs,
             version_meta=eff_version_meta,
+            policy=policy,
         )
         via: list[str] = []
         roots: list[InputDrift] = list(direct)
         for in_path in sorted(active_inputs):
+            if policy is not None and policy.is_shared(in_path):
+                continue
             live_in = live.get(in_path)
             if (
                 in_path in act.writes
@@ -2515,6 +2526,8 @@ class StalenessEngine:
     ) -> bool:
         """Keep trunk, self-script, tracked-derived, or live trunk-dir inputs; drop private/deleted scratch."""
         p = drift.input_path
+        if policy.is_shared(p):
+            return False
         if p in trunk_paths:
             return True
         if case_file_path is not None and p == case_file_path:
@@ -2526,7 +2539,7 @@ class StalenessEngine:
         else:
             entry = active_inputs.get(p)
             read_tier = entry[2] if entry is not None else None
-            if not policy.is_scratch(p) and (policy.is_derived(p) or read_tier == Tier.ARTIFACT):
+            if not policy.is_untracked(p) and (policy.is_derived(p) or read_tier == Tier.ARTIFACT):
                 return True
         return bool(not drift.deleted and parent_path(p) in trunk_dirs)
 
@@ -2580,6 +2593,7 @@ class StalenessEngine:
                     test_group=case.test_group,
                     test_ended_ns=case.test_ended_ns,
                     version_meta=eff_version_meta,
+                    policy=eff_policy,
                 )
             direct, via, _roots = act_cache[cache_key]
             norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
@@ -2691,8 +2705,21 @@ class StalenessEngine:
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
         if not paths:
+            policy = self.store.resolve_policy(self.session)
             drafts = self.store.drafts(self.session)
-            return tuple(sorted({str(d["path"]) for d in drafts if d["path"] != "/"}))
+            return tuple(
+                sorted(
+                    {
+                        str(d["path"])
+                        for d in drafts
+                        if d["path"] != "/"
+                        and not policy.is_shared(
+                            str(d["path"]),
+                            mode=(int(d["mode"]) if int(d["mode"]) else (stat.S_IFREG | 0o644)),
+                        )
+                    }
+                )
+            )
 
         norm_cwd = "" if cwd in ("", ".", "/") else cwd.strip("/")
         resolved: list[str] = []

@@ -26,6 +26,7 @@ import shlex
 import sqlite3
 import stat
 import time
+import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -44,6 +45,7 @@ from .dead_ends import (
     is_dead_end_silenced_for_path,
     list_dead_ends,
 )
+from .policy import REPO_POLICY_RELPATH, PolicyEngine
 from .publication import normalize_workspace_path
 from .reconcile import lineage, short_session_label
 from .store import Store, _utc_now_iso, parent_path
@@ -931,9 +933,13 @@ class FileQueries:
             filter_paths = None
         entries: list[dict[str, Any]] = []
         with self.store.read_transaction():
+            policy = self.store.resolve_policy(self.session)
             for d in self.store.drafts(self.session):
                 path = str(d["path"])
                 if path == "/":
+                    continue
+                d_mode = int(d["mode"])
+                if policy.is_shared(path, mode=(d_mode if d_mode else (stat.S_IFREG | 0o644))):
                     continue
                 if filter_paths is not None and not any(
                     path == fp or path.startswith(fp + "/") for fp in filter_paths
@@ -1478,6 +1484,7 @@ class FileQueries:
             return []
 
         idle_sids = self.store.idle_sessions()
+        policy = self.store.resolve_policy(self.session)
         filtered_rows: list[sqlite3.Row] = []
         for r in rows:
             if str(r["session"]) in idle_sids:
@@ -1488,6 +1495,8 @@ class FileQueries:
             if cutoff_ns is not None and int(r["mtime_ns"]) < cutoff_ns:
                 continue
             rel = str(r["path"])
+            if policy.is_shared(rel, mode=(mode if mode else (stat.S_IFREG | 0o644))):
+                continue
             if path_filter is not None and rel not in path_filter:
                 continue
             filtered_rows.append(r)
@@ -1590,7 +1599,16 @@ class FileQueries:
             (basis, self.session, self.session),
         ).fetchall()
 
-        non_dir_rows = [r for r in rows if not (int(r["mode"]) and stat.S_ISDIR(int(r["mode"])))]
+        policy = self.store.resolve_policy(self.session)
+        non_dir_rows = [
+            r
+            for r in rows
+            if not (int(r["mode"]) and stat.S_ISDIR(int(r["mode"])))
+            and not policy.is_shared(
+                str(r["path"]),
+                mode=(int(r["mode"]) if int(r["mode"]) else (stat.S_IFREG | 0o644)),
+            )
+        ]
         if not non_dir_rows:
             return [], 0
 
@@ -1740,10 +1758,14 @@ class FileQueries:
         claimed_up_paths: set[str] = set()
         pub_cache: dict[str, sqlite3.Row | None] = {}
 
+        policy = self.store.resolve_policy(self.session)
         for info in ordered_infos:
             art_path = str(info.artifact_path)
             for up_path in info.upstream_reads:
                 if up_path in claimed_up_paths:
+                    continue
+                if policy.is_shared(up_path):
+                    claimed_up_paths.add(up_path)
                     continue
                 if up_path not in pub_cache:
                     pub_cache[up_path] = self._query_latest_trunk_pub_in_tx(up_path)
@@ -1811,6 +1833,8 @@ class FileQueries:
         pending_touches: list[tuple[str, int]] | None = None,
     ) -> list[_PendingNotice]:
         """Collect all eligible passive-notice candidates for `path` WITHOUT writing to SQLite."""
+        if path != "/" and self.store.resolve_policy(self.session).is_shared(path):
+            return []
         candidates: list[_PendingNotice] = []
 
         def _next_order() -> int:
@@ -2435,9 +2459,10 @@ class FileQueries:
 
         paths: list[str] = []
         seen: set[str] = set()
+        policy = self.store.resolve_policy(self.session)
         for row in (*write_rows, *read_rows):
             rel = str(row["path"])
-            if rel and rel != "/" and rel not in seen:
+            if rel and rel != "/" and rel not in seen and not policy.is_shared(rel):
                 seen.add(rel)
                 paths.append(rel)
 
@@ -2523,8 +2548,12 @@ class FileQueries:
             ).fetchall()
         except sqlite3.OperationalError:
             return []
+        policy = self.store.resolve_policy(self.session)
         out: list[dict[str, Any]] = []
         for r in rows:
+            rel = str(r["path"])
+            if rel != "/" and policy.is_shared(rel):
+                continue
             detail = json.loads(r["detail"])
             out.append(detail)
         return out
@@ -2540,6 +2569,8 @@ class FileQueries:
                 continue
             vid = int(d["version_id"])
             mode = int(d["mode"])
+            if policy.is_shared(path, mode=(mode if mode else (stat.S_IFREG | 0o644))):
+                continue
             base_vid = int(d["base_version_id"]) if d["base_version_id"] is not None else None
             parent = parent_path(path)
             in_trunk_dir = (
@@ -2575,3 +2606,34 @@ class FileQueries:
                 "is_explicit_derived": is_explicit_derived,
             }
         return evolution
+
+    def shared_policy_status(self) -> tuple[tuple[str, ...], bool]:
+        """Return `(active_trunk_shared_patterns, pending_shared_change_in_draft_pf_toml)`."""
+        trunk_policy = self.store.resolve_policy(session=None)
+        active_patterns = trunk_policy.shared_patterns
+
+        row = self.db.execute(
+            """
+            SELECT c.version, v.mode
+            FROM changes c
+            JOIN versions v ON v.id = c.version
+            WHERE c.session = ? AND c.path = ?
+            """,
+            (self.session, REPO_POLICY_RELPATH),
+        ).fetchone()
+        if row is None:
+            return active_patterns, False
+
+        mode = int(row["mode"])
+        base = PolicyEngine(host_task=trunk_policy.host_task_layer)
+        if mode == 0:
+            return active_patterns, (base.shared_patterns != active_patterns)
+        if not stat.S_ISREG(mode):
+            return active_patterns, False
+
+        draft_bytes = self.store.read_version_bytes(int(row["version"]))
+        try:
+            draft_policy = base.with_repo_toml(draft_bytes)
+        except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError):
+            return active_patterns, False
+        return active_patterns, (draft_policy.shared_patterns != active_patterns)
