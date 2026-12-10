@@ -266,7 +266,7 @@ def build_pf_workspace_prompt() -> str:
         "never paste file contents into `board note`.\n"
         "- `pf status` (trunk/noted; `--all`: full/silent discards), "
         "`pf publish [paths...] -m \"<msg>\"`, `pf sync`, "
-        "`pf discard [paths...] [-m \"<lesson>\"]` (-m dead-end; omit to clean), "
+        "`pf discard [paths...] [-m \"<lesson>\"]` (-m dead-end; `rm` scratch), "
         "`pf log [path[@vN]]`, `pf show <path@vN|dN|aN>`, `pf diff`/`pf impact`/`pf check`, "
         "`pf run --at-base -- <cmd>` (read-only; freshness), "
         "`pf run --check -- <cmd>` (track test).\n"
@@ -1249,6 +1249,8 @@ class PFRuntime:
                     rpc_lock=dispatcher.lock,
                 )
                 self._workers[worker_id] = handle
+                with contextlib.suppress(Exception):
+                    handle.tool_store.set_session_idle(handle.session_id, False)
                 return handle
             except Exception:
                 if self._rpc_server is not None:
@@ -1279,6 +1281,15 @@ class PFRuntime:
                 if ctl_tmp_dir is not None:
                     shutil.rmtree(ctl_tmp_dir, ignore_errors=True)
                 raise
+
+    def set_worker_idle(self, worker_id: str, idle: bool) -> None:
+        """Mark/clear a worker's idle-parked state so parked peers do not clutter `IN-FLIGHT`."""
+        with self._lock:
+            handle = self._workers.get(worker_id)
+        if handle is None:
+            return
+        with handle.rpc_lock, contextlib.suppress(Exception):
+            handle.rpc_store.set_session_idle(handle.session_id, idle)
 
     def stop_worker_containers(self, worker_ids: Sequence[str]) -> None:
         """Force-stop only live containers for `worker_ids` while keeping FUSE mounts & Stores alive.

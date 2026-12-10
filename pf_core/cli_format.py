@@ -17,6 +17,7 @@ from .staleness import ImpactReport
 PF_CLI_VERSION = "0.2.0"
 
 DEFAULT_CMD_PREVIEW_CHARS = 120
+DEFAULT_DISPLAY_PATH_CHARS = 120
 DEFAULT_STATUS_DRAFTS_LIMIT = 8
 DEFAULT_STATUS_PEER_UPDATES_LIMIT = 5
 DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
@@ -26,6 +27,7 @@ DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
 DEFAULT_STATUS_DEAD_END_PATHS_LIMIT = 3
 DEFAULT_STATUS_HELP_LIMIT = 2
 DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT = 3
+DEFAULT_MUTATION_STALE_TESTS_LIMIT = 5
 _TRACK_TESTS_HINT = (
     "Use `pf run --check -- <cmd>` or `pf.toml [tests]` to track custom verification scripts"
 )
@@ -39,6 +41,45 @@ def compact_text(text: Any, limit: int = 160) -> str:
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(0, limit - 3)] + "..."
+
+
+def _escape_path_controls(raw: str) -> str:
+    out: list[str] = []
+    for ch in raw:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def format_display_path(path: Any, *, max_len: int | None = DEFAULT_DISPLAY_PATH_CHARS) -> str:
+    """Escape control characters (e.g. embedded newlines) and bound pathological path lengths for text CLI output."""
+    escaped = _escape_path_controls(str(path or ""))
+    if max_len is None or len(escaped) <= max_len:
+        return escaped
+    if max_len <= 5:
+        return escaped[:max_len]
+    tail_len = min(40, max(8, (max_len - 3) // 3))
+    head_len = max(1, max_len - 3 - tail_len)
+    return f"{escaped[:head_len]}...{escaped[-tail_len:]}"
+
+
+def format_display_handle(handle: Any, *, max_len: int | None = DEFAULT_DISPLAY_PATH_CHARS) -> str:
+    """Sanitize and bound `path@vN` handles while preserving the `@vN` version suffix."""
+    text = str(handle or "")
+    idx = text.rfind("@v")
+    if idx > 0 and text[idx + 2 :].isdigit():
+        suffix = text[idx:]
+        path_max = None if max_len is None else max(16, max_len - len(suffix))
+        return f"{format_display_path(text[:idx], max_len=path_max)}{suffix}"
+    return format_display_path(text, max_len=max_len)
 
 
 def _is_bare_dir_draft(draft: Any) -> bool:
@@ -66,7 +107,8 @@ def _is_silent_dead_end(item: dict[str, Any]) -> bool:
 
 
 def _format_dead_end_paths(paths: Sequence[Any] | None, *, show_all: bool) -> str:
-    clean = [str(p) for p in (paths or ()) if p]
+    path_limit = None if show_all else DEFAULT_DISPLAY_PATH_CHARS
+    clean = [format_display_path(p, max_len=path_limit) for p in (paths or ()) if p]
     if not clean:
         return "-"
     if show_all or len(clean) <= DEFAULT_STATUS_DEAD_END_PATHS_LIMIT:
@@ -333,14 +375,18 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     ]
 
     # 1. CONFLICTS (highest urgency).
+    path_limit = None if show_all else DEFAULT_DISPLAY_PATH_CHARS
     conflicts = tuple(getattr(report, "conflicts", ()) or ())
     if conflicts:
         conf_items = []
         for c in conflicts:
             peer_label = (c.get("peer") or {}).get("author_label") or "peer"
+            c_path = format_display_path(c.get("path"), max_len=path_limit)
+            c_draft = format_display_handle(c.get("draft"), max_len=path_limit) if c.get("draft") else "absent"
+            c_pub = format_display_handle(c.get("public"), max_len=path_limit) if c.get("public") else "absent"
             conf_items.append(
-                f"{c.get('path')} [{c.get('kind')}] draft={c.get('draft') or 'absent'} "
-                f"vs public={c.get('public') or 'absent'} ({peer_label})"
+                f"{c_path} [{c.get('kind')}] draft={c_draft} "
+                f"vs public={c_pub} ({peer_label})"
             )
         _append_section_lines(lines, "CONFLICTS", conf_items)
 
@@ -369,8 +415,9 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             delta_str = f"{', '.join(syms[:4])} ({cl})" if syms else cl
             note = p.get("note") or p.get("reason") or ""
             note_part = f' | "{compact_text(note, 100)}"' if note else ""
+            peer_handle = format_display_handle(p.get("peer_handle"), max_len=path_limit)
             peer_items.append(
-                f"{p.get('peer_handle')} [{p.get('author_label')}, pub #{p.get('publication')}] {delta_str}{note_part}"
+                f"{peer_handle} [{p.get('author_label')}, pub #{p.get('publication')}] {delta_str}{note_part}"
             )
         if len(peer_updates) > p_limit:
             peer_items.append(f"... (+{len(peer_updates) - p_limit} more; run `pf status --all`)")
@@ -384,7 +431,8 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         def _fmt_in_flight(item: dict[str, Any]) -> str:
             syms = item.get("symbols") or []
             sym_part = f" ({', '.join(syms[:4])})" if syms else ""
-            return f"{item.get('author_label')} {item.get('action')} {item.get('path')}{sym_part} [unpublished]"
+            disp_path = format_display_path(item.get("path"), max_len=path_limit)
+            return f"{item.get('author_label')} {item.get('action')} {disp_path}{sym_part} [unpublished]"
 
         tier_a = [item for item in in_flight if item.get("tier", "A") != "B"]
         tier_b = [item for item in in_flight if item.get("tier", "A") == "B"]
@@ -443,7 +491,8 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
                         if len(syms) > 4:
                             shown_s += f" (+{len(syms) - 4})"
                         evo_parts.append(shown_s)
-            draft_items.append(f"{d.handle} [{', '.join(evo_parts)}]")
+            draft_handle = format_display_handle(d.handle, max_len=path_limit)
+            draft_items.append(f"{draft_handle} [{', '.join(evo_parts)}]")
         _append_section_lines(
             lines,
             "DRAFTS",
@@ -738,7 +787,27 @@ def _append_mutation_stale_artifacts(lines: list[str], stale_artifacts: Sequence
         )
 
 
-def format_publish_text(result: PublishResult, *, stale_artifacts: Sequence[Any] = ()) -> str:
+def _append_mutation_stale_tests(lines: list[str], stale_tests: Sequence[Any]) -> None:
+    tier_a, tier_b = _split_stale_tests_by_tier(stale_tests)
+    if not tier_a:
+        return
+    lines.append(f"STALE TESTS ({len(tier_a)}):")
+    for test in tier_a[:DEFAULT_MUTATION_STALE_TESTS_LIMIT]:
+        lines.append(f"  {test.format_compact()}")
+    if len(tier_a) > DEFAULT_MUTATION_STALE_TESTS_LIMIT:
+        lines.append(f"  ... (+{len(tier_a) - DEFAULT_MUTATION_STALE_TESTS_LIMIT} more; run `pf status`)")
+    if tier_b:
+        lines.append(
+            f"  +{len(tier_b)} unpublished local stale test(s) outside trunk dirs (pf status --all)"
+        )
+
+
+def format_publish_text(
+    result: PublishResult,
+    *,
+    stale_artifacts: Sequence[Any] = (),
+    stale_tests: Sequence[Any] = (),
+) -> str:
     if result.state == "no_changes":
         return f"publish: 0 draft changes to publish (head #{result.head}, no-op)\n"
 
@@ -781,6 +850,7 @@ def format_publish_text(result: PublishResult, *, stale_artifacts: Sequence[Any]
             [f"{p['version']} [{p['peer']}, {p['action']}]" for p in result.pulled],
         )
     _append_mutation_stale_artifacts(lines, stale_artifacts)
+    _append_mutation_stale_tests(lines, stale_tests)
     return "\n".join(lines) + "\n"
 
 
@@ -791,7 +861,12 @@ def _format_pulled_entry(p: dict[str, Any]) -> str:
     return f"{p['version']} [{p['peer']}, {p['action']}]"
 
 
-def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ()) -> str:
+def format_sync_text(
+    result: SyncResult,
+    *,
+    stale_artifacts: Sequence[Any] = (),
+    stale_tests: Sequence[Any] = (),
+) -> str:
     if result.state == "conflict":
         lines = [
             f"sync: conflict ({len(result.conflicts)} path(s)) | basis #{result.from_basis} -> head #{result.head}"
@@ -831,6 +906,7 @@ def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ())
             [f"{m['path']} -> {m['merged']} (draft {m['draft']} + public {m['public']})" for m in result.merged],
         )
     _append_mutation_stale_artifacts(lines, stale_artifacts)
+    _append_mutation_stale_tests(lines, stale_tests)
     return "\n".join(lines) + "\n"
 
 
@@ -848,16 +924,22 @@ def format_discard_text(result: DiscardResult) -> str:
         f"discarded: {rec.dead_end_id} | base: #{rec.base_pub} | paths: {len(rec.target_paths)} | mode: {passive_label}"
     ]
     if result.reverted_paths:
-        _append_section_lines(lines, "REVERTED", list(result.reverted_paths))
+        _append_section_lines(lines, "REVERTED", [format_display_path(p) for p in result.reverted_paths])
     if result.removed_paths:
-        _append_section_lines(lines, "REMOVED", list(result.removed_paths))
+        _append_section_lines(lines, "REMOVED", [format_display_path(p) for p in result.removed_paths])
     if rec.touched_symbols:
         lines.append(f"symbols: {', '.join(rec.touched_symbols[:8])}")
     if rec.last_failed_act_id:
         lines.append(f"last_failed: {rec.last_failed_act_id} (exit={rec.last_exit_code})")
     if rec.note:
         lines.append(f'note: "{compact_text(rec.note, 200)}"')
-    lines.append(f"help: Run `pf show {rec.dead_end_id}` to inspect discarded diff")
+    if not rec.note and result.removed_paths and not result.reverted_paths:
+        lines.append(
+            f"help: Run `pf show {rec.dead_end_id}` to inspect diff "
+            "(for throwaway scratch files, prefer `rm`)"
+        )
+    else:
+        lines.append(f"help: Run `pf show {rec.dead_end_id}` to inspect discarded diff")
     return "\n".join(lines) + "\n"
 
 

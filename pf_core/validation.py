@@ -750,7 +750,16 @@ class ValidationRunner:
 
     def _has_tracked_tests(self) -> bool:
         try:
-            row = self.store.db.execute("SELECT 1 FROM pf_activity_test_cases LIMIT 1").fetchone()
+            row = self.store.db.execute(
+                """
+                SELECT 1
+                FROM pf_activity_test_cases tc
+                JOIN activities a ON a.act_id = tc.act_id
+                WHERE a.session_id = ?
+                LIMIT 1
+                """,
+                (self.session,),
+            ).fetchone()
             return row is not None
         except sqlite3.OperationalError:
             return False

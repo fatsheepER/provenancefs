@@ -2018,6 +2018,30 @@ class Store:
     def session_status(self, session: str) -> str:
         return str(self.session(session)["status"])
 
+    def set_session_idle(self, session: str, idle: bool) -> None:
+        """Mark or clear a session's idle-parked flag in `store_meta` (no schema change, preserves CAS GC)."""
+        key = f"session_idle:{session}"
+        with self.transaction():
+            if idle:
+                self.db.execute(
+                    "INSERT INTO store_meta(key, value) VALUES(?, '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1'",
+                    (key,),
+                )
+            else:
+                self.db.execute("DELETE FROM store_meta WHERE key = ?", (key,))
+
+    def idle_sessions(self) -> set[str]:
+        """Return session IDs currently marked idle-parked in `store_meta`."""
+        try:
+            rows = self.db.execute(
+                "SELECT key FROM store_meta WHERE key LIKE 'session_idle:%' AND value = '1'"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return set()
+        prefix = "session_idle:"
+        return {str(r[0])[len(prefix) :] for r in rows if str(r[0]).startswith(prefix)}
+
     def set_session_status(
         self,
         session: str,

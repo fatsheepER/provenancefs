@@ -601,7 +601,7 @@ def test_wp4_prompt_run_help_and_cli_format_polish() -> None:
     assert 'pf discard [paths...] [-m "<lesson>"]' in pf_prompt
     assert 'pf discard [paths...] -m "<lesson>"' not in pf_prompt
     assert "dead-end" in pf_prompt
-    assert "omit to clean" in pf_prompt
+    assert "`rm` scratch" in pf_prompt
     assert "pf run --at-base -- <cmd>" in pf_prompt
     assert "read-only" in pf_prompt
     assert "freshness" in pf_prompt

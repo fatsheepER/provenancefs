@@ -1477,8 +1477,11 @@ class FileQueries:
         if not rows:
             return []
 
+        idle_sids = self.store.idle_sessions()
         filtered_rows: list[sqlite3.Row] = []
         for r in rows:
+            if str(r["session"]) in idle_sids:
+                continue
             mode = int(r["mode"])
             if mode and stat.S_ISDIR(mode):
                 continue

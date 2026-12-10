@@ -2476,20 +2476,30 @@ class View:
                 self._kernel_cached_version.pop(inode, None)
                 if int(db_row["tier"]) == int(Tier.ARTIFACT):
                     superseded_tier2 = True
-                vid = self.store.create_version(
-                    key,
-                    Tier(int(db_row["tier"])),
-                    0,
-                    time.time_ns(),
-                    previous=int(db_row["id"]),
-                    author=self.session,
-                )
+                exists_at_basis = self._path_exists_at_basis(key)
+                skip_tombstone = (not exists_at_basis) and int(db_row["tier"]) == int(Tier.ARTIFACT)
+                vid: int | None = None
+                if not skip_tombstone:
+                    vid = self.store.create_version(
+                        key,
+                        Tier(int(db_row["tier"])),
+                        0,
+                        time.time_ns(),
+                        previous=int(db_row["id"]),
+                        author=self.session,
+                    )
                 if self._has_open_handles(inode):
                     self.db.execute("UPDATE nodes SET path=NULL, parent=NULL WHERE id=?", (inode,))
                     self._detached_inodes.add(inode)
                 else:
                     self.db.execute("DELETE FROM nodes WHERE id=?", (inode,))
-                self._record_change(key, vid, deleted=True)
+                if vid is not None:
+                    self._record_change(key, vid, deleted=True)
+                else:
+                    self.db.execute(
+                        "DELETE FROM changes WHERE session = ? AND path = ?",
+                        (self.session, key),
+                    )
                 self._event("rmdir" if directory else "unlink", key, vid, pid)
                 self._touch_parent_db(key)
 

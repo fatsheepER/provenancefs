@@ -139,6 +139,7 @@ _SUB_HELP: dict[str, str] = {
         "usage: pf discard [paths...] [-m <lesson>] [--json]\n"
         "Revert specified draft paths (or all drafts) to baseline and persist in pf_dead_ends (dN).\n"
         "Only explicit -m lessons enter passive reminders; silent discards stay query-only.\n"
+        "For throwaway unpublished scratch files/dirs, prefer plain `rm -rf` instead of `pf discard`.\n"
         "flags: -m/--message, --json, --help\n"
     ),
     "note": (
@@ -676,28 +677,37 @@ class PFCliDispatcher:
             boundary=self.boundary,
         )
         stale_artifacts: tuple[Any, ...] = ()
+        stale_tests: tuple[Any, ...] = ()
         if res.state == "published":
             try:
-                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+                staleness_report = StalenessEngine(self.store, self.session).analyze(
+                    active_trace=self.runner.resolve_active_trace(attempt_id),
+                    attempt_id=attempt_id,
+                )
+                stale_artifacts = staleness_report.stale_artifacts
+                stale_tests = staleness_report.stale_tests
             except Exception:
                 stale_artifacts = ()
-            if stale_artifacts:
+                stale_tests = ()
+            if stale_artifacts or stale_tests:
                 tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
+                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
                 self._record_stale_notice(
                     "publish",
                     attempt_id=attempt_id,
                     stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=0,
+                    stale_tests_count=len(tier_a_tests),
                 )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
             if res.state == "published":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+                payload["stale_tests"] = [t.to_dict() for t in stale_tests]
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=format_publish_text(res, stale_artifacts=stale_artifacts),
+            stdout=format_publish_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests),
         )
 
     def _handle_sync(
@@ -768,28 +778,37 @@ class PFCliDispatcher:
             boundary=self.boundary,
         )
         stale_artifacts: tuple[Any, ...] = ()
+        stale_tests: tuple[Any, ...] = ()
         if res.state == "synced" and (res.pulled or res.merged):
             try:
-                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+                staleness_report = StalenessEngine(self.store, self.session).analyze(
+                    active_trace=self.runner.resolve_active_trace(attempt_id),
+                    attempt_id=attempt_id,
+                )
+                stale_artifacts = staleness_report.stale_artifacts
+                stale_tests = staleness_report.stale_tests
             except Exception:
                 stale_artifacts = ()
-            if stale_artifacts:
+                stale_tests = ()
+            if stale_artifacts or stale_tests:
                 tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
+                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
                 self._record_stale_notice(
                     "sync",
                     attempt_id=attempt_id,
                     stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=0,
+                    stale_tests_count=len(tier_a_tests),
                 )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
             if res.state == "synced":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+                payload["stale_tests"] = [t.to_dict() for t in stale_tests]
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=format_sync_text(res, stale_artifacts=stale_artifacts),
+            stdout=format_sync_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests),
         )
 
     def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
