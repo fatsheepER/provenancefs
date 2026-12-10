@@ -495,7 +495,8 @@ def _build_worker_initial_prompt(
         f"## Expected Deliverables\n"
         f"Artifacts verified from trunk after completion: `{artifacts_block}` (workspace root: `{spec.workdir}`). "
         f"Keep persistent source code, helper scripts, and intermediate artifacts inside `{spec.workdir}` (NOT `/tmp`), "
-        f"as ephemeral paths outside `{spec.workdir}` are lost if the container is recreated on resume.\n\n"
+        f"as ephemeral paths outside `{spec.workdir}` are lost if the container is recreated on resume; "
+        f"place throwaway high-churn test/soak scratch directories under `/tmp`.\n\n"
         f"## Multi-Worker Coordination\n"
         f"{role_prompt}\n"
         "When you have no active task and are waiting for peers or `[INTEGRATION]`, "
@@ -1410,15 +1411,24 @@ class MultiWorkerOrchestrator:
         return ""
 
     def _enter_idle_parked(self, worker_id: str, now_mono: float) -> None:
+        became_idle = False
         with self._lock:
             if worker_id not in self._idle_parked_workers:
                 self._idle_parked_workers.add(worker_id)
                 self._idle_parked_since[worker_id] = now_mono
+                became_idle = True
+        if became_idle and callable(getattr(self._runtime, "set_worker_idle", None)):
+            self._runtime.set_worker_idle(worker_id, True)
 
     def _clear_idle_parked(self, worker_id: str) -> None:
+        was_idle = False
         with self._lock:
-            self._idle_parked_workers.discard(worker_id)
+            if worker_id in self._idle_parked_workers:
+                self._idle_parked_workers.discard(worker_id)
+                was_idle = True
             self._idle_parked_since.pop(worker_id, None)
+        if was_idle and callable(getattr(self._runtime, "set_worker_idle", None)):
+            self._runtime.set_worker_idle(worker_id, False)
 
     def _maybe_enqueue_hold_reminders(self, now_mono: float) -> None:
         """Enqueue soft ghost-lock reminders when a normal task is long-held while peers sit idle."""
@@ -1881,6 +1891,7 @@ class MultiWorkerOrchestrator:
                 if must_wait_idle:
                     self._enter_idle_parked(worker_id, now_mono)
                     if self._try_claim_midrun_idle_wake(worker_id, all_tasks=all_tasks, now_mono=now_mono):
+                        self._clear_idle_parked(worker_id)
                         is_midrun_probe = True
                         must_wait_idle = False
                 else:

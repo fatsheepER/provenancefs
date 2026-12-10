@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import Tier
+from .policy import PolicyEngine
 from .store import Store, parent_path
 
 
@@ -307,6 +308,51 @@ class Reconciliation:
         self.merged_text = merged_text
         self.marker_sizes: dict[str, int | None] = {}
         self._table_cols_cache: dict[str, set[str]] = {}
+        self._policy: PolicyEngine | None = None
+
+    @property
+    def policy(self) -> PolicyEngine:
+        if self._policy is None:
+            self._policy = self.store.resolve_policy(self.session)
+        return self._policy
+
+    def _should_attach_freshness(
+        self,
+        path: str,
+        kind: str,
+        ours: VersionSnapshot,
+        peer: VersionSnapshot,
+    ) -> bool:
+        if kind in ("artifact", "binary"):
+            return True
+        if kind == "directory/file":
+            return False
+        mode = ours.mode or peer.mode or (stat.S_IFREG | 0o644)
+        return self.policy.is_derived(path, mode=mode)
+
+    def _attach_producer_freshness(
+        self,
+        detail: dict[str, Any],
+        ours: VersionSnapshot,
+        peer: VersionSnapshot,
+        why: dict[str, Any],
+    ) -> None:
+        ours_prod = self.producer_provenance(ours, session_hint=self.session)
+        peer_prod = self.producer_provenance(peer, session_hint=why.get("author"))
+        peer_prod["author"] = why.get("author")
+        peer_prod["author_label"] = why.get("author_label")
+        peer_prod["publication"] = why.get("publication")
+        peer_prod["reason"] = why.get("reason")
+        peer_prod["note"] = why.get("note")
+        if why.get("verification") is not None:
+            peer_prod["verification"] = why["verification"]
+        detail["ours_producer"] = ours_prod
+        detail["peer_producer"] = peer_prod
+        detail["freshness_comparison"] = {
+            "trunk_head": self.head,
+            "ours": ours_prod["freshness"],
+            "peer": peer_prod["freshness"],
+        }
 
     def _table_columns(self, table: str) -> set[str]:
         cached = self._table_cols_cache.get(table)
@@ -483,11 +529,13 @@ class Reconciliation:
         act_id: str | None,
         write_done_ns: int | None = None,
         exact_causal: bool | None = None,
+        input_group: str | None = None,
     ) -> dict[str, Any]:
         """Compare a binary/artifact version's upstream inputs against current trunk (`self.head`).
 
-        Strictly reports objective facts (using `pf_artifact_inputs` when present with graceful
-        fallback to `pf_activity_reads`), never making an automated resolution decision.
+        Strictly reports objective facts (using `pf_artifact_input_groups` and legacy
+        `pf_artifact_inputs` when present with graceful fallback to `pf_activity_reads`),
+        never making an automated resolution decision.
         """
         if version.id is None or act_id is None:
             return {
@@ -507,6 +555,54 @@ class Reconciliation:
         input_rows: list[tuple[str, int, int, str | None, int]] = []
         source = "activity_reads"
         used_exact_table = False
+        exact_rows_by_path: dict[str, tuple[str, int, int, str | None, int]] = {}
+        has_exact_table = False
+
+        try:
+            if input_group is not None:
+                g_rows = self.db.execute(
+                    """
+                    SELECT g.input_path, v.id AS input_version_id, v.version AS input_version_num,
+                           v.sha256 AS input_sha256, v.mode AS input_mode
+                    FROM pf_artifact_input_groups g
+                    JOIN versions v ON v.id = g.input_version
+                    WHERE g.act_id = ? AND g.input_group = ? AND g.input_path != ?
+                    ORDER BY g.input_path ASC
+                    """,
+                    (act_id, input_group, version.path),
+                ).fetchall()
+                has_exact_table = True
+            elif "input_group" in self._table_columns("pf_activity_writes"):
+                g_rows = self.db.execute(
+                    """
+                    SELECT g.input_path, v.id AS input_version_id, v.version AS input_version_num,
+                           v.sha256 AS input_sha256, v.mode AS input_mode
+                    FROM pf_activity_writes w
+                    JOIN pf_artifact_input_groups g
+                      ON g.act_id = w.act_id AND g.input_group = w.input_group
+                    JOIN versions v ON v.id = g.input_version
+                    WHERE w.act_id = ? AND w.path = ? AND w.version = ?
+                      AND w.input_group IS NOT NULL
+                      AND g.input_path != ?
+                    ORDER BY g.input_path ASC
+                    """,
+                    (act_id, version.path, int(version.id), version.path),
+                ).fetchall()
+                has_exact_table = True
+            else:
+                g_rows = []
+            for r in g_rows:
+                in_path = str(r["input_path"])
+                exact_rows_by_path[in_path] = (
+                    in_path,
+                    int(r["input_version_id"]),
+                    int(r["input_version_num"]),
+                    r["input_sha256"],
+                    int(r["input_mode"]),
+                )
+        except sqlite3.OperationalError:
+            pass
+
         try:
             ai_rows = self.db.execute(
                 """
@@ -520,21 +616,26 @@ class Reconciliation:
                 """,
                 (act_id, version.path, int(version.id), version.path),
             ).fetchall()
-            if exact_causal or ai_rows:
-                used_exact_table = True
-                source = "pf_artifact_inputs"
-                input_rows = [
+            has_exact_table = True
+            for r in ai_rows:
+                in_path = str(r["input_path"])
+                exact_rows_by_path.setdefault(
+                    in_path,
                     (
-                        str(r["input_path"]),
+                        in_path,
                         int(r["input_version_id"]),
                         int(r["input_version_num"]),
                         r["input_sha256"],
                         int(r["input_mode"]),
-                    )
-                    for r in ai_rows
-                ]
+                    ),
+                )
         except sqlite3.OperationalError:
-            used_exact_table = False
+            pass
+
+        if has_exact_table and (exact_causal or exact_rows_by_path):
+            used_exact_table = True
+            source = "pf_artifact_inputs"
+            input_rows = [exact_rows_by_path[p] for p in sorted(exact_rows_by_path)]
 
         if not used_exact_table:
             read_cols = self._table_columns("pf_activity_reads")
@@ -685,10 +786,11 @@ class Reconciliation:
         write_cols = self._table_columns("pf_activity_writes")
         write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
         exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
+        group_select = "w.input_group" if "input_group" in write_cols else "NULL AS input_group"
         act_row = self.db.execute(
             f"""
             SELECT a.act_id, a.session_id, a.cmd, a.cwd, a.exit_code, a.duration_ms,
-                   a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}
+                   a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}, {group_select}
             FROM pf_activity_writes w
             JOIN activities a ON a.act_id = w.act_id
             WHERE w.path = ? AND w.version = ?
@@ -699,11 +801,14 @@ class Reconciliation:
         ).fetchone()
         write_done_ns: int | None = None
         exact_causal: bool | None = None
+        input_group: str | None = None
         if act_row is not None:
             if act_row["write_done_ns"] is not None:
                 write_done_ns = int(act_row["write_done_ns"])
             if act_row["exact_causal"] is not None:
                 exact_causal = bool(act_row["exact_causal"])
+            if act_row["input_group"]:
+                input_group = str(act_row["input_group"])
         else:
             act_row = self.db.execute(
                 """
@@ -734,6 +839,7 @@ class Reconciliation:
             act_id=act_id,
             write_done_ns=write_done_ns,
             exact_causal=exact_causal,
+            input_group=input_group,
         )
         return {
             "version": version.handle,
@@ -1013,23 +1119,8 @@ class Reconciliation:
         }
         if kind == "text":
             detail["marker_size"] = self.marker_sizes.get(path) or 7
-        if kind in ("artifact", "binary"):
-            ours_prod = self.producer_provenance(ours, session_hint=self.session)
-            peer_prod = self.producer_provenance(peer, session_hint=why.get("author"))
-            peer_prod["author"] = why.get("author")
-            peer_prod["author_label"] = why.get("author_label")
-            peer_prod["publication"] = why.get("publication")
-            peer_prod["reason"] = why.get("reason")
-            peer_prod["note"] = why.get("note")
-            if why.get("verification") is not None:
-                peer_prod["verification"] = why["verification"]
-            detail["ours_producer"] = ours_prod
-            detail["peer_producer"] = peer_prod
-            detail["freshness_comparison"] = {
-                "trunk_head": self.head,
-                "ours": ours_prod["freshness"],
-                "peer": peer_prod["freshness"],
-            }
+        if self._should_attach_freshness(path, kind, ours, peer):
+            self._attach_producer_freshness(detail, ours, peer, why)
 
         self.db.execute(
             """
@@ -1181,30 +1272,18 @@ def reconcile(
             peer_ver = state.public_version(root)
             detail["public"] = peer_ver.handle
             detail["next"] = "Trunk advanced since this conflict was reported. Review the latest peer state and resolve again."
-            if detail.get("kind") == "text":
+            kind_str = str(detail.get("kind", ""))
+            if kind_str == "text":
                 ours_c, base_c, peer_c = state.conflict_inputs(root, detail)
                 detail["diff"] = []
                 if stat.S_ISREG(peer_c.mode) and len({ours_c.sha256, base_c.sha256, peer_c.sha256}) == 3:
                     _, _, detail["diff"], _ = state.text_result(ours_c, base_c, peer_c)
-            elif detail.get("kind") in ("artifact", "binary"):
+                ours_for_freshness = ours_c if ours_c.id is not None else state.local(root)
+            else:
                 draft_row = drafts.get(root)
-                ours_ver = state.version(draft_row["version"]) if draft_row is not None else state.local(root)
-                ours_prod = state.producer_provenance(ours_ver, session_hint=session)
-                peer_prod = state.producer_provenance(peer_ver, session_hint=latest.get("author"))
-                peer_prod["author"] = latest.get("author")
-                peer_prod["author_label"] = latest.get("author_label")
-                peer_prod["publication"] = latest.get("publication")
-                peer_prod["reason"] = latest.get("reason")
-                peer_prod["note"] = latest.get("note")
-                if latest.get("verification") is not None:
-                    peer_prod["verification"] = latest["verification"]
-                detail["ours_producer"] = ours_prod
-                detail["peer_producer"] = peer_prod
-                detail["freshness_comparison"] = {
-                    "trunk_head": head,
-                    "ours": ours_prod["freshness"],
-                    "peer": peer_prod["freshness"],
-                }
+                ours_for_freshness = state.version(draft_row["version"]) if draft_row is not None else state.local(root)
+            if state._should_attach_freshness(root, kind_str, ours_for_freshness, peer_ver):
+                state._attach_producer_freshness(detail, ours_for_freshness, peer_ver, latest)
             db.execute(
                 "UPDATE pf_conflicts SET peer=?, detail=? WHERE session=? AND path=?",
                 (peer_ver.id, json.dumps(detail, ensure_ascii=False), session, root),
@@ -1259,6 +1338,15 @@ def reconcile(
                 if has_markers or (path not in resolved_set and not fixed_text):
                     detail["op"] = op
                     detail["next"] = state._conflict_advice(path, kind_prev)
+                    ours_for_freshness = ours
+                    if not fixed_text:
+                        ours_c, _, _ = state.conflict_inputs(path, detail)
+                        if ours_c.id is not None:
+                            ours_for_freshness = ours_c
+                    if state._should_attach_freshness(path, kind_prev, ours_for_freshness, peer):
+                        state._attach_producer_freshness(
+                            detail, ours_for_freshness, peer, detail.get("peer") or {}
+                        )
                     conflicts[path] = detail
                     continue
             else:
@@ -1266,24 +1354,8 @@ def reconcile(
                 if not explicitly_resolved and not recomputed:
                     detail["op"] = op
                     detail["next"] = state._conflict_advice(path, kind_prev)
-                    if is_binary_or_artifact:
-                        ours_prod = state.producer_provenance(ours, session_hint=session)
-                        peer_prod = state.producer_provenance(peer, session_hint=(detail.get("peer") or {}).get("author"))
-                        why = detail.get("peer") or {}
-                        peer_prod["author"] = why.get("author")
-                        peer_prod["author_label"] = why.get("author_label")
-                        peer_prod["publication"] = why.get("publication")
-                        peer_prod["reason"] = why.get("reason")
-                        peer_prod["note"] = why.get("note")
-                        if why.get("verification") is not None:
-                            peer_prod["verification"] = why["verification"]
-                        detail["ours_producer"] = ours_prod
-                        detail["peer_producer"] = peer_prod
-                        detail["freshness_comparison"] = {
-                            "trunk_head": head,
-                            "ours": ours_prod["freshness"],
-                            "peer": peer_prod["freshness"],
-                        }
+                    if state._should_attach_freshness(path, kind_prev, ours, peer):
+                        state._attach_producer_freshness(detail, ours, peer, detail.get("peer") or {})
                     conflicts[path] = detail
                     continue
                 if explicitly_resolved or recomputed:

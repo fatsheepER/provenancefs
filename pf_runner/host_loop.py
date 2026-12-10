@@ -524,6 +524,14 @@ def _run_direct_shell(
     return res
 
 
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _run_traced_shell(
     exec_prefix: Sequence[str],
     shell_bin: str,
@@ -595,6 +603,13 @@ def _run_traced_shell(
     stderr_text = ""
     with trace_ctx:
         try:
+            obs_kwargs: dict[str, Any] = {}
+            if activity_recorder is not None and _callable_accepts_kwarg(
+                run_observed_command, "compute_causal"
+            ):
+                # `finish_activity()` recomputes exact causal lineage with `is_scratch`
+                # and `write_mtime_ns` from raw `observed.events`; skip redundant pass 1.
+                obs_kwargs["compute_causal"] = False
             observed = run_observed_command(
                 [shell_bin, "-c", command],
                 host_trace_path=host_trace_path,
@@ -610,6 +625,7 @@ def _run_traced_shell(
                 reap_fn=reap_fn,
                 fsop_bin=fsop_bin,
                 skip_prefixes=trace_skip_prefixes,
+                **obs_kwargs,
             )
             stdout_text = observed.stdout.decode("utf-8", "replace")
             stderr_text = observed.stderr.decode("utf-8", "replace")
@@ -636,6 +652,7 @@ def _run_traced_shell(
                             scope,
                             observation=observed.observation,
                             events=observed.events,
+                            stdio_frames=observed.stdio_frames or None,
                             exit_code=observed.returncode,
                             duration_ms=dur,
                             workspace_root=workspace_root,

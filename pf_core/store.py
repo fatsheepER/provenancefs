@@ -30,10 +30,10 @@ import tomllib
 import zlib
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal, overload
 
 from .cas import CasGcResult, CasPutResult, CasStore, try_ficlone
 from .contracts import (
@@ -195,6 +195,7 @@ CREATE TABLE pf_activity_writes(
     version INTEGER NOT NULL REFERENCES versions(id),
     write_done_ns INTEGER,
     exact_causal INTEGER,
+    input_group TEXT,
     PRIMARY KEY(act_id, path, version)
 );
 CREATE INDEX pf_activity_writes_path ON pf_activity_writes(path, version);
@@ -209,6 +210,16 @@ CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
     ON pf_artifact_inputs(input_path, input_version);
+
+CREATE TABLE IF NOT EXISTS pf_artifact_input_groups(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    input_group TEXT NOT NULL,
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, input_group, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_input_groups_input
+    ON pf_artifact_input_groups(input_path, input_version);
 
 CREATE TABLE IF NOT EXISTS pf_test_inputs(
     act_id TEXT NOT NULL,
@@ -470,6 +481,16 @@ CREATE TABLE IF NOT EXISTS pf_artifact_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_artifact_inputs_input
     ON pf_artifact_inputs(input_path, input_version);
+
+CREATE TABLE IF NOT EXISTS pf_artifact_input_groups(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    input_group TEXT NOT NULL,
+    input_path TEXT NOT NULL,
+    input_version INTEGER NOT NULL REFERENCES versions(id),
+    PRIMARY KEY(act_id, input_group, input_path, input_version)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pf_artifact_input_groups_input
+    ON pf_artifact_input_groups(input_path, input_version);
 
 CREATE TABLE IF NOT EXISTS pf_test_inputs(
     act_id TEXT NOT NULL,
@@ -768,6 +789,8 @@ class Store:
         self._cache_bytes = 0
         self._write_epoch = 0
         self._closed = False
+        self._active_tx_exit_stack: ExitStack | None = None
+        self._active_tx_has_cas_guard = False
         self._host_task_layer = _resolve_host_task_layer(host_task_policy)
         self._plugins = plugins
         self._sessions_root = (
@@ -860,6 +883,7 @@ class Store:
             ("pf_activity_reads", "first_read_ns", "INTEGER"),
             ("pf_activity_writes", "write_done_ns", "INTEGER"),
             ("pf_activity_writes", "exact_causal", "INTEGER"),
+            ("pf_activity_writes", "input_group", "TEXT"),
             ("pf_activity_test_cases", "test_group", "TEXT"),
             ("pf_activity_test_cases", "test_ended_ns", "INTEGER"),
             ("pf_activity_test_cases", "file_complete", "INTEGER"),
@@ -1004,11 +1028,20 @@ class Store:
         finally:
             self.db.rollback()
 
+    def cas_ingest_guard(self) -> AbstractContextManager[None]:
+        """Acquire shared CAS lock (`LOCK_SH`) protecting Tier 2 ingest through SQLite commit."""
+        return self.cas.ingest_lock()
+
     @contextmanager
     def transaction(self, *, invalidate_meta: bool = True) -> Iterator[None]:
         if self._read_only:
             raise ValueError("cannot start write transaction on read-only PF store")
         self.db.execute("BEGIN IMMEDIATE")
+        tx_exit_stack = ExitStack()
+        prev_exit_stack = self._active_tx_exit_stack
+        prev_has_cas_guard = self._active_tx_has_cas_guard
+        self._active_tx_exit_stack = tx_exit_stack
+        self._active_tx_has_cas_guard = False
         try:
             yield
             self.db.commit()
@@ -1017,6 +1050,10 @@ class Store:
         except BaseException:
             self.db.rollback()
             raise
+        finally:
+            self._active_tx_exit_stack = prev_exit_stack
+            self._active_tx_has_cas_guard = prev_has_cas_guard
+            tx_exit_stack.close()
 
     # ------------------------------------------------------------------
     # Initialization (seeding from a workspace directory)
@@ -1081,7 +1118,7 @@ class Store:
             store.db.execute("PRAGMA journal_mode=WAL")
             store.db.execute("PRAGMA synchronous=NORMAL")
             store.db.executescript(SCHEMA_V2)
-            with store.transaction():
+            with store.cas_ingest_guard(), store.transaction():
                 store.db.executemany(
                     "INSERT INTO store_meta(key, value) VALUES(?, ?)",
                     [
@@ -1394,24 +1431,34 @@ class Store:
         tier_enum = Tier(int(tier))
         if tier_enum == Tier.SCRATCH:
             raise ValueError("Tier.SCRATCH files must never be recorded in versions table")
-        if data is not None:
-            if tier_enum == Tier.SOURCE:
-                sha256, size = self.ingest_tier1(data)
+        guard_cm: AbstractContextManager[None] = nullcontext()
+        if data is not None and tier_enum == Tier.ARTIFACT:
+            if self._active_tx_exit_stack is not None:
+                if not self._active_tx_has_cas_guard:
+                    self._active_tx_exit_stack.enter_context(self.cas_ingest_guard())
+                    self._active_tx_has_cas_guard = True
             else:
-                put = self.ingest_tier2_bytes(data)
-                sha256, size = put.sha256, put.size
-        if sha256 is not None:
-            validate_sha256(sha256)
-        cur = self.db.execute(
-            """
-            INSERT INTO versions(path, version, tier, mode, sha256, size, mtime_ns, previous, author)
-            SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?
-            FROM versions WHERE path = ?
-            """,
-            (key, int(tier_enum), int(mode), sha256, int(size), int(mtime_ns), previous, author, key),
-        )
-        assert cur.lastrowid is not None
-        vid = int(cur.lastrowid)
+                guard_cm = self.cas_ingest_guard()
+
+        with guard_cm:
+            if data is not None:
+                if tier_enum == Tier.SOURCE:
+                    sha256, size = self.ingest_tier1(data)
+                else:
+                    put = self.ingest_tier2_bytes(data)
+                    sha256, size = put.sha256, put.size
+            if sha256 is not None:
+                validate_sha256(sha256)
+            cur = self.db.execute(
+                """
+                INSERT INTO versions(path, version, tier, mode, sha256, size, mtime_ns, previous, author)
+                SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?
+                FROM versions WHERE path = ?
+                """,
+                (key, int(tier_enum), int(mode), sha256, int(size), int(mtime_ns), previous, author, key),
+            )
+            assert cur.lastrowid is not None
+            vid = int(cur.lastrowid)
         if (
             author is not None
             and tier_enum == Tier.SOURCE
@@ -1971,7 +2018,38 @@ class Store:
     def session_status(self, session: str) -> str:
         return str(self.session(session)["status"])
 
-    def set_session_status(self, session: str, status: str, *, run_gc: bool = True) -> CasGcResult | None:
+    def set_session_idle(self, session: str, idle: bool) -> None:
+        """Mark or clear a session's idle-parked flag in `store_meta` (no schema change, preserves CAS GC)."""
+        key = f"session_idle:{session}"
+        with self.transaction():
+            if idle:
+                self.db.execute(
+                    "INSERT INTO store_meta(key, value) VALUES(?, '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = '1'",
+                    (key,),
+                )
+            else:
+                self.db.execute("DELETE FROM store_meta WHERE key = ?", (key,))
+
+    def idle_sessions(self) -> set[str]:
+        """Return session IDs currently marked idle-parked in `store_meta`."""
+        try:
+            rows = self.db.execute(
+                "SELECT key FROM store_meta WHERE key LIKE 'session_idle:%' AND value = '1'"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return set()
+        prefix = "session_idle:"
+        return {str(r[0])[len(prefix) :] for r in rows if str(r[0]).startswith(prefix)}
+
+    def set_session_status(
+        self,
+        session: str,
+        status: str,
+        *,
+        run_gc: bool = True,
+        gc_blocking: bool = True,
+    ) -> CasGcResult | None:
         if status not in SESSION_STATUSES:
             raise ValueError(f"invalid session status: {status!r} (expected one of {sorted(SESSION_STATUSES)})")
         with self.transaction():
@@ -1979,7 +2057,7 @@ class Store:
             if not updated:
                 raise ValueError(f"unknown session: {session!r}")
         if run_gc and status != "active":
-            return self.gc_cas()
+            return self.gc_cas(blocking=gc_blocking)
         return None
 
     def publish_trunk(
@@ -2064,11 +2142,25 @@ class Store:
             ).fetchall()
         return {str(r[0]) for r in rows if r[0]}
 
-    def gc_cas(self) -> CasGcResult:
+    @overload
+    def gc_cas(self, blocking: Literal[True] = True) -> CasGcResult: ...
+
+    @overload
+    def gc_cas(self, blocking: Literal[False]) -> CasGcResult | None: ...
+
+    @overload
+    def gc_cas(self, blocking: bool = True) -> CasGcResult | None: ...
+
+    def gc_cas(self, blocking: bool = True) -> CasGcResult | None:
         """Garbage-collect unreferenced Tier 2 draft objects from host CAS."""
         if self._read_only:
             raise ValueError("cannot run CAS GC on read-only PF store")
-        return self.cas.gc(self.referenced_cas_hashes())
+        if self.db.in_transaction:
+            raise RuntimeError("cannot run CAS GC inside an active SQLite transaction")
+        with self.cas.gc_lock(blocking=blocking) as acquired:
+            if not acquired:
+                return None
+            return self.cas.gc(self.referenced_cas_hashes(), _lock_held=True)
 
     # ------------------------------------------------------------------
     # Query helpers

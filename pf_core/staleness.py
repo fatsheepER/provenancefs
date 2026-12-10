@@ -18,7 +18,7 @@ import posixpath
 import sqlite3
 import stat
 import time
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
@@ -35,11 +35,23 @@ from .contracts import (
     validate_identifier,
 )
 from .observer import ExecutionUnitSummary, StdioWriteFrame, parse_trace_file, read_stdio_frames, summarize_trace
-from .plugin_api import PluginRegistry, TestCaseOutcome, TestCaseStatus, TestParseContext
+from .plugin_api import (
+    PluginRegistry,
+    TestCaseOutcome,
+    TestCaseStatus,
+    TestParseContext,
+    extract_explicit_check_unit_ids,
+)
 from .policy import PolicyEngine
 from .store import Store, parent_path
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_SQLITE_IN_CHUNK = 500
+
+
+def _iter_chunks(items: Sequence[str], chunk_size: int = _SQLITE_IN_CHUNK) -> Iterator[Sequence[str]]:
+    for idx in range(0, len(items), chunk_size):
+        yield items[idx : idx + chunk_size]
 
 
 def _parse_iso_to_ns(iso_str: str | None) -> int | None:
@@ -95,6 +107,72 @@ class LiveFileNode:
         return f"{self.path}@v{self.version}"
 
 
+_NATIVE_EXEC_MAGICS: tuple[bytes, ...] = (b"\x7fELF", b"\x00asm")
+
+
+def is_tracked_derived(
+    node: LiveFileNode,
+    policy: PolicyEngine,
+    *,
+    in_trunk: bool,
+    store: Store,
+) -> bool:
+    """Canonical Axis-2 derived predicate: return True iff live regular file `node` is tracked as derived.
+
+    Resolution order:
+      1. Highest priority exclude: Tier 3 ignore or explicit `[derived]` `!pattern` -> False.
+      2. Condition 1 (explicit policy): `HOST_TASK` or `REPO_PF_TOML` `[derived]` -> True (Tier 1 or Tier 2).
+      3. Condition 2 (unambiguous builtin): `BUILTIN_DERIVED_INCLUDE` -> True.
+      4. Condition 3 (native compiled executable binary): `Tier.ARTIFACT`, executable bit (`mode & 0o111`),
+         and CAS object magic bytes match `b"\\x7fELF"` or `b"\\x00asm"` -> True (missing CAS -> False).
+      5. Condition 4 (published trunk Tier 2 artifact): `in_trunk and node.tier == Tier.ARTIFACT` -> True.
+      6. Otherwise -> False.
+    """
+    if not stat.S_ISREG(node.mode):
+        return False
+    if node.tier == Tier.SCRATCH or policy.is_scratch(node.path, mode=node.mode):
+        return False
+    if policy.is_explicit_not_derived(node.path, mode=node.mode):
+        return False
+    if policy.is_explicit_derived(node.path, mode=node.mode):
+        return True
+    if policy.is_builtin_derived(node.path, mode=node.mode):
+        return True
+    if node.tier == Tier.ARTIFACT and bool(node.mode & 0o111) and node.sha256:
+        try:
+            magic = store.cas.read_range(node.sha256, 0, 4)
+        except (OSError, ValueError):
+            magic = b""
+        if magic in _NATIVE_EXEC_MAGICS:
+            return True
+    return bool(in_trunk and node.tier == Tier.ARTIFACT)
+
+
+def compute_scope_rank(
+    path: str,
+    *,
+    in_trunk: bool,
+    in_trunk_dir: bool,
+    is_explicit_derived: bool = False,
+) -> int:
+    """Compute objective Tier A/B scope rank for a derived workspace file.
+
+    0 (Tier A): tracked on trunk (`in_trunk == True`).
+    1 (Tier A): explicit `[derived]` deliverable OR unpublished file inside an existing trunk subdir.
+    2 (Tier A): unpublished file at workspace root (no directory slash, not explicit derived).
+    3 (Tier B): unpublished non-explicit file inside a private subdirectory never tracked on trunk.
+    """
+    if in_trunk:
+        return 0
+    if is_explicit_derived:
+        return 1
+    if "/" not in path:
+        return 2
+    if in_trunk_dir:
+        return 1
+    return 3
+
+
 @dataclass(frozen=True, slots=True)
 class InputDrift:
     """An upstream input whose live version has moved (or been deleted) since an activity ran."""
@@ -138,6 +216,7 @@ class StaleArtifactDetail:
     root_drifts: tuple[InputDrift, ...] = ()
     in_trunk: bool = False
     in_trunk_dir: bool = True
+    is_explicit_derived: bool = False
 
     @property
     def handle(self) -> str:
@@ -149,20 +228,19 @@ class StaleArtifactDetail:
 
     @property
     def scope_rank(self) -> int:
-        """Objective trunk-membership ranking (zero hardcoded directory/filename rules).
+        """Objective trunk-membership & explicit-policy ranking.
 
         0 (Tier A): tracked on trunk (`in_trunk == True`).
-        1 (Tier A): unpublished artifact inside an existing trunk subdirectory.
-        2 (Tier A): unpublished artifact at workspace root (no directory slash).
-        3 (Tier B): unpublished artifact inside a private subdirectory never tracked on trunk.
+        1 (Tier A): explicit `[derived]` deliverable OR unpublished artifact inside an existing trunk subdir.
+        2 (Tier A): unpublished artifact at workspace root (no directory slash, not explicit derived).
+        3 (Tier B): unpublished non-explicit artifact inside a private subdirectory never tracked on trunk.
         """
-        if self.in_trunk:
-            return 0
-        if "/" not in self.artifact_path:
-            return 2
-        if self.in_trunk_dir:
-            return 1
-        return 3
+        return compute_scope_rank(
+            self.artifact_path,
+            in_trunk=self.in_trunk,
+            in_trunk_dir=self.in_trunk_dir,
+            is_explicit_derived=self.is_explicit_derived,
+        )
 
     @property
     def tier(self) -> str:
@@ -212,10 +290,27 @@ class StaleArtifactDetail:
             "root_drifts": [d.to_dict() for d in self.root_drifts],
             "in_trunk": self.in_trunk,
             "in_trunk_dir": self.in_trunk_dir,
+            "is_explicit_derived": self.is_explicit_derived,
             "scope_rank": self.scope_rank,
             "tier": self.tier,
             "compact": self.format_compact(),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class LiveArtifactUpstreamInfo:
+    """Causal upstream read paths and objective scope rank for a live tracked derived file."""
+
+    artifact_path: str
+    upstream_reads: tuple[str, ...]
+    scope_rank: int
+    in_trunk: bool
+    in_trunk_dir: bool
+    is_explicit_derived: bool
+
+    @property
+    def tier(self) -> str:
+        return "A" if self.scope_rank < 3 else "B"
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,10 +358,35 @@ class StaleTestRecord:
     direct_drifts: tuple[InputDrift, ...] = ()
     transitive_via: tuple[str, ...] = ()
     root_drifts: tuple[InputDrift, ...] = ()
+    in_trunk: bool = False
+    in_trunk_dir: bool = True
 
     @property
     def is_transitive(self) -> bool:
         return not self.direct_drifts and bool(self.transitive_via)
+
+    @property
+    def scope_rank(self) -> int:
+        """Objective trunk-membership & script/framework scoping rank.
+
+        0 (Tier A): tracked on trunk (`in_trunk == True`).
+        1 (Tier A): unpublished test inside an existing trunk subdir (`in_trunk_dir` with `/`).
+        2 (Tier A): root-level test, `file_path=None`, or structured framework test in new dir.
+        3 (Tier B): standalone script (`framework == "script"`) in unpublished private subdir.
+        """
+        if self.in_trunk:
+            return 0
+        if not self.file_path or "/" not in self.file_path:
+            return 2
+        if self.in_trunk_dir:
+            return 1
+        if self.framework == "script":
+            return 3
+        return 2
+
+    @property
+    def tier(self) -> str:
+        return "A" if self.scope_rank < 3 else "B"
 
     def format_compact(self) -> str:
         badge = f"[{self.last_status}, {self.act_id}]"
@@ -291,6 +411,10 @@ class StaleTestRecord:
             "direct_drifts": [d.to_dict() for d in self.direct_drifts],
             "transitive_via": list(self.transitive_via),
             "root_drifts": [d.to_dict() for d in self.root_drifts],
+            "in_trunk": self.in_trunk,
+            "in_trunk_dir": self.in_trunk_dir,
+            "scope_rank": self.scope_rank,
+            "tier": self.tier,
             "compact": self.format_compact(),
         }
 
@@ -438,6 +562,8 @@ class _ActivityInfo:
     read_first_ns: dict[str, int | None] = field(default_factory=dict)
     write_done_ns: dict[str, int | None] = field(default_factory=dict)
     exact_artifact_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
+    artifact_input_group_by_path: dict[str, str] = field(default_factory=dict)
+    artifact_input_groups: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
     test_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
@@ -449,10 +575,11 @@ def _causal_read_items_for_artifact(
 ) -> list[tuple[str, tuple[int, int, Tier]]]:
     """Return sorted `(input_path, (version_id, version_num, tier))` causal inputs for `artifact_path`.
 
-    Prefers exact per-artifact causal edges persisted in `pf_artifact_inputs`
-    (distinguishing an explicitly empty exact input set from missing metadata),
-    falling back seamlessly to `pf_activity_reads` filtered by `first_read_ns <= write_done_ns`
-    on legacy stores or synthetic activities without `pf-trace` causal graphs.
+    Prefers exact per-artifact causal edges persisted in `pf_artifact_input_groups` (or legacy
+    `pf_artifact_inputs`), distinguishing an explicitly empty exact input set from missing
+    metadata, falling back seamlessly to `pf_activity_reads` filtered by
+    `first_read_ns <= write_done_ns` on legacy stores or synthetic activities without `pf-trace`
+    causal graphs.
     """
     exact = act.exact_artifact_inputs.get(artifact_path)
     if exact is not None:
@@ -599,11 +726,6 @@ class StalenessEngine:
             return resolved
         return fallback
 
-    @staticmethod
-    def _is_tracked_artifact(node: LiveFileNode, policy: PolicyEngine) -> bool:
-        """Return True iff `node` enters `STALE ARTIFACTS` (Tier 2 or orthogonal `[derived]`)."""
-        return node.tier == Tier.ARTIFACT or policy.is_derived(node.path, mode=node.mode)
-
     def _overlay_in_flight_producers_in_tx(
         self,
         *,
@@ -612,8 +734,9 @@ class StalenessEngine:
         producers: dict[str, _ActivityInfo],
         latest_prior_producer_by_path: dict[str, _ActivityInfo],
         policy: PolicyEngine,
+        trunk_paths: Collection[str] = (),
     ) -> None:
-        """Overlay live tracked artifacts (Tier 2 or `[derived]`) flushed during an active in-flight command.
+        """Overlay live tracked derived files flushed during an active in-flight command.
 
         Inside compound shell commands (e.g. `python build.py && pf publish && pf status`),
         `View.freeze_all()` flushes newly generated or byte-identically rewritten artifacts
@@ -655,12 +778,15 @@ class StalenessEngine:
         if not ev_rows:
             return
 
+        trunk_path_set = trunk_paths if isinstance(trunk_paths, set) else set(trunk_paths)
         in_flight_writes: dict[str, _InFlightWrite] = {}
         draft_parent_cache: dict[int, int | None] = {}
         for er in ev_rows:
             path = str(er["path"])
             live_node = live.get(path)
-            if live_node is None or not self._is_tracked_artifact(live_node, policy):
+            if live_node is None or not is_tracked_derived(
+                live_node, policy, in_trunk=(path in trunk_path_set), store=self.store
+            ):
                 continue
             ev_vid = int(er["version"])
             if live_node.version_id != ev_vid:
@@ -1266,28 +1392,10 @@ class StalenessEngine:
             is_scratch=policy.is_scratch,
             stdio_frames=stdio_frames,
         )
+        # Compute explicit --check unit IDs on unfiltered exec_units BEFORE dropping non-terminal `u_pf`.
+        explicit_check_unit_ids = extract_explicit_check_unit_ids(obs.exec_units)
         exited_units = self._filter_exited_terminal_units(parsed.events, obs.exec_units)
         if not exited_units:
-            return True
-
-        all_unit_reads = sorted({p for u in exited_units for p in u.causal_read_paths})
-        all_unit_execs = sorted({u.exec_path for u in exited_units if u.exec_path})
-        parse_ctx = TestParseContext(
-            act_id=active_trace.act_id,
-            cmd=active_trace.cmd,
-            cwd=active_trace.cwd,
-            exit_code=None,
-            stdout="",
-            stderr="",
-            read_paths=tuple(all_unit_reads),
-            write_paths=(),
-            exec_paths=tuple(all_unit_execs),
-            extra={},
-            exec_units=exited_units,
-            has_stdio_capture=obs.has_stdio_capture,
-        )
-        parsed_test = self.plugins.parse_test_activity(parse_ctx)
-        if parsed_test is None or not parsed_test.cases:
             return True
 
         # Build pre-snapshot version map and mid-command transitions (strictly read-only).
@@ -1311,6 +1419,52 @@ class StalenessEngine:
             live=live,
         )
 
+        all_trace_ts: list[int] = [int(ev.ts_ns) for ev in parsed.events]
+        now_ns = time.time_ns()
+        clock_slack_ns = 60_000_000_000  # 60 s slack
+        trace_uses_wall_clock = bool(all_trace_ts) and (
+            (int(active_trace.started_ns) - clock_slack_ns) <= min(all_trace_ts)
+            and max(all_trace_ts) <= (max(now_ns, int(active_trace.started_ns)) + clock_slack_ns)
+        )
+
+        in_flight_writes: set[str] = set()
+        for u in exited_units:
+            for raw_w in u.explicit_written_paths:
+                w_rel = _safe_relpath(raw_w)
+                if w_rel:
+                    in_flight_writes.add(w_rel)
+            for raw_w in u.written_paths:
+                w_rel = _safe_relpath(raw_w)
+                if w_rel and any(tr.source == "self_write" for tr in transitions_by_path.get(w_rel, ())):
+                    in_flight_writes.add(w_rel)
+
+        all_unit_reads = sorted({p for u in exited_units for p in u.causal_read_paths})
+        all_unit_execs = sorted({u.exec_path for u in exited_units if u.exec_path})
+        parse_ctx = TestParseContext(
+            act_id=active_trace.act_id,
+            cmd=active_trace.cmd,
+            cwd=active_trace.cwd,
+            exit_code=None,
+            stdout="",
+            stderr="",
+            read_paths=tuple(all_unit_reads),
+            write_paths=tuple(sorted(in_flight_writes)),
+            exec_paths=tuple(all_unit_execs),
+            extra={
+                "policy": policy,
+                "is_derived_path": policy.is_derived,
+                "is_policy_test_path": policy.is_test_script,
+                "explicit_check": bool(active_trace.explicit_check),
+                "explicit_check_unit_ids": explicit_check_unit_ids,
+                "workspace_root": active_trace.workspace_root,
+            },
+            exec_units=exited_units,
+            has_stdio_capture=obs.has_stdio_capture,
+        )
+        parsed_test = self.plugins.parse_test_activity(parse_ctx)
+        if parsed_test is None or not parsed_test.cases:
+            return True
+
         # Resolve indirect artifact reads (e.g. `.pyc -> .py`, `.so -> .pyx`) before Tier-3 filtering.
         known_read_paths = set(pre_versions) | externally_introduced | set(live) | set(transitions_by_path)
         resolved_read_map = self.plugins.resolve_read_paths(all_unit_reads, known_read_paths)
@@ -1331,14 +1485,6 @@ class StalenessEngine:
         for rel in list(read_ts_by_path):
             read_ts_by_path[rel] = sorted(set(read_ts_by_path[rel]))
 
-        all_trace_ts: list[int] = [int(ev.ts_ns) for ev in parsed.events]
-        now_ns = time.time_ns()
-        clock_slack_ns = 60_000_000_000  # 60 s slack
-        trace_uses_wall_clock = bool(all_trace_ts) and (
-            (int(active_trace.started_ns) - clock_slack_ns) <= min(all_trace_ts)
-            and max(all_trace_ts) <= (max(now_ns, int(active_trace.started_ns)) + clock_slack_ns)
-        )
-
         unit_by_group = {f"u{u.unit_id}": u for u in exited_units}
         seen_groups: dict[str, None] = {}
         for case in parsed_test.cases:
@@ -1350,6 +1496,10 @@ class StalenessEngine:
         for group in seen_groups:
             unit = unit_by_group[group]
             unit_end_ns = int(unit.ended_ns)
+            unit_written = {_safe_relpath(p) for p in unit.written_paths if _safe_relpath(p)}
+            unit_explicit_written = {
+                _safe_relpath(p) for p in unit.explicit_written_paths if _safe_relpath(p)
+            }
             unit_input_paths: set[str] = set()
             for raw_in in unit.causal_read_paths:
                 in_rel = _safe_relpath(raw_in)
@@ -1361,6 +1511,8 @@ class StalenessEngine:
 
             group_map: dict[str, tuple[int, int, Tier]] = {}
             for in_rel in sorted(unit_input_paths):
+                if in_rel in unit_explicit_written:
+                    continue
                 live_node = live.get(in_rel)
                 mode = (
                     live_node.mode
@@ -1371,6 +1523,20 @@ class StalenessEngine:
                     continue
                 pre_ver = pre_versions.get(in_rel)
                 trs = transitions_by_path.get(in_rel, ())
+                if in_rel in unit_written and (
+                    (pre_ver is None and in_rel not in externally_introduced)
+                    or any(
+                        tr.source == "self_write"
+                        and (
+                            tr.ts_ns is None
+                            or not trace_uses_wall_clock
+                            or unit.started_ns <= 0
+                            or (unit.started_ns <= tr.ts_ns <= unit_end_ns)
+                        )
+                        for tr in trs
+                    )
+                ):
+                    continue
                 if pre_ver is None and in_rel not in externally_introduced and not trs:
                     continue
 
@@ -1456,8 +1622,9 @@ class StalenessEngine:
         set[str],
         set[str],
         str | None,
+        PolicyEngine,
     ]:
-        """Load live files, activities, live-artifact producers, known/trunk paths, trunk dirs & enclosing note."""
+        """Load live files, activities, derived producers, known/trunk paths, trunk dirs, enclosing note & policy."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
             session_basis = int(sess_row["basis"])
@@ -1559,30 +1726,35 @@ class StalenessEngine:
                 )
 
             if activities:
+                act_ids = list(activities.keys())
                 read_cols = {
                     str(r["name"])
                     for r in self.store.db.execute("PRAGMA table_info(pf_activity_reads)").fetchall()
                 }
                 read_ts_select = "r.first_read_ns" if "first_read_ns" in read_cols else "NULL AS first_read_ns"
-                read_rows = self.store.db.execute(
-                    f"""
-                    SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier, {read_ts_select}
-                    FROM pf_activity_reads r
-                    JOIN versions v ON v.id = r.version
-                    """
-                ).fetchall()
-                for rr in read_rows:
-                    info = activities.get(str(rr["act_id"]))
-                    if info is not None:
-                        rpath = str(rr["path"])
-                        info.reads[rpath] = (
-                            int(rr["version_id"]),
-                            int(rr["version"]),
-                            Tier(int(rr["tier"])),
-                        )
-                        info.read_first_ns[rpath] = (
-                            int(rr["first_read_ns"]) if rr["first_read_ns"] is not None else None
-                        )
+                for chunk in _iter_chunks(act_ids):
+                    placeholders = ",".join("?" for _ in chunk)
+                    read_rows = self.store.db.execute(
+                        f"""
+                        SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier, {read_ts_select}
+                        FROM pf_activity_reads r
+                        JOIN versions v ON v.id = r.version
+                        WHERE r.act_id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for rr in read_rows:
+                        info = activities.get(str(rr["act_id"]))
+                        if info is not None:
+                            rpath = str(rr["path"])
+                            info.reads[rpath] = (
+                                int(rr["version_id"]),
+                                int(rr["version"]),
+                                Tier(int(rr["tier"])),
+                            )
+                            info.read_first_ns[rpath] = (
+                                int(rr["first_read_ns"]) if rr["first_read_ns"] is not None else None
+                            )
 
                 write_cols = {
                     str(r["name"])
@@ -1590,75 +1762,140 @@ class StalenessEngine:
                 }
                 write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
                 exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
-                write_rows = self.store.db.execute(
-                    f"""
-                    SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier,
-                           {write_ts_select}, {exact_select}
-                    FROM pf_activity_writes w
-                    JOIN versions v ON v.id = w.version
-                    """
-                ).fetchall()
-                for wr in write_rows:
-                    info = activities.get(str(wr["act_id"]))
-                    if info is not None:
-                        wpath = str(wr["path"])
-                        info.writes[wpath] = (
-                            int(wr["version_id"]),
-                            int(wr["version"]),
-                            Tier(int(wr["tier"])),
-                        )
-                        info.write_done_ns[wpath] = (
-                            int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
-                        )
-                        if wr["exact_causal"]:
-                            info.exact_artifact_inputs.setdefault(wpath, {})
+                group_select = "w.input_group" if "input_group" in write_cols else "NULL AS input_group"
+                for chunk in _iter_chunks(act_ids):
+                    placeholders = ",".join("?" for _ in chunk)
+                    write_rows = self.store.db.execute(
+                        f"""
+                        SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier,
+                               {write_ts_select}, {exact_select}, {group_select}
+                        FROM pf_activity_writes w
+                        JOIN versions v ON v.id = w.version
+                        WHERE w.act_id IN ({placeholders})
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for wr in write_rows:
+                        info = activities.get(str(wr["act_id"]))
+                        if info is not None:
+                            wpath = str(wr["path"])
+                            info.writes[wpath] = (
+                                int(wr["version_id"]),
+                                int(wr["version"]),
+                                Tier(int(wr["tier"])),
+                            )
+                            info.write_done_ns[wpath] = (
+                                int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
+                            )
+                            if wr["exact_causal"]:
+                                info.exact_artifact_inputs.setdefault(wpath, {})
+                            raw_group = wr["input_group"]
+                            if raw_group:
+                                info.artifact_input_group_by_path[wpath] = str(raw_group)
+                            else:
+                                info.artifact_input_group_by_path.pop(wpath, None)
+
+                group_act_ids = [aid for aid, info in activities.items() if info.artifact_input_group_by_path]
+                if group_act_ids:
+                    try:
+                        for chunk in _iter_chunks(group_act_ids):
+                            placeholders = ",".join("?" for _ in chunk)
+                            grp_rows = self.store.db.execute(
+                                f"""
+                                SELECT g.act_id, g.input_group, g.input_path,
+                                       v.id AS input_version_id, v.version AS input_version_num,
+                                       v.tier AS input_tier
+                                FROM pf_artifact_input_groups g
+                                JOIN versions v ON v.id = g.input_version
+                                WHERE g.act_id IN ({placeholders})
+                                """,
+                                chunk,
+                            ).fetchall()
+                            for gr in grp_rows:
+                                info = activities.get(str(gr["act_id"]))
+                                if info is None:
+                                    continue
+                                info.artifact_input_groups.setdefault(str(gr["input_group"]), {})[
+                                    str(gr["input_path"])
+                                ] = (
+                                    int(gr["input_version_id"]),
+                                    int(gr["input_version_num"]),
+                                    Tier(int(gr["input_tier"])),
+                                )
+                        for aid in group_act_ids:
+                            info = activities[aid]
+                            for wpath, gid in info.artifact_input_group_by_path.items():
+                                gmap = info.artifact_input_groups.get(gid)
+                                if gmap is not None:
+                                    info.exact_artifact_inputs[wpath] = gmap
+                    except sqlite3.OperationalError:
+                        pass
 
                 try:
-                    ai_rows = self.store.db.execute(
-                        """
-                        SELECT ai.act_id, ai.artifact_path, ai.artifact_version,
-                               ai.input_path, v.id AS input_version_id,
-                               v.version AS input_version_num, v.tier AS input_tier
-                        FROM pf_artifact_inputs ai
-                        JOIN versions v ON v.id = ai.input_version
-                        """
-                    ).fetchall()
-                    for air in ai_rows:
-                        info = activities.get(str(air["act_id"]))
-                        if info is None:
-                            continue
-                        apath = str(air["artifact_path"])
-                        avid = int(air["artifact_version"])
-                        w_entry = info.writes.get(apath)
-                        if w_entry is not None and w_entry[0] != avid:
-                            continue
-                        info.exact_artifact_inputs.setdefault(apath, {})[str(air["input_path"])] = (
-                            int(air["input_version_id"]),
-                            int(air["input_version_num"]),
-                            Tier(int(air["input_tier"])),
-                        )
+                    for chunk in _iter_chunks(act_ids):
+                        placeholders = ",".join("?" for _ in chunk)
+                        ai_rows = self.store.db.execute(
+                            f"""
+                            SELECT ai.act_id, ai.artifact_path, ai.artifact_version,
+                                   ai.input_path, v.id AS input_version_id,
+                                   v.version AS input_version_num, v.tier AS input_tier
+                            FROM pf_artifact_inputs ai
+                            JOIN versions v ON v.id = ai.input_version
+                            WHERE ai.act_id IN ({placeholders})
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for air in ai_rows:
+                            info = activities.get(str(air["act_id"]))
+                            if info is None:
+                                continue
+                            apath = str(air["artifact_path"])
+                            avid = int(air["artifact_version"])
+                            w_entry = info.writes.get(apath)
+                            if w_entry is not None and w_entry[0] != avid:
+                                continue
+                            existing = info.exact_artifact_inputs.get(apath)
+                            if existing is None:
+                                target_map: dict[str, tuple[int, int, Tier]] = {}
+                                info.exact_artifact_inputs[apath] = target_map
+                            elif apath in info.artifact_input_group_by_path and existing is info.artifact_input_groups.get(
+                                info.artifact_input_group_by_path[apath]
+                            ):
+                                target_map = dict(existing)
+                                info.exact_artifact_inputs[apath] = target_map
+                            else:
+                                target_map = existing
+                            target_map[str(air["input_path"])] = (
+                                int(air["input_version_id"]),
+                                int(air["input_version_num"]),
+                                Tier(int(air["input_tier"])),
+                            )
                 except sqlite3.OperationalError:
                     pass
 
                 try:
-                    ti_rows = self.store.db.execute(
-                        """
-                        SELECT ti.act_id, ti.test_group, ti.input_path,
-                               v.id AS input_version_id, v.version AS input_version_num,
-                               v.tier AS input_tier
-                        FROM pf_test_inputs ti
-                        JOIN versions v ON v.id = ti.input_version
-                        """
-                    ).fetchall()
-                    for tir in ti_rows:
-                        info = activities.get(str(tir["act_id"]))
-                        if info is None:
-                            continue
-                        info.test_inputs.setdefault(str(tir["test_group"]), {})[str(tir["input_path"])] = (
-                            int(tir["input_version_id"]),
-                            int(tir["input_version_num"]),
-                            Tier(int(tir["input_tier"])),
-                        )
+                    for chunk in _iter_chunks(act_ids):
+                        placeholders = ",".join("?" for _ in chunk)
+                        ti_rows = self.store.db.execute(
+                            f"""
+                            SELECT ti.act_id, ti.test_group, ti.input_path,
+                                   v.id AS input_version_id, v.version AS input_version_num,
+                                   v.tier AS input_tier
+                            FROM pf_test_inputs ti
+                            JOIN versions v ON v.id = ti.input_version
+                            WHERE ti.act_id IN ({placeholders})
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for tir in ti_rows:
+                            info = activities.get(str(tir["act_id"]))
+                            if info is None:
+                                continue
+                            info.test_inputs.setdefault(str(tir["test_group"]), {})[str(tir["input_path"])] = (
+                                int(tir["input_version_id"]),
+                                int(tir["input_version_num"]),
+                                Tier(int(tir["input_tier"])),
+                            )
                 except sqlite3.OperationalError:
                     pass
 
@@ -1670,51 +1907,60 @@ class StalenessEngine:
                     tg_select = "test_group" if "test_group" in tc_cols else "NULL AS test_group"
                     te_select = "test_ended_ns" if "test_ended_ns" in tc_cols else "NULL AS test_ended_ns"
                     fc_select = "file_complete" if "file_complete" in tc_cols else "0 AS file_complete"
-                    case_rows = self.store.db.execute(
-                        f"""
-                        SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                               {tg_select}, {te_select}, {fc_select}
-                        FROM pf_activity_test_cases
-                        ORDER BY rowid ASC
-                        """
-                    ).fetchall()
-                    for cr in case_rows:
-                        info = activities.get(str(cr["act_id"]))
-                        if info is not None:
-                            fw = str(cr["framework"])
-                            if info.test_framework is None:
-                                info.test_framework = fw
-                            info.test_cases.append(
-                                TestCaseOutcome(
-                                    nodeid=str(cr["nodeid"]),
-                                    status=TestCaseStatus(str(cr["status"])),
-                                    duration_ms=int(cr["duration_ms"]) if cr["duration_ms"] is not None else None,
-                                    message_head=cr["message_head"],
-                                    file_path=cr["file_path"],
-                                    test_group=str(cr["test_group"]) if cr["test_group"] is not None else None,
-                                    test_ended_ns=int(cr["test_ended_ns"]) if cr["test_ended_ns"] is not None else None,
-                                    framework=fw,
-                                    file_complete=bool(cr["file_complete"]),
+                    for chunk in _iter_chunks(act_ids):
+                        placeholders = ",".join("?" for _ in chunk)
+                        case_rows = self.store.db.execute(
+                            f"""
+                            SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
+                                   {tg_select}, {te_select}, {fc_select}
+                            FROM pf_activity_test_cases
+                            WHERE act_id IN ({placeholders})
+                            ORDER BY rowid ASC
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for cr in case_rows:
+                            info = activities.get(str(cr["act_id"]))
+                            if info is not None:
+                                fw = str(cr["framework"])
+                                if info.test_framework is None:
+                                    info.test_framework = fw
+                                info.test_cases.append(
+                                    TestCaseOutcome(
+                                        nodeid=str(cr["nodeid"]),
+                                        status=TestCaseStatus(str(cr["status"])),
+                                        duration_ms=int(cr["duration_ms"]) if cr["duration_ms"] is not None else None,
+                                        message_head=cr["message_head"],
+                                        file_path=cr["file_path"],
+                                        test_group=str(cr["test_group"]) if cr["test_group"] is not None else None,
+                                        test_ended_ns=(
+                                            int(cr["test_ended_ns"]) if cr["test_ended_ns"] is not None else None
+                                        ),
+                                        framework=fw,
+                                        file_complete=bool(cr["file_complete"]),
+                                    )
                                 )
-                            )
                 except sqlite3.OperationalError:
                     pass
 
             # Record paths observed in this session's own activities as session-known.
+            seen_exact_maps: set[int] = set()
             for act in activities.values():
                 if act.session_id == self.session:
                     known_paths.update(act.reads)
                     known_paths.update(act.writes)
                     for exact_map in act.exact_artifact_inputs.values():
-                        known_paths.update(exact_map)
+                        mid = id(exact_map)
+                        if mid not in seen_exact_maps:
+                            seen_exact_maps.add(mid)
+                            known_paths.update(exact_map)
                     for test_in_map in act.test_inputs.values():
                         known_paths.update(test_in_map)
 
-            # 3. For each live tracked artifact (Tier 2 or orthogonal `[derived]`), identify
-            #    the latest producer activity that wrote its current version_id. Prefer
-            #    activities from this session when tied, otherwise latest ended_ns / rowid.
-            #    Non-derived Tier-1 source files edited via shell commands are human-authored
-            #    sources, not derived artifacts.
+            # 3. For each live tracked derived file (explicit `[derived]`, `BUILTIN_DERIVED_INCLUDE`,
+            #    native ELF/wasm binary, or published trunk Tier 2 artifact), identify the latest
+            #    producer activity that wrote its current version_id. Prefer activities from this
+            #    session when tied, otherwise latest ended_ns / rowid.
             policy = self.store.resolve_policy(self.session)
             producers: dict[str, _ActivityInfo] = {}
             latest_prior_producer_by_path: dict[str, _ActivityInfo] = {}
@@ -1729,12 +1975,14 @@ class StalenessEngine:
             for act in ordered_acts:
                 for wpath, (wvid, _, _) in act.writes.items():
                     node = live.get(wpath)
-                    if node is not None and self._is_tracked_artifact(node, policy):
+                    if node is not None and is_tracked_derived(
+                        node, policy, in_trunk=(wpath in trunk_paths), store=self.store
+                    ):
                         latest_prior_producer_by_path[wpath] = act
                         if node.version_id == wvid:
                             producers[wpath] = act
 
-            # 3b. Incorporate live tracked artifact writes flushed inside an active in-flight
+            # 3b. Incorporate live tracked derived writes flushed inside an active in-flight
             #     compound command (same atomic read transaction).
             self._overlay_in_flight_producers_in_tx(
                 session_basis=session_basis,
@@ -1742,6 +1990,7 @@ class StalenessEngine:
                 producers=producers,
                 latest_prior_producer_by_path=latest_prior_producer_by_path,
                 policy=policy,
+                trunk_paths=trunk_paths,
             )
 
             # 3c. Read-only in-memory overlay of already-exited terminal test units from the
@@ -1778,21 +2027,38 @@ class StalenessEngine:
                     if open_act is not None:
                         enclosing_in_flight_act_id = str(open_act["act_id"])
 
-        return live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_in_flight_act_id
+        return live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_in_flight_act_id, policy
 
-    def live_artifact_upstream_reads(
+    def live_artifact_upstream_details(
         self,
         artifact_paths: Collection[str] | None = None,
-    ) -> dict[str, tuple[str, ...]]:
-        """Map live Tier 2 artifact path -> sorted causal upstream read paths (direct + transitive)."""
-        _, _, producers, _, _, _, _ = self._load_graph_state()
+        *,
+        tier_a_only: bool = False,
+    ) -> dict[str, LiveArtifactUpstreamInfo]:
+        """Map live tracked derived path -> `LiveArtifactUpstreamInfo` ordered by `(scope_rank, path)`."""
+        live, _, producers, _, trunk_paths, trunk_dirs, _, policy = self._load_graph_state()
         targets = (
-            [p for p in artifact_paths if p in producers]
+            list(dict.fromkeys(p for p in artifact_paths if p in producers))
             if artifact_paths is not None
             else sorted(producers)
         )
-        result: dict[str, tuple[str, ...]] = {}
+        items: list[LiveArtifactUpstreamInfo] = []
         for art_path in targets:
+            node = live.get(art_path)
+            if node is None:
+                continue
+            in_trunk = art_path in trunk_paths
+            in_trunk_dir = in_trunk or (parent_path(art_path) in trunk_dirs)
+            is_explicit = policy.is_explicit_derived(art_path, mode=node.mode)
+            rank = compute_scope_rank(
+                art_path,
+                in_trunk=in_trunk,
+                in_trunk_dir=in_trunk_dir,
+                is_explicit_derived=is_explicit,
+            )
+            if tier_a_only and rank >= 3:
+                continue
+
             visited: set[str] = {art_path}
             upstream: set[str] = set()
             stack: list[str] = [art_path]
@@ -1807,8 +2073,28 @@ class StalenessEngine:
                         visited.add(in_path)
                         stack.append(in_path)
             if upstream:
-                result[art_path] = tuple(sorted(upstream))
-        return result
+                items.append(
+                    LiveArtifactUpstreamInfo(
+                        artifact_path=art_path,
+                        upstream_reads=tuple(sorted(upstream)),
+                        scope_rank=rank,
+                        in_trunk=in_trunk,
+                        in_trunk_dir=in_trunk_dir,
+                        is_explicit_derived=is_explicit,
+                    )
+                )
+        items.sort(key=lambda item: (item.scope_rank, item.artifact_path))
+        return {item.artifact_path: item for item in items}
+
+    def live_artifact_upstream_reads(
+        self,
+        artifact_paths: Collection[str] | None = None,
+        *,
+        tier_a_only: bool = False,
+    ) -> dict[str, tuple[str, ...]]:
+        """Map live tracked derived path -> sorted causal upstream read paths (direct + transitive)."""
+        details = self.live_artifact_upstream_details(artifact_paths, tier_a_only=tier_a_only)
+        return {path: info.upstream_reads for path, info in details.items()}
 
     def _direct_drifts_for_activity(
         self,
@@ -1884,14 +2170,17 @@ class StalenessEngine:
         known_paths: set[str] | None = None,
         trunk_paths: set[str] | None = None,
         trunk_dirs: set[str] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> dict[str, StaleArtifactDetail]:
         trunk_path_set = trunk_paths or set()
         trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
+        eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
 
-        def _scope_flags(path: str) -> tuple[bool, bool]:
+        def _scope_flags(path: str, mode: int) -> tuple[bool, bool, bool]:
             in_trunk = path in trunk_path_set
             in_trunk_dir = in_trunk or (parent_path(path) in trunk_dir_set)
-            return in_trunk, in_trunk_dir
+            is_explicit = eff_policy.is_explicit_derived(path, mode=mode)
+            return in_trunk, in_trunk_dir, is_explicit
 
         # Pass 1: Direct artifact staleness (OS-level happens-before filtered).
         stale_artifacts: dict[str, StaleArtifactDetail] = {}
@@ -1906,7 +2195,7 @@ class StalenessEngine:
             )
             if direct:
                 deduped = _dedupe_drifts(direct)
-                in_trunk, in_trunk_dir = _scope_flags(art_path)
+                in_trunk, in_trunk_dir, is_explicit = _scope_flags(art_path, node.mode)
                 stale_artifacts[art_path] = StaleArtifactDetail(
                     artifact_path=art_path,
                     artifact_version_id=node.version_id,
@@ -1920,6 +2209,7 @@ class StalenessEngine:
                     root_drifts=deduped,
                     in_trunk=in_trunk,
                     in_trunk_dir=in_trunk_dir,
+                    is_explicit_derived=is_explicit,
                 )
 
         # Pass 2: Transitive artifact staleness propagation (fixed-point, happens-before filtered).
@@ -1938,7 +2228,7 @@ class StalenessEngine:
                         via.append(in_path)
                         roots.extend(upstream_stale.root_drifts)
                 if via:
-                    in_trunk, in_trunk_dir = _scope_flags(art_path)
+                    in_trunk, in_trunk_dir, is_explicit = _scope_flags(art_path, node.mode)
                     stale_artifacts[art_path] = StaleArtifactDetail(
                         artifact_path=art_path,
                         artifact_version_id=node.version_id,
@@ -1952,6 +2242,7 @@ class StalenessEngine:
                         root_drifts=_dedupe_drifts(roots),
                         in_trunk=in_trunk,
                         in_trunk_dir=in_trunk_dir,
+                        is_explicit_derived=is_explicit,
                     )
                     changed = True
 
@@ -2120,6 +2411,34 @@ class StalenessEngine:
             return case.file_path in paths
         return True
 
+    def _keep_test_input_drift(
+        self,
+        drift: InputDrift,
+        *,
+        case_file_path: str | None,
+        active_inputs: Mapping[str, tuple[int, int, Tier]],
+        live: Mapping[str, LiveFileNode],
+        trunk_paths: set[str],
+        trunk_dirs: set[str],
+        policy: PolicyEngine,
+    ) -> bool:
+        """Keep trunk, self-script, tracked-derived, or live trunk-dir inputs; drop private/deleted scratch."""
+        p = drift.input_path
+        if p in trunk_paths:
+            return True
+        if case_file_path is not None and p == case_file_path:
+            return True
+        live_node = live.get(p)
+        if live_node is not None:
+            if is_tracked_derived(live_node, policy, in_trunk=(p in trunk_paths), store=self.store):
+                return True
+        else:
+            entry = active_inputs.get(p)
+            read_tier = entry[2] if entry is not None else None
+            if not policy.is_scratch(p) and (policy.is_derived(p) or read_tier == Tier.ARTIFACT):
+                return True
+        return bool(not drift.deleted and parent_path(p) in trunk_dirs)
+
     def _compute_stale_tests(
         self,
         live: dict[str, LiveFileNode],
@@ -2127,7 +2446,30 @@ class StalenessEngine:
         producers: dict[str, _ActivityInfo],
         stale_artifacts: dict[str, StaleArtifactDetail],
         known_paths: set[str] | None = None,
+        trunk_paths: set[str] | None = None,
+        trunk_dirs: set[str] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> list[StaleTestRecord]:
+        trunk_path_set = trunk_paths or set()
+        trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
+        eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
+
+        def _build_case_roots(
+            direct_drifts: Sequence[InputDrift],
+            via_paths: Sequence[str],
+        ) -> tuple[InputDrift, ...]:
+            return _dedupe_drifts(
+                [
+                    *direct_drifts,
+                    *(
+                        d
+                        for p in via_paths
+                        if p in stale_artifacts
+                        for d in stale_artifacts[p].root_drifts
+                    ),
+                ]
+            )
+
         latest_cases = self._latest_test_cases(activities, producers, live=live)
         stale_tests: list[StaleTestRecord] = []
         act_cache: dict[
@@ -2145,21 +2487,48 @@ class StalenessEngine:
                     test_group=case.test_group,
                     test_ended_ns=case.test_ended_ns,
                 )
-            direct, via, roots = act_cache[cache_key]
-            if not direct and not via:
+            direct, via, _roots = act_cache[cache_key]
+            norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
+            group_inputs = act.test_inputs.get(case.test_group) if case.test_group is not None else None
+            active_inputs = group_inputs if group_inputs is not None else act.reads
+            filtered_direct = tuple(
+                d
+                for d in direct
+                if self._keep_test_input_drift(
+                    d,
+                    case_file_path=norm_case_fp,
+                    active_inputs=active_inputs,
+                    live=live,
+                    trunk_paths=trunk_path_set,
+                    trunk_dirs=trunk_dir_set,
+                    policy=eff_policy,
+                )
+            )
+            if not filtered_direct and not via:
                 continue
-            drift_paths = {d.input_path for d in (direct if direct else roots)}
+            filtered_roots = _build_case_roots(filtered_direct, via)
+            drift_paths = {d.input_path for d in (filtered_direct if filtered_direct else filtered_roots)}
             if not self._case_matches_paths(act, case, drift_paths):
                 continue
             siblings = self._sibling_case_files(act, case)
             if siblings:
-                case_direct = tuple(d for d in direct if d.input_path not in siblings)
+                case_direct = tuple(d for d in filtered_direct if d.input_path not in siblings)
                 case_via = tuple(p for p in via if p not in siblings)
-                case_roots = tuple(d for d in roots if d.input_path not in siblings)
+                case_roots = _build_case_roots(case_direct, case_via)
             else:
-                case_direct, case_via, case_roots = direct, via, roots
+                case_direct, case_via, case_roots = filtered_direct, via, filtered_roots
             if not case_direct and not case_via:
                 continue
+            if norm_case_fp is not None:
+                in_trunk = norm_case_fp in trunk_path_set
+                in_trunk_dir = (
+                    in_trunk
+                    or ("/" not in norm_case_fp)
+                    or (parent_path(norm_case_fp) in trunk_dir_set)
+                )
+            else:
+                in_trunk = False
+                in_trunk_dir = True
             stale_tests.append(
                 StaleTestRecord(
                     act_id=act.act_id,
@@ -2171,8 +2540,11 @@ class StalenessEngine:
                     direct_drifts=case_direct,
                     transitive_via=case_via,
                     root_drifts=case_roots,
+                    in_trunk=in_trunk,
+                    in_trunk_dir=in_trunk_dir,
                 )
             )
+        stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
         return stale_tests
 
     def analyze(
@@ -2182,7 +2554,7 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS` and `STALE TESTS` for the session."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id = (
+        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id, policy = (
             self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
         )
         stale_artifacts_map = self._compute_stale_artifacts(
@@ -2191,6 +2563,7 @@ class StalenessEngine:
             known_paths=known_paths,
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         stale_tests = self._compute_stale_tests(
             live,
@@ -2198,6 +2571,9 @@ class StalenessEngine:
             producers,
             stale_artifacts_map,
             known_paths=known_paths,
+            trunk_paths=trunk_paths,
+            trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         ordered_artifacts = tuple(
             sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
@@ -2240,7 +2616,7 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> ImpactReport:
         """Compute impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id = (
+        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id, policy = (
             self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
         )
         stale_artifacts_map = self._compute_stale_artifacts(
@@ -2249,6 +2625,7 @@ class StalenessEngine:
             known_paths=known_paths,
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         all_stale_tests = self._compute_stale_tests(
             live,
@@ -2256,6 +2633,9 @@ class StalenessEngine:
             producers,
             stale_artifacts_map,
             known_paths=known_paths,
+            trunk_paths=trunk_paths,
+            trunk_dirs=trunk_dirs,
+            policy=policy,
         )
         targets = self._resolve_target_paths(paths, cwd=cwd)
 
@@ -2358,6 +2738,7 @@ class StalenessEngine:
                 )
 
         impacted_stale_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
+        impacted_stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
 
         return ImpactReport(
             session_id=self.session,

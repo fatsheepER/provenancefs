@@ -12,7 +12,7 @@ Supports:
 - `pf cat <path>[@vN] [--json]`
 - `pf impact [paths...] [--json]`
 - `pf check [paths...] [--json]`
-- `pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>`
+- `pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>`
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from typing import Any
 from .cli_format import (
     PF_CLI_VERSION,
     _split_stale_artifacts_by_tier,
+    _split_stale_tests_by_tier,
     format_check_text,
     format_cli_error,
     format_diff_drafts_text,
@@ -99,7 +100,7 @@ commands:
   cat <path>[@vN]         Print raw contents of a file version
   impact [paths...]       Show artifacts, commands, and tests affected by paths
   check [paths...]        Non-blocking freshness & activity health summary
-  run [opts] [--] <cmd>   Run at baseline/snapshot (--at-base / --at PUB); normal bash is already traced
+  run [opts] [--] <cmd>   Track explicit check (--check) or run at baseline (--at-base / --at PUB); normal bash is already traced
 
 examples:
   pf status
@@ -108,6 +109,7 @@ examples:
   pf log
   pf log src/app.py --dead-ends
   pf show d1
+  pf run --check -- python3 verify.py
   pf run --at-base -- pytest tests/
 
 config:
@@ -137,6 +139,7 @@ _SUB_HELP: dict[str, str] = {
         "usage: pf discard [paths...] [-m <lesson>] [--json]\n"
         "Revert specified draft paths (or all drafts) to baseline and persist in pf_dead_ends (dN).\n"
         "Only explicit -m lessons enter passive reminders; silent discards stay query-only.\n"
+        "For throwaway unpublished scratch files/dirs, prefer plain `rm -rf` instead of `pf discard`.\n"
         "flags: -m/--message, --json, --help\n"
     ),
     "note": (
@@ -177,14 +180,16 @@ _SUB_HELP: dict[str, str] = {
         "flags: --json, --help\n"
     ),
     "run": (
-        "usage: pf run [--at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
+        "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
         "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
+        "Use `--check` to track a custom verification command as an explicit test run.\n"
         "Use `--at-base` or `--at PUB` for read-only baseline/publication inspection; "
         "it does not modify drafts or refresh current session staleness.\n"
         "examples:\n"
+        "  pf run --check -- python3 verify.py\n"
         "  pf run --at-base -- pytest tests/\n"
         "  pf run --at 2 -- pytest tests/\n"
-        "flags: --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
+        "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
     ),
 }
 
@@ -582,13 +587,12 @@ class PFCliDispatcher:
             dead_ends_limit=None if show_all else 5,
         )
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
-        surfaced_art_cnt = len(report.staleness.stale_artifacts) if show_all else len(tier_a_stale)
-        surfaced_test_cnt = len(report.staleness.stale_tests)
+        tier_a_tests, _ = _split_stale_tests_by_tier(report.staleness.stale_tests)
         self._record_stale_notice(
             "status",
             attempt_id=attempt_id,
-            stale_artifacts_count=surfaced_art_cnt,
-            stale_tests_count=surfaced_test_cnt,
+            stale_artifacts_count=len(tier_a_stale),
+            stale_tests_count=len(tier_a_tests),
         )
         policy_warning = self._policy_warning()
         if json_mode:
@@ -673,28 +677,37 @@ class PFCliDispatcher:
             boundary=self.boundary,
         )
         stale_artifacts: tuple[Any, ...] = ()
+        stale_tests: tuple[Any, ...] = ()
         if res.state == "published":
             try:
-                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+                staleness_report = StalenessEngine(self.store, self.session).analyze(
+                    active_trace=self.runner.resolve_active_trace(attempt_id),
+                    attempt_id=attempt_id,
+                )
+                stale_artifacts = staleness_report.stale_artifacts
+                stale_tests = staleness_report.stale_tests
             except Exception:
                 stale_artifacts = ()
-            if stale_artifacts:
+                stale_tests = ()
+            if stale_artifacts or stale_tests:
                 tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
+                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
                 self._record_stale_notice(
                     "publish",
                     attempt_id=attempt_id,
                     stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=0,
+                    stale_tests_count=len(tier_a_tests),
                 )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
             if res.state == "published":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+                payload["stale_tests"] = [t.to_dict() for t in stale_tests]
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=format_publish_text(res, stale_artifacts=stale_artifacts),
+            stdout=format_publish_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests),
         )
 
     def _handle_sync(
@@ -765,28 +778,37 @@ class PFCliDispatcher:
             boundary=self.boundary,
         )
         stale_artifacts: tuple[Any, ...] = ()
+        stale_tests: tuple[Any, ...] = ()
         if res.state == "synced" and (res.pulled or res.merged):
             try:
-                stale_artifacts = StalenessEngine(self.store, self.session).analyze().stale_artifacts
+                staleness_report = StalenessEngine(self.store, self.session).analyze(
+                    active_trace=self.runner.resolve_active_trace(attempt_id),
+                    attempt_id=attempt_id,
+                )
+                stale_artifacts = staleness_report.stale_artifacts
+                stale_tests = staleness_report.stale_tests
             except Exception:
                 stale_artifacts = ()
-            if stale_artifacts:
+                stale_tests = ()
+            if stale_artifacts or stale_tests:
                 tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
+                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
                 self._record_stale_notice(
                     "sync",
                     attempt_id=attempt_id,
                     stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=0,
+                    stale_tests_count=len(tier_a_tests),
                 )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
             if res.state == "synced":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
+                payload["stale_tests"] = [t.to_dict() for t in stale_tests]
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=format_sync_text(res, stale_artifacts=stale_artifacts),
+            stdout=format_sync_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests),
         )
 
     def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
@@ -1125,6 +1147,7 @@ class PFCliDispatcher:
         cancel_event: threading.Event | None,
     ) -> RpcResponseFrame:
         at_base = False
+        explicit_check = False
         publication: int | None = None
         timeout: float | None = DEFAULT_COMMAND_TIMEOUT_SEC
         run_cwd = rel_cwd
@@ -1141,6 +1164,9 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["run"])
             if tok == "--json":
                 json_mode = True
+                i += 1
+            elif tok == "--check":
+                explicit_check = True
                 i += 1
             elif tok == "--at-base":
                 at_base = True
@@ -1188,6 +1214,9 @@ class PFCliDispatcher:
             else:
                 return _subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=json_mode)
 
+        if at_base and explicit_check:
+            return _subcmd_usage("run", "cannot combine --check with --at-base or --at", json_mode=json_mode)
+
         cmd_argv = rest[i:]
         if not cmd_argv:
             return _subcmd_usage("run", "missing command to execute", json_mode=json_mode)
@@ -1221,6 +1250,7 @@ class PFCliDispatcher:
                 timeout=timeout,
                 stdin_bytes=stdin_bytes,
                 cancel_event=cancel_event,
+                explicit_check=explicit_check,
             )
             if json_mode:
                 return RpcResponseFrame(

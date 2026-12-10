@@ -8,7 +8,7 @@ Provides:
   `status`, `check`, and `impact` reports.
 - `PfCommandDispatcher`: AXI-compliant CLI command dispatcher supporting
   `pf`, `pf status`, `pf impact [paths...]`, `pf check [paths...]`, and
-  `pf run [--at-base|--at PUB] [--cwd DIR] [--timeout SEC] [--] <cmd...>`.
+  `pf run [--check|--at-base|--at PUB] [--cwd DIR] [--timeout SEC] [--] <cmd...>`.
 - `PfRpcServer`: AF_UNIX JSONL RPC server speaking `pf.rpc.v2` (`RpcRequestFrame`,
   `RpcCancelFrame`, `RpcResponseFrame`) directly compatible with the C11 static
   `native/build/pf` binary.
@@ -22,6 +22,7 @@ import posixpath
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -159,6 +160,7 @@ class StatusReport:
     recent_dead_ends: tuple[dict[str, Any], ...] = ()
     draft_evolution: dict[str, dict[str, Any]] = field(default_factory=dict)
     enclosing_in_flight_act_id: str | None = None
+    has_tracked_tests: bool | None = None
 
     @property
     def behind_trunk(self) -> bool:
@@ -221,6 +223,7 @@ class CheckReport:
     staleness: StalenessReport
     recent_activities: tuple[ActivityRecord, ...] = ()
     enclosing_in_flight_act_id: str | None = None
+    has_tracked_tests: bool | None = None
 
     @property
     def is_fresh(self) -> bool:
@@ -478,6 +481,7 @@ class ValidationRunner:
         stdin_bytes: bytes | None = None,
         cancel_event: threading.Event | None = None,
         cmd_label: str | None = None,
+        explicit_check: bool = False,
     ) -> RunCommandResult:
         """Execute a command under `pf-trace` + CPR window and persist full activity lineage."""
         if timeout is not None and float(timeout) <= 0:
@@ -527,6 +531,7 @@ class ValidationRunner:
                     workspace_root=self.workspace_root,
                     pre_snapshot=scope.pre_snapshot,
                     started_ns=scope.started_ns,
+                    explicit_check=bool(explicit_check),
                 )
             )
 
@@ -570,8 +575,8 @@ class ValidationRunner:
                             workspace_root=self.workspace_root,
                             stdout=stdout_text,
                             stderr=stderr_text,
+                            extra={"explicit_check": True} if explicit_check else None,
                         )
-                        self.store.record_activity_output(activity.act_id, stdout_text, stderr_text)
                     else:
                         self.recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
 
@@ -743,6 +748,22 @@ class ValidationRunner:
             )
         return tuple(entries)
 
+    def _has_tracked_tests(self) -> bool:
+        try:
+            row = self.store.db.execute(
+                """
+                SELECT 1
+                FROM pf_activity_test_cases tc
+                JOIN activities a ON a.act_id = tc.act_id
+                WHERE a.session_id = ?
+                LIMIT 1
+                """,
+                (self.session,),
+            ).fetchone()
+            return row is not None
+        except sqlite3.OperationalError:
+            return False
+
     def resolve_active_trace(self, attempt_id: str | None) -> ActiveTraceEntry | None:
         """Resolve an in-flight `ActiveTraceEntry` for `(self.store.path, self.session, attempt_id)`."""
         if not attempt_id:
@@ -781,6 +802,7 @@ class ValidationRunner:
             limit=dead_ends_limit,
         )
         recent_dead_ends = tuple(d.to_dict() for d in recent_de_objs)
+        has_tracked_tests = bool(staleness.stale_tests) or self._has_tracked_tests()
 
         return StatusReport(
             session_id=self.session,
@@ -796,6 +818,7 @@ class ValidationRunner:
             recent_dead_ends=recent_dead_ends,
             draft_evolution=draft_evo,
             enclosing_in_flight_act_id=staleness.enclosing_in_flight_act_id,
+            has_tracked_tests=has_tracked_tests,
         )
 
     def check(
@@ -826,6 +849,7 @@ class ValidationRunner:
             staleness = self.staleness.analyze(active_trace=active_trace, attempt_id=attempt_id)
             target_paths = ()
         recent = tuple(list_activities(self.store, self.session, limit=recent_limit))
+        has_tracked_tests = bool(staleness.stale_tests) or self._has_tracked_tests()
         return CheckReport(
             session_id=self.session,
             basis=basis,
@@ -835,6 +859,7 @@ class ValidationRunner:
             staleness=staleness,
             recent_activities=recent,
             enclosing_in_flight_act_id=staleness.enclosing_in_flight_act_id,
+            has_tracked_tests=has_tracked_tests,
         )
 
     def impact(

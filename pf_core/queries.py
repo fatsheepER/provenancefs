@@ -1203,24 +1203,65 @@ class FileQueries:
                 raise ValueError(f"unknown activity handle: {clean!r}")
             out = self.store.get_activity_output(clean) or {"stdout": "", "stderr": ""}
             return "activity", {"activity": act.to_dict(), "stdout": out["stdout"], "stderr": out["stderr"]}
-        row = self.resolve(clean, cwd=cwd)
-        vid = int(row["id"])
-        sem = self.store.get_version_semantics([vid]).get(vid)
-        notes = self.store.get_file_notes([vid]).get(vid, [])
+        with self.store.read_transaction():
+            _, explicit_ver = parse_file_ref(clean, cwd=cwd)
+            explicit_version = explicit_ver is not None
+            row = self.resolve(clean, cwd=cwd)
+            vid = int(row["id"])
+            resolved_path = str(row["path"])
+            sess = self.store.session(self.session)
+            basis_pub = int(sess["basis"])
+            change_row = self.db.execute(
+                "SELECT version FROM changes WHERE session = ? AND path = ?",
+                (self.session, resolved_path),
+            ).fetchone()
+            is_local_draft = bool(change_row is not None and int(change_row["version"]) == vid)
+            latest_pub = self._query_latest_trunk_pub_in_tx(resolved_path)
+            if latest_pub is not None:
+                latest_vid = int(latest_pub["id"])
+                trunk_head_handle: str | None = f"{resolved_path}@v{int(latest_pub['version'])}"
+                trunk_head_pub: int | None = int(latest_pub["publication"])
+                trunk_head_author: str | None = short_session_label(
+                    latest_pub["pub_session"], latest_pub["worker_id"]
+                )
+                trunk_head_deleted = int(latest_pub["mode"]) == 0
+                behind_trunk = (
+                    not explicit_version
+                    and latest_vid != vid
+                    and trunk_head_pub > basis_pub
+                )
+            else:
+                trunk_head_handle = None
+                trunk_head_pub = None
+                trunk_head_author = None
+                trunk_head_deleted = False
+                behind_trunk = False
+            sem = self.store.get_version_semantics([vid]).get(vid)
+            notes = self.store.get_file_notes([vid]).get(vid, [])
+            merge_parents = lineage(self.store, vid)
+            content = self.cat(clean, cwd=cwd)
         return (
             "version",
             {
-                "handle": f"{row['path']}@v{row['version']}",
+                "handle": f"{resolved_path}@v{row['version']}",
                 "version_id": vid,
-                "path": str(row["path"]),
+                "path": resolved_path,
                 "version": int(row["version"]),
                 "tier": int(row["tier"]),
                 "size": int(row["size"]),
                 "sha256_short": str(row["sha256"])[:7] if row["sha256"] else "none",
+                "explicit_version": explicit_version,
+                "is_local_draft": is_local_draft,
+                "basis_pub": basis_pub,
+                "trunk_head_handle": trunk_head_handle,
+                "trunk_head_pub": trunk_head_pub,
+                "trunk_head_author": trunk_head_author,
+                "trunk_head_deleted": trunk_head_deleted,
+                "behind_trunk": behind_trunk,
                 "symbols": list(format_symbol_tokens(sem)),
-                "merge_parents": lineage(self.store, vid),
+                "merge_parents": merge_parents,
                 "notes": notes,
-                "content": self.cat(clean, cwd=cwd),
+                "content": content,
             },
         )
 
@@ -1392,9 +1433,10 @@ class FileQueries:
         """Return read-only metadata for active peers with recent unpublished drafts (ZERO draft content leak).
 
         Filters to Tier 1 (`Tier.SOURCE`) drafts by default and enforces a 30-minute active window
-        (`max_idle_sec = 1800`). Classifies peers with zero directory hardcoding into:
-        - Tier A: (a) overlaps this session's drafts/touched paths, (b) editing/deleting an existing
-          trunk file (`base IS NOT NULL`), or (c) creating a file whose parent directory exists in trunk `history`.
+        (`max_idle_sec = 1800`). Classifies peers symmetrically with `DEAD_END` trunk-scope gating
+        (zero directory hardcoding) into:
+        - Tier A: (a) editing/deleting an existing trunk file (`base IS NOT NULL`), or
+          (b) creating a file whose parent directory exists in trunk `history` (including workspace root).
         - Tier B: creating a file in a new unpublished private directory outside trunk dirs.
         Sorted by `(tier, -mtime_ns)`.
         """
@@ -1435,8 +1477,11 @@ class FileQueries:
         if not rows:
             return []
 
+        idle_sids = self.store.idle_sessions()
         filtered_rows: list[sqlite3.Row] = []
         for r in rows:
+            if str(r["session"]) in idle_sids:
+                continue
             mode = int(r["mode"])
             if mode and stat.S_ISDIR(mode):
                 continue
@@ -1450,8 +1495,7 @@ class FileQueries:
         if not filtered_rows:
             return []
 
-        session_touched = self._session_touched_paths() if path_filter is None else path_filter
-        trunk_dirs = self._trunk_dirs_in_tx() if path_filter is None else set()
+        trunk_dirs = self._trunk_dirs_in_tx()
 
         vids = [int(r["version_id"]) for r in filtered_rows]
         sem_map = self.store.get_version_semantics(vids)
@@ -1463,12 +1507,7 @@ class FileQueries:
             sem = sem_map.get(int(r["version_id"]))
             sym_tokens = format_symbol_tokens(sem)
             action = "deleting" if mode == 0 else ("creating" if r["base"] is None else "editing")
-            is_tier_a = (
-                path_filter is not None
-                or rel in session_touched
-                or r["base"] is not None
-                or parent_path(rel) in trunk_dirs
-            )
+            is_tier_a = (r["base"] is not None) or (parent_path(rel) in trunk_dirs)
             peer_tier = "A" if is_tier_a else "B"
             peers.append(
                 InFlightPeer(
@@ -1516,7 +1555,7 @@ class FileQueries:
         self,
         touched_paths: Iterable[str] | None = None,
     ) -> tuple[list[PeerUpdateSummary], int]:
-        """Return unsynced peer trunk updates matching touched paths or live artifact upstream reads + other count."""
+        """Return unsynced peer trunk updates matching touched paths or Tier A derived upstream reads + other count."""
         sess = self.store.session(self.session)
         basis = int(sess["basis"])
         touched = set(touched_paths) if touched_paths is not None else self._session_touched_paths()
@@ -1557,7 +1596,7 @@ class FileQueries:
 
         from .staleness import StalenessEngine
 
-        upstream_by_art = StalenessEngine(self.store, self.session).live_artifact_upstream_reads()
+        upstream_by_art = StalenessEngine(self.store, self.session).live_artifact_upstream_reads(tier_a_only=True)
         artifact_upstream_paths: set[str] = set()
         for ups in upstream_by_art.values():
             artifact_upstream_paths.update(ups)
@@ -1677,15 +1716,101 @@ class FileQueries:
                 keys.append((PassiveNoticeKind.FILE_NOTE, k))
         return tuple(keys)
 
+    def _collect_artifact_upstream_candidates_in_tx(
+        self,
+        upstream_details: Mapping[str, Any],
+        *,
+        basis: int,
+        order_counter: list[int],
+    ) -> list[_PendingNotice]:
+        """Build Priority 6 `peer_update` notices ordered by ascending `(scope_rank, artifact_path)`."""
+        if not upstream_details:
+            return []
+
+        def _next_order() -> int:
+            val = order_counter[0]
+            order_counter[0] += 1
+            return val
+
+        ordered_infos = sorted(
+            upstream_details.values(),
+            key=lambda info: (int(info.scope_rank), str(info.artifact_path)),
+        )
+        candidates: list[_PendingNotice] = []
+        claimed_up_paths: set[str] = set()
+        pub_cache: dict[str, sqlite3.Row | None] = {}
+
+        for info in ordered_infos:
+            art_path = str(info.artifact_path)
+            for up_path in info.upstream_reads:
+                if up_path in claimed_up_paths:
+                    continue
+                if up_path not in pub_cache:
+                    pub_cache[up_path] = self._query_latest_trunk_pub_in_tx(up_path)
+                up_pub = pub_cache[up_path]
+                if (
+                    up_pub is None
+                    or up_pub["pub_session"] is None
+                    or str(up_pub["pub_session"]) == self.session
+                ):
+                    claimed_up_paths.add(up_path)
+                    continue
+                up_pub_id = int(up_pub["publication"])
+                if up_pub_id <= basis:
+                    claimed_up_paths.add(up_path)
+                    continue
+                up_vid = int(up_pub["id"])
+                up_key = f"{up_path}:{up_vid}"
+                if self._is_notice_delivered_in_tx(PassiveNoticeKind.PEER_UPDATE, up_key):
+                    claimed_up_paths.add(up_path)
+                    continue
+                claimed_up_paths.add(up_path)
+                up_handle = f"{up_path}@v{up_pub['version']}"
+                up_author = short_session_label(str(up_pub["pub_session"]), up_pub["worker_id"])
+                up_notes = list(dict.fromkeys(v for v in (up_pub["file_note"], up_pub["public_note"]) if v))
+                up_reason = str(up_pub["reason"] or "").strip()
+                up_msg = " | ".join(up_notes) if up_notes else up_reason
+                note_suffix = f' | "{_compact_note(up_msg, 120)}"' if up_msg else ""
+                up_inline_keys = self._inline_file_note_claim_keys(up_path, up_vid, up_notes)
+                line = (
+                    f"! peer update: {up_handle} [{up_author}, pub #{up_pub_id}] "
+                    f"upstream of {art_path}{note_suffix} (pf sync; pf show {up_handle})"
+                )
+                candidates.append(
+                    _PendingNotice(
+                        priority=6,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.PEER_UPDATE,
+                            path=up_path,
+                            line=line,
+                            metadata={
+                                "peer_handle": up_handle,
+                                "author": str(up_pub["pub_session"]),
+                                "author_label": up_author,
+                                "publication": up_pub_id,
+                                "matched_by": "artifact_upstream",
+                                "trigger_path": art_path,
+                                "artifact_path": art_path,
+                                "note": up_msg or None,
+                            },
+                        ),
+                        delivery_key=(PassiveNoticeKind.PEER_UPDATE, up_key),
+                        extra_claim_keys=up_inline_keys,
+                    )
+                )
+        return candidates
+
     def _collect_touch_candidates_in_tx(
         self,
         path: str,
         *,
         record_touch: bool = True,
         order_counter: list[int],
-        artifact_upstream_cache: dict[str, tuple[str, ...]] | None = None,
+        include_artifact_upstream: bool = True,
+        pending_touches: list[tuple[str, int]] | None = None,
     ) -> list[_PendingNotice]:
-        """Collect all eligible passive-notice candidates for `path` WITHOUT claiming deliveries."""
+        """Collect all eligible passive-notice candidates for `path` WITHOUT writing to SQLite."""
         candidates: list[_PendingNotice] = []
 
         def _next_order() -> int:
@@ -1706,11 +1831,17 @@ class FileQueries:
             """,
             (self.session, path),
         ).fetchone()
-        if record_touch and local_row is not None:
-            self.db.execute(
-                "INSERT OR IGNORE INTO named_touches(session, path, version) VALUES(?, ?, ?)",
-                (self.session, path, int(local_row["id"])),
+        if record_touch and local_row is not None and pending_touches is not None:
+            vid = int(local_row["id"])
+            already_touched = (
+                self.db.execute(
+                    "SELECT 1 FROM named_touches WHERE session = ? AND path = ? AND version = ?",
+                    (self.session, path, vid),
+                ).fetchone()
+                is not None
             )
+            if not already_touched:
+                pending_touches.append((path, vid))
 
         # ------------------------------------------------------------------
         # Priority 1 — Channel 1 Branch A: Conflict rescue (live `pf_conflicts`)
@@ -1773,6 +1904,8 @@ class FileQueries:
             max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
         )
         for peer in active_peers:
+            if peer.tier != "A":
+                continue
             inf_key = f"{peer.session_id}:{peer.path}"
             if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, inf_key):
                 continue
@@ -2014,69 +2147,56 @@ class FileQueries:
             )
 
         # ------------------------------------------------------------------
-        # Priority 6 — Tier 2 artifact causal upstream update (OS-level `pf_activity_reads`)
+        # Priority 6 — Derived file causal upstream update (OS-level `pf_activity_reads`)
         # ------------------------------------------------------------------
-        if local_row is not None and int(local_row["tier"]) == int(Tier.ARTIFACT):
-            if artifact_upstream_cache is None:
-                from .staleness import StalenessEngine
-
-                upstream_paths = StalenessEngine(self.store, self.session).live_artifact_upstream_reads([path]).get(
-                    path, ()
+        if (
+            include_artifact_upstream
+            and local_row is not None
+            and stat.S_ISREG(int(local_row["mode"]))
+        ):
+            mode_val = int(local_row["mode"])
+            is_candidate = int(local_row["tier"]) == int(Tier.ARTIFACT) or self.store.resolve_policy(
+                self.session
+            ).is_derived(path, mode=mode_val)
+            if is_candidate:
+                has_write_or_open = (
+                    self.db.execute(
+                        "SELECT 1 FROM pf_activity_writes WHERE path = ? AND version = ? LIMIT 1",
+                        (path, int(local_row["id"])),
+                    ).fetchone()
+                    is not None
+                    or self.db.execute(
+                        "SELECT 1 FROM activities WHERE session_id = ? AND ended_ns IS NULL LIMIT 1",
+                        (self.session,),
+                    ).fetchone()
+                    is not None
                 )
-            else:
-                upstream_paths = artifact_upstream_cache.get(path, ())
+                if has_write_or_open:
+                    from .staleness import StalenessEngine
 
-            for up_path in upstream_paths:
-                up_pub = self._query_latest_trunk_pub_in_tx(up_path)
-                if (
-                    up_pub is None
-                    or up_pub["pub_session"] is None
-                    or str(up_pub["pub_session"]) == self.session
-                ):
-                    continue
-                up_pub_id = int(up_pub["publication"])
-                if up_pub_id <= basis:
-                    continue
-                up_vid = int(up_pub["id"])
-                up_key = f"{up_path}:{up_vid}"
-                if self._is_notice_delivered_in_tx(PassiveNoticeKind.PEER_UPDATE, up_key):
-                    continue
-                up_handle = f"{up_path}@v{up_pub['version']}"
-                up_author = short_session_label(str(up_pub["pub_session"]), up_pub["worker_id"])
-                up_notes = list(dict.fromkeys(v for v in (up_pub["file_note"], up_pub["public_note"]) if v))
-                up_reason = str(up_pub["reason"] or "").strip()
-                up_msg = " | ".join(up_notes) if up_notes else up_reason
-                note_suffix = f' | "{_compact_note(up_msg, 120)}"' if up_msg else ""
-                up_inline_keys = self._inline_file_note_claim_keys(up_path, up_vid, up_notes)
-                line = (
-                    f"! peer update: {up_handle} [{up_author}, pub #{up_pub_id}] "
-                    f"upstream of {path}{note_suffix} (pf sync; pf show {up_handle})"
-                )
-                candidates.append(
-                    _PendingNotice(
-                        priority=6,
-                        order=_next_order(),
-                        notice=PassiveNotice(
-                            kind=PassiveNoticeKind.PEER_UPDATE,
-                            path=up_path,
-                            line=line,
-                            metadata={
-                                "peer_handle": up_handle,
-                                "author": str(up_pub["pub_session"]),
-                                "author_label": up_author,
-                                "publication": up_pub_id,
-                                "matched_by": "artifact_upstream",
-                                "trigger_path": path,
-                                "artifact_path": path,
-                                "note": up_msg or None,
-                            },
-                        ),
-                        delivery_key=(PassiveNoticeKind.PEER_UPDATE, up_key),
-                        extra_claim_keys=up_inline_keys,
+                    upstream_details = StalenessEngine(self.store, self.session).live_artifact_upstream_details(
+                        [path],
+                        tier_a_only=True,
                     )
-                )
+                    candidates.extend(
+                        self._collect_artifact_upstream_candidates_in_tx(
+                            upstream_details,
+                            basis=basis,
+                            order_counter=order_counter,
+                        )
+                    )
 
         return candidates
+
+    def _persist_pending_touches_in_tx(self, pending_touches: Sequence[tuple[str, int]]) -> None:
+        """Batch-persist collected `(path, version_id)` touches idempotently inside a write tx."""
+        if not pending_touches:
+            return
+        deduped_rows = list(dict.fromkeys((self.session, path, vid) for path, vid in pending_touches))
+        self.db.executemany(
+            "INSERT OR IGNORE INTO named_touches(session, path, version) VALUES(?, ?, ?)",
+            deduped_rows,
+        )
 
     def _finalize_candidates_in_tx(
         self,
@@ -2096,9 +2216,14 @@ class FileQueries:
         for cand in ordered:
             if cand.delivery_key in seen_keys or cand.delivery_key in covered_inline_keys:
                 continue
+            if self._is_notice_delivered_in_tx(cand.delivery_key[0], cand.delivery_key[1]):
+                continue
             seen_keys.add(cand.delivery_key)
             covered_inline_keys.update(cand.extra_claim_keys)
             deduped.append(cand)
+
+        if not deduped:
+            return PassiveContextResult(notices=(), text="")
 
         kept_indices, text = _cap_pf_context_indices(
             [c.notice.line for c in deduped],
@@ -2108,10 +2233,10 @@ class FileQueries:
         rendered: list[PassiveNotice] = []
         for idx in kept_indices:
             cand = deduped[idx]
-            self._claim_notice_delivery_in_tx(cand.delivery_key[0], cand.delivery_key[1])
-            for extra_kind, extra_key in cand.extra_claim_keys:
-                self._claim_notice_delivery_in_tx(extra_kind, extra_key)
-            rendered.append(cand.notice)
+            if self._claim_notice_delivery_in_tx(cand.delivery_key[0], cand.delivery_key[1]):
+                for extra_kind, extra_key in cand.extra_claim_keys:
+                    self._claim_notice_delivery_in_tx(extra_kind, extra_key)
+                rendered.append(cand.notice)
 
         return PassiveContextResult(notices=tuple(rendered), text=text)
 
@@ -2125,11 +2250,14 @@ class FileQueries:
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     ) -> list[PassiveNotice]:
         _ = touched_symbols
+        pending_touches: list[tuple[str, int]] = []
         candidates = self._collect_touch_candidates_in_tx(
             path,
             record_touch=record_touch,
             order_counter=[0],
+            pending_touches=pending_touches,
         )
+        self._persist_pending_touches_in_tx(pending_touches)
         res = self._finalize_candidates_in_tx(candidates, max_lines=max_lines, max_chars=max_chars)
         return list(res.notices)
 
@@ -2147,12 +2275,18 @@ class FileQueries:
         """Evaluate all high-SNR passive reminder channels when `session` reads or writes `path`."""
         _ = (op, touched_symbols)
         rel = normalize_workspace_path(path, cwd=cwd)
-        with self.store.transaction(invalidate_meta=False):
+        pending_touches: list[tuple[str, int]] = []
+        with self.store.read_transaction():
             candidates = self._collect_touch_candidates_in_tx(
                 rel,
                 record_touch=record_touch,
                 order_counter=[0],
+                pending_touches=pending_touches,
             )
+        if not pending_touches and not candidates:
+            return PassiveContextResult(notices=(), text="")
+        with self.store.transaction(invalidate_meta=False):
+            self._persist_pending_touches_in_tx(pending_touches)
             return self._finalize_candidates_in_tx(candidates, max_lines=max_lines, max_chars=max_chars)
 
     passive_context_for_path = on_file_touch
@@ -2184,40 +2318,66 @@ class FileQueries:
         if not norm_paths:
             return PassiveContextResult(notices=(), text="")
 
-        with self.store.transaction(invalidate_meta=False):
-            # Pre-check if any touched path is a live Tier 2 artifact so StalenessEngine runs at most once per batch.
-            artifact_paths: list[str] = []
-            for i in range(0, len(norm_paths), 400):
-                chunk = norm_paths[i : i + 400]
-                placeholders = ",".join("?" for _ in chunk)
-                for r in self.db.execute(
-                    f"""
-                    SELECT n.path
-                    FROM nodes n
-                    JOIN versions v ON v.id = n.version
-                    WHERE n.session = ? AND n.path IN ({placeholders}) AND v.tier = ?
-                    """,
-                    (self.session, *chunk, int(Tier.ARTIFACT)),
-                ).fetchall():
-                    artifact_paths.append(str(r["path"]))
-
-            upstream_cache: dict[str, tuple[str, ...]] = {}
-            if artifact_paths:
-                from .staleness import StalenessEngine
-
-                upstream_cache = StalenessEngine(self.store, self.session).live_artifact_upstream_reads(artifact_paths)
-
+        pending_touches: list[tuple[str, int]] = []
+        all_candidates: list[_PendingNotice] = []
+        with self.store.read_transaction():
             order_counter = [0]
-            all_candidates: list[_PendingNotice] = []
             for rel in norm_paths:
                 all_candidates.extend(
                     self._collect_touch_candidates_in_tx(
                         rel,
                         record_touch=record_touch,
                         order_counter=order_counter,
-                        artifact_upstream_cache=upstream_cache,
+                        include_artifact_upstream=False,
+                        pending_touches=pending_touches,
                     )
                 )
+
+            # Query Tier A derived upstream details once for the batch (covers Tier 1 [derived] and Tier 2).
+            candidate_paths: list[str] = []
+            has_any_activity = self.db.execute("SELECT 1 FROM activities LIMIT 1").fetchone() is not None
+            if has_any_activity:
+                policy = self.store.resolve_policy(self.session)
+                for i in range(0, len(norm_paths), 400):
+                    chunk = norm_paths[i : i + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for r in self.db.execute(
+                        f"""
+                        SELECT n.path, v.tier, v.mode
+                        FROM nodes n
+                        JOIN versions v ON v.id = n.version
+                        WHERE n.session = ? AND n.path IN ({placeholders}) AND v.mode != 0
+                        """,
+                        (self.session, *chunk),
+                    ).fetchall():
+                        rel_p = str(r["path"])
+                        mode_val = int(r["mode"])
+                        if stat.S_ISREG(mode_val) and (
+                            int(r["tier"]) == int(Tier.ARTIFACT) or policy.is_derived(rel_p, mode=mode_val)
+                        ):
+                            candidate_paths.append(rel_p)
+
+            if candidate_paths:
+                from .staleness import StalenessEngine
+
+                sess = self.store.session(self.session)
+                upstream_details = StalenessEngine(self.store, self.session).live_artifact_upstream_details(
+                    candidate_paths,
+                    tier_a_only=True,
+                )
+                all_candidates.extend(
+                    self._collect_artifact_upstream_candidates_in_tx(
+                        upstream_details,
+                        basis=int(sess["basis"]),
+                        order_counter=order_counter,
+                    )
+                )
+
+        if not pending_touches and not all_candidates:
+            return PassiveContextResult(notices=(), text="")
+
+        with self.store.transaction(invalidate_meta=False):
+            self._persist_pending_touches_in_tx(pending_touches)
             return self._finalize_candidates_in_tx(
                 all_candidates,
                 max_lines=max_lines,
@@ -2370,21 +2530,31 @@ class FileQueries:
         return out
 
     def draft_symbol_evolution(self) -> dict[str, dict[str, Any]]:
-        """Compute symbol evolution (base -> draft) and trunk-dir membership for each draft."""
+        """Compute symbol evolution (base -> draft), trunk-dir scope, and explicit derived flag for each draft."""
         evolution: dict[str, dict[str, Any]] = {}
         trunk_dirs = self._trunk_dirs_in_tx()
+        policy = self.store.resolve_policy(self.session)
         for d in self.store.drafts(self.session):
             path = str(d["path"])
             if path == "/":
                 continue
             vid = int(d["version_id"])
+            mode = int(d["mode"])
             base_vid = int(d["base_version_id"]) if d["base_version_id"] is not None else None
-            in_trunk_dir = (base_vid is not None) or (parent_path(path) in trunk_dirs)
+            parent = parent_path(path)
+            in_trunk_dir = (
+                (base_vid is not None)
+                or ("/" not in path)
+                or (parent in trunk_dirs)
+                or (parent == "" and "" in trunk_dirs)
+            )
+            is_explicit_derived = bool(mode) and stat.S_ISREG(mode) and policy.is_explicit_derived(path, mode=mode)
             if int(d["tier"]) != int(Tier.SOURCE):
                 evolution[path] = {
                     "changed_lines": f"tier2 ({d['size']}B)",
                     "symbols": [],
                     "in_trunk_dir": in_trunk_dir,
+                    "is_explicit_derived": is_explicit_derived,
                 }
                 continue
             draft_row = self.db.execute("SELECT * FROM versions WHERE id=?", (vid,)).fetchone()
@@ -2402,5 +2572,6 @@ class FileQueries:
                 "changed_lines": sem.changed_lines if sem is not None else "+0/-0",
                 "symbols": list(format_symbol_tokens(sem)),
                 "in_trunk_dir": in_trunk_dir,
+                "is_explicit_derived": is_explicit_derived,
             }
         return evolution

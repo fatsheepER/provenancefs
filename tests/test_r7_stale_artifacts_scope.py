@@ -120,7 +120,7 @@ def test_stale_artifact_four_scope_ranks_and_zero_hardcoding(tmp_path: Path) -> 
         unpublished = (
             "results/unpublished_in_trunk_dir.npz",  # Rank 1: unpublished in trunk dir `results`
             "scratch/unpublished_in_trunk_scratch.npz",  # Rank 1: `scratch` IS on trunk -> Tier A!
-            "root_unpublished.bin",  # Rank 2: unpublished at workspace root
+            "root_unpublished.npz",  # Rank 2: unpublished at workspace root (unambiguous derived)
             "aaa_private/sweep.npz",  # Rank 3: alphabetically first, but non-trunk dir -> Tier B
             "dev/out/jump.npz",  # Rank 3: non-trunk dir -> Tier B
             "results/nested_priv/tmp.npz",  # Rank 3: immediate parent `results/nested_priv` not on trunk
@@ -166,7 +166,7 @@ def test_stale_artifact_four_scope_ranks_and_zero_hardcoding(tmp_path: Path) -> 
             assert a.tier == "A"
 
         # Rank 2 (Tier A): unpublished at workspace root.
-        root_art = by_path["root_unpublished.bin"]
+        root_art = by_path["root_unpublished.npz"]
         assert root_art.in_trunk is False
         assert root_art.in_trunk_dir is True
         assert root_art.scope_rank == 2
@@ -187,7 +187,7 @@ def test_stale_artifact_four_scope_ranks_and_zero_hardcoding(tmp_path: Path) -> 
             "scratch/tracked.npz",
             "results/unpublished_in_trunk_dir.npz",
             "scratch/unpublished_in_trunk_scratch.npz",
-            "root_unpublished.bin",
+            "root_unpublished.npz",
             "aaa_private/sweep.npz",
             "dev/out/jump.npz",
             "results/nested_priv/tmp.npz",
@@ -505,19 +505,21 @@ def test_readonly_replay_tb4_r1_4_2_pf_003(tmp_path: Path) -> None:
         assert "results/walk.npz@" in head_18
         assert head_18.index("results/walk.npz@") < head_18.index("dev/out/jump.npz@")
 
-        # w3: 2 trunk artifacts (`results/{run,walk}.npz`) + 32 private `scratch/*` artifacts.
+        # w3: 2 trunk artifacts (`results/{run,walk}.npz`) + 31 private `scratch/*` artifacts
+        # (`scratch/dt05/walk.log` was historical Rule-2 Tier-2 log, excluded by Axis 2).
         runner_w3 = ValidationRunner(store, "w3", ws)
         rep_w3 = runner_w3.status()
         arts_w3 = rep_w3.staleness.stale_artifacts
-        assert len(arts_w3) == 34
+        assert len(arts_w3) == 33
+        assert "scratch/dt05/walk.log" not in {a.artifact_path for a in arts_w3}
         assert [a.artifact_path for a in arts_w3[:2]] == ["results/run.npz", "results/walk.npz"]
         assert all(a.scope_rank == 0 and a.tier == "A" for a in arts_w3[:2])
         assert all(a.scope_rank == 3 and a.tier == "B" for a in arts_w3[2:])
 
         txt_w3 = format_status_text(rep_w3, show_all=False)
-        assert "stale_artifacts: 2 (+32 local)" in txt_w3
+        assert "stale_artifacts: 2 (+31 local)" in txt_w3
         assert "STALE ARTIFACTS (2):" in txt_w3
-        assert "+32 unpublished local stale artifact(s) outside trunk dirs (pf status --all)" in txt_w3
+        assert "+31 unpublished local stale artifact(s) outside trunk dirs (pf status --all)" in txt_w3
 
         # w1: 0 stale artifacts.
         runner_w1 = ValidationRunner(store, "w1", ws)

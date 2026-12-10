@@ -104,6 +104,7 @@ class EphemeralSnapshotView:
         self._upper_children: dict[str, set[str]] = {}
         self._whiteouts: set[str] = set()
         self._opaque_dirs: set[str] = set()
+        self._dir_links_cache: dict[str, int] = {}
         self._nodes_by_inode: dict[int, _SnapEntry] = {}
         self._handles: dict[int, _SnapHandle] = {}
         self._next_fh = 1
@@ -222,9 +223,7 @@ class EphemeralSnapshotView:
                 if not names:
                     self._upper_children.pop(parent, None)
 
-    def _is_lower_hidden(self, key: str) -> bool:
-        if key in self._whiteouts:
-            return True
+    def _has_opaque_or_hidden_ancestor(self, key: str) -> bool:
         for anc in _ancestors(key):
             if anc in self._whiteouts or anc in self._opaque_dirs:
                 return True
@@ -233,16 +232,37 @@ class EphemeralSnapshotView:
                 return True
         return False
 
+    def _discard_descendant_markers(self, key: str) -> None:
+        if key not in self._lower:
+            return
+        prefix = "/" if key == "/" else f"{key}/"
+        if self._opaque_dirs:
+            for k in [p for p in self._opaque_dirs if p.startswith(prefix)]:
+                self._opaque_dirs.discard(k)
+        if self._whiteouts:
+            for k in [p for p in self._whiteouts if p.startswith(prefix)]:
+                self._whiteouts.discard(k)
+
+    def _invalidate_dir_links(self, *keys: str | None, include_descendants: bool = False) -> None:
+        if not self._dir_links_cache:
+            return
+        for key in keys:
+            if key is None:
+                continue
+            self._dir_links_cache.pop(key, None)
+            if include_descendants:
+                if key == "/":
+                    self._dir_links_cache.clear()
+                    return
+                prefix = f"{key}/"
+                for k in [p for p in self._dir_links_cache if p.startswith(prefix)]:
+                    self._dir_links_cache.pop(k, None)
+
+    def _is_lower_hidden(self, key: str) -> bool:
+        return key in self._whiteouts or self._has_opaque_or_hidden_ancestor(key)
+
     def _is_dir_lower_opaque(self, key: str) -> bool:
-        if key in self._opaque_dirs or key in self._whiteouts:
-            return True
-        for anc in _ancestors(key):
-            if anc in self._opaque_dirs or anc in self._whiteouts:
-                return True
-            u_anc = self._upper.get(anc)
-            if u_anc is not None and not stat.S_ISDIR(u_anc.mode):
-                return True
-        return False
+        return key in self._opaque_dirs or key in self._whiteouts or self._has_opaque_or_hidden_ancestor(key)
 
     def _lookup_or_none(self, key: str) -> _SnapEntry | None:
         for anc in _ancestors(key):
@@ -380,6 +400,9 @@ class EphemeralSnapshotView:
 
     def directory_links(self, path: str) -> int:
         key = path_key(path)
+        cached = self._dir_links_cache.get(key)
+        if cached is not None:
+            return cached
         entry = self._lookup(key)
         if not stat.S_ISDIR(entry.mode):
             return 1
@@ -388,7 +411,9 @@ class EphemeralSnapshotView:
             c = self._lookup_or_none(child_path(key, name))
             if c is not None and stat.S_ISDIR(c.mode):
                 subdirs += 1
-        return 2 + subdirs
+        links = 2 + subdirs
+        self._dir_links_cache[key] = links
+        return links
 
     def opendir(self, path: str) -> int:
         entry = self._lookup(path)
@@ -500,8 +525,11 @@ class EphemeralSnapshotView:
             mtime_ns=time.time_ns(),
             live_path=key,
         )
-        self._opaque_dirs.add(key)
+        if key in self._lower and not self._has_opaque_or_hidden_ancestor(key):
+            self._opaque_dirs.add(key)
         self._put_upper(key, entry)
+        self._invalidate_dir_links(parent_path(key))
+        self._invalidate_dir_links(key, include_descendants=True)
 
     def symlink(self, target: str, source: str) -> None:
         key = path_key(target)
@@ -560,7 +588,8 @@ class EphemeralSnapshotView:
         if stat.S_ISDIR(entry.mode):
             fail(errno.EISDIR, path)
         self._del_upper(key)
-        self._whiteouts.add(key)
+        if key in self._lower and not self._has_opaque_or_hidden_ancestor(key):
+            self._whiteouts.add(key)
         if self._has_open_handles(entry.inode):
             detached = entry.clone_for_upper(live_path=None)
             self._nodes_by_inode[detached.inode] = detached
@@ -578,9 +607,13 @@ class EphemeralSnapshotView:
         if self.children(key):
             fail(errno.ENOTEMPTY, path)
         self._del_upper(key)
-        self._whiteouts.add(key)
         self._opaque_dirs.discard(key)
+        self._discard_descendant_markers(key)
+        if key in self._lower and not self._has_opaque_or_hidden_ancestor(key):
+            self._whiteouts.add(key)
         self._nodes_by_inode.pop(entry.inode, None)
+        self._invalidate_dir_links(parent_path(key))
+        self._invalidate_dir_links(key, include_descendants=True)
 
     def rename(self, old: str, new: str, *, noreplace: bool = False) -> None:
         old_key = path_key(old)
@@ -612,17 +645,24 @@ class EphemeralSnapshotView:
             # Collect subtree and move recursively in upper layer.
             child_names = self.children(old_key)
             new_dir = src.clone_for_upper(live_path=new_key)
-            self._opaque_dirs.add(new_key)
+            if new_key in self._lower and not self._has_opaque_or_hidden_ancestor(new_key):
+                self._opaque_dirs.add(new_key)
             self._put_upper(new_key, new_dir)
             for name in child_names:
                 self.rename(child_path(old_key, name), child_path(new_key, name))
             self._del_upper(old_key)
-            self._whiteouts.add(old_key)
+            self._opaque_dirs.discard(old_key)
+            self._discard_descendant_markers(old_key)
+            if old_key in self._lower and not self._has_opaque_or_hidden_ancestor(old_key):
+                self._whiteouts.add(old_key)
+            self._invalidate_dir_links(parent_path(old_key), parent_path(new_key))
+            self._invalidate_dir_links(old_key, new_key, include_descendants=True)
             return
 
         moved = src.clone_for_upper(live_path=new_key)
         self._del_upper(old_key)
-        self._whiteouts.add(old_key)
+        if old_key in self._lower and not self._has_opaque_or_hidden_ancestor(old_key):
+            self._whiteouts.add(old_key)
         self._put_upper(new_key, moved)
 
     def flush(self, fh: int) -> None:
@@ -649,6 +689,9 @@ class EphemeralSnapshotView:
         self._handles.clear()
         self._upper.clear()
         self._upper_children.clear()
+        self._whiteouts.clear()
+        self._opaque_dirs.clear()
+        self._dir_links_cache.clear()
         self._nodes_by_inode.clear()
         _rmtree_force(self.upper_dir)
 
@@ -907,7 +950,28 @@ class MountedSnapshot:
         self.fallback_to_private = fallback_to_private
         self.upper_root = Path(upper_root).resolve() if upper_root is not None else None
         self.ready_timeout = ready_timeout
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self.log_path: Path | None = None
+
+    def _read_log_tail(self, max_bytes: int = 8192) -> str:
+        if self.log_path is None:
+            return ""
+        try:
+            with self.log_path.open("rb") as fp:
+                fp.seek(0, os.SEEK_END)
+                size = fp.tell()
+                if size > max_bytes:
+                    fp.seek(-max_bytes, os.SEEK_END)
+                else:
+                    fp.seek(0)
+                return fp.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def _cleanup_log_file(self) -> None:
+        if self.log_path is not None:
+            _unlink_force(self.log_path)
+            self.log_path = None
 
     def start(self) -> MountedSnapshot:
         effective_allow, _ = resolve_allow_other(self.allow_other, fallback_to_private=self.fallback_to_private)
@@ -935,45 +999,69 @@ class MountedSnapshot:
         if self.upper_root is not None:
             cmd.extend(["--upper-root", str(self.upper_root)])
 
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + self.ready_timeout
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                out, err = self._proc.communicate(timeout=2.0)
-                raise RuntimeError(
-                    f"pf_core.snapshot_view exited prematurely (rc={self._proc.returncode}): stdout={out!r} stderr={err!r}"
-                )
+        log_dir = self.upper_root if self.upper_root is not None else (self.database.parent / "snapshots-tmp")
+        log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f"pf-snap-p{self.publication}-",
+            suffix=".log",
+            dir=log_dir,
+            delete=False,
+        ) as log_fh:
+            self.log_path = Path(log_fh.name)
             try:
-                cur_dev = os.stat(self.mountpoint).st_dev
-            except OSError:
-                cur_dev = parent_dev
-            if cur_dev != parent_dev:
-                return self
-            time.sleep(0.05)
+                self._proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+            except BaseException:
+                self._cleanup_log_file()
+                raise
 
-        self.stop()
-        raise TimeoutError(f"Timed out waiting for libfuse3 snapshot mount at {self.mountpoint}")
+        try:
+            deadline = time.monotonic() + self.ready_timeout
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    rc = self._proc.returncode
+                    tail = self._read_log_tail()
+                    self._proc = None
+                    self._cleanup_log_file()
+                    raise RuntimeError(
+                        f"pf_core.snapshot_view exited prematurely (rc={rc}): output={tail!r}"
+                    )
+                try:
+                    cur_dev = os.stat(self.mountpoint).st_dev
+                except OSError:
+                    cur_dev = parent_dev
+                if cur_dev != parent_dev:
+                    return self
+                time.sleep(0.05)
+
+            tail = self._read_log_tail()
+            self.stop()
+            raise TimeoutError(
+                f"Timed out waiting for libfuse3 snapshot mount at {self.mountpoint}"
+                + (f": output={tail!r}" if tail else "")
+            )
+        except BaseException:
+            if self._proc is not None or self.log_path is not None:
+                self.stop()
+            raise
 
     def stop(self) -> None:
-        if self._proc is None:
-            return
+        proc = self._proc
         try:
-            unmount_path(self.mountpoint, lazy_fallback=True)
-            try:
-                self._proc.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                self._proc.terminate()
+            if proc is not None:
+                unmount_path(self.mountpoint, lazy_fallback=True)
                 try:
-                    self._proc.wait(timeout=5.0)
+                    proc.wait(timeout=10.0)
                 except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    self._proc.wait(timeout=5.0)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
         finally:
-            if self._proc.stdout:
-                self._proc.stdout.close()
-            if self._proc.stderr:
-                self._proc.stderr.close()
             self._proc = None
+            self._cleanup_log_file()
 
     def __enter__(self) -> MountedSnapshot:
         return self.start()

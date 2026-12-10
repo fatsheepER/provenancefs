@@ -39,6 +39,7 @@ from .reconcile import _includes, short_session_label
 from .store import Store, _utc_now_iso, parent_path
 
 _DEAD_END_NUM_RE = re.compile(r"^d([1-9][0-9]*)$")
+MAX_DEAD_END_DIFF_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,7 +447,16 @@ def discard(
 
         final_targets = tuple(target_file_paths if target_file_paths else selected)
         diff_text = "".join(diff_blocks)
-        diff_sha = store.ingest_tier1(diff_text.encode("utf-8"))[0] if diff_text else None
+        diff_raw = diff_text.encode("utf-8")
+        if len(diff_raw) > MAX_DEAD_END_DIFF_BYTES:
+            trunc_notice = (
+                f"\n... [diff truncated at {MAX_DEAD_END_DIFF_BYTES} bytes; "
+                f"{len(selected)} discarded path(s)]\n"
+            )
+            keep_bytes = max(0, MAX_DEAD_END_DIFF_BYTES - len(trunc_notice.encode("utf-8")))
+            diff_text = diff_raw[:keep_bytes].decode("utf-8", errors="ignore") + trunc_notice
+            diff_raw = diff_text.encode("utf-8")
+        diff_sha = store.ingest_tier1(diff_raw)[0] if diff_raw else None
         last_failed_act_id, last_exit_code = _find_last_failed_activity(store, sid, final_targets)
 
         dead_end_id = _allocate_dead_end_id_in_tx(store)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from .contracts import Tier
@@ -17,6 +17,7 @@ from .staleness import ImpactReport
 PF_CLI_VERSION = "0.2.0"
 
 DEFAULT_CMD_PREVIEW_CHARS = 120
+DEFAULT_DISPLAY_PATH_CHARS = 120
 DEFAULT_STATUS_DRAFTS_LIMIT = 8
 DEFAULT_STATUS_PEER_UPDATES_LIMIT = 5
 DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
@@ -26,6 +27,10 @@ DEFAULT_STATUS_DEAD_ENDS_LIMIT = 3
 DEFAULT_STATUS_DEAD_END_PATHS_LIMIT = 3
 DEFAULT_STATUS_HELP_LIMIT = 2
 DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT = 3
+DEFAULT_MUTATION_STALE_TESTS_LIMIT = 5
+_TRACK_TESTS_HINT = (
+    "Use `pf run --check -- <cmd>` or `pf.toml [tests]` to track custom verification scripts"
+)
 
 _TOON_SCALAR_UNSAFE_RE = re.compile(r'[:\"\\\n\r\t]')
 _TOON_CELL_UNSAFE_RE = re.compile(r'[,:\"\\\n\r\t]')
@@ -38,9 +43,61 @@ def compact_text(text: Any, limit: int = 160) -> str:
     return cleaned[: max(0, limit - 3)] + "..."
 
 
+def _escape_path_controls(raw: str) -> str:
+    out: list[str] = []
+    for ch in raw:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def format_display_path(path: Any, *, max_len: int | None = DEFAULT_DISPLAY_PATH_CHARS) -> str:
+    """Escape control characters (e.g. embedded newlines) and bound pathological path lengths for text CLI output."""
+    escaped = _escape_path_controls(str(path or ""))
+    if max_len is None or len(escaped) <= max_len:
+        return escaped
+    if max_len <= 5:
+        return escaped[:max_len]
+    tail_len = min(40, max(8, (max_len - 3) // 3))
+    head_len = max(1, max_len - 3 - tail_len)
+    return f"{escaped[:head_len]}...{escaped[-tail_len:]}"
+
+
+def format_display_handle(handle: Any, *, max_len: int | None = DEFAULT_DISPLAY_PATH_CHARS) -> str:
+    """Sanitize and bound `path@vN` handles while preserving the `@vN` version suffix."""
+    text = str(handle or "")
+    idx = text.rfind("@v")
+    if idx > 0 and text[idx + 2 :].isdigit():
+        suffix = text[idx:]
+        path_max = None if max_len is None else max(16, max_len - len(suffix))
+        return f"{format_display_path(text[:idx], max_len=path_max)}{suffix}"
+    return format_display_path(text, max_len=max_len)
+
+
 def _is_bare_dir_draft(draft: Any) -> bool:
     mode = getattr(draft, "mode", 0)
     return bool(mode) and stat.S_ISDIR(int(mode))
+
+
+def _report_has_tracked_tests(report: Any) -> bool:
+    explicit = getattr(report, "has_tracked_tests", None)
+    if explicit is not None:
+        return bool(explicit)
+    staleness = getattr(report, "staleness", None)
+    if staleness is not None and getattr(staleness, "stale_tests", ()):
+        return True
+    return any(
+        getattr(act, "test_result", None) is not None
+        for act in (getattr(report, "recent_activities", ()) or ())
+    )
 
 
 def _is_silent_dead_end(item: dict[str, Any]) -> bool:
@@ -50,7 +107,8 @@ def _is_silent_dead_end(item: dict[str, Any]) -> bool:
 
 
 def _format_dead_end_paths(paths: Sequence[Any] | None, *, show_all: bool) -> str:
-    clean = [str(p) for p in (paths or ()) if p]
+    path_limit = None if show_all else DEFAULT_DISPLAY_PATH_CHARS
+    clean = [format_display_path(p, max_len=path_limit) for p in (paths or ()) if p]
     if not clean:
         return "-"
     if show_all or len(clean) <= DEFAULT_STATUS_DEAD_END_PATHS_LIMIT:
@@ -73,17 +131,86 @@ def _stale_artifact_sort_key(art: Any) -> tuple[int, str]:
     return (3, path)
 
 
-def _split_stale_artifacts_by_tier(stale_artifacts: Sequence[Any]) -> tuple[list[Any], list[Any]]:
-    ordered = sorted(stale_artifacts, key=_stale_artifact_sort_key)
+def _stale_test_sort_key(test: Any) -> tuple[int, str, str]:
+    rank = getattr(test, "scope_rank", None)
+    nodeid = str(getattr(test, "nodeid", ""))
+    framework = str(getattr(test, "framework", ""))
+    if rank is not None:
+        return (int(rank), nodeid, framework)
+    file_path = getattr(test, "file_path", None)
+    if not file_path or "/" not in str(file_path):
+        return (2, nodeid, framework)
+    if getattr(test, "in_trunk", False):
+        return (0, nodeid, framework)
+    if getattr(test, "in_trunk_dir", True):
+        return (1, nodeid, framework)
+    if framework == "script":
+        return (3, nodeid, framework)
+    return (2, nodeid, framework)
+
+
+def _split_by_tier(
+    items: Sequence[Any],
+    sort_key_fn: Callable[[Any], tuple[Any, ...]],
+) -> tuple[list[Any], list[Any]]:
+    ordered = sorted(items, key=sort_key_fn)
     tier_a: list[Any] = []
     tier_b: list[Any] = []
-    for art in ordered:
-        t = getattr(art, "tier", None)
-        if t == "B" or (t is None and _stale_artifact_sort_key(art)[0] >= 3):
-            tier_b.append(art)
+    for item in ordered:
+        t = getattr(item, "tier", None)
+        if t == "B" or (t is None and int(sort_key_fn(item)[0]) >= 3):
+            tier_b.append(item)
         else:
-            tier_a.append(art)
+            tier_a.append(item)
     return tier_a, tier_b
+
+
+def _split_stale_artifacts_by_tier(stale_artifacts: Sequence[Any]) -> tuple[list[Any], list[Any]]:
+    return _split_by_tier(stale_artifacts, _stale_artifact_sort_key)
+
+
+def _split_stale_tests_by_tier(stale_tests: Sequence[Any]) -> tuple[list[Any], list[Any]]:
+    return _split_by_tier(stale_tests, _stale_test_sort_key)
+
+
+def _append_tiered_stale_section(
+    lines: list[str],
+    header: str,
+    tier_a: Sequence[Any],
+    tier_b: Sequence[Any],
+    *,
+    show_all: bool,
+    limit: int,
+    zero_tier_a_msg: str,
+    tier_b_footer_noun: str,
+    emit_when_empty: bool,
+) -> None:
+    if show_all:
+        if not tier_a and not tier_b and not emit_when_empty:
+            return
+        _append_section_lines(
+            lines,
+            header,
+            [item.format_compact() for item in (*tier_a, *tier_b)],
+            limit=None,
+        )
+    elif not tier_a and not tier_b:
+        if emit_when_empty:
+            lines.append(f"{header}: none")
+    elif not tier_a and tier_b:
+        lines.append(f"{header} (0): +{len(tier_b)} {zero_tier_a_msg}")
+    elif len(tier_a) == 1 and not tier_b:
+        lines.append(f"{header}: {tier_a[0].format_compact()}")
+    else:
+        lines.append(f"{header} ({len(tier_a)}):")
+        for item in tier_a[:limit]:
+            lines.append(f"  {item.format_compact()}")
+        if len(tier_a) > limit:
+            lines.append(f"  ... (+{len(tier_a) - limit} more; run `pf status --all`)")
+        if tier_b:
+            lines.append(
+                f"  +{len(tier_b)} unpublished local {tier_b_footer_noun} outside trunk dirs (pf status --all)"
+            )
 
 
 def _append_section_lines(
@@ -232,55 +359,49 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         if tier_b_stale
         else str(len(tier_a_stale))
     )
+    tier_a_tests, tier_b_tests = _split_stale_tests_by_tier(report.staleness.stale_tests)
+    stale_test_summary = (
+        f"{len(tier_a_tests)} (+{len(tier_b_tests)} local)"
+        if tier_b_tests
+        else str(len(tier_a_tests))
+    )
     behind = f" (behind by {report.trunk_head - report.basis})" if report.behind_trunk else ""
     lines: list[str] = [
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
             f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
-            f"| stale_tests: {len(report.staleness.stale_tests)}"
+            f"| stale_tests: {stale_test_summary}"
         ),
     ]
 
     # 1. CONFLICTS (highest urgency).
+    path_limit = None if show_all else DEFAULT_DISPLAY_PATH_CHARS
     conflicts = tuple(getattr(report, "conflicts", ()) or ())
     if conflicts:
         conf_items = []
         for c in conflicts:
             peer_label = (c.get("peer") or {}).get("author_label") or "peer"
+            c_path = format_display_path(c.get("path"), max_len=path_limit)
+            c_draft = format_display_handle(c.get("draft"), max_len=path_limit) if c.get("draft") else "absent"
+            c_pub = format_display_handle(c.get("public"), max_len=path_limit) if c.get("public") else "absent"
             conf_items.append(
-                f"{c.get('path')} [{c.get('kind')}] draft={c.get('draft') or 'absent'} "
-                f"vs public={c.get('public') or 'absent'} ({peer_label})"
+                f"{c_path} [{c.get('kind')}] draft={c_draft} "
+                f"vs public={c_pub} ({peer_label})"
             )
         _append_section_lines(lines, "CONFLICTS", conf_items)
 
     # 2. STALE ARTIFACTS (Tier A default max 5 + Tier B collapsed summary; lossless on --all).
-    if show_all:
-        _append_section_lines(
-            lines,
-            "STALE ARTIFACTS",
-            [a.format_compact() for a in (*tier_a_stale, *tier_b_stale)],
-            limit=None,
-        )
-    elif not tier_a_stale and not tier_b_stale:
-        lines.append("STALE ARTIFACTS: none")
-    elif not tier_a_stale and tier_b_stale:
-        lines.append(
-            f"STALE ARTIFACTS (0): +{len(tier_b_stale)} unpublished local outside trunk dirs (pf status --all)"
-        )
-    elif len(tier_a_stale) == 1 and not tier_b_stale:
-        lines.append(f"STALE ARTIFACTS: {tier_a_stale[0].format_compact()}")
-    else:
-        lines.append(f"STALE ARTIFACTS ({len(tier_a_stale)}):")
-        for art in tier_a_stale[:DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT]:
-            lines.append(f"  {art.format_compact()}")
-        if len(tier_a_stale) > DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT:
-            lines.append(
-                f"  ... (+{len(tier_a_stale) - DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT} more; run `pf status --all`)"
-            )
-        if tier_b_stale:
-            lines.append(
-                f"  +{len(tier_b_stale)} unpublished local stale artifact(s) outside trunk dirs (pf status --all)"
-            )
+    _append_tiered_stale_section(
+        lines,
+        "STALE ARTIFACTS",
+        tier_a_stale,
+        tier_b_stale,
+        show_all=show_all,
+        limit=DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
+        zero_tier_a_msg="unpublished local outside trunk dirs (pf status --all)",
+        tier_b_footer_noun="stale artifact(s)",
+        emit_when_empty=True,
+    )
 
     # 3. PEER UPDATES (default max 5; collapse non-overlapping unsynced peer files).
     peer_updates = tuple(getattr(report, "peer_updates", ()) or ())
@@ -294,8 +415,9 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             delta_str = f"{', '.join(syms[:4])} ({cl})" if syms else cl
             note = p.get("note") or p.get("reason") or ""
             note_part = f' | "{compact_text(note, 100)}"' if note else ""
+            peer_handle = format_display_handle(p.get("peer_handle"), max_len=path_limit)
             peer_items.append(
-                f"{p.get('peer_handle')} [{p.get('author_label')}, pub #{p.get('publication')}] {delta_str}{note_part}"
+                f"{peer_handle} [{p.get('author_label')}, pub #{p.get('publication')}] {delta_str}{note_part}"
             )
         if len(peer_updates) > p_limit:
             peer_items.append(f"... (+{len(peer_updates) - p_limit} more; run `pf status --all`)")
@@ -309,7 +431,8 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         def _fmt_in_flight(item: dict[str, Any]) -> str:
             syms = item.get("symbols") or []
             sym_part = f" ({', '.join(syms[:4])})" if syms else ""
-            return f"{item.get('author_label')} {item.get('action')} {item.get('path')}{sym_part} [unpublished]"
+            disp_path = format_display_path(item.get("path"), max_len=path_limit)
+            return f"{item.get('author_label')} {item.get('action')} {disp_path}{sym_part} [unpublished]"
 
         tier_a = [item for item in in_flight if item.get("tier", "A") != "B"]
         tier_b = [item for item in in_flight if item.get("tier", "A") == "B"]
@@ -335,16 +458,16 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
                     f"  +{len(tier_b)} unpublished peer draft(s) outside trunk dirs (pf status --all)"
                 )
 
-    # 5. DRAFTS (default max 8, prioritizing existing trunk paths/dirs & Tier 2 artifacts).
+    # 5. DRAFTS (default max 8, prioritizing trunk edits, explicit derived, and trunk-dir/root drafts).
     draft_evo: dict[str, dict[str, Any]] = getattr(report, "draft_evolution", {}) or {}
     if visible_drafts:
         def _draft_sort_key(d: Any) -> tuple[int, str]:
             evo = draft_evo.get(d.path) or {}
             if getattr(d, "base_version", None) is not None:
                 return (0, d.path)
-            if getattr(d, "tier", None) == Tier.ARTIFACT:
+            if bool(evo.get("is_explicit_derived")):
                 return (1, d.path)
-            if evo.get("in_trunk_dir"):
+            if evo.get("in_trunk_dir") or "/" not in str(getattr(d, "path", "")):
                 return (2, d.path)
             return (3, d.path)
 
@@ -355,17 +478,21 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             evo_parts: list[str] = [d.tier.label]
             if d.deleted:
                 evo_parts.append("deleted")
-            elif evo:
-                cl = evo.get("changed_lines")
-                syms = evo.get("symbols") or []
-                if cl:
-                    evo_parts.append(str(cl))
-                if syms:
-                    shown_s = " ".join(str(s) for s in syms[:4])
-                    if len(syms) > 4:
-                        shown_s += f" (+{len(syms) - 4})"
-                    evo_parts.append(shown_s)
-            draft_items.append(f"{d.handle} [{', '.join(evo_parts)}]")
+            else:
+                if d.tier == Tier.SOURCE and evo and evo.get("is_explicit_derived"):
+                    evo_parts.append("derived")
+                if evo:
+                    cl = evo.get("changed_lines")
+                    syms = evo.get("symbols") or []
+                    if cl:
+                        evo_parts.append(str(cl))
+                    if syms:
+                        shown_s = " ".join(str(s) for s in syms[:4])
+                        if len(syms) > 4:
+                            shown_s += f" (+{len(syms) - 4})"
+                        evo_parts.append(shown_s)
+            draft_handle = format_display_handle(d.handle, max_len=path_limit)
+            draft_items.append(f"{draft_handle} [{', '.join(evo_parts)}]")
         _append_section_lines(
             lines,
             "DRAFTS",
@@ -375,14 +502,18 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
     else:
         lines.append("DRAFTS: none")
 
-    # 6. STALE TESTS (case-level outcomes from test_parsers plugins, default max 10).
-    if report.staleness.stale_tests:
-        _append_section_lines(
-            lines,
-            "STALE TESTS",
-            [t.format_compact() for t in report.staleness.stale_tests],
-            limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
-        )
+    # 6. STALE TESTS (Tier A default max 10 + Tier B collapsed summary; lossless on --all).
+    _append_tiered_stale_section(
+        lines,
+        "STALE TESTS",
+        tier_a_tests,
+        tier_b_tests,
+        show_all=show_all,
+        limit=DEFAULT_STATUS_STALE_TESTS_LIMIT,
+        zero_tier_a_msg="unpublished local stale test(s) outside trunk dirs (pf status --all)",
+        tier_b_footer_noun="stale test(s)",
+        emit_when_empty=False,
+    )
 
     # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
     raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
@@ -421,6 +552,10 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
         hints.append("Rebuild stale artifacts or re-run stale tests directly to refresh lineage")
     if recent_de:
         hints.append("Run `pf show <dN>` to inspect a dead-end diff and failed output")
+    if not _report_has_tracked_tests(report) and (
+        visible_drafts or getattr(report, "recent_activities", ())
+    ):
+        hints.append(_TRACK_TESTS_HINT)
     hints = hints[:DEFAULT_STATUS_HELP_LIMIT]
     if hints:
         lines.append("help:")
@@ -443,10 +578,11 @@ def format_impact_text(report: ImpactReport) -> str:
         [a.format_compact() for a in ordered_stale],
     )
     if report.stale_tests:
+        ordered_stale_tests = sorted(report.stale_tests, key=_stale_test_sort_key)
         _append_section_lines(
             lines,
             "STALE TESTS",
-            [t.format_compact() for t in report.stale_tests],
+            [t.format_compact() for t in ordered_stale_tests],
         )
     if report.fresh_artifacts:
         _append_section_lines(
@@ -477,10 +613,11 @@ def format_check_text(report: Any) -> str:
         [a.format_compact() for a in ordered_stale],
     )
     if report.staleness.stale_tests:
+        ordered_stale_tests = sorted(report.staleness.stale_tests, key=_stale_test_sort_key)
         _append_section_lines(
             lines,
             "STALE TESTS",
-            [t.format_compact() for t in report.staleness.stale_tests],
+            [t.format_compact() for t in ordered_stale_tests],
         )
     if report.recent_activities:
         act_items = [
@@ -497,6 +634,8 @@ def format_check_text(report: Any) -> str:
     )
     if enclosing_act_id:
         lines.append(f"note: enclosing activity {enclosing_act_id} is still running")
+    if not _report_has_tracked_tests(report):
+        lines.append(f"help: {_TRACK_TESTS_HINT}")
     return "\n".join(lines) + "\n"
 
 
@@ -562,6 +701,26 @@ def _format_freshness_summary(freshness: dict[str, Any] | None) -> str | None:
     return f"fresh vs {head_tag} ({total}/{total} input(s) match trunk: {', '.join(shown)}{more})"
 
 
+def _append_conflict_producer_lines(
+    lines: list[str],
+    side: str,
+    producer: dict[str, Any],
+    *,
+    fallback_ver: dict[str, Any] | None = None,
+) -> None:
+    cmd = compact_text(producer.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
+    lines.append(
+        f"  {side} producer: {producer.get('version') or 'absent'} "
+        f"({producer.get('size', 0)}B, sha256={producer.get('sha256_short', 'none')}) "
+        f"cmd={cmd} exit={producer.get('exit_code')} "
+        f"at={producer.get('timestamp') or 'unknown'}"
+    )
+    lines.append(f"    {side} validation: {_format_validation_summary(producer.get('verification') or fallback_ver)}")
+    fresh = _format_freshness_summary(producer.get("freshness"))
+    if fresh:
+        lines.append(f"    {side} freshness: {fresh}")
+
+
 def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     kind = str(item.get("kind") or "conflict")
@@ -583,31 +742,24 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     ver = peer.get("verification") or {}
     lines.append(f"  peer verification: {_format_validation_summary(ver)}")
 
-    if kind in ("artifact", "binary"):
-        ours_p = item.get("ours_producer") or {}
-        peer_p = item.get("peer_producer") or {}
-        ours_cmd = compact_text(ours_p.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
-        peer_cmd = compact_text(peer_p.get("cmd") or "(direct write)", DEFAULT_CMD_PREVIEW_CHARS)
-        lines.append(
-            f"  ours producer: {ours_p.get('version') or 'absent'} "
-            f"({ours_p.get('size', 0)}B, sha256={ours_p.get('sha256_short', 'none')}) "
-            f"cmd={ours_cmd} exit={ours_p.get('exit_code')} "
-            f"at={ours_p.get('timestamp') or 'unknown'}"
-        )
-        lines.append(f"    ours validation: {_format_validation_summary(ours_p.get('verification'))}")
-        ours_fresh = _format_freshness_summary(ours_p.get("freshness"))
-        if ours_fresh:
-            lines.append(f"    ours freshness: {ours_fresh}")
-        lines.append(
-            f"  peer producer: {peer_p.get('version') or 'absent'} "
-            f"({peer_p.get('size', 0)}B, sha256={peer_p.get('sha256_short', 'none')}) "
-            f"cmd={peer_cmd} exit={peer_p.get('exit_code')} "
-            f"at={peer_p.get('timestamp') or 'unknown'}"
-        )
-        lines.append(f"    peer validation: {_format_validation_summary(peer_p.get('verification') or ver)}")
-        peer_fresh = _format_freshness_summary(peer_p.get("freshness"))
-        if peer_fresh:
-            lines.append(f"    peer freshness: {peer_fresh}")
+    ours_raw = item.get("ours_producer")
+    peer_raw = item.get("peer_producer")
+    has_ours = isinstance(ours_raw, dict) and bool(ours_raw)
+    has_peer = isinstance(peer_raw, dict) and bool(peer_raw)
+    if kind in ("artifact", "binary") or has_ours or has_peer:
+        if kind in ("artifact", "binary") or has_ours:
+            _append_conflict_producer_lines(
+                lines,
+                "ours",
+                ours_raw if isinstance(ours_raw, dict) else {},
+            )
+        if kind in ("artifact", "binary") or has_peer:
+            _append_conflict_producer_lines(
+                lines,
+                "peer",
+                peer_raw if isinstance(peer_raw, dict) else {},
+                fallback_ver=ver,
+            )
 
     diff_slice = item.get("diff") or []
     if diff_slice:
@@ -635,7 +787,27 @@ def _append_mutation_stale_artifacts(lines: list[str], stale_artifacts: Sequence
         )
 
 
-def format_publish_text(result: PublishResult, *, stale_artifacts: Sequence[Any] = ()) -> str:
+def _append_mutation_stale_tests(lines: list[str], stale_tests: Sequence[Any]) -> None:
+    tier_a, tier_b = _split_stale_tests_by_tier(stale_tests)
+    if not tier_a:
+        return
+    lines.append(f"STALE TESTS ({len(tier_a)}):")
+    for test in tier_a[:DEFAULT_MUTATION_STALE_TESTS_LIMIT]:
+        lines.append(f"  {test.format_compact()}")
+    if len(tier_a) > DEFAULT_MUTATION_STALE_TESTS_LIMIT:
+        lines.append(f"  ... (+{len(tier_a) - DEFAULT_MUTATION_STALE_TESTS_LIMIT} more; run `pf status`)")
+    if tier_b:
+        lines.append(
+            f"  +{len(tier_b)} unpublished local stale test(s) outside trunk dirs (pf status --all)"
+        )
+
+
+def format_publish_text(
+    result: PublishResult,
+    *,
+    stale_artifacts: Sequence[Any] = (),
+    stale_tests: Sequence[Any] = (),
+) -> str:
     if result.state == "no_changes":
         return f"publish: 0 draft changes to publish (head #{result.head}, no-op)\n"
 
@@ -678,6 +850,7 @@ def format_publish_text(result: PublishResult, *, stale_artifacts: Sequence[Any]
             [f"{p['version']} [{p['peer']}, {p['action']}]" for p in result.pulled],
         )
     _append_mutation_stale_artifacts(lines, stale_artifacts)
+    _append_mutation_stale_tests(lines, stale_tests)
     return "\n".join(lines) + "\n"
 
 
@@ -688,7 +861,12 @@ def _format_pulled_entry(p: dict[str, Any]) -> str:
     return f"{p['version']} [{p['peer']}, {p['action']}]"
 
 
-def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ()) -> str:
+def format_sync_text(
+    result: SyncResult,
+    *,
+    stale_artifacts: Sequence[Any] = (),
+    stale_tests: Sequence[Any] = (),
+) -> str:
     if result.state == "conflict":
         lines = [
             f"sync: conflict ({len(result.conflicts)} path(s)) | basis #{result.from_basis} -> head #{result.head}"
@@ -728,6 +906,7 @@ def format_sync_text(result: SyncResult, *, stale_artifacts: Sequence[Any] = ())
             [f"{m['path']} -> {m['merged']} (draft {m['draft']} + public {m['public']})" for m in result.merged],
         )
     _append_mutation_stale_artifacts(lines, stale_artifacts)
+    _append_mutation_stale_tests(lines, stale_tests)
     return "\n".join(lines) + "\n"
 
 
@@ -745,16 +924,22 @@ def format_discard_text(result: DiscardResult) -> str:
         f"discarded: {rec.dead_end_id} | base: #{rec.base_pub} | paths: {len(rec.target_paths)} | mode: {passive_label}"
     ]
     if result.reverted_paths:
-        _append_section_lines(lines, "REVERTED", list(result.reverted_paths))
+        _append_section_lines(lines, "REVERTED", [format_display_path(p) for p in result.reverted_paths])
     if result.removed_paths:
-        _append_section_lines(lines, "REMOVED", list(result.removed_paths))
+        _append_section_lines(lines, "REMOVED", [format_display_path(p) for p in result.removed_paths])
     if rec.touched_symbols:
         lines.append(f"symbols: {', '.join(rec.touched_symbols[:8])}")
     if rec.last_failed_act_id:
         lines.append(f"last_failed: {rec.last_failed_act_id} (exit={rec.last_exit_code})")
     if rec.note:
         lines.append(f'note: "{compact_text(rec.note, 200)}"')
-    lines.append(f"help: Run `pf show {rec.dead_end_id}` to inspect discarded diff")
+    if not rec.note and result.removed_paths and not result.reverted_paths:
+        lines.append(
+            f"help: Run `pf show {rec.dead_end_id}` to inspect diff "
+            "(for throwaway scratch files, prefer `rm`)"
+        )
+    else:
+        lines.append(f"help: Run `pf show {rec.dead_end_id}` to inspect discarded diff")
     return "\n".join(lines) + "\n"
 
 
@@ -946,9 +1131,48 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
 
 
 def format_show_version_text(data: dict[str, Any]) -> str:
+    explicit_version = bool(data.get("explicit_version", False))
+    behind_trunk = bool(data.get("behind_trunk", False))
+    trunk_head_handle = data.get("trunk_head_handle")
+    trunk_head_pub = data.get("trunk_head_pub")
+    trunk_head_author = data.get("trunk_head_author")
+    trunk_head_deleted = bool(data.get("trunk_head_deleted", False))
+
+    view_tag = ""
+    if not explicit_version and behind_trunk:
+        basis_pub = data.get("basis_pub")
+        if data.get("is_local_draft"):
+            view_tag = f" [local draft, basis pub #{basis_pub}]"
+        else:
+            view_tag = f" [local basis, pub #{basis_pub}]"
+
     lines = [
-        f"version: {data['handle']} | tier={data['tier']} | size={data['size']}B | sha256={data['sha256_short']}"
+        f"version: {data['handle']}{view_tag} | tier={data['tier']} | size={data['size']}B | sha256={data['sha256_short']}"
     ]
+
+    head_meta_parts: list[str] = []
+    if trunk_head_author:
+        head_meta_parts.append(str(trunk_head_author))
+    if trunk_head_pub is not None:
+        head_meta_parts.append(f"pub #{trunk_head_pub}")
+    head_meta = f" [{', '.join(head_meta_parts)}]" if head_meta_parts else ""
+
+    if not explicit_version and behind_trunk and trunk_head_handle:
+        if trunk_head_deleted:
+            lines.append(
+                f"warning: trunk head deleted this path at {trunk_head_handle}{head_meta} (run `pf sync`)"
+            )
+        else:
+            lines.append(
+                f"warning: trunk head is ahead at {trunk_head_handle}{head_meta} "
+                f"(run `pf show {trunk_head_handle}` or `pf sync`)"
+            )
+    elif explicit_version and trunk_head_handle and trunk_head_handle != data.get("handle"):
+        if trunk_head_deleted:
+            lines.append(f"note: trunk head deleted this path at {trunk_head_handle}{head_meta}")
+        else:
+            lines.append(f"note: trunk head is {trunk_head_handle}{head_meta}")
+
     if data.get("symbols"):
         lines.append(f"symbols: {', '.join(data['symbols'])}")
     if data.get("merge_parents"):

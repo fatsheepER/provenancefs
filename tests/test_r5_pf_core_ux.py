@@ -247,6 +247,7 @@ def test_pf_context_capture_after_cap_and_six_level_priority(tmp_path: Path) -> 
             "p4_note.py": "Z = 1\n",
             "p5_dead.py": "def dead_fn():\n    return 1\n",
             "src_up.py": "UP = 1\n",
+            "results/.keep": "",
         },
     )
     try:
@@ -409,11 +410,11 @@ def test_in_flight_30m_window_and_zero_hardcoding_tiering(tmp_path: Path) -> Non
         v2 = View(store, "w2")
         q2 = FileQueries(store, "w2")
 
-        # Tier A (b): editing existing trunk file.
+        # Tier A (a): editing existing trunk file.
         _write_via_view(v1, "existing.py", "E = 2\n")
-        # Tier A (c): creating in existing trunk directory `trunk_dir/`.
+        # Tier A (b): creating in existing trunk directory `trunk_dir/`.
         _write_via_view(v1, "trunk_dir/new_mod.py", "N = 1\n")
-        # Tier A (a): creating in new private dir that w2 ALSO drafted (`custom_priv/shared.py`).
+        # Tier B: creating in new private unpublished dir stays Tier B even if w2 ALSO drafted it!
         _write_via_view(v1, "custom_priv/shared.py", "S = 1\n")
         _write_via_view(v2, "custom_priv/shared.py", "S = 2\n")
         # Tier B: creating in arbitrary unpublished dir (`custom_priv/only_w1.py`, `exp_dir/a.py`).
@@ -433,13 +434,13 @@ def test_in_flight_30m_window_and_zero_hardcoding_tiering(tmp_path: Path) -> Non
         assert "trunk_dir/old_abandoned.py" not in by_path
         assert by_path["existing.py"].tier == "A"
         assert by_path["trunk_dir/new_mod.py"].tier == "A"
-        assert by_path["custom_priv/shared.py"].tier == "A"
+        assert by_path["custom_priv/shared.py"].tier == "B"
         assert by_path["custom_priv/only_w1.py"].tier == "B"
         assert by_path["exp_dir/a.py"].tier == "B"
 
         # Tier A always precedes Tier B.
         tiers = [p.tier for p in peers]
-        assert tiers == ["A", "A", "A", "B", "B"]
+        assert tiers == ["A", "A", "B", "B", "B"]
 
         # Passive touch on expired >30m draft produces NO in_flight notice!
         assert q2.on_file_touch("trunk_dir/old_abandoned.py", op="read").is_empty

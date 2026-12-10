@@ -100,7 +100,7 @@ def test_activity_lifecycle_loggc_pruning_and_tier3_exclusion(tmp_path: Path) ->
         assert len(list_activities(store, "w1")) == 1
 
 
-def test_cross_command_dynamic_tier2_promotion_and_source_guardrail(tmp_path: Path) -> None:
+def test_cross_command_tier_immutability_keeps_utf8_intermediates_tier1(tmp_path: Path) -> None:
     seed = _make_seed(tmp_path)
     db_path = tmp_path / "state" / "store.sqlite3"
     with Store.initialize(db_path, seed, origin="unit") as store:
@@ -109,9 +109,9 @@ def test_cross_command_dynamic_tier2_promotion_and_source_guardrail(tmp_path: Pa
         recorder = ActivityRecorder(store, "w1", boundary=view)
 
         # Command A creates:
-        # 1) UTF-8 extensionless executable script `solver` (initially Tier 1!)
-        # 2) UTF-8 intermediate `stage1.dat` (initially Tier 1!)
-        # 3) Normal Python source `submission/helper.py` (must STAY Tier 1!)
+        # 1) UTF-8 extensionless executable script `solver` (Tier 1)
+        # 2) UTF-8 intermediate `stage1.dat` (Tier 1)
+        # 3) Normal Python source `submission/helper.py` (Tier 1)
         scope_a = recorder.begin_activity("build-stage1", ".")
         _write_via_view(view, "solver", b"#!/bin/sh\necho ok\n", mode=0o755)
         _write_via_view(view, "stage1.dat", b"1.0,2.0,3.0\n")
@@ -141,32 +141,31 @@ def test_cross_command_dynamic_tier2_promotion_and_source_guardrail(tmp_path: Pa
         )
         rec_b = recorder.finish_activity(scope_b, observation=obs_b)
 
-        # `solver` and `stage1.dat` dynamically promoted to Tier 2 CAS; `submission/helper.py` stays Tier 1!
-        assert set(rec_b.promoted_to_tier2) == {"solver", "stage1.dat"}
-        assert set(rec_b.linked_cross_command_artifacts) == {"solver", "stage1.dat"}
+        # Axis 1: `Tier` is an immutable storage axis — no cross-command Tier 1 -> Tier 2 promotion!
+        assert rec_b.promoted_to_tier2 == ()
+        assert rec_b.linked_cross_command_artifacts == ()
         tiers_in_db = {
             path: store.versions_for_path(path)[-1]["tier"]
             for path in ("solver", "stage1.dat", "submission/helper.py")
         }
         assert tiers_in_db == {
-            "solver": int(Tier.ARTIFACT),
-            "stage1.dat": int(Tier.ARTIFACT),
+            "solver": int(Tier.SOURCE),
+            "stage1.dat": int(Tier.SOURCE),
             "submission/helper.py": int(Tier.SOURCE),
         }
-        # Promoted Tier 2 content is materialized in host CAS and readable via Store.
         solver_v = store.versions_for_path("solver")[-1]
-        assert store.cas.contains(solver_v["sha256"])
+        assert not store.cas.contains(solver_v["sha256"])
         assert store.live_content("w1", "solver") == b"#!/bin/sh\necho ok\n"
 
-        # Sticky promotion on rebuild: Command A2 overwrites `stage1.dat` with new UTF-8 -> remains Tier 2!
+        # Rebuild of `stage1.dat` with UTF-8 stays Tier 1 as well.
         scope_a2 = recorder.begin_activity("build-stage1", ".")
         _write_via_view(view, "stage1.dat", b"4.0,5.0,6.0\n")
         rec_a2 = recorder.finish_activity(
             scope_a2,
             observation=CommandObservation(read_paths=("submission/solve.py",), write_paths=("stage1.dat",), exit_code=0),
         )
-        assert rec_a2.writes[0].tier == Tier.ARTIFACT
-        assert store.versions_for_path("stage1.dat")[-1]["tier"] == int(Tier.ARTIFACT)
+        assert rec_a2.writes[0].tier == Tier.SOURCE
+        assert store.versions_for_path("stage1.dat")[-1]["tier"] == int(Tier.SOURCE)
 
 
 def test_direct_transitive_staleness_idempotent_rebuild_and_cross_session(tmp_path: Path) -> None:
@@ -180,7 +179,7 @@ def test_direct_transitive_staleness_idempotent_rebuild_and_cross_session(tmp_pa
 
         # a1: reads submission/solve.py@v1 -> writes solver@v1 (binary ELF -> Tier 2)
         s1 = recorder.begin_activity("gcc -o solver submission/solve.py", ".")
-        _write_via_view(view, "solver", b"\x7fELF\x02\x01v1", mode=0o755)
+        _write_via_view(view, "solver", b"\x7fELF\x02\x01\x00v1", mode=0o755)
         recorder.finish_activity(
             s1,
             observation=CommandObservation(read_paths=("submission/solve.py",), write_paths=("solver",), exit_code=0),
@@ -216,7 +215,7 @@ def test_direct_transitive_staleness_idempotent_rebuild_and_cross_session(tmp_pa
 
         # Rebuild solver -> v2; solver becomes fresh, results/walk.npz becomes DIRECTLY stale (from solver@v1, now @v2).
         s3 = recorder.begin_activity("gcc -o solver submission/solve.py", ".")
-        _write_via_view(view, "solver", b"\x7fELF\x02\x01v2", mode=0o755)
+        _write_via_view(view, "solver", b"\x7fELF\x02\x01\x00v2", mode=0o755)
         recorder.finish_activity(
             s3,
             observation=CommandObservation(read_paths=("submission/solve.py",), write_paths=("solver",), exit_code=0),

@@ -52,7 +52,7 @@ from pf_core.contracts import (
 )
 from pf_core.mount import is_user_allow_other_enabled
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
-from pf_plugins.harbor.docker import AgentContainer, MountSpec
+from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
 from pf_plugins.harbor.spec import HarborTaskSpec
 from pf_runner.board import BoardService, dispatch_board_cli
 from pf_runner.compaction import build_git_workspace_snapshot, truncate_head_tail
@@ -82,6 +82,7 @@ _MUTATING_GIT_SUBCOMMANDS = frozenset(
         "rebase",
         "cherry-pick",
         "checkout",
+        "checkout-index",
         "switch",
         "branch",
         "reset",
@@ -109,6 +110,7 @@ _FROZEN_REJECTED_GIT_SUBCOMMANDS = frozenset(
         "reset",
         "revert",
         "checkout",
+        "checkout-index",
         "switch",
         "branch",
         "tag",
@@ -125,6 +127,7 @@ _WORKTREE_RECLAIM_GIT_SUBCOMMANDS = frozenset(
         "rebase",
         "cherry-pick",
         "checkout",
+        "checkout-index",
         "switch",
         "reset",
         "restore",
@@ -229,7 +232,8 @@ def build_git_workspace_prompt() -> str:
         "- Share all source edits and generated artifacts through Git on trunk `main`; "
         "never paste file contents into `board note`.\n"
         "- Commands: `git status`, `git add <paths> && git commit -m \"<msg>\"`, "
-        "`git pull`, `git push` (and `git diff` / `git log`).\n"
+        "`git pull`, `git push`, `git diff`, `git log`, `git show <ref>:<path>`, "
+        "`git restore <paths>` (discard local edits).\n"
         "- Pull before resolving conflicts or running `[INTEGRATION]` checks, and push "
         "verified work so peers and final verification see it on `main` "
         "(use root `.gitignore` to ignore local scratch)."
@@ -282,7 +286,7 @@ def _run_host_git(
         **(env or {}),
     }
     raw_proc = subprocess.run(
-        ["git", *argv],
+        ["git", "-c", "safe.directory=*", *argv],
         cwd=str(cwd),
         env=merged_env,
         stdin=subprocess.DEVNULL,
@@ -481,6 +485,8 @@ class GitRpcServer:
 
         self._worktrees: dict[str, Path] = {}
         self._reclaim_callbacks: dict[str, Callable[[Sequence[str]], bool]] = {}
+        self._grant_callbacks: dict[str, Callable[[], bool]] = {}
+        self._exclude_relpaths: dict[str, frozenset[str]] = {}
         self._registry_lock = threading.RLock()
         self._git_repo_lock = threading.Lock()
         self._events_lock = threading.Lock()
@@ -516,6 +522,8 @@ class GitRpcServer:
         worktree_dir: Path,
         *,
         reclaim_ownership: Callable[[Sequence[str]], bool] | None = None,
+        grant_ownership: Callable[[], bool] | None = None,
+        exclude_relpaths: Sequence[str] = (),
     ) -> None:
         with self._registry_lock:
             self._worktrees[worker_id] = worktree_dir.resolve()
@@ -523,11 +531,24 @@ class GitRpcServer:
                 self._reclaim_callbacks[worker_id] = reclaim_ownership
             else:
                 self._reclaim_callbacks.pop(worker_id, None)
+            if grant_ownership is not None:
+                self._grant_callbacks[worker_id] = grant_ownership
+            else:
+                self._grant_callbacks.pop(worker_id, None)
+            norm_excludes = frozenset(
+                p.strip("/") for p in exclude_relpaths if str(p).strip("/")
+            )
+            if norm_excludes:
+                self._exclude_relpaths[worker_id] = norm_excludes
+            else:
+                self._exclude_relpaths.pop(worker_id, None)
 
     def unregister_worker(self, worker_id: str) -> None:
         with self._registry_lock:
             self._worktrees.pop(worker_id, None)
             self._reclaim_callbacks.pop(worker_id, None)
+            self._grant_callbacks.pop(worker_id, None)
+            self._exclude_relpaths.pop(worker_id, None)
 
     def start(self) -> GitRpcServer:
         if self._sock is not None:
@@ -638,6 +659,8 @@ class GitRpcServer:
         with self._registry_lock:
             worktree_dir = self._worktrees.get(worker_id)
             reclaim_cb = self._reclaim_callbacks.get(worker_id)
+            grant_cb = self._grant_callbacks.get(worker_id)
+            exclude_rels = self._exclude_relpaths.get(worker_id, frozenset())
         if worktree_dir is None or not worktree_dir.is_dir():
             return RpcResponseFrame(exit_code=1, stderr=f"git-rpc: unknown worktree for worker {worker_id!r}\n")
 
@@ -653,21 +676,33 @@ class GitRpcServer:
         is_frozen_write = (subcmd in _FROZEN_REJECTED_GIT_SUBCOMMANDS) and (not is_help_flag)
 
         host_uid = os.getuid()
+        reclaimed = False
         if (
             reclaim_cb is not None
             and host_uid != 0
             and subcmd in _WORKTREE_RECLAIM_GIT_SUBCOMMANDS
             and not (self._trunk_frozen.is_set() and is_frozen_write)
         ):
-            foreign_rels = _find_foreign_owned_relpaths(worktree_dir, host_uid)
-            if foreign_rels:
+            root_foreign = False
+            with contextlib.suppress(OSError):
+                root_foreign = os.lstat(worktree_dir).st_uid != host_uid
+            if root_foreign:
+                foreign_rels: list[str] = []
+            elif exclude_rels:
+                foreign_rels = _find_foreign_owned_relpaths(
+                    worktree_dir, host_uid, exclude_relpaths=exclude_rels
+                )
+            else:
+                foreign_rels = _find_foreign_owned_relpaths(worktree_dir, host_uid)
+            if root_foreign or foreign_rels:
                 target_paths: Sequence[str] = (
                     (self.container_workdir,)
-                    if len(foreign_rels) > 64
+                    if (root_foreign or len(foreign_rels) > 64)
                     else tuple(posixpath.join(self.container_workdir, r) for r in foreign_rels)
                 )
                 with contextlib.suppress(Exception):
                     reclaim_cb(target_paths)
+                reclaimed = True
 
         t0 = time.monotonic()
         env = _worker_git_env(worker_id)
@@ -681,9 +716,11 @@ class GitRpcServer:
         effective_sync = False
         trunk_head_changed = False
         effective_publish = False
+        frozen_rejected = False
         try:
             with lock_ctx:
                 if self._trunk_frozen.is_set() and is_frozen_write:
+                    frozen_rejected = True
                     reason = self.freeze_reason or "trunk_frozen"
                     msg = f"git {subcmd}: rejected because trunk is frozen ({reason})\n"
                     dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
@@ -785,6 +822,14 @@ class GitRpcServer:
                 timeout_record["effective_publish"] = False
             self._append_event(timeout_record)
             return RpcResponseFrame(exit_code=124, stderr="git: command timed out\n")
+        finally:
+            if (
+                grant_cb is not None
+                and not frozen_rejected
+                and (reclaimed or subcmd in _WORKTREE_RECLAIM_GIT_SUBCOMMANDS)
+            ):
+                with contextlib.suppress(Exception):
+                    grant_cb()
 
         dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
         record: dict[str, Any] = {
@@ -852,7 +897,12 @@ class GitRpcServer:
                 self._conn_threads.discard(cur)
 
 
-def _find_foreign_owned_relpaths(root: Path, host_uid: int) -> list[str]:
+def _find_foreign_owned_relpaths(
+    root: Path,
+    host_uid: int,
+    *,
+    exclude_relpaths: frozenset[str] = frozenset(),
+) -> list[str]:
     """Return top-most workspace-relative paths under `root` not owned by `host_uid`."""
     foreign: list[str] = []
 
@@ -868,6 +918,8 @@ def _find_foreign_owned_relpaths(root: Path, host_uid: int) -> list[str]:
             if entry.name == ".git" and not rel_prefix:
                 continue
             rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            if rel in exclude_relpaths:
+                continue
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
@@ -881,6 +933,72 @@ def _find_foreign_owned_relpaths(root: Path, host_uid: int) -> list[str]:
 
     _scan(root, "")
     return foreign
+
+
+def _chown_worktree_owner_best_effort(
+    container: AgentContainer,
+    workdir: str,
+    target_uid: int,
+    target_gid: int,
+    *,
+    exclude_paths: Sequence[str] = (),
+    only_uid: int | None = None,
+    timeout_sec: float = 5.0,
+) -> bool:
+    """Best-effort chown a container worktree to `target_uid:target_gid` skipping mounts/excludes.
+
+    Uses `find <workdir> -xdev ... -exec chown -h <uid>:<gid> {} +` so read-only anti-cheat
+    overlays and `.git` metadata are not touched; falls back to `find` without `-uid` and
+    finally `chown -Rh` for minimal containers lacking GNU `find` flags.
+    """
+    norm_wd = posixpath.normpath(workdir)
+    if not norm_wd or norm_wd in ("/", "."):
+        return False
+    clean_excludes = sorted(
+        {
+            posixpath.normpath(p)
+            for p in exclude_paths
+            if p and posixpath.normpath(p) not in ("/", ".", norm_wd)
+        }
+    )
+    target_owner = f"{int(target_uid)}:{int(target_gid)}"
+
+    def _build_find_cmd(filter_uid: int | None) -> list[str]:
+        cmd: list[str] = ["find", norm_wd, "-xdev"]
+        if clean_excludes:
+            cmd.append("(")
+            for idx, ex in enumerate(clean_excludes):
+                if idx > 0:
+                    cmd.append("-o")
+                cmd.extend(["-path", ex])
+            cmd.extend([")", "-prune", "-o"])
+        if filter_uid is not None:
+            cmd.extend(["-uid", str(int(filter_uid))])
+        cmd.extend(["-exec", "chown", "-h", target_owner, "{}", "+"])
+        return cmd
+
+    attempts = [_build_find_cmd(only_uid)]
+    if only_uid is not None:
+        attempts.append(_build_find_cmd(None))
+
+    for find_cmd in attempts:
+        try:
+            res = container.exec(find_cmd, user="0:0", timeout_sec=timeout_sec)
+            if res.exit_code == 0 and not res.timed_out:
+                return True
+            if res.timed_out:
+                return False
+        except Exception:
+            pass
+
+    with contextlib.suppress(Exception):
+        fb = container.exec(
+            ["chown", "-Rh", target_owner, norm_wd],
+            user="0:0",
+            timeout_sec=timeout_sec,
+        )
+        return fb.exit_code == 0 and not fb.timed_out
+    return False
 
 
 def _chown_container_paths_best_effort(
@@ -930,6 +1048,8 @@ class GitWorkerHandle:
     compaction_snapshot: Callable[[], str]
     docker_bin: str = "docker"
     runs_as_root: bool = False
+    container_uid: int | None = None
+    reclaim_exclude_paths: tuple[str, ...] = ()
 
     def is_container_alive(self) -> bool:
         return is_container_running(self.container.container_id or self.container_name, docker_bin=self.docker_bin)
@@ -1205,14 +1325,35 @@ class GitRuntime:
             self._rpc_server.register_worker(worker_id, wt_dir)
 
             session_id = worker_id
-            effective_user = f"{os.getuid()}:{os.getgid()}" if self.host_user_fallback else None
+            host_uid = os.getuid()
+            host_gid = os.getgid()
+            effective_user = f"{host_uid}:{host_gid}" if self.host_user_fallback else None
             effective_home = "/tmp" if self.host_user_fallback else None
             if self.host_user_fallback:
-                runs_as_root = os.getuid() == 0
+                container_uid = host_uid
+                container_gid = host_gid
+                runs_as_root = host_uid == 0
             elif self._seed_info is not None:
-                runs_as_root = self._seed_info.runtime_info.uid == 0
+                container_uid = self._seed_info.runtime_info.uid
+                container_gid = self._seed_info.runtime_info.gid
+                runs_as_root = container_uid == 0
             else:
+                container_uid = 0
+                container_gid = 0
                 runs_as_root = True
+
+            needs_uid_reclaim = container_uid != host_uid
+            needs_container_ownership = False
+            if not self.host_user_fallback and container_uid != 0 and container_uid != host_uid:
+                info = self._seed_info.runtime_info if self._seed_info is not None else None
+                if info is None or info.workdir_mode is None:
+                    needs_container_ownership = True
+                else:
+                    wd_uid = info.workdir_uid if info.workdir_uid is not None else 0
+                    wd_gid = info.workdir_gid if info.workdir_gid is not None else 0
+                    needs_container_ownership = is_dir_writable_by(
+                        info.workdir_mode, wd_uid, wd_gid, container_uid, container_gid
+                    )
 
             extra_mounts = (
                 MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
@@ -1251,19 +1392,87 @@ class GitRuntime:
             )
             assert ctr.container_id is not None
 
-            if runs_as_root:
+            ac_targets = tuple(m.target for m in ac_mounts)
+            norm_wd = posixpath.normpath(self.spec.workdir)
+            wd_posix = PurePosixPath(norm_wd)
+            ac_relpaths = tuple(
+                PurePosixPath(posixpath.normpath(t)).relative_to(wd_posix).as_posix()
+                for t in ac_targets
+                if PurePosixPath(posixpath.normpath(t)) != wd_posix
+                and PurePosixPath(posixpath.normpath(t)).is_relative_to(wd_posix)
+            )
+
+            reclaim_cb: Callable[[Sequence[str]], bool] | None = None
+            if needs_uid_reclaim:
 
                 def _reclaim_cb(
                     container_paths: Sequence[str],
                     _ctr: AgentContainer = ctr,
+                    _ac_targets: tuple[str, ...] = ac_targets,
+                    _wd: str = norm_wd,
+                    _host_uid: int = host_uid,
+                    _host_gid: int = host_gid,
                 ) -> bool:
+                    if (
+                        len(container_paths) == 1
+                        and posixpath.normpath(container_paths[0]) == _wd
+                        and _ac_targets
+                    ):
+                        return _chown_worktree_owner_best_effort(
+                            _ctr,
+                            _wd,
+                            _host_uid,
+                            _host_gid,
+                            exclude_paths=_ac_targets,
+                        )
                     return _chown_container_paths_best_effort(
                         _ctr,
                         container_paths,
                         runs_as_root=True,
+                        host_uid=_host_uid,
+                        host_gid=_host_gid,
                     )
 
-                self._rpc_server.register_worker(worker_id, wt_dir, reclaim_ownership=_reclaim_cb)
+                reclaim_cb = _reclaim_cb
+
+            grant_cb: Callable[[], bool] | None = None
+            if needs_container_ownership:
+                grant_excludes = (posixpath.join(norm_wd, ".git"), *ac_targets)
+                _chown_worktree_owner_best_effort(
+                    ctr,
+                    norm_wd,
+                    container_uid,
+                    container_gid,
+                    exclude_paths=grant_excludes,
+                )
+
+                def _grant_cb(
+                    _ctr: AgentContainer = ctr,
+                    _wd: str = norm_wd,
+                    _uid: int = container_uid,
+                    _gid: int = container_gid,
+                    _excludes: tuple[str, ...] = grant_excludes,
+                    _host_uid: int = host_uid,
+                ) -> bool:
+                    return _chown_worktree_owner_best_effort(
+                        _ctr,
+                        _wd,
+                        _uid,
+                        _gid,
+                        exclude_paths=_excludes,
+                        only_uid=_host_uid,
+                    )
+
+                grant_cb = _grant_cb
+
+            if reclaim_cb is not None or grant_cb is not None or ac_relpaths:
+                self._rpc_server.register_worker(
+                    worker_id,
+                    wt_dir,
+                    reclaim_ownership=reclaim_cb,
+                    grant_ownership=grant_cb,
+                    exclude_relpaths=ac_relpaths,
+                )
 
             def _snap_cb(wid: str = worker_id) -> str:
                 return self.compaction_snapshot(wid)
@@ -1291,9 +1500,40 @@ class GitRuntime:
                 compaction_snapshot=_snap_cb,
                 docker_bin=self.adapter.docker_bin,
                 runs_as_root=runs_as_root,
+                container_uid=container_uid,
+                reclaim_exclude_paths=ac_targets,
             )
             self._workers[worker_id] = handle
             return handle
+
+    def _reclaim_worker_worktree_on_teardown(self, handle: GitWorkerHandle) -> None:
+        host_uid = os.getuid()
+        host_gid = os.getgid()
+        if host_uid == 0:
+            return
+        container_uid = getattr(handle, "container_uid", None)
+        needs_reclaim = handle.runs_as_root or (container_uid is not None and container_uid != host_uid)
+        if not needs_reclaim:
+            return
+        excludes = getattr(handle, "reclaim_exclude_paths", ())
+        if excludes:
+            _chown_worktree_owner_best_effort(
+                handle.container,
+                self.spec.workdir,
+                host_uid,
+                host_gid,
+                exclude_paths=excludes,
+                timeout_sec=3.0,
+            )
+        else:
+            _chown_container_paths_best_effort(
+                handle.container,
+                (self.spec.workdir,),
+                runs_as_root=True,
+                host_uid=host_uid,
+                host_gid=host_gid,
+                timeout_sec=3.0,
+            )
 
     def stop_worker_containers(self, worker_ids: Sequence[str]) -> None:
         """Force-stop only live containers for `worker_ids` without closing worktrees or GitRpcServer."""
@@ -1303,12 +1543,7 @@ class GitRuntime:
             if handle is None or getattr(handle, "_container_stopped", False):
                 continue
             if handle.is_container_alive():
-                _chown_container_paths_best_effort(
-                    handle.container,
-                    (self.spec.workdir,),
-                    runs_as_root=handle.runs_as_root,
-                    timeout_sec=3.0,
-                )
+                self._reclaim_worker_worktree_on_teardown(handle)
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1321,14 +1556,14 @@ class GitRuntime:
             rpc_srv = self._rpc_server
         if handle is not None:
             if not getattr(handle, "_container_stopped", False):
-                _chown_container_paths_best_effort(
-                    handle.container,
-                    (self.spec.workdir,),
-                    runs_as_root=handle.runs_as_root,
-                    timeout_sec=3.0,
-                )
+                self._reclaim_worker_worktree_on_teardown(handle)
             if rpc_srv is not None:
-                rpc_srv.register_worker(worker_id, handle.worktree_dir, reclaim_ownership=None)
+                rpc_srv.register_worker(
+                    worker_id,
+                    handle.worktree_dir,
+                    reclaim_ownership=None,
+                    grant_ownership=None,
+                )
             if not getattr(handle, "_container_stopped", False):
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
@@ -1387,12 +1622,7 @@ class GitRuntime:
         # Phase 2: Short-timeout chown + unconditional docker rm -f for all worker containers.
         for handle in handles:
             if not getattr(handle, "_container_stopped", False):
-                _chown_container_paths_best_effort(
-                    handle.container,
-                    (self.spec.workdir,),
-                    runs_as_root=handle.runs_as_root,
-                    timeout_sec=3.0,
-                )
+                self._reclaim_worker_worktree_on_teardown(handle)
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]

@@ -315,10 +315,11 @@ def test_cli_records_stale_notice_events_and_metrics_dedupes_by_attempt_id(tmp_p
         assert "STALE ARTIFACTS (0):" in r_tierb.stdout
         assert store.db.execute("SELECT COUNT(*) FROM pf_stale_notice_events").fetchone()[0] == 5
 
-        # `pf status --all` surfaces Tier B explicitly -> DOES record an event (+1 artifact notice -> total 5)!
+        # `pf status --all` displays Tier B in text, but P4 telemetry unifies `stale_artifacts_count`
+        # to Tier A (`len(tier_a_stale) == 0`) so Tier B never inflates `pf_stale_notice_events`!
         r_all = cli.dispatch_request(RpcRequestFrame(argv=("status", "--all"), cwd=".", attempt_id="a201"))
         assert "STALE ARTIFACTS:" in r_all.stdout
-        assert store.db.execute("SELECT COUNT(*) FROM pf_stale_notice_events").fetchone()[0] == 6
+        assert store.db.execute("SELECT COUNT(*) FROM pf_stale_notice_events").fetchone()[0] == 5
     finally:
         store.close()
 
@@ -336,9 +337,9 @@ def test_cli_records_stale_notice_events_and_metrics_dedupes_by_attempt_id(tmp_p
 
     _write_run_state(run_dir, arm=Arm.PF, run_id="TB4-R2-WP4-PF-001")
     summary = collect_summary_metrics(run_dir)
-    # Distinct groups with art > 0: a104, a105, null#1, null#2, a201 => 5
+    # Distinct groups with art > 0: a104, a105, null#1, null#2 => 4 (a201 had 0 Tier A -> not recorded)
     # Distinct groups with test > 0: a104, a105, null#1, null#2 => 4
-    assert summary.artifact_freshness.stale_artifacts_notices == 5
+    assert summary.artifact_freshness.stale_artifacts_notices == 4
     assert summary.artifact_freshness.stale_tests_notices == 4
 
 
@@ -600,7 +601,7 @@ def test_wp4_prompt_run_help_and_cli_format_polish() -> None:
     assert 'pf discard [paths...] [-m "<lesson>"]' in pf_prompt
     assert 'pf discard [paths...] -m "<lesson>"' not in pf_prompt
     assert "dead-end" in pf_prompt
-    assert "omit to clean" in pf_prompt
+    assert "`rm` scratch" in pf_prompt
     assert "pf run --at-base -- <cmd>" in pf_prompt
     assert "read-only" in pf_prompt
     assert "freshness" in pf_prompt

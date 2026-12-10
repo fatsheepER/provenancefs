@@ -369,6 +369,12 @@ def test_same_command_pf_toml_routes_all_new_scratch_entries_with_zero_db_or_cas
             ).fetchone()[0]
             == 0
         )
+        assert (
+            store.db.execute(
+                "SELECT COUNT(*) FROM pf_artifact_input_groups WHERE input_path LIKE '.audit%'"
+            ).fetchone()[0]
+            == 0
+        )
         assert _count_cas_objects(store) == 0
 
         # Meanwhile `pf.toml` itself IS tracked in Tier 1 and `src/move_me.txt` is deleted cleanly.
@@ -561,10 +567,11 @@ def test_symmetric_workspace_prompts_and_red_lines() -> None:
     assert pf_prompt.count("\n- ") == 3
     assert git_prompt.count("\n- ") == 3
 
-    # Symmetric ignore-file exposure.
+    # Symmetric ignore-file and test-tracking exposure.
+    assert "`pf run --check -- <cmd>`" in pf_lines[2]
     assert pf_lines[3] == (
         '- Optional: `pf note <path> "<caveat>"` (per-file note, peer read/edit); '
-        "`pf.toml` `[scratch] ignore`."
+        "`pf.toml` `[scratch] ignore`, `[tests] include`."
     )
     assert git_lines[3].endswith("(use root `.gitignore` to ignore local scratch).")
 

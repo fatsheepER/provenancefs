@@ -291,7 +291,7 @@ def test_real_fuse_cross_command_promotion_and_mktemp_loggc(
             assert "solver@v1 (from solver.c@v1, now @v2)" in imp_text
             assert "results/sim.npz@v1 (via solver; from solver.c@v1, now @v2)" in imp_text
 
-            # Also verify UTF-8 extensionless script dynamic promotion (Tier 1 -> Tier 2 CAS on cross-cmd exec):
+            # Verify UTF-8 extensionless script stays immutable Tier 1 on cross-cmd exec (`promoted_to_tier2 == ()`):
             res_gen = runner.run(
                 "printf '#!/bin/sh\\necho FROM_HELPER > results/helper.out\\n' > helper && chmod +x helper"
             )
@@ -300,10 +300,10 @@ def test_real_fuse_cross_command_promotion_and_mktemp_loggc(
 
             res_exec = runner.run(["./helper"])
             assert res_exec.returncode == 0
-            assert "helper" in res_exec.activity.promoted_to_tier2
+            assert res_exec.activity.promoted_to_tier2 == ()
             helper_v = host_store.versions_for_path("helper")[-1]
-            assert helper_v["tier"] == int(Tier.ARTIFACT)
-            assert host_store.cas.contains(helper_v["sha256"])
+            assert helper_v["tier"] == int(Tier.SOURCE)
+            assert not host_store.cas.contains(helper_v["sha256"])
 
 
 def test_real_fuse_pf_run_at_base_non_destructive_with_stdin(
