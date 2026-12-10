@@ -32,7 +32,7 @@ from pf_runner.contracts import (
 
 
 def test_default_board_note_max_chars_contract_a() -> None:
-    assert DEFAULT_BOARD_NOTE_MAX_CHARS == 800
+    assert DEFAULT_BOARD_NOTE_MAX_CHARS == 1200
 
 
 def test_standard_run_id_helper() -> None:

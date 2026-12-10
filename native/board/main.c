@@ -42,7 +42,7 @@ static void print_top_help(void) {
         "  claim     Claim ONE open task (max 1 in_progress task per worker)\n"
         "  done      Mark a claimed task as done\n"
         "  cancel    Cancel an open or self-claimed duplicate/withdrawn task\n"
-        "  note      Broadcast a concise note (`board note \"<msg>\"`) or attach to a task\n"
+        "  note      Broadcast a concise note (`board note \"<msg>\"`) or attach to a task (max 1200 chars)\n"
         "  release   Release a claimed task back to open\n"
         "  finalize  Finalize the board after all tasks are complete\n"
         "rules:\n"
@@ -111,7 +111,7 @@ static void print_subcommand_help(const char *cmd) {
         text =
             "usage: board note \"<short broadcast>\" [--json]\n"
             "       board note <task_id> \"<message>\" [--json]\n"
-            "description: Post a concise attachment-free announcement (max 800 chars) globally or on a task.\n"
+            "description: Post a concise attachment-free announcement (max 1200 chars) globally or on a task.\n"
             "note: Only announce ownership of a task you have successfully claimed (chain with `&&`, not `;`).\n"
             "examples:\n"
             "  board note \"API schema frozen; check src/api.py before editing\"\n"
