@@ -1,381 +1,350 @@
-"""TypeScript and JavaScript semantic symbol extraction plugin."""
+"""TypeScript and JavaScript semantic symbol extraction plugin backed by Tree-sitter AST."""
 
 from __future__ import annotations
 
-import re
+from functools import lru_cache
+
+import tree_sitter_javascript as _ts_javascript
+import tree_sitter_typescript as _ts_typescript
+from tree_sitter import Language, Node, Parser
 
 from pf_core.plugin_api import BaseSemanticsPlugin, SymbolSpan
 
-from ._brace_lang import (
-    compute_line_offsets,
-    find_matching_brace,
-    mask_comments_and_strings,
-    offset_to_line,
-)
+_TS_EXTS = (".ts", ".mts", ".cts")
+_TSX_EXTS = (".tsx",)
+_JS_EXTS = (".js", ".jsx", ".mjs", ".cjs")
+_TS_JS_EXTS = _TS_EXTS + _TSX_EXTS + _JS_EXTS
 
-_TS_JS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
-
-_JS_KEYWORDS = frozenset(
+_FUNC_VALUE_TYPES = frozenset(
     {
-        "if",
-        "else",
-        "for",
-        "while",
-        "do",
-        "switch",
-        "case",
-        "catch",
-        "finally",
-        "try",
-        "return",
-        "throw",
-        "new",
-        "super",
-        "typeof",
-        "delete",
-        "void",
-        "await",
-        "yield",
-        "import",
-        "export",
-        "default",
+        "arrow_function",
+        "function_expression",
+        "generator_function",
+        "function",
+    }
+)
+_VALUE_WRAPPER_TYPES = frozenset(
+    {
+        "parenthesized_expression",
+        "as_expression",
+        "satisfies_expression",
+        "type_assertion",
+        "non_null_expression",
     }
 )
 
-_TS_CLASS_RE = re.compile(
-    r"^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\b"
-)
-_TS_INTERFACE_RE = re.compile(
-    r"^(?:export\s+(?:default\s+)?)?(?:declare\s+)?interface\s+([A-Za-z_$][\w$]*)\b"
-)
-_TS_ENUM_RE = re.compile(
-    r"^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)\b"
-)
-_TS_NAMESPACE_RE = re.compile(
-    r"^(?:export\s+)?(?:declare\s+)?(?:namespace|module)\s+([A-Za-z_$][\w$.]*)\b"
-)
-_TS_FUNC_RE = re.compile(
-    r"^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\b"
-)
-_TS_VAR_FUNC_RE = re.compile(
-    r"^(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
-    r"(?:(?:async\s+)?function\b|(?:async\s+)?(?:<[^>]*>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>)",
-    re.DOTALL,
-)
-_TS_TYPE_ALIAS_RE = re.compile(
-    r"^(?:export\s+(?:default\s+)?)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)\b"
-)
-_TS_EXPORT_CONST_RE = re.compile(
-    r"^export\s+(?:declare\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b"
-)
-_TS_METHOD_RE = re.compile(
-    r"^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*"
-    r"\*?\s*([A-Za-z_$#][\w$]*)\s*(?:<[^>]*>)?\s*\(",
-    re.DOTALL,
-)
-_TS_ARROW_FIELD_RE = re.compile(
-    r"^(?:(?:public|private|protected|static|readonly|override)\s+)*"
-    r"([A-Za-z_$#][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>",
-    re.DOTALL,
-)
+
+@lru_cache(maxsize=4)
+def _get_language(kind: str) -> Language:
+    if kind == "tsx":
+        return Language(_ts_typescript.language_tsx())
+    if kind == "typescript":
+        return Language(_ts_typescript.language_typescript())
+    return Language(_ts_javascript.language())
+
+
+def _language_for_path(path: str) -> Language:
+    lower = path.lower()
+    if lower.endswith(_TSX_EXTS):
+        return _get_language("tsx")
+    if lower.endswith(_TS_EXTS):
+        return _get_language("typescript")
+    return _get_language("javascript")
 
 
 def _qualify(prefix: str | None, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
 
 
-def _scan_ts_scope(
-    masked: str,
-    offsets: list[int],
-    start: int,
-    end: int,
+def _node_text(node: Node | None) -> str:
+    if node is None or node.text is None:
+        return ""
+    return node.text.decode("utf-8", errors="replace").strip()
+
+
+def _unwrap_value(node: Node | None) -> Node | None:
+    cur = node
+    while cur is not None and cur.type in _VALUE_WRAPPER_TYPES:
+        inner = cur.child_by_field_name("expression")
+        if inner is None:
+            named = [c for c in cur.named_children if c.type != "type_annotation"]
+            inner = named[0] if named else None
+        if inner is None or inner == cur:
+            break
+        cur = inner
+    return cur
+
+
+def _span_lines(outer: Node, fallback: Node) -> tuple[int, int]:
+    start_line = min(outer.start_point.row, fallback.start_point.row) + 1
+    end_line = max(outer.end_point.row, fallback.end_point.row) + 1
+    return start_line, max(start_line, end_line)
+
+
+def _extract_class_members(
+    class_body: Node,
+    *,
+    scope_prefix: str,
+    parent_symbol: str,
+    spans: list[SymbolSpan],
+) -> None:
+    for child in class_body.named_children:
+        ctype = child.type
+        if ctype in ("method_definition", "abstract_method_signature", "method_signature"):
+            name_node = child.child_by_field_name("name")
+            mname = _node_text(name_node)
+            if not mname:
+                continue
+            s_line, e_line = _span_lines(child, child)
+            spans.append(
+                SymbolSpan(
+                    name=_qualify(scope_prefix, mname),
+                    kind="method",
+                    start_line=s_line,
+                    end_line=e_line,
+                    parent=parent_symbol,
+                )
+            )
+            continue
+
+        if ctype in ("public_field_definition", "field_definition"):
+            val = _unwrap_value(child.child_by_field_name("value"))
+            if val is None or val.type not in _FUNC_VALUE_TYPES:
+                continue
+            name_node = child.child_by_field_name("name") or child.child_by_field_name("property")
+            mname = _node_text(name_node)
+            if not mname:
+                continue
+            s_line, e_line = _span_lines(child, child)
+            spans.append(
+                SymbolSpan(
+                    name=_qualify(scope_prefix, mname),
+                    kind="method",
+                    start_line=s_line,
+                    end_line=e_line,
+                    parent=parent_symbol,
+                )
+            )
+
+
+def _visit_declaration(
+    node: Node,
+    *,
+    outer: Node,
+    is_exported: bool,
+    scope_prefix: str | None,
+    parent_symbol: str | None,
+    spans: list[SymbolSpan],
+) -> None:
+    ntype = node.type
+
+    if ntype == "export_statement":
+        decl = node.child_by_field_name("declaration")
+        if decl is not None:
+            _visit_declaration(
+                decl,
+                outer=outer,
+                is_exported=True,
+                scope_prefix=scope_prefix,
+                parent_symbol=parent_symbol,
+                spans=spans,
+            )
+            return
+        # `export default function Foo() {}` / `export default class Foo {}` may place the
+        # declaration as a direct named child (without a `declaration` field) in some grammars.
+        for child in node.named_children:
+            if child.type in (
+                "function_declaration",
+                "generator_function_declaration",
+                "class_declaration",
+                "abstract_class_declaration",
+                "interface_declaration",
+                "type_alias_declaration",
+                "enum_declaration",
+                "internal_module",
+                "module",
+                "lexical_declaration",
+                "variable_declaration",
+            ):
+                _visit_declaration(
+                    child,
+                    outer=outer,
+                    is_exported=True,
+                    scope_prefix=scope_prefix,
+                    parent_symbol=parent_symbol,
+                    spans=spans,
+                )
+                return
+        return
+
+    if ntype == "ambient_declaration":
+        for child in node.named_children:
+            _visit_declaration(
+                child,
+                outer=outer,
+                is_exported=is_exported,
+                scope_prefix=scope_prefix,
+                parent_symbol=parent_symbol,
+                spans=spans,
+            )
+        return
+
+    if ntype in ("class_declaration", "abstract_class_declaration"):
+        cname_raw = _node_text(node.child_by_field_name("name"))
+        if not cname_raw:
+            return
+        cname = _qualify(scope_prefix, cname_raw)
+        s_line, e_line = _span_lines(outer, node)
+        spans.append(
+            SymbolSpan(
+                name=cname,
+                kind="class",
+                start_line=s_line,
+                end_line=e_line,
+                parent=parent_symbol,
+            )
+        )
+        body = node.child_by_field_name("body")
+        if body is not None:
+            _extract_class_members(body, scope_prefix=cname, parent_symbol=cname, spans=spans)
+        return
+
+    if ntype == "interface_declaration":
+        iname = _node_text(node.child_by_field_name("name"))
+        if not iname:
+            return
+        s_line, e_line = _span_lines(outer, node)
+        spans.append(
+            SymbolSpan(
+                name=_qualify(scope_prefix, iname),
+                kind="interface",
+                start_line=s_line,
+                end_line=e_line,
+                parent=parent_symbol,
+            )
+        )
+        return
+
+    if ntype == "enum_declaration":
+        ename = _node_text(node.child_by_field_name("name"))
+        if not ename:
+            return
+        s_line, e_line = _span_lines(outer, node)
+        spans.append(
+            SymbolSpan(
+                name=_qualify(scope_prefix, ename),
+                kind="enum",
+                start_line=s_line,
+                end_line=e_line,
+                parent=parent_symbol,
+            )
+        )
+        return
+
+    if ntype == "type_alias_declaration":
+        tname = _node_text(node.child_by_field_name("name"))
+        if not tname:
+            return
+        s_line, e_line = _span_lines(outer, node)
+        spans.append(
+            SymbolSpan(
+                name=_qualify(scope_prefix, tname),
+                kind="type",
+                start_line=s_line,
+                end_line=e_line,
+                parent=parent_symbol,
+            )
+        )
+        return
+
+    if ntype in ("internal_module", "module"):
+        raw_ns = _node_text(node.child_by_field_name("name")).strip("\"'")
+        if not raw_ns:
+            return
+        ns_name = _qualify(scope_prefix, raw_ns)
+        s_line, e_line = _span_lines(outer, node)
+        spans.append(
+            SymbolSpan(
+                name=ns_name,
+                kind="namespace",
+                start_line=s_line,
+                end_line=e_line,
+                parent=parent_symbol,
+            )
+        )
+        body = node.child_by_field_name("body")
+        if body is not None:
+            _visit_statement_list(
+                body,
+                scope_prefix=ns_name,
+                parent_symbol=ns_name,
+                spans=spans,
+            )
+        return
+
+    if ntype in ("function_declaration", "generator_function_declaration", "function_signature"):
+        fname = _node_text(node.child_by_field_name("name"))
+        if not fname:
+            return
+        s_line, e_line = _span_lines(outer, node)
+        spans.append(
+            SymbolSpan(
+                name=_qualify(scope_prefix, fname),
+                kind="function",
+                start_line=s_line,
+                end_line=e_line,
+                parent=parent_symbol,
+            )
+        )
+        return
+
+    if ntype in ("lexical_declaration", "variable_declaration"):
+        declarators = [c for c in node.named_children if c.type == "variable_declarator"]
+        single = len(declarators) == 1
+        for decl in declarators:
+            name_node = decl.child_by_field_name("name")
+            if name_node is None or name_node.type != "identifier":
+                continue
+            vname = _node_text(name_node)
+            if not vname:
+                continue
+            val = _unwrap_value(decl.child_by_field_name("value"))
+            is_func = val is not None and val.type in _FUNC_VALUE_TYPES
+            if not is_func and not is_exported:
+                continue
+            anchor = outer if single else decl
+            s_line, e_line = _span_lines(anchor, decl)
+            spans.append(
+                SymbolSpan(
+                    name=_qualify(scope_prefix, vname),
+                    kind="function" if is_func else "const",
+                    start_line=s_line,
+                    end_line=e_line,
+                    parent=parent_symbol,
+                )
+            )
+
+
+def _visit_statement_list(
+    container: Node,
     *,
     scope_prefix: str | None,
     parent_symbol: str | None,
-    in_class: bool,
     spans: list[SymbolSpan],
 ) -> None:
-    i = start
-    stmt_start: int | None = None
-    paren_depth = 0
-    bracket_depth = 0
-
-    def _emit_stmt_without_brace(raw_hdr: str, s_off: int, e_off: int) -> None:
-        cleaned = raw_hdr.strip()
-        if not cleaned:
-            return
-        s_line = offset_to_line(offsets, s_off)
-        e_line = offset_to_line(offsets, e_off)
-        if in_class:
-            m_af = _TS_ARROW_FIELD_RE.match(cleaned)
-            if m_af and m_af.group(1) not in _JS_KEYWORDS:
-                spans.append(
-                    SymbolSpan(
-                        name=_qualify(scope_prefix, m_af.group(1)),
-                        kind="method",
-                        start_line=s_line,
-                        end_line=e_line,
-                        parent=parent_symbol,
-                    )
-                )
-            return
-
-        m_type = _TS_TYPE_ALIAS_RE.match(cleaned)
-        if m_type:
-            spans.append(
-                SymbolSpan(
-                    name=_qualify(scope_prefix, m_type.group(1)),
-                    kind="type",
-                    start_line=s_line,
-                    end_line=e_line,
-                    parent=parent_symbol,
-                )
-            )
-            return
-        m_vf = _TS_VAR_FUNC_RE.match(cleaned)
-        if m_vf:
-            spans.append(
-                SymbolSpan(
-                    name=_qualify(scope_prefix, m_vf.group(1)),
-                    kind="function",
-                    start_line=s_line,
-                    end_line=e_line,
-                    parent=parent_symbol,
-                )
-            )
-            return
-        m_ec = _TS_EXPORT_CONST_RE.match(cleaned)
-        if m_ec:
-            spans.append(
-                SymbolSpan(
-                    name=_qualify(scope_prefix, m_ec.group(1)),
-                    kind="const",
-                    start_line=s_line,
-                    end_line=e_line,
-                    parent=parent_symbol,
-                )
-            )
-
-    while i < end:
-        ch = masked[i]
-        if stmt_start is None:
-            if ch.isspace() or ch == ";":
-                i += 1
-                continue
-            # Skip TypeScript/JS decorators `@Decorator(...)` line-by-line while preserving start_line?
-            # Keeping stmt_start at `@` automatically includes decorator lines in the declaration range!
-            stmt_start = i
-
-        if ch == "(":
-            paren_depth += 1
-            i += 1
-            continue
-        if ch == ")":
-            if paren_depth > 0:
-                paren_depth -= 1
-            i += 1
-            continue
-        if ch == "[":
-            bracket_depth += 1
-            i += 1
-            continue
-        if ch == "]":
-            if bracket_depth > 0:
-                bracket_depth -= 1
-            i += 1
-            continue
-
-        if paren_depth == 0 and bracket_depth == 0:
-            if ch == ";":
-                _emit_stmt_without_brace(masked[stmt_start:i], stmt_start, i)
-                stmt_start = None
-                i += 1
-                continue
-
-            if ch == "{":
-                close_brace = find_matching_brace(masked, i, end=end)
-                raw_hdr = masked[stmt_start:i].strip()
-                # Strip leading `@decorator(...)` lines from the header for matching while keeping stmt_start for line!
-                hdr_lines = [ln.strip() for ln in raw_hdr.splitlines() if ln.strip() and not ln.strip().startswith("@")]
-                cleaned = "\n".join(hdr_lines).strip()
-                s_line = offset_to_line(offsets, stmt_start)
-                e_line = offset_to_line(offsets, close_brace)
-
-                if not in_class:
-                    m_cls = _TS_CLASS_RE.match(cleaned)
-                    if m_cls:
-                        cname = _qualify(scope_prefix, m_cls.group(1))
-                        spans.append(
-                            SymbolSpan(name=cname, kind="class", start_line=s_line, end_line=e_line, parent=parent_symbol)
-                        )
-                        _scan_ts_scope(
-                            masked,
-                            offsets,
-                            i + 1,
-                            close_brace,
-                            scope_prefix=cname,
-                            parent_symbol=cname,
-                            in_class=True,
-                            spans=spans,
-                        )
-                        stmt_start = None
-                        i = close_brace + 1
-                        continue
-
-                    m_iface = _TS_INTERFACE_RE.match(cleaned)
-                    if m_iface:
-                        spans.append(
-                            SymbolSpan(
-                                name=_qualify(scope_prefix, m_iface.group(1)),
-                                kind="interface",
-                                start_line=s_line,
-                                end_line=e_line,
-                                parent=parent_symbol,
-                            )
-                        )
-                        stmt_start = None
-                        i = close_brace + 1
-                        continue
-
-                    m_enum = _TS_ENUM_RE.match(cleaned)
-                    if m_enum:
-                        spans.append(
-                            SymbolSpan(
-                                name=_qualify(scope_prefix, m_enum.group(1)),
-                                kind="enum",
-                                start_line=s_line,
-                                end_line=e_line,
-                                parent=parent_symbol,
-                            )
-                        )
-                        stmt_start = None
-                        i = close_brace + 1
-                        continue
-
-                    m_ns = _TS_NAMESPACE_RE.match(cleaned)
-                    if m_ns:
-                        ns_name = _qualify(scope_prefix, m_ns.group(1))
-                        spans.append(
-                            SymbolSpan(
-                                name=ns_name, kind="namespace", start_line=s_line, end_line=e_line, parent=parent_symbol
-                            )
-                        )
-                        _scan_ts_scope(
-                            masked,
-                            offsets,
-                            i + 1,
-                            close_brace,
-                            scope_prefix=ns_name,
-                            parent_symbol=ns_name,
-                            in_class=False,
-                            spans=spans,
-                        )
-                        stmt_start = None
-                        i = close_brace + 1
-                        continue
-
-                    m_fn = _TS_FUNC_RE.match(cleaned) or _TS_VAR_FUNC_RE.match(cleaned)
-                    if m_fn:
-                        spans.append(
-                            SymbolSpan(
-                                name=_qualify(scope_prefix, m_fn.group(1)),
-                                kind="function",
-                                start_line=s_line,
-                                end_line=e_line,
-                                parent=parent_symbol,
-                            )
-                        )
-                        stmt_start = None
-                        i = close_brace + 1
-                        continue
-
-                    m_type = _TS_TYPE_ALIAS_RE.match(cleaned)
-                    if m_type:
-                        spans.append(
-                            SymbolSpan(
-                                name=_qualify(scope_prefix, m_type.group(1)),
-                                kind="type",
-                                start_line=s_line,
-                                end_line=e_line,
-                                parent=parent_symbol,
-                            )
-                        )
-                        stmt_start = None
-                        i = close_brace + 1
-                        continue
-
-                    m_ec = _TS_EXPORT_CONST_RE.match(cleaned)
-                    if m_ec:
-                        spans.append(
-                            SymbolSpan(
-                                name=_qualify(scope_prefix, m_ec.group(1)),
-                                kind="const",
-                                start_line=s_line,
-                                end_line=e_line,
-                                parent=parent_symbol,
-                            )
-                        )
-                        stmt_start = None
-                        i = close_brace + 1
-                        continue
-                else:
-                    # Inside class body: method or arrow-function field.
-                    m_method = _TS_ARROW_FIELD_RE.match(cleaned) or _TS_METHOD_RE.match(cleaned)
-                    if m_method:
-                        mname = m_method.group(1)
-                        if mname not in _JS_KEYWORDS and mname != "constructor":
-                            spans.append(
-                                SymbolSpan(
-                                    name=_qualify(scope_prefix, mname),
-                                    kind="method",
-                                    start_line=s_line,
-                                    end_line=e_line,
-                                    parent=parent_symbol,
-                                )
-                            )
-                        elif mname == "constructor":
-                            spans.append(
-                                SymbolSpan(
-                                    name=_qualify(scope_prefix, "constructor"),
-                                    kind="method",
-                                    start_line=s_line,
-                                    end_line=e_line,
-                                    parent=parent_symbol,
-                                )
-                            )
-
-                stmt_start = None
-                i = close_brace + 1
-                continue
-
-            # Handle semicolon-less single-line arrow functions or type aliases terminated by newline.
-            if ch == "\n":
-                seg = masked[stmt_start:i].strip()
-                # Only flush semicolon-less single-line statement if it looks complete (e.g., `export const x = (a) => a + 1`
-                # or `export type Foo = string | number`) and next non-blank line begins a new declaration.
-                if seg and (
-                    _TS_TYPE_ALIAS_RE.match(seg)
-                    or _TS_VAR_FUNC_RE.match(seg)
-                    or _TS_EXPORT_CONST_RE.match(seg)
-                ):
-                    # Peek ahead past whitespace to see if `{` continues this statement.
-                    j = i + 1
-                    while j < end and masked[j].isspace():
-                        j += 1
-                    if (j >= end or masked[j] not in ("{", "|", "&", "?", ":", "+", ".", "=")) and not seg.endswith(
-                        ("=", "=>", "(", "[", ",", "|", "&", "{")
-                    ):
-                        _emit_stmt_without_brace(seg, stmt_start, i)
-                        stmt_start = None
-
-        i += 1
-
-    if stmt_start is not None:
-        _emit_stmt_without_brace(masked[stmt_start:end], stmt_start, end)
+    for child in container.named_children:
+        _visit_declaration(
+            child,
+            outer=child,
+            is_exported=False,
+            scope_prefix=scope_prefix,
+            parent_symbol=parent_symbol,
+            spans=spans,
+        )
 
 
 class TypeScriptSemanticsPlugin(BaseSemanticsPlugin):
-    """TypeScript / JavaScript lightweight symbol extractor."""
+    """TypeScript / TSX / JavaScript / JSX AST symbol extractor powered by Tree-sitter."""
 
     name = "typescript"
     extensions = _TS_JS_EXTS
@@ -383,17 +352,13 @@ class TypeScriptSemanticsPlugin(BaseSemanticsPlugin):
     def extract_symbols(self, path: str, text: str) -> tuple[SymbolSpan, ...]:
         if not text or not text.strip():
             return ()
-        masked = mask_comments_and_strings(text, backticks=True)
-        offsets = compute_line_offsets(text)
+        parser = Parser(_language_for_path(path))
+        tree = parser.parse(text.encode("utf-8"))
         spans: list[SymbolSpan] = []
-        _scan_ts_scope(
-            masked,
-            offsets,
-            0,
-            len(masked),
+        _visit_statement_list(
+            tree.root_node,
             scope_prefix=None,
             parent_symbol=None,
-            in_class=False,
             spans=spans,
         )
         return tuple(spans)

@@ -443,6 +443,108 @@ export async function validateChecksum(entry: WalEntry): Promise<boolean> {
     assert delta.removed == ("obsoleteHelper",)
 
 
+def test_typescript_semantics_semicolonless_tsx_asi_and_js_jsx() -> None:
+    plugin = TypeScriptSemanticsPlugin()
+
+    # Exact regression from TB4-R2-3.2-PF-008: semicolon-less `const FIELDS = [...] as const`
+    # immediately preceding `export default function LeadForm()` in TSX.
+    old_tsx = """\
+import { useState } from 'react'
+
+interface FormState {
+  fullName: string
+}
+
+export default function LeadForm() {
+  const [form, setForm] = useState<FormState>({ fullName: '' })
+  return <form>{form.fullName}</form>
+}
+"""
+    new_tsx = """\
+import { useState } from 'react'
+
+const TRACKING = {
+  source: 'google_ads',
+}
+
+const FIELDS = [
+  { name: 'fullName', label: 'Full Name' },
+] as const
+
+export default function LeadForm() {
+  const [form] = useState({ fullName: '' })
+  return <form>{FIELDS.map(f => <input key={f.name} value={form.fullName} />)}</form>
+}
+"""
+    delta_tsx = plugin.extract_delta("src/components/LeadForm.tsx", old_tsx, new_tsx)
+    assert delta_tsx.language == "typescript"
+    assert delta_tsx.removed == ("FormState",)
+    assert delta_tsx.modified == ("LeadForm",)
+    assert delta_tsx.added == ()
+    assert "LeadForm" in delta_tsx.symbol_ranges
+
+    # Semicolon-less TS interface + functions + exported const + namespace + decorators.
+    ts_asi = """\
+export interface TrackingFields {
+  source: string
+  campaign: string
+}
+
+export const DEFAULT_SOURCE = 'website'
+
+function nonBlankText(v: unknown) {
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+export namespace Lead.Helpers {
+  export function normalize(x: string) {
+    return nonBlankText(x)
+  }
+}
+
+@Sealed
+export abstract class BaseHandler {
+  abstract handle(): void
+  run = () => 1
+}
+"""
+    ts_syms = {s.name: s.kind for s in plugin.extract_symbols("src/lib/tracking.ts", ts_asi)}
+    assert ts_syms == {
+        "TrackingFields": "interface",
+        "DEFAULT_SOURCE": "const",
+        "nonBlankText": "function",
+        "Lead.Helpers": "namespace",
+        "Lead.Helpers.normalize": "function",
+        "BaseHandler": "class",
+        "BaseHandler.handle": "method",
+        "BaseHandler.run": "method",
+    }
+
+    # JavaScript / JSX with private arrow class field, generator, and JSX arrow component.
+    js_jsx = """\
+export class Counter {
+  #tick = () => 1
+  inc() {
+    return this.#tick()
+  }
+}
+
+export function* ids() {
+  yield 1
+}
+
+export const Badge = ({ label }) => <span>{label}</span>
+"""
+    js_syms = {s.name: s.kind for s in plugin.extract_symbols("src/Badge.jsx", js_jsx)}
+    assert js_syms == {
+        "Counter": "class",
+        "Counter.#tick": "method",
+        "Counter.inc": "method",
+        "ids": "function",
+        "Badge": "function",
+    }
+
+
 def test_store_persists_version_semantics_and_handles_empty_and_faulty_plugins(tmp_path: Path) -> None:
     seed = tmp_path / "seed"
     seed.mkdir()
