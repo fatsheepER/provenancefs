@@ -233,9 +233,10 @@ def build_git_workspace_prompt() -> str:
         "never paste file contents into `board note`.\n"
         "- Commands: `git status`, `git add <paths> && git commit -m \"<msg>\"`, "
         "`git pull`, `git push`, `git diff`, `git log`, `git show <ref>:<path>`, "
+        "`git checkout --theirs/--ours <paths>` (conflicts), "
         "`git restore <paths>` (discard local edits).\n"
         "- Pull before resolving conflicts or running `[INTEGRATION]` checks, and push "
-        "verified work so peers and final verification see it on `main` "
+        "verified work so isolated worktrees and final verification stay in sync on `main` "
         "(use root `.gitignore` to ignore local scratch)."
     )
 
@@ -275,7 +276,8 @@ def _run_host_git(
     env: dict[str, str] | None = None,
     timeout_sec: float = 120.0,
     check: bool = True,
-) -> subprocess.CompletedProcess[str]:
+    raw_bytes: bool = False,
+) -> subprocess.CompletedProcess[Any]:
     merged_env = {
         **os.environ,
         "LC_ALL": "C",
@@ -294,6 +296,11 @@ def _run_host_git(
         timeout=timeout_sec,
         check=False,
     )
+    if raw_bytes:
+        if check and raw_proc.returncode != 0:
+            err_msg = ((raw_proc.stderr or raw_proc.stdout) or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git {' '.join(argv)} failed in {cwd} (rc={raw_proc.returncode}): {err_msg}")
+        return raw_proc
     proc = subprocess.CompletedProcess(
         args=raw_proc.args,
         returncode=raw_proc.returncode,
@@ -757,13 +764,36 @@ class GitRpcServer:
                     if bare_repo is not None:
                         trunk_head_before = _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
 
-                proc = _run_host_git(git_argv, cwd=host_cwd, env=env, timeout_sec=120.0, check=False)
+                raw_proc = _run_host_git(
+                    git_argv,
+                    cwd=host_cwd,
+                    env=env,
+                    timeout_sec=120.0,
+                    check=False,
+                    raw_bytes=True,
+                )
+                raw_out_obj = raw_proc.stdout
+                raw_err_obj = raw_proc.stderr
+                raw_stdout = (
+                    bytes(raw_out_obj)
+                    if isinstance(raw_out_obj, (bytes, bytearray))
+                    else str(raw_out_obj or "").encode("utf-8")
+                )
+                raw_stderr = (
+                    bytes(raw_err_obj)
+                    if isinstance(raw_err_obj, (bytes, bytearray))
+                    else str(raw_err_obj or "").encode("utf-8")
+                )
 
                 if subcmd in _CONFLICT_GIT_SUBCOMMANDS and not is_help_flag:
-                    combined = proc.stdout + "\n" + proc.stderr
+                    combined = (
+                        raw_stdout.decode("utf-8", errors="replace")
+                        + "\n"
+                        + raw_stderr.decode("utf-8", errors="replace")
+                    )
                     if "CONFLICT" in combined or "Automatic merge failed" in combined:
                         conflict_detected = True
-                    elif proc.returncode != 0:
+                    elif raw_proc.returncode != 0:
                         unmerged = _run_host_git(
                             ["diff", "--name-only", "--diff-filter=U"],
                             cwd=worktree_dir,
@@ -796,7 +826,7 @@ class GitRpcServer:
                     )
                     trunk_head_changed = trunk_head_before != trunk_head_after
                     effective_publish = bool(
-                        proc.returncode == 0
+                        raw_proc.returncode == 0
                         and not is_help_flag
                         and trunk_head_after is not None
                         and trunk_head_changed
@@ -837,7 +867,7 @@ class GitRpcServer:
             "worker_id": worker_id,
             "subcommand": subcmd,
             "argv": git_argv,
-            "exit_code": int(proc.returncode),
+            "exit_code": int(raw_proc.returncode),
             "conflict_detected": conflict_detected,
             "duration_ms": dur_ms,
         }
@@ -849,10 +879,10 @@ class GitRpcServer:
             record["trunk_head_changed"] = trunk_head_changed
             record["effective_publish"] = effective_publish
         self._append_event(record)
-        return RpcResponseFrame(
-            exit_code=int(proc.returncode),
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+        return RpcResponseFrame.from_raw_bytes(
+            exit_code=int(raw_proc.returncode),
+            stdout=raw_stdout,
+            stderr=raw_stderr,
         )
 
     def _handle_conn(self, conn: socket.socket) -> None:
@@ -891,6 +921,7 @@ class GitRpcServer:
                         stderr=f"git-rpc: response serialization error: {exc}\n",
                     ).to_jsonl()
                 with contextlib.suppress(OSError):
+                    conn.settimeout(30.0)
                     conn.sendall(payload)
         finally:
             with self._conn_lock:

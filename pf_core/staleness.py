@@ -130,7 +130,7 @@ def is_tracked_derived(
     """
     if not stat.S_ISREG(node.mode):
         return False
-    if node.tier == Tier.SCRATCH or policy.is_scratch(node.path, mode=node.mode):
+    if node.tier == Tier.SCRATCH or policy.is_untracked(node.path, mode=node.mode):
         return False
     if policy.is_explicit_not_derived(node.path, mode=node.mode):
         return False
@@ -1389,7 +1389,8 @@ class StalenessEngine:
         obs = summarize_trace(
             parsed,
             workspace_root=active_trace.workspace_root,
-            is_scratch=policy.is_scratch,
+            is_scratch=policy.is_untracked,
+            is_shared=policy.is_shared,
             stdio_frames=stdio_frames,
         )
         # Compute explicit --check unit IDs on unfiltered exec_units BEFORE dropping non-terminal `u_pf`.
@@ -1519,7 +1520,7 @@ class StalenessEngine:
                     if live_node is not None
                     else pre_modes.get(in_rel, stat.S_IFREG | 0o644)
                 )
-                if policy.is_scratch(in_rel, mode=mode):
+                if policy.is_untracked(in_rel, mode=mode):
                     continue
                 pre_ver = pre_versions.get(in_rel)
                 trs = transitions_by_path.get(in_rel, ())
@@ -1623,13 +1624,15 @@ class StalenessEngine:
         set[str],
         str | None,
         PolicyEngine,
+        dict[int, tuple[str | None, int]],
     ]:
-        """Load live files, activities, derived producers, known/trunk paths, trunk dirs, enclosing note & policy."""
+        """Load live files, activities, derived producers, known/trunk paths, trunk dirs, enclosing note, policy & version meta."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
             session_basis = int(sess_row["basis"])
             session_dispatch = int(sess_row["dispatch"])
             max_pub = max(session_basis, session_dispatch)
+            version_meta: dict[int, tuple[str | None, int]] = {}
 
             # 1. Live non-directory files in this session.
             live: dict[str, LiveFileNode] = {}
@@ -1653,6 +1656,19 @@ class StalenessEngine:
             known_paths: set[str] = set(live)
             trunk_paths: set[str] = set()
             trunk_dirs: set[str] = {"/"}
+            published_min_pub: dict[int, int] = {}
+            for pvr in self.store.db.execute(
+                "SELECT version, MIN(publication) AS min_pub FROM history GROUP BY version"
+            ).fetchall():
+                published_min_pub[int(pvr["version"])] = int(pvr["min_pub"])
+            merge_parents: dict[int, list[int]] = {}
+            try:
+                for mpr in self.store.db.execute(
+                    "SELECT version, parent FROM pf_merge_parents"
+                ).fetchall():
+                    merge_parents.setdefault(int(mpr["version"]), []).append(int(mpr["parent"]))
+            except sqlite3.OperationalError:
+                pass
             for hr in self.store.db.execute(
                 """
                 SELECT DISTINCT h.path
@@ -1736,7 +1752,8 @@ class StalenessEngine:
                     placeholders = ",".join("?" for _ in chunk)
                     read_rows = self.store.db.execute(
                         f"""
-                        SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier, {read_ts_select}
+                        SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier,
+                               v.sha256, v.mode, {read_ts_select}
                         FROM pf_activity_reads r
                         JOIN versions v ON v.id = r.version
                         WHERE r.act_id IN ({placeholders})
@@ -1747,8 +1764,13 @@ class StalenessEngine:
                         info = activities.get(str(rr["act_id"]))
                         if info is not None:
                             rpath = str(rr["path"])
+                            rvid = int(rr["version_id"])
+                            version_meta[rvid] = (
+                                str(rr["sha256"]) if rr["sha256"] is not None else None,
+                                int(rr["mode"]),
+                            )
                             info.reads[rpath] = (
-                                int(rr["version_id"]),
+                                rvid,
                                 int(rr["version"]),
                                 Tier(int(rr["tier"])),
                             )
@@ -1768,6 +1790,7 @@ class StalenessEngine:
                     write_rows = self.store.db.execute(
                         f"""
                         SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier,
+                               v.sha256, v.mode,
                                {write_ts_select}, {exact_select}, {group_select}
                         FROM pf_activity_writes w
                         JOIN versions v ON v.id = w.version
@@ -1779,8 +1802,13 @@ class StalenessEngine:
                         info = activities.get(str(wr["act_id"]))
                         if info is not None:
                             wpath = str(wr["path"])
+                            wvid = int(wr["version_id"])
+                            version_meta[wvid] = (
+                                str(wr["sha256"]) if wr["sha256"] is not None else None,
+                                int(wr["mode"]),
+                            )
                             info.writes[wpath] = (
-                                int(wr["version_id"]),
+                                wvid,
                                 int(wr["version"]),
                                 Tier(int(wr["tier"])),
                             )
@@ -1804,7 +1832,8 @@ class StalenessEngine:
                                 f"""
                                 SELECT g.act_id, g.input_group, g.input_path,
                                        v.id AS input_version_id, v.version AS input_version_num,
-                                       v.tier AS input_tier
+                                       v.tier AS input_tier, v.sha256 AS input_sha256,
+                                       v.mode AS input_mode
                                 FROM pf_artifact_input_groups g
                                 JOIN versions v ON v.id = g.input_version
                                 WHERE g.act_id IN ({placeholders})
@@ -1815,10 +1844,15 @@ class StalenessEngine:
                                 info = activities.get(str(gr["act_id"]))
                                 if info is None:
                                     continue
+                                ivid = int(gr["input_version_id"])
+                                version_meta[ivid] = (
+                                    str(gr["input_sha256"]) if gr["input_sha256"] is not None else None,
+                                    int(gr["input_mode"]),
+                                )
                                 info.artifact_input_groups.setdefault(str(gr["input_group"]), {})[
                                     str(gr["input_path"])
                                 ] = (
-                                    int(gr["input_version_id"]),
+                                    ivid,
                                     int(gr["input_version_num"]),
                                     Tier(int(gr["input_tier"])),
                                 )
@@ -1838,7 +1872,8 @@ class StalenessEngine:
                             f"""
                             SELECT ai.act_id, ai.artifact_path, ai.artifact_version,
                                    ai.input_path, v.id AS input_version_id,
-                                   v.version AS input_version_num, v.tier AS input_tier
+                                   v.version AS input_version_num, v.tier AS input_tier,
+                                   v.sha256 AS input_sha256, v.mode AS input_mode
                             FROM pf_artifact_inputs ai
                             JOIN versions v ON v.id = ai.input_version
                             WHERE ai.act_id IN ({placeholders})
@@ -1854,6 +1889,11 @@ class StalenessEngine:
                             w_entry = info.writes.get(apath)
                             if w_entry is not None and w_entry[0] != avid:
                                 continue
+                            ivid = int(air["input_version_id"])
+                            version_meta[ivid] = (
+                                str(air["input_sha256"]) if air["input_sha256"] is not None else None,
+                                int(air["input_mode"]),
+                            )
                             existing = info.exact_artifact_inputs.get(apath)
                             if existing is None:
                                 target_map: dict[str, tuple[int, int, Tier]] = {}
@@ -1866,7 +1906,7 @@ class StalenessEngine:
                             else:
                                 target_map = existing
                             target_map[str(air["input_path"])] = (
-                                int(air["input_version_id"]),
+                                ivid,
                                 int(air["input_version_num"]),
                                 Tier(int(air["input_tier"])),
                             )
@@ -1880,7 +1920,8 @@ class StalenessEngine:
                             f"""
                             SELECT ti.act_id, ti.test_group, ti.input_path,
                                    v.id AS input_version_id, v.version AS input_version_num,
-                                   v.tier AS input_tier
+                                   v.tier AS input_tier, v.sha256 AS input_sha256,
+                                   v.mode AS input_mode
                             FROM pf_test_inputs ti
                             JOIN versions v ON v.id = ti.input_version
                             WHERE ti.act_id IN ({placeholders})
@@ -1891,8 +1932,13 @@ class StalenessEngine:
                             info = activities.get(str(tir["act_id"]))
                             if info is None:
                                 continue
+                            ivid = int(tir["input_version_id"])
+                            version_meta[ivid] = (
+                                str(tir["input_sha256"]) if tir["input_sha256"] is not None else None,
+                                int(tir["input_mode"]),
+                            )
                             info.test_inputs.setdefault(str(tir["test_group"]), {})[str(tir["input_path"])] = (
-                                int(tir["input_version_id"]),
+                                ivid,
                                 int(tir["input_version_num"]),
                                 Tier(int(tir["input_tier"])),
                             )
@@ -1958,12 +2004,20 @@ class StalenessEngine:
                         known_paths.update(test_in_map)
 
             # 3. For each live tracked derived file (explicit `[derived]`, `BUILTIN_DERIVED_INCLUDE`,
-            #    native ELF/wasm binary, or published trunk Tier 2 artifact), identify the latest
-            #    producer activity that wrote its current version_id. Prefer activities from this
-            #    session when tied, otherwise latest ended_ns / rowid.
+            #    native ELF/wasm binary, or published trunk Tier 2 artifact), identify the best
+            #    producer activity that wrote its current `version_id` (or a content+exec-equivalent
+            #    merge ancestor recorded in `pf_merge_parents`, e.g. a `--ours` conflict resolution
+            #    carrying an artifact forward unchanged). When multiple activities qualify (e.g. a
+            #    peer later re-ran with an unpublished private draft input and wrote byte-identical
+            #    output that reused the published `version_id`), prefer producers whose visible
+            #    inputs are published/in-basis and produce zero drift against this session's live
+            #    workspace before breaking ties by own-session priority, exact version_id match,
+            #    and recency.
             policy = self.store.resolve_policy(self.session)
             producers: dict[str, _ActivityInfo] = {}
             latest_prior_producer_by_path: dict[str, _ActivityInfo] = {}
+            producer_candidates: dict[str, list[tuple[_ActivityInfo, int]]] = {}
+            lineage_vids_cache: dict[str, set[int]] = {}
             ordered_acts = sorted(
                 activities.values(),
                 key=lambda a: (
@@ -1979,8 +2033,29 @@ class StalenessEngine:
                         node, policy, in_trunk=(wpath in trunk_paths), store=self.store
                     ):
                         latest_prior_producer_by_path[wpath] = act
-                        if node.version_id == wvid:
-                            producers[wpath] = act
+                        lineage_vids = lineage_vids_cache.get(wpath)
+                        if lineage_vids is None:
+                            lineage_vids = self._same_content_merge_lineage_vids(
+                                node, merge_parents, version_meta
+                            )
+                            lineage_vids_cache[wpath] = lineage_vids
+                        if wvid in lineage_vids:
+                            producer_candidates.setdefault(wpath, []).append((act, wvid))
+
+            for wpath, cands in producer_candidates.items():
+                if len(cands) == 1:
+                    producers[wpath] = cands[0][0]
+                else:
+                    producers[wpath] = self._select_best_producer(
+                        wpath,
+                        cands,
+                        live=live,
+                        known_paths=known_paths,
+                        version_meta=version_meta,
+                        policy=policy,
+                        published_min_pub=published_min_pub,
+                        max_pub=max_pub,
+                    )
 
             # 3b. Incorporate live tracked derived writes flushed inside an active in-flight
             #     compound command (same atomic read transaction).
@@ -2027,7 +2102,17 @@ class StalenessEngine:
                     if open_act is not None:
                         enclosing_in_flight_act_id = str(open_act["act_id"])
 
-        return live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_in_flight_act_id, policy
+        return (
+            live,
+            activities,
+            producers,
+            known_paths,
+            trunk_paths,
+            trunk_dirs,
+            enclosing_in_flight_act_id,
+            policy,
+            version_meta,
+        )
 
     def live_artifact_upstream_details(
         self,
@@ -2036,7 +2121,7 @@ class StalenessEngine:
         tier_a_only: bool = False,
     ) -> dict[str, LiveArtifactUpstreamInfo]:
         """Map live tracked derived path -> `LiveArtifactUpstreamInfo` ordered by `(scope_rank, path)`."""
-        live, _, producers, _, trunk_paths, trunk_dirs, _, policy = self._load_graph_state()
+        live, _, producers, _, trunk_paths, trunk_dirs, _, policy, _ = self._load_graph_state()
         targets = (
             list(dict.fromkeys(p for p in artifact_paths if p in producers))
             if artifact_paths is not None
@@ -2068,6 +2153,8 @@ class StalenessEngine:
                 if prod is None:
                     continue
                 for in_path in _causal_reads_for_artifact(prod, cur):
+                    if policy.is_shared(in_path):
+                        continue
                     upstream.add(in_path)
                     if in_path not in visited and in_path in producers:
                         visited.add(in_path)
@@ -2096,6 +2183,160 @@ class StalenessEngine:
         details = self.live_artifact_upstream_details(artifact_paths, tier_a_only=tier_a_only)
         return {path: info.upstream_reads for path, info in details.items()}
 
+    def _version_meta_for_id(
+        self,
+        vid: int,
+        version_meta: dict[int, tuple[str | None, int]],
+    ) -> tuple[str | None, int]:
+        cached = version_meta.get(vid)
+        if cached is not None:
+            return cached
+        row = self.store.db.execute(
+            "SELECT sha256, mode FROM versions WHERE id = ?",
+            (int(vid),),
+        ).fetchone()
+        if row is None:
+            meta: tuple[str | None, int] = (None, 0)
+        else:
+            meta = (str(row["sha256"]) if row["sha256"] is not None else None, int(row["mode"]))
+        version_meta[vid] = meta
+        return meta
+
+    def _is_content_and_exec_equivalent(
+        self,
+        live_node: LiveFileNode,
+        target_vid: int,
+        version_meta: dict[int, tuple[str | None, int]],
+    ) -> bool:
+        if live_node.version_id == target_vid:
+            return True
+        target_sha, target_mode = self._version_meta_for_id(target_vid, version_meta)
+        return (
+            bool(live_node.sha256)
+            and bool(target_sha)
+            and live_node.sha256 == target_sha
+            and stat.S_IFMT(live_node.mode) == stat.S_IFMT(target_mode)
+            and (live_node.mode & 0o111) == (target_mode & 0o111)
+        )
+
+    def _producer_input_visibility_level(
+        self,
+        act: _ActivityInfo,
+        artifact_path: str,
+        *,
+        live: Mapping[str, LiveFileNode],
+        known_paths: set[str],
+        version_meta: dict[int, tuple[str | None, int]],
+        policy: PolicyEngine,
+        published_min_pub: Mapping[int, int],
+        max_pub: int,
+    ) -> int:
+        """Rank how visible a candidate producer's causal inputs are to `self.session`.
+
+        Returns:
+          2: own-session activity, or foreign activity whose causal inputs on paths known to
+             this session were all published at or before `max_pub`.
+          1: foreign activity whose causal inputs on known paths are all published to trunk,
+             but at least one was first published strictly after `max_pub`.
+          0: foreign activity referencing at least one unpublished private draft version on a
+             path known to this session.
+        """
+        if act.session_id == self.session:
+            return 2
+        exact_inputs = act.exact_artifact_inputs.get(artifact_path)
+        input_items = exact_inputs.items() if exact_inputs is not None else act.reads.items()
+        max_read_ns = act.write_done_ns.get(artifact_path)
+        level = 2
+        for in_path, (read_vid, _, _) in input_items:
+            if in_path == artifact_path or policy.is_shared(in_path):
+                continue
+            if exact_inputs is None and max_read_ns is not None:
+                read_ns = act.read_first_ns.get(in_path)
+                if read_ns is not None and read_ns > max_read_ns:
+                    continue
+            live_node = live.get(in_path)
+            written = act.writes.get(in_path)
+            if (
+                written is not None
+                and live_node is not None
+                and self._is_content_and_exec_equivalent(live_node, written[0], version_meta)
+            ):
+                in_write_ns = act.write_done_ns.get(in_path)
+                if max_read_ns is None or in_write_ns is None or in_write_ns <= max_read_ns:
+                    continue
+            if live_node is None and in_path not in known_paths:
+                continue
+            min_pub = published_min_pub.get(read_vid)
+            if min_pub is None:
+                return 0
+            if min_pub > max_pub:
+                level = min(level, 1)
+        return level
+
+    def _same_content_merge_lineage_vids(
+        self,
+        node: LiveFileNode,
+        merge_parents: Mapping[int, Sequence[int]],
+        version_meta: dict[int, tuple[str | None, int]],
+    ) -> set[int]:
+        """Return `{node.version_id}` plus content+exec-equivalent merge ancestors from `pf_merge_parents`."""
+        lineage: set[int] = {node.version_id}
+        if node.version_id not in merge_parents:
+            return lineage
+        stack: list[int] = [node.version_id]
+        while stack:
+            cur = stack.pop()
+            for pvid in merge_parents.get(cur, ()):
+                if pvid in lineage:
+                    continue
+                if self._is_content_and_exec_equivalent(node, pvid, version_meta):
+                    lineage.add(pvid)
+                    stack.append(pvid)
+        return lineage
+
+    def _select_best_producer(
+        self,
+        artifact_path: str,
+        candidates: Sequence[tuple[_ActivityInfo, int]],
+        *,
+        live: dict[str, LiveFileNode],
+        known_paths: set[str],
+        version_meta: dict[int, tuple[str | None, int]],
+        policy: PolicyEngine,
+        published_min_pub: Mapping[int, int],
+        max_pub: int,
+    ) -> _ActivityInfo:
+        """Disambiguate multiple activities matching the live artifact's version lineage."""
+        live_vid = live[artifact_path].version_id
+
+        def _score(item: tuple[_ActivityInfo, int]) -> tuple[int, int, int, int, int, int]:
+            act, wvid = item
+            vis = self._producer_input_visibility_level(
+                act,
+                artifact_path,
+                live=live,
+                known_paths=known_paths,
+                version_meta=version_meta,
+                policy=policy,
+                published_min_pub=published_min_pub,
+                max_pub=max_pub,
+            )
+            drifts = self._direct_drifts_for_activity(
+                act,
+                live,
+                exclude_self_path=artifact_path,
+                known_paths=known_paths,
+                max_read_ns=act.write_done_ns.get(artifact_path),
+                version_meta=version_meta,
+                policy=policy,
+            )
+            is_zero_drift = 1 if not drifts else 0
+            is_own = 1 if act.session_id == self.session else 0
+            is_exact_vid = 1 if wvid == live_vid else 0
+            return (vis, is_zero_drift, is_own, is_exact_vid, act.ended_ns or act.started_ns, act.rowid)
+
+        return max(candidates, key=_score)[0]
+
     def _direct_drifts_for_activity(
         self,
         act: _ActivityInfo,
@@ -2105,8 +2346,11 @@ class StalenessEngine:
         known_paths: set[str] | None = None,
         max_read_ns: int | None = None,
         input_override: Mapping[str, tuple[int, int, Tier]] | None = None,
+        version_meta: dict[int, tuple[str | None, int]] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> list[InputDrift]:
         drifts: list[InputDrift] = []
+        eff_version_meta = version_meta if version_meta is not None else {}
         if input_override is not None:
             exact_inputs: Mapping[str, tuple[int, int, Tier]] | None = input_override
         elif exclude_self_path is not None:
@@ -2117,6 +2361,8 @@ class StalenessEngine:
         for in_path, (read_vid, read_vnum, _) in input_items:
             if exclude_self_path is not None and in_path == exclude_self_path:
                 continue
+            if policy is not None and policy.is_shared(in_path):
+                continue
             if exact_inputs is None and max_read_ns is not None:
                 read_ns = act.read_first_ns.get(in_path)
                 if read_ns is not None and read_ns > max_read_ns:
@@ -2126,7 +2372,11 @@ class StalenessEngine:
             # do not treat its own pre-edit read as staleness unless `in_path` was written strictly
             # after the artifact whose freshness is being evaluated (`max_read_ns`).
             written = act.writes.get(in_path)
-            if written is not None and live_node is not None and live_node.version_id == written[0]:
+            if (
+                written is not None
+                and live_node is not None
+                and self._is_content_and_exec_equivalent(live_node, written[0], eff_version_meta)
+            ):
                 in_write_ns = act.write_done_ns.get(in_path)
                 if max_read_ns is None or in_write_ns is None or in_write_ns <= max_read_ns:
                     continue
@@ -2150,7 +2400,7 @@ class StalenessEngine:
                         deleted=True,
                     )
                 )
-            elif live_node.version_id != read_vid:
+            elif not self._is_content_and_exec_equivalent(live_node, read_vid, eff_version_meta):
                 drifts.append(
                     InputDrift(
                         input_path=in_path,
@@ -2171,10 +2421,12 @@ class StalenessEngine:
         trunk_paths: set[str] | None = None,
         trunk_dirs: set[str] | None = None,
         policy: PolicyEngine | None = None,
+        version_meta: dict[int, tuple[str | None, int]] | None = None,
     ) -> dict[str, StaleArtifactDetail]:
         trunk_path_set = trunk_paths or set()
         trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
         eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
+        eff_version_meta = version_meta if version_meta is not None else {}
 
         def _scope_flags(path: str, mode: int) -> tuple[bool, bool, bool]:
             in_trunk = path in trunk_path_set
@@ -2192,6 +2444,8 @@ class StalenessEngine:
                 exclude_self_path=art_path,
                 known_paths=known_paths,
                 max_read_ns=prod_act.write_done_ns.get(art_path),
+                version_meta=eff_version_meta,
+                policy=eff_policy,
             )
             if direct:
                 deduped = _dedupe_drifts(direct)
@@ -2350,25 +2604,33 @@ class StalenessEngine:
         *,
         test_group: str | None = None,
         test_ended_ns: int | None = None,
+        version_meta: dict[int, tuple[str | None, int]] | None = None,
+        policy: PolicyEngine | None = None,
     ) -> tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]:
         group_inputs = act.test_inputs.get(test_group) if test_group is not None else None
         active_inputs = group_inputs if group_inputs is not None else act.reads
         if not active_inputs:
             return (), (), ()
+        eff_version_meta = version_meta if version_meta is not None else {}
         direct = self._direct_drifts_for_activity(
             act,
             live,
             known_paths=known_paths,
             max_read_ns=test_ended_ns,
             input_override=group_inputs,
+            version_meta=eff_version_meta,
+            policy=policy,
         )
         via: list[str] = []
         roots: list[InputDrift] = list(direct)
         for in_path in sorted(active_inputs):
+            if policy is not None and policy.is_shared(in_path):
+                continue
+            live_in = live.get(in_path)
             if (
                 in_path in act.writes
-                and live.get(in_path) is not None
-                and live[in_path].version_id == act.writes[in_path][0]
+                and live_in is not None
+                and self._is_content_and_exec_equivalent(live_in, act.writes[in_path][0], eff_version_meta)
             ):
                 in_write_ns = act.write_done_ns.get(in_path)
                 if test_ended_ns is None or in_write_ns is None or in_write_ns <= test_ended_ns:
@@ -2424,6 +2686,8 @@ class StalenessEngine:
     ) -> bool:
         """Keep trunk, self-script, tracked-derived, or live trunk-dir inputs; drop private/deleted scratch."""
         p = drift.input_path
+        if policy.is_shared(p):
+            return False
         if p in trunk_paths:
             return True
         if case_file_path is not None and p == case_file_path:
@@ -2435,7 +2699,7 @@ class StalenessEngine:
         else:
             entry = active_inputs.get(p)
             read_tier = entry[2] if entry is not None else None
-            if not policy.is_scratch(p) and (policy.is_derived(p) or read_tier == Tier.ARTIFACT):
+            if not policy.is_untracked(p) and (policy.is_derived(p) or read_tier == Tier.ARTIFACT):
                 return True
         return bool(not drift.deleted and parent_path(p) in trunk_dirs)
 
@@ -2449,10 +2713,12 @@ class StalenessEngine:
         trunk_paths: set[str] | None = None,
         trunk_dirs: set[str] | None = None,
         policy: PolicyEngine | None = None,
+        version_meta: dict[int, tuple[str | None, int]] | None = None,
     ) -> list[StaleTestRecord]:
         trunk_path_set = trunk_paths or set()
         trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
         eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
+        eff_version_meta = version_meta if version_meta is not None else {}
 
         def _build_case_roots(
             direct_drifts: Sequence[InputDrift],
@@ -2486,6 +2752,8 @@ class StalenessEngine:
                     known_paths=known_paths,
                     test_group=case.test_group,
                     test_ended_ns=case.test_ended_ns,
+                    version_meta=eff_version_meta,
+                    policy=eff_policy,
                 )
             direct, via, _roots = act_cache[cache_key]
             norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
@@ -2554,9 +2822,17 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS` and `STALE TESTS` for the session."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id, policy = (
-            self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
-        )
+        (
+            live,
+            activities,
+            producers,
+            known_paths,
+            trunk_paths,
+            trunk_dirs,
+            enclosing_act_id,
+            policy,
+            version_meta,
+        ) = self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
         stale_artifacts_map = self._compute_stale_artifacts(
             live,
             producers,
@@ -2564,6 +2840,7 @@ class StalenessEngine:
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
             policy=policy,
+            version_meta=version_meta,
         )
         stale_tests = self._compute_stale_tests(
             live,
@@ -2574,6 +2851,7 @@ class StalenessEngine:
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
             policy=policy,
+            version_meta=version_meta,
         )
         ordered_artifacts = tuple(
             sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
@@ -2587,8 +2865,21 @@ class StalenessEngine:
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
         if not paths:
+            policy = self.store.resolve_policy(self.session)
             drafts = self.store.drafts(self.session)
-            return tuple(sorted({str(d["path"]) for d in drafts if d["path"] != "/"}))
+            return tuple(
+                sorted(
+                    {
+                        str(d["path"])
+                        for d in drafts
+                        if d["path"] != "/"
+                        and not policy.is_shared(
+                            str(d["path"]),
+                            mode=(int(d["mode"]) if int(d["mode"]) else (stat.S_IFREG | 0o644)),
+                        )
+                    }
+                )
+            )
 
         norm_cwd = "" if cwd in ("", ".", "/") else cwd.strip("/")
         resolved: list[str] = []
@@ -2616,9 +2907,17 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> ImpactReport:
         """Compute impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
-        live, activities, producers, known_paths, trunk_paths, trunk_dirs, enclosing_act_id, policy = (
-            self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
-        )
+        (
+            live,
+            activities,
+            producers,
+            known_paths,
+            trunk_paths,
+            trunk_dirs,
+            enclosing_act_id,
+            policy,
+            version_meta,
+        ) = self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
         stale_artifacts_map = self._compute_stale_artifacts(
             live,
             producers,
@@ -2626,6 +2925,7 @@ class StalenessEngine:
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
             policy=policy,
+            version_meta=version_meta,
         )
         all_stale_tests = self._compute_stale_tests(
             live,
@@ -2636,6 +2936,7 @@ class StalenessEngine:
             trunk_paths=trunk_paths,
             trunk_dirs=trunk_dirs,
             policy=policy,
+            version_meta=version_meta,
         )
         targets = self._resolve_target_paths(paths, cwd=cwd)
 

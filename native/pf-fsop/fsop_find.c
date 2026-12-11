@@ -298,8 +298,10 @@ static void search_one_file(search_ctx_t *ctx, const char *fs_path, const char *
     pf_buf_free(&content);
 }
 
-static void search_walk_dir(search_ctx_t *ctx, const char *dir_fs_path, const char *rel_dir) {
-    if (ctx->truncated) return;
+#define FSOP_MAX_WALK_DEPTH 128
+
+static void search_walk_dir(search_ctx_t *ctx, const char *dir_fs_path, const char *rel_dir, int depth) {
+    if (ctx->truncated || depth > FSOP_MAX_WALK_DEPTH) return;
 
     DIR *dp = opendir(dir_fs_path);
     if (dp == NULL) return;
@@ -323,8 +325,11 @@ static void search_walk_dir(search_ctx_t *ctx, const char *dir_fs_path, const ch
             continue;
         }
         if (S_ISLNK(st.st_mode)) {
-            free(child_fs);
-            continue;
+            if (!fsop_resolve_whitelisted_shared_symlink(child_fs, NULL, 0) ||
+                stat(child_fs, &st) != 0) {
+                free(child_fs);
+                continue;
+            }
         }
         if (S_ISDIR(st.st_mode)) {
             if (!fsop_is_skip_dir(name)) {
@@ -365,7 +370,7 @@ static void search_walk_dir(search_ctx_t *ctx, const char *dir_fs_path, const ch
         char *child_rel = join_path(rel_dir, dirs.items[i]);
         char *child_fs = join_path(dir_fs_path, dirs.items[i]);
         if (child_rel != NULL && child_fs != NULL) {
-            search_walk_dir(ctx, child_fs, child_rel);
+            search_walk_dir(ctx, child_fs, child_rel, depth + 1);
         }
         free(child_rel);
         free(child_fs);
@@ -433,7 +438,7 @@ int fsop_search_files(const fsop_search_opts_t *opts) {
         }
     } else if (S_ISDIR(st.st_mode)) {
         ctx.display_prefix = (strcmp(target, ".") == 0) ? "" : target;
-        search_walk_dir(&ctx, target, "");
+        search_walk_dir(&ctx, target, "", 0);
     } else {
         if (ctx.use_regex) regfree(&ctx.rx);
         pf_buf_free(&ctx.hits);
@@ -496,7 +501,9 @@ typedef struct {
     str_list_t matches;
 } glob_ctx_t;
 
-static void glob_walk_dir(glob_ctx_t *ctx, const char *dir_fs_path, const char *rel_dir) {
+static void glob_walk_dir(glob_ctx_t *ctx, const char *dir_fs_path, const char *rel_dir, int depth) {
+    if (depth > FSOP_MAX_WALK_DEPTH) return;
+
     DIR *dp = opendir(dir_fs_path);
     if (dp == NULL) return;
 
@@ -518,15 +525,20 @@ static void glob_walk_dir(glob_ctx_t *ctx, const char *dir_fs_path, const char *
             free(child_fs);
             continue;
         }
+        bool from_shared_lnk = false;
         if (S_ISLNK(st.st_mode)) {
-            free(child_fs);
-            continue;
+            if (!fsop_resolve_whitelisted_shared_symlink(child_fs, NULL, 0) ||
+                stat(child_fs, &st) != 0) {
+                free(child_fs);
+                continue;
+            }
+            from_shared_lnk = true;
         }
         if (S_ISDIR(st.st_mode)) {
             if (!fsop_is_skip_dir(name)) {
                 str_list_push_dup(&dirs, name);
             }
-        } else {
+        } else if (!from_shared_lnk || S_ISREG(st.st_mode)) {
             str_list_push_dup(&files, name);
         }
         free(child_fs);
@@ -547,7 +559,7 @@ static void glob_walk_dir(glob_ctx_t *ctx, const char *dir_fs_path, const char *
                     free(disp);
                 }
             }
-            glob_walk_dir(ctx, child_fs, child_rel);
+            glob_walk_dir(ctx, child_fs, child_rel, depth + 1);
         }
         free(child_rel);
         free(child_fs);
@@ -621,7 +633,7 @@ int fsop_glob_files(const fsop_glob_opts_t *opts) {
     ctx.dir_only = dir_only;
     str_list_init(&ctx.matches);
 
-    glob_walk_dir(&ctx, base, "");
+    glob_walk_dir(&ctx, base, "", 0);
     free(clean_pat);
 
     str_list_sort(&ctx.matches);

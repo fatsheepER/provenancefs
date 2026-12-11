@@ -12,6 +12,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
 static const char *const TIER3_SKIP_DIRS[] = {
     ".git",
     "__pycache__",
@@ -34,6 +38,67 @@ bool fsop_is_skip_dir(const char *name) {
         }
     }
     return false;
+}
+
+bool fsop_resolve_whitelisted_shared_symlink(const char *path, char *out_target, size_t out_sz) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+
+    const char *raw_prefix = getenv("PF_SHARED_DIR");
+    if (raw_prefix == NULL || raw_prefix[0] == '\0') {
+        raw_prefix = FSOP_DEFAULT_SHARED_DIR;
+    }
+    if (raw_prefix[0] != '/') {
+        return false;
+    }
+
+    size_t plen = strlen(raw_prefix);
+    while (plen > 0 && raw_prefix[plen - 1] == '/') {
+        plen--;
+    }
+    /* Never allow empty or root "/" as a blanket whitelist. */
+    if (plen == 0) {
+        return false;
+    }
+
+    char target[PATH_MAX + 1];
+    ssize_t n = readlink(path, target, sizeof(target) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(target) - 1) {
+        return false;
+    }
+    target[n] = '\0';
+
+    /* Target must lie strictly under "<normalized_prefix>/". */
+    if ((size_t)n <= plen) {
+        return false;
+    }
+    if (memcmp(target, raw_prefix, plen) != 0 || target[plen] != '/') {
+        return false;
+    }
+    const char *after = target + plen + 1;
+    while (*after == '/') {
+        after++;
+    }
+    if (*after == '\0') {
+        return false;
+    }
+
+    /* Defensive traversal check: reject any "/../" or trailing "/..". */
+    if (strstr(target, "/../") != NULL) {
+        return false;
+    }
+    if ((size_t)n >= 3 && memcmp(target + n - 3, "/..", 3) == 0) {
+        return false;
+    }
+
+    if (out_target != NULL) {
+        if (out_sz <= (size_t)n) {
+            return false;
+        }
+        memcpy(out_target, target, (size_t)n + 1);
+    }
+    return true;
 }
 
 void fsop_emit_error(bool json_mode, const char *error_code, const char *msg, const char *help) {
@@ -118,14 +183,23 @@ int fsop_atomic_write(const char *path, const void *data, size_t len,
         return -1;
     }
 
+    char resolved_shared[PATH_MAX + 1];
+    const char *write_path = path;
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        if (fsop_resolve_whitelisted_shared_symlink(path, resolved_shared, sizeof(resolved_shared))) {
+            write_path = resolved_shared;
+        }
+    }
+
     if (create_parents) {
-        if (fsop_mkdir_parents(path, errbuf, errsz) != 0) {
+        if (fsop_mkdir_parents(write_path, errbuf, errsz) != 0) {
             return -1;
         }
     }
 
     struct stat existing_st;
-    bool existed = (stat(path, &existing_st) == 0);
+    bool existed = (stat(write_path, &existing_st) == 0);
     if (existed && S_ISDIR(existing_st.st_mode)) {
         snprintf(errbuf, errsz, "cannot overwrite directory '%s'", path);
         return -1;
@@ -140,15 +214,15 @@ int fsop_atomic_write(const char *path, const void *data, size_t len,
         target_mode = (mode_t)(0666 & ~u);
     }
 
-    const char *slash = strrchr(path, '/');
+    const char *slash = strrchr(write_path, '/');
     pf_buf_t tmpl;
     pf_buf_init(&tmpl);
     if (slash == NULL) {
         pf_buf_append_cstr(&tmpl, ".pf-fsop.tmp.XXXXXX");
-    } else if (slash == path) {
+    } else if (slash == write_path) {
         pf_buf_append_cstr(&tmpl, "/.pf-fsop.tmp.XXXXXX");
     } else {
-        pf_buf_append(&tmpl, path, (size_t)(slash - path));
+        pf_buf_append(&tmpl, write_path, (size_t)(slash - write_path));
         pf_buf_append_cstr(&tmpl, "/.pf-fsop.tmp.XXXXXX");
     }
     if (tmpl.data == NULL) {
@@ -187,7 +261,7 @@ int fsop_atomic_write(const char *path, const void *data, size_t len,
         snprintf(errbuf, errsz, "close failed for '%s': %s", path, strerror(saved_err));
         rc = -1;
     }
-    if (rc == 0 && rename(tmpl.data, path) != 0) {
+    if (rc == 0 && rename(tmpl.data, write_path) != 0) {
         saved_err = errno;
         snprintf(errbuf, errsz, "rename failed for '%s': %s", path, strerror(saved_err));
         rc = -1;

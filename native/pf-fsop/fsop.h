@@ -16,6 +16,7 @@
 #define FSOP_MAX_GLOB_RESULTS       1000
 #define FSOP_DEFAULT_GLOB_BYTES     16384u
 #define FSOP_BINARY_PROBE_BYTES     8192u
+#define FSOP_DEFAULT_SHARED_DIR     "/e2e_workspace/pf-shared"
 
 typedef struct {
     const char *path;
@@ -71,6 +72,7 @@ typedef struct {
 
 /* Utilities (fsop_util.c) */
 bool fsop_is_skip_dir(const char *name);
+bool fsop_resolve_whitelisted_shared_symlink(const char *path, char *out_target, size_t out_sz);
 int fsop_mkdir_parents(const char *path, char *errbuf, size_t errsz);
 int fsop_atomic_write(const char *path, const void *data, size_t len,
                       bool create_parents, char *errbuf, size_t errsz);

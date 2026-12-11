@@ -267,10 +267,11 @@ static int read_response_line(int sock_fd, int sig_pipe_rd, pf_buf_t *resp_buf) 
             if (r == 0) {
                 break;
             }
+            size_t prev_len = resp_buf->len;
             if (pf_buf_append(resp_buf, chunk, (size_t)r) != 0) {
                 return -1;
             }
-            char *nl = memchr(resp_buf->data, '\n', resp_buf->len);
+            char *nl = memchr(resp_buf->data + prev_len, '\n', (size_t)r);
             if (nl != NULL) {
                 resp_buf->len = (size_t)(nl - resp_buf->data) + 1;
                 resp_buf->data[resp_buf->len] = '\0';
@@ -419,14 +420,56 @@ int pf_rpc_execute(const pf_rpc_opts_t *opts) {
         return 2;
     }
 
-    size_t out_len = 0;
-    const char *out_str = pf_json_as_str(pf_json_obj_get(root, "stdout"), &out_len);
-    size_t err_len = 0;
-    const char *err_str = pf_json_as_str(pf_json_obj_get(root, "stderr"), &err_len);
+    pf_buf_t out_decoded;
+    pf_buf_t err_decoded;
+    pf_buf_init(&out_decoded);
+    pf_buf_init(&err_decoded);
 
-    if (out_str != NULL && out_len > 0) {
-        if (pf_write_all(STDOUT_FILENO, out_str, out_len) != 0) {
+    const char *out_ptr = NULL;
+    size_t out_len = 0;
+    const pf_json_val_t *out_b64_val = pf_json_obj_get(root, "stdout_b64");
+    if (out_b64_val != NULL && out_b64_val->type != PF_JSON_NULL) {
+        size_t b64_len = 0;
+        const char *b64_str = pf_json_as_str(out_b64_val, &b64_len);
+        if (b64_str == NULL || pf_b64_decode(&out_decoded, b64_str, b64_len) != 0) {
+            pf_buf_free(&out_decoded);
+            pf_buf_free(&err_decoded);
+            pf_json_free(root);
+            sigaction(SIGPIPE, &prev_pipe, NULL);
+            emit_local_error(opts, "invalid host RPC response (invalid stdout_b64)", NULL);
+            return 2;
+        }
+        out_ptr = out_decoded.data;
+        out_len = out_decoded.len;
+    } else {
+        out_ptr = pf_json_as_str(pf_json_obj_get(root, "stdout"), &out_len);
+    }
+
+    const char *err_ptr = NULL;
+    size_t err_len = 0;
+    const pf_json_val_t *err_b64_val = pf_json_obj_get(root, "stderr_b64");
+    if (err_b64_val != NULL && err_b64_val->type != PF_JSON_NULL) {
+        size_t b64_len = 0;
+        const char *b64_str = pf_json_as_str(err_b64_val, &b64_len);
+        if (b64_str == NULL || pf_b64_decode(&err_decoded, b64_str, b64_len) != 0) {
+            pf_buf_free(&out_decoded);
+            pf_buf_free(&err_decoded);
+            pf_json_free(root);
+            sigaction(SIGPIPE, &prev_pipe, NULL);
+            emit_local_error(opts, "invalid host RPC response (invalid stderr_b64)", NULL);
+            return 2;
+        }
+        err_ptr = err_decoded.data;
+        err_len = err_decoded.len;
+    } else {
+        err_ptr = pf_json_as_str(pf_json_obj_get(root, "stderr"), &err_len);
+    }
+
+    if (out_ptr != NULL && out_len > 0) {
+        if (pf_write_all(STDOUT_FILENO, out_ptr, out_len) != 0) {
             int werr = errno;
+            pf_buf_free(&out_decoded);
+            pf_buf_free(&err_decoded);
             pf_json_free(root);
             sigaction(SIGPIPE, &prev_pipe, NULL);
             if (werr == EPIPE) {
@@ -435,10 +478,12 @@ int pf_rpc_execute(const pf_rpc_opts_t *opts) {
             return 1;
         }
     }
-    if (err_str != NULL && err_len > 0) {
-        (void)pf_write_all(STDERR_FILENO, err_str, err_len);
+    if (err_ptr != NULL && err_len > 0) {
+        (void)pf_write_all(STDERR_FILENO, err_ptr, err_len);
     }
 
+    pf_buf_free(&out_decoded);
+    pf_buf_free(&err_decoded);
     pf_json_free(root);
     sigaction(SIGPIPE, &prev_pipe, NULL);
     return (int)exit_code;

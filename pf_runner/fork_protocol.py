@@ -52,12 +52,20 @@ from pf_core.contracts import (
     PF_RPC_SOCK,
     PF_RPC_SOCK_ENV,
     PF_SESSION_ENV,
+    PF_SHARED_DIR,
+    PF_SHARED_DIR_ENV,
     PF_TRACE_DIR,
     PF_WORKSPACE_ROOT_ENV,
+    SHARED_DIRNAME,
     STORE_DB_FILENAME,
     STORE_REQUIRED_TABLES,
 )
-from pf_core.mount import MountedSession, ensure_private_mount_parent, is_user_allow_other_enabled
+from pf_core.mount import (
+    MountedSession,
+    ensure_private_mount_parent,
+    is_user_allow_other_enabled,
+    send_control_request,
+)
 from pf_core.rpc import PFRpcServer
 from pf_core.store import (
     SEED_SCRATCH_DIRNAME,
@@ -132,6 +140,8 @@ from pf_runner.metrics import write_summary_metrics
 from pf_runner.orchestrator import DEFAULT_TASKS_ROOT, current_git_commit_short, resolve_task_dir
 from pf_runner.pf_runtime import (
     PFAnnotatedToolWorkspace,
+    _chmod_shared_dir_best_effort,
+    _ensure_shared_dir,
     _LockedDispatcher,
     materialize_pf_trunk,
 )
@@ -468,15 +478,24 @@ def _restore_pf_state_from_checkpoint(
     ckpt_dir: Path,
     manifest: ForkManifest,
     pf_state_dir: Path,
+    *,
+    allow_other: bool = False,
 ) -> Path:
-    """Clone `store.sqlite3`, `cas/`, `seed_scratch/`, and `session_scratch/` into `pf_state_dir`."""
+    """Clone `store.sqlite3`, `cas/`, `shared/`, `seed_scratch/`, and `session_scratch/` into `pf_state_dir`."""
     pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(pf_state_dir, 0o700)
     dst_store_path = pf_state_dir / STORE_DB_FILENAME
     shutil.copy2(ckpt_dir / manifest.store_filename, dst_store_path)
 
     src_cas = ckpt_dir / "cas"
     dst_cas = pf_state_dir / "cas"
     _clone_dir_reflink(src_cas, dst_cas)
+
+    src_shared = ckpt_dir / SHARED_DIRNAME
+    dst_shared = pf_state_dir / SHARED_DIRNAME
+    if src_shared.is_dir():
+        _clone_dir_reflink(src_shared, dst_shared)
+    _ensure_shared_dir(dst_shared, allow_other=allow_other, recursive_allow_other=True)
 
     src_seed_scratch = ckpt_dir / SEED_SCRATCH_DIRNAME
     if src_seed_scratch.is_dir():
@@ -843,6 +862,7 @@ def _start_silent_prefix_container(
     run_id: str,
     session_id: str,
     user: str | None = None,
+    shared_dir: Path | None = None,
     workspace_bind_propagation: str | None = None,
 ) -> str:
     """Start an isolated Docker container for silent-prefix execution (ZERO `pf` CLI, ptrace enabled)."""
@@ -872,6 +892,15 @@ def _start_silent_prefix_container(
         "-w",
         workdir,
     ]
+    if shared_dir is not None:
+        cmd.extend(
+            [
+                "-v",
+                f"{shared_dir}:{PF_SHARED_DIR}:rw",
+                "-e",
+                f"{PF_SHARED_DIR_ENV}={PF_SHARED_DIR}",
+            ]
+        )
     if user is not None:
         cmd.extend(["--user", user])
     cmd.extend([image, "/bin/sh", "-c", "trap 'exit 0' TERM INT; while true; do sleep 1; done"])
@@ -984,6 +1013,8 @@ def run_silent_prefix(
     ctl_sock_tmp_dir: Path | None = None
     leakage_audit: dict[str, Any] = {}
     runs_as_root = False
+    effective_allow_other = False
+    fuse_uid: int | None = None
 
     try:
         spec: HarborTaskSpec | None = None
@@ -1059,6 +1090,12 @@ def run_silent_prefix(
             host_task_policy=active_policy_path,
         )
         store.dispatch(session_id, worker_id="prefix")
+        shared_dir = pf_state_dir / SHARED_DIRNAME
+        _ensure_shared_dir(
+            shared_dir,
+            allow_other=(use_container and effective_allow_other),
+            recursive_allow_other=True,
+        )
 
         # Determine FUSE UID/GID and container runtime USER.
         if use_container and effective_allow_other and seed_info is not None and container_user is None:
@@ -1097,6 +1134,7 @@ def run_silent_prefix(
             fallback_to_private=True,
             host_task_policy_path=active_policy_path,
             control_sock=ctl_sock,
+            shared_target_prefix=(PF_SHARED_DIR if use_container else None),
         )
 
         # Neutral, PF-free objective snapshot callback for silent-prefix compaction.
@@ -1116,9 +1154,11 @@ def run_silent_prefix(
             prefix_extra_mounts = (
                 MountSpec(source=str(prefix_bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                 MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                MountSpec(source=str(shared_dir), target=PF_SHARED_DIR, read_only=False),
             )
             prefix_extra_env: dict[str, str] = {
                 "PATH": f"{CONTAINER_BIN_DIR}:{image_path}",
+                PF_SHARED_DIR_ENV: PF_SHARED_DIR,
             }
             if effective_home is not None:
                 prefix_extra_env["HOME"] = effective_home
@@ -1195,6 +1235,7 @@ def run_silent_prefix(
                     run_id=effective_run_id,
                     session_id=session_id,
                     user=effective_container_user,
+                    shared_dir=shared_dir,
                 )
             else:
                 container_id = _start_silent_prefix_container(
@@ -1206,6 +1247,7 @@ def run_silent_prefix(
                     run_id=effective_run_id,
                     session_id=session_id,
                     user=effective_container_user,
+                    shared_dir=shared_dir,
                     workspace_bind_propagation="rslave",
                 )
                 mounted.start()
@@ -1236,6 +1278,7 @@ def run_silent_prefix(
                 boundary=mounted,
                 snapshot_callback=_neutral_snapshot,
                 expose_act_id=False,
+                extra_env={PF_SHARED_DIR_ENV: str(shared_dir)},
             )
 
         # 4. Run host execution loop until fork trigger is reached.
@@ -1291,7 +1334,18 @@ def run_silent_prefix(
 
         # 8. Tear down container BEFORE unmounting FUSE (critical for rslave mounts!), then close store.
         if harbor_ctr is not None:
-            _chown_container_paths_best_effort(harbor_ctr, (PF_TRACE_DIR,), runs_as_root=runs_as_root, timeout_sec=3.0)
+            _chown_container_paths_best_effort(
+                harbor_ctr,
+                (PF_TRACE_DIR, PF_SHARED_DIR),
+                runs_as_root=runs_as_root,
+                timeout_sec=3.0,
+            )
+            _chmod_shared_dir_best_effort(
+                harbor_ctr,
+                allow_other=effective_allow_other,
+                fuse_uid=fuse_uid,
+                timeout_sec=3.0,
+            )
             harbor_ctr.remove(force=True)
             harbor_ctr = None
             container_id = None
@@ -1303,10 +1357,13 @@ def run_silent_prefix(
         store.close()
         store = None
 
-        # 9. Checkpoint WAL and copy `store.sqlite3` + `cas/` + Tier 3 scratch + `prefix_session.sqlite3` (+ policy) into `<checkpoint_dir>`.
+        # 9. Checkpoint WAL and copy `store.sqlite3` + `cas/` + `shared/` + Tier 3 scratch + `prefix_session.sqlite3` (+ policy) into `<checkpoint_dir>`.
         _checkpoint_sqlite_wal(store_db_path)
         shutil.copy2(store_db_path, ckpt_dir / STORE_DB_FILENAME)
         _clone_dir_reflink(pf_state_dir / "cas", ckpt_dir / "cas")
+        src_shared = pf_state_dir / SHARED_DIRNAME
+        if src_shared.is_dir():
+            _clone_dir_reflink(src_shared, ckpt_dir / SHARED_DIRNAME)
 
         src_seed_scratch = pf_state_dir / SEED_SCRATCH_DIRNAME
         if src_seed_scratch.is_dir():
@@ -1385,7 +1442,14 @@ def run_silent_prefix(
         if harbor_ctr is not None:
             with contextlib.suppress(Exception):
                 _chown_container_paths_best_effort(
-                    harbor_ctr, (PF_TRACE_DIR,), runs_as_root=runs_as_root, timeout_sec=3.0
+                    harbor_ctr, (PF_TRACE_DIR, PF_SHARED_DIR), runs_as_root=runs_as_root, timeout_sec=3.0
+                )
+            with contextlib.suppress(Exception):
+                _chmod_shared_dir_best_effort(
+                    harbor_ctr,
+                    allow_other=effective_allow_other,
+                    fuse_uid=fuse_uid,
+                    timeout_sec=3.0,
                 )
             with contextlib.suppress(Exception):
                 harbor_ctr.remove(force=True)
@@ -1688,9 +1752,14 @@ def resume_fork(
             warnings=warnings,
         )
 
-    # PF arm: clone store.sqlite3 + cas/ + Tier 3 scratch (+ effective_policy.toml if present) into `<output_dir>/pf-state/`.
+    # PF arm: clone store.sqlite3 + cas/ + shared/ + Tier 3 scratch (+ effective_policy.toml if present) into `<output_dir>/pf-state/`.
     pf_state_dir = out_dir / PF_STATE_DIRNAME
-    dst_store_path = _restore_pf_state_from_checkpoint(ckpt_dir, manifest, pf_state_dir)
+    dst_store_path = _restore_pf_state_from_checkpoint(
+        ckpt_dir,
+        manifest,
+        pf_state_dir,
+        allow_other=bool(allow_other),
+    )
 
     active_policy_path: Path | None = None
     if manifest.effective_policy_filename:
@@ -1720,6 +1789,7 @@ def resume_fork(
                 fallback_to_private=True,
                 host_task_policy_path=active_policy_path,
                 control_sock=ctl_sock,
+                shared_target_prefix=(PF_SHARED_DIR if allow_other else None),
             )
             mounted.start()
         else:
@@ -1823,6 +1893,7 @@ def _start_plain_fork_container(
     extra_env: dict[str, str],
     user: str | None = None,
     trace_dir: Path | None = None,
+    shared_dir: Path | None = None,
     workspace_bind_propagation: str | None = None,
 ) -> str:
     """Start an isolated Docker container for non-Harbor Track B post-fork execution."""
@@ -1853,6 +1924,10 @@ def _start_plain_fork_container(
         cmd.extend(["--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined"])
     if trace_dir is not None:
         cmd.extend(["-v", f"{trace_dir}:{PF_TRACE_DIR}:rw"])
+    if shared_dir is not None:
+        cmd.extend(["-v", f"{shared_dir}:{PF_SHARED_DIR}:rw"])
+        if PF_SHARED_DIR_ENV not in extra_env:
+            cmd.extend(["-e", f"{PF_SHARED_DIR_ENV}={PF_SHARED_DIR}"])
     for key, val in sorted(extra_env.items()):
         cmd.extend(["-e", f"{key}={val}"])
     if user is not None:
@@ -2006,6 +2081,7 @@ def run_fork_arm(
     ctl_sock_tmp_dir: Path | None = None
     rpc_sock_tmp_dir: Path | None = None
     runs_as_root = False
+    fuse_uid: int | None = None
     container_name_recorded: str | None = None
     final_ws_exported = False
     post_fork_wall_ms = 0
@@ -2067,9 +2143,15 @@ def run_fork_arm(
                 ac_mounts = harbor.prepare_anti_cheat_mounts(runtime_info)
 
         if target_arm == Arm.PF:
-            # 1. Clone PF store + CAS + Tier 3 scratch + effective_policy.toml into `<run_dir>/pf-state/`.
+            # 1. Clone PF store + CAS + shared/ + Tier 3 scratch + effective_policy.toml into `<run_dir>/pf-state/`.
             pf_state_dir = out_dir / PF_STATE_DIRNAME
-            dst_store_path = _restore_pf_state_from_checkpoint(ckpt_dir, manifest, pf_state_dir)
+            dst_store_path = _restore_pf_state_from_checkpoint(
+                ckpt_dir,
+                manifest,
+                pf_state_dir,
+                allow_other=(run_in_docker and effective_allow_other),
+            )
+            shared_dir = pf_state_dir / SHARED_DIRNAME
 
             active_policy_path: Path | None = None
             user_policy = Path(host_task_policy_path).expanduser().resolve() if host_task_policy_path else None
@@ -2158,6 +2240,7 @@ def run_fork_arm(
                 fallback_to_private=True,
                 host_task_policy_path=active_policy_path,
                 control_sock=ctl_sock,
+                shared_target_prefix=(PF_SHARED_DIR if run_in_docker else None),
             )
 
             # Start PFRpcServer (short AF_UNIX sock path for local C11 `pf`, bind-mounted dir for Docker).
@@ -2181,11 +2264,17 @@ def run_fork_arm(
                 dir_mode=dir_mode,
             ).start()
 
+            def _reload_policy_cb() -> None:
+                if mounted is not None and getattr(mounted, "control_sock", None) is not None:
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        send_control_request(mounted.control_sock, {"op": "reload_policy"}, timeout=2.0)
+
             if run_in_docker and effective_image is not None:
                 extra_mounts = (
                     MountSpec(source=str(bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                     MountSpec(source=str(pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
                     MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                    MountSpec(source=str(shared_dir), target=PF_SHARED_DIR, read_only=False),
                 )
                 extra_env: dict[str, str] = {
                     "PATH": f"{CONTAINER_BIN_DIR}:{image_path}",
@@ -2193,6 +2282,7 @@ def run_fork_arm(
                     PF_SESSION_ENV: session_id,
                     PF_RPC_SOCK_ENV: rpc_sock_env_val,
                     PF_WORKSPACE_ROOT_ENV: effective_workdir,
+                    PF_SHARED_DIR_ENV: PF_SHARED_DIR,
                 }
                 if effective_home is not None:
                     extra_env["HOME"] = effective_home
@@ -2261,6 +2351,7 @@ def run_fork_arm(
                             extra_env=extra_env,
                             user=effective_user,
                             trace_dir=trace_dir,
+                            shared_dir=shared_dir,
                         )
                     else:
                         plain_container_id = _start_plain_fork_container(
@@ -2277,6 +2368,7 @@ def run_fork_arm(
                             extra_env=extra_env,
                             user=effective_user,
                             trace_dir=trace_dir,
+                            shared_dir=shared_dir,
                             workspace_bind_propagation="rslave",
                         )
                         mounted.start()
@@ -2313,7 +2405,9 @@ def run_fork_arm(
                     exec_prefix=exec_prefix,
                     allow_other_snapshots=effective_allow_other,
                 )
-                dispatcher = _LockedDispatcher(PFCliDispatcher(rpc_runner))
+                dispatcher = _LockedDispatcher(
+                    PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb)
+                )
                 pf_rpc_server.register_session(session_id, dispatcher)
 
                 def _pf_snap() -> str:
@@ -2363,7 +2457,9 @@ def run_fork_arm(
                     trace_bin=str(bin_dir / "pf-trace"),
                     trace_dir=trace_dir,
                 )
-                dispatcher = _LockedDispatcher(PFCliDispatcher(rpc_runner))
+                dispatcher = _LockedDispatcher(
+                    PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb)
+                )
                 pf_rpc_server.register_session(session_id, dispatcher)
 
                 def _pf_snap_local() -> str:
@@ -2379,6 +2475,7 @@ def run_fork_arm(
                     PF_SESSION_ENV: session_id,
                     PF_RPC_SOCK_ENV: rpc_sock_env_val,
                     PF_WORKSPACE_ROOT_ENV: str(mountpoint),
+                    PF_SHARED_DIR_ENV: str(shared_dir),
                 }
                 base_ws = LocalToolWorkspace(
                     mountpoint,
@@ -2586,11 +2683,19 @@ def run_fork_arm(
             with contextlib.suppress(Exception):
                 git_rpc_server.close()
         if harbor_ctr is not None:
-            chown_paths = (PF_TRACE_DIR,) if target_arm == Arm.PF else (effective_workdir,)
+            chown_paths = (PF_TRACE_DIR, PF_SHARED_DIR) if target_arm == Arm.PF else (effective_workdir,)
             with contextlib.suppress(Exception):
                 _chown_container_paths_best_effort(
                     harbor_ctr, chown_paths, runs_as_root=runs_as_root, timeout_sec=3.0
                 )
+            if target_arm == Arm.PF:
+                with contextlib.suppress(Exception):
+                    _chmod_shared_dir_best_effort(
+                        harbor_ctr,
+                        allow_other=(run_in_docker and effective_allow_other),
+                        fuse_uid=fuse_uid,
+                        timeout_sec=3.0,
+                    )
             with contextlib.suppress(Exception):
                 harbor_ctr.remove(force=True)
         if plain_container_id is not None:

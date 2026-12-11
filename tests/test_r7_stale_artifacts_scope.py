@@ -505,20 +505,25 @@ def test_readonly_replay_tb4_r1_4_2_pf_003(tmp_path: Path) -> None:
         assert "results/walk.npz@" in head_18
         assert head_18.index("results/walk.npz@") < head_18.index("dev/out/jump.npz@")
 
-        # w3: 2 trunk artifacts (`results/{run,walk}.npz`) + 31 private `scratch/*` artifacts
-        # (`scratch/dt05/walk.log` was historical Rule-2 Tier-2 log, excluded by Axis 2).
+        # w3: 3 trunk artifacts (`results/{jump,run,walk}.npz`) + 31 private `scratch/*` artifacts
+        # (`results/jump.npz@v16` preserves its `a649` producer across its `--ours` merge parent `@v15`;
+        # `scratch/dt05/walk.log` was historical Rule-2 Tier-2 log, excluded by Axis 2).
         runner_w3 = ValidationRunner(store, "w3", ws)
         rep_w3 = runner_w3.status()
         arts_w3 = rep_w3.staleness.stale_artifacts
-        assert len(arts_w3) == 33
+        assert len(arts_w3) == 34
         assert "scratch/dt05/walk.log" not in {a.artifact_path for a in arts_w3}
-        assert [a.artifact_path for a in arts_w3[:2]] == ["results/run.npz", "results/walk.npz"]
-        assert all(a.scope_rank == 0 and a.tier == "A" for a in arts_w3[:2])
-        assert all(a.scope_rank == 3 and a.tier == "B" for a in arts_w3[2:])
+        assert [a.artifact_path for a in arts_w3[:3]] == [
+            "results/jump.npz",
+            "results/run.npz",
+            "results/walk.npz",
+        ]
+        assert all(a.scope_rank == 0 and a.tier == "A" for a in arts_w3[:3])
+        assert all(a.scope_rank == 3 and a.tier == "B" for a in arts_w3[3:])
 
         txt_w3 = format_status_text(rep_w3, show_all=False)
-        assert "stale_artifacts: 2 (+31 local)" in txt_w3
-        assert "STALE ARTIFACTS (2):" in txt_w3
+        assert "stale_artifacts: 3 (+31 local)" in txt_w3
+        assert "STALE ARTIFACTS (3):" in txt_w3
         assert "+31 unpublished local stale artifact(s) outside trunk dirs (pf status --all)" in txt_w3
 
         # w1: 0 stale artifacts.

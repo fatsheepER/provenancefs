@@ -351,7 +351,13 @@ def format_cli_error(message: str, *, hint: str | None = None, json_mode: bool =
 # ---------------------------------------------------------------------------
 
 
-def format_status_text(report: Any, *, show_all: bool = False) -> str:
+def format_status_text(
+    report: Any,
+    *,
+    show_all: bool = False,
+    shared_patterns: Sequence[str] = (),
+    pending_shared_change: bool = False,
+) -> str:
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
     tier_a_stale, tier_b_stale = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
     stale_art_summary = (
@@ -373,6 +379,14 @@ def format_status_text(report: Any, *, show_all: bool = False) -> str:
             f"| stale_tests: {stale_test_summary}"
         ),
     ]
+    eff_shared = tuple(shared_patterns) if shared_patterns else tuple(getattr(report, "shared_patterns", ()) or ())
+    if eff_shared:
+        lines.append(f"SHARED: {', '.join(eff_shared)}")
+    eff_pending_shared = bool(pending_shared_change or getattr(report, "pending_shared_change", False))
+    if eff_pending_shared:
+        lines.append(
+            'pending [shared] change in pf.toml (run pf publish pf.toml -m "..." to activate workspace-wide)'
+        )
 
     # 1. CONFLICTS (highest urgency).
     path_limit = None if show_all else DEFAULT_DISPLAY_PATH_CHARS
@@ -1181,6 +1195,8 @@ def format_show_version_text(data: dict[str, Any]) -> str:
     for n in data.get("notes") or ():
         lines.append(f'note [{n["session"]}]: "{n["note"]}"')
     if data.get("content"):
+        if int(data.get("tier", 1)) == 1:
+            lines.append(f"hint: raw content without headers -> pf cat {data['handle']}")
         lines.append("CONTENT:")
         lines.append(str(data["content"]).rstrip("\n"))
     return "\n".join(lines) + "\n"

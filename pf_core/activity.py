@@ -1368,12 +1368,12 @@ class ActivityRecorder:
         excluded_scratch: set[str] = set()
         pruned_ephemeral: set[str] = set(cpr_ephemeral)
 
-        # LogGC Rule 1 & Tier 3 filter.
+        # LogGC Rule 1 & Tier 3 / `[shared]` untracked filter.
         for rel in all_observed:
             post_node = post_snapshot.get(rel)
             pre_node = scope.pre_snapshot.get(rel)
             mode = int(post_node["mode"]) if post_node else (int(pre_node["mode"]) if pre_node else stat.S_IFREG | 0o644)
-            if policy.is_scratch(rel, mode=mode):
+            if policy.is_untracked(rel, mode=mode):
                 excluded_scratch.add(rel)
                 pruned_ephemeral.discard(rel)
                 continue
@@ -1483,7 +1483,8 @@ class ActivityRecorder:
             exact_obs = summarize_trace(
                 events,
                 workspace_root=workspace_root,
-                is_scratch=policy.is_scratch,
+                is_scratch=policy.is_untracked,
+                is_shared=policy.is_shared,
                 write_mtime_ns=write_mtime_ns_map if write_mtime_ns_map else None,
                 stdio_frames=stdio_frames,
             )
@@ -1492,7 +1493,7 @@ class ActivityRecorder:
                 for raw_p in (*exact_obs.read_paths, *exact_obs.exec_paths)
                 if (rel := _safe_relpath(raw_p)) is not None
             }
-            if not ((obs_reads | obs_execs) - ev_inputs):
+            if not (((obs_reads | obs_execs) - excluded_scratch) - ev_inputs):
                 exact_source_obs = exact_obs
             exec_units = exact_obs.exec_units
             if stdio_frames is not None:
@@ -1564,7 +1565,7 @@ class ActivityRecorder:
 
         resolved_reads: dict[str, tuple[dict[str, Any], int | None]] = {}
         for rel in obs_reads | obs_execs | resolved_read_targets:
-            if rel in excluded_scratch or rel in pruned_ephemeral:
+            if rel in excluded_scratch or rel in pruned_ephemeral or policy.is_untracked(rel):
                 continue
             pre_node = scope.pre_snapshot.get(rel)
             if pre_node is None and rel not in externally_introduced_paths:
@@ -1780,7 +1781,7 @@ class ActivityRecorder:
             stderr=stderr,
             read_paths=tuple(r.path for r in read_refs),
             write_paths=tuple(w.path for w in write_refs),
-            exec_paths=tuple(sorted(obs_execs)),
+            exec_paths=tuple(sorted(p for p in obs_execs if not policy.is_shared(p))),
             extra=parse_extra,
             exec_units=exec_units,
             has_stdio_capture=has_stdio_capture,
@@ -1819,7 +1820,7 @@ class ActivityRecorder:
                         unit_inputs.add(mapped_target)
 
                 for in_rel in sorted(unit_inputs):
-                    if in_rel in excluded_scratch or in_rel in pruned_ephemeral:
+                    if in_rel in excluded_scratch or in_rel in pruned_ephemeral or policy.is_untracked(in_rel):
                         continue
                     if in_rel in unit_explicit_written or (
                         in_rel in unit_written

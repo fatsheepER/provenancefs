@@ -18,11 +18,13 @@ Supports:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import os
 import posixpath
+import stat
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -113,7 +115,7 @@ examples:
   pf run --at-base -- pytest tests/
 
 config:
-  pf.toml (repo root)     Ignore scratch paths like .gitignore: [scratch] ignore = ["..."]
+  pf.toml (repo root)     Ignore scratch ([scratch] ignore = ["..."]) like .gitignore; live-share on publish ([shared] paths = ["..."])
 """
 
 _SUB_HELP: dict[str, str] = {
@@ -157,6 +159,7 @@ _SUB_HELP: dict[str, str] = {
     "show": (
         "usage: pf show <dN | aN | path@vN> [--json]\n"
         "Inspect a dead-end record (full diff + failed command output), activity, or file version.\n"
+        "Use 'pf cat <path>[@vN]' for raw file contents without metadata headers.\n"
         "flags: --json, --help\n"
     ),
     "diff": (
@@ -362,8 +365,14 @@ def _with_policy_warning_line(rendered: str, warning: str) -> str:
 class PFCliDispatcher:
     """Full ProvenanceFS v2 AXI command dispatcher wired to `ValidationRunner`, `publication`, `dead_ends`, and `queries`."""
 
-    def __init__(self, runner: Any) -> None:
+    def __init__(
+        self,
+        runner: Any,
+        *,
+        on_policy_published: Callable[[], None] | None = None,
+    ) -> None:
         self.runner = runner
+        self._on_policy_published = on_policy_published
 
     @property
     def store(self) -> Any:
@@ -385,6 +394,42 @@ class PFCliDispatcher:
         if not callable(validator):
             return None
         return validator(self.session)
+
+    def _shared_policy_status(self) -> tuple[tuple[str, ...], bool]:
+        store = self.store
+        if store is None or getattr(store, "db", None) is None or not callable(getattr(store, "resolve_policy", None)):
+            return (), False
+        try:
+            return self._queries().shared_policy_status()
+        except Exception:
+            return (), False
+
+    def _at_base_basis_behind_note(self, res: Any) -> str | None:
+        store = self.store
+        if store is None:
+            return None
+        db = getattr(store, "db", None)
+        if db is None:
+            return None
+        basis_raw = getattr(res, "basis", None)
+        if isinstance(basis_raw, int) and not isinstance(basis_raw, bool):
+            basis = basis_raw
+        else:
+            session_fn = getattr(store, "session", None)
+            if not callable(session_fn):
+                return None
+            info = session_fn(self.session)
+            basis = int(info["basis"])
+        head_row = db.execute("SELECT MAX(id) FROM publications").fetchone()
+        if head_row is None or head_row[0] is None:
+            return None
+        trunk_head = int(head_row[0])
+        if basis >= trunk_head:
+            return None
+        return (
+            f"note: --at-base ran at session basis #{basis} "
+            f"(behind trunk head #{trunk_head}; use --at {trunk_head} or pf sync first)"
+        )
 
     def _record_stale_notice(
         self,
@@ -586,6 +631,19 @@ class PFCliDispatcher:
             include_silent_dead_ends=show_all,
             dead_ends_limit=None if show_all else 5,
         )
+        shared_patterns, pending_shared_change = self._shared_policy_status()
+        if shared_patterns and dataclasses.is_dataclass(report) and getattr(report, "drafts", None):
+            trunk_policy = self.store.resolve_policy(None)
+            filtered_drafts = tuple(
+                d
+                for d in report.drafts
+                if not trunk_policy.is_shared(
+                    str(d.path),
+                    mode=(int(d.mode) if int(d.mode) else (stat.S_IFREG | 0o644)),
+                )
+            )
+            if len(filtered_drafts) != len(report.drafts):
+                report = dataclasses.replace(report, drafts=filtered_drafts)
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
         tier_a_tests, _ = _split_stale_tests_by_tier(report.staleness.stale_tests)
         self._record_stale_notice(
@@ -597,10 +655,17 @@ class PFCliDispatcher:
         policy_warning = self._policy_warning()
         if json_mode:
             payload = report.to_dict()
+            payload["shared_patterns"] = list(shared_patterns)
+            payload["pending_shared_change"] = bool(pending_shared_change)
             if policy_warning is not None:
                 payload["policy_warning"] = policy_warning
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
-        out = format_status_text(report, show_all=show_all)
+        out = format_status_text(
+            report,
+            show_all=show_all,
+            shared_patterns=shared_patterns,
+            pending_shared_change=pending_shared_change,
+        )
         if policy_warning is not None:
             out = _with_policy_warning_line(out, policy_warning)
         return RpcResponseFrame(exit_code=0, stdout=out)
@@ -675,6 +740,10 @@ class PFCliDispatcher:
             resolved=resolved,
             cwd=rel_cwd,
             boundary=self.boundary,
+            on_policy_published=(
+                self._on_policy_published
+                or getattr(self.runner, "on_policy_published", None)
+            ),
         )
         stale_artifacts: tuple[Any, ...] = ()
         stale_tests: tuple[Any, ...] = ()
@@ -1237,9 +1306,16 @@ class PFCliDispatcher:
                         stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
                         cancelled=res.cancelled,
                     )
+                stdout = res.stdout
+                if publication is None:
+                    note = self._at_base_basis_behind_note(res)
+                    if note is not None:
+                        if stdout and not stdout.endswith("\n"):
+                            stdout += "\n"
+                        stdout += note + "\n"
                 return RpcResponseFrame(
                     exit_code=res.returncode,
-                    stdout=res.stdout,
+                    stdout=stdout,
                     stderr=res.stderr,
                     cancelled=res.cancelled,
                 )

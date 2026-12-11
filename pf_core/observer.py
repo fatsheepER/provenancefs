@@ -65,7 +65,7 @@ def _default_is_scratch(relpath: str) -> bool:
     global _DEFAULT_POLICY
     if _DEFAULT_POLICY is None:
         _DEFAULT_POLICY = PolicyEngine()
-    return _DEFAULT_POLICY.is_scratch(relpath)
+    return _DEFAULT_POLICY.is_untracked(relpath)
 
 _DOCKER_EXEC_VALUE_FLAGS = frozenset(
     {"-u", "--user", "-e", "--env", "--env-file", "-w", "--workdir", "--detach-keys"}
@@ -809,6 +809,7 @@ def _compute_exact_causal_graph(
     *,
     root: PurePosixPath | None,
     is_scratch: Callable[[str], bool] | None = None,
+    is_shared: Callable[[str], bool] | None = None,
     write_mtime_ns: Mapping[str, int] | None = None,
     stdio_frames: Sequence[StdioWriteFrame] | None = None,
     scope_cache: dict[str, str | None] | None = None,
@@ -855,7 +856,12 @@ def _compute_exact_causal_graph(
     if not events:
         return (), (), ()
 
-    is_scratch_fn = is_scratch if is_scratch is not None else _default_is_scratch
+    base_is_scratch = is_scratch if is_scratch is not None else _default_is_scratch
+    if is_shared is not None:
+        def is_scratch_fn(p: str) -> bool:
+            return bool(is_shared(p) or base_is_scratch(p))
+    else:
+        is_scratch_fn = base_is_scratch
     scope_path = _make_scoped_path_lookup(root, scope_cache)
     norm_cache: dict[str, str] = {}
     elig_cache: dict[str, bool] = {}
@@ -1223,6 +1229,8 @@ def _compute_exact_causal_graph(
             assert ev.path is not None
             raw = _norm_path(ev.path)
             scoped = scope_path(ev.path)
+            if scoped is not None and is_shared is not None and is_shared(scoped):
+                continue
             if ev.mode in (AccessMode.READ, AccessMode.READ_WRITE, AccessMode.EXEC):
                 unit_reads.setdefault(u, []).append((raw, scoped, ev.ts_ns, eidx))
             if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
@@ -1242,6 +1250,8 @@ def _compute_exact_causal_graph(
             raw_dst = _norm_path(ev.dst_path)
             scoped_src = scope_path(ev.path)
             scoped_dst = scope_path(ev.dst_path)
+            if scoped_dst is not None and is_shared is not None and is_shared(scoped_dst):
+                continue
             src_elig = raw_src if _is_eligible_cached(raw_src, scoped_src) else None
             if _is_eligible_cached(raw_dst, scoped_dst):
                 file_write_log.setdefault(raw_dst, []).append((ev.ts_ns, eidx, u, True, True, src_elig))
@@ -1741,6 +1751,7 @@ def summarize_trace(
     *,
     workspace_root: str | Path | None = None,
     is_scratch: Callable[[str], bool] | None = None,
+    is_shared: Callable[[str], bool] | None = None,
     write_mtime_ns: Mapping[str, int] | None = None,
     stdio_frames: Sequence[StdioWriteFrame] | None = None,
     compute_causal: bool = True,
@@ -1797,7 +1808,7 @@ def summarize_trace(
         elif ev.kind == TraceEventKind.OPEN:
             assert ev.path is not None
             scoped = scope_path(ev.path)
-            if scoped is None:
+            if scoped is None or (is_shared is not None and is_shared(scoped)):
                 continue
             if ev.mode == AccessMode.READ:
                 read_seen.setdefault(scoped, None)
@@ -1812,6 +1823,15 @@ def summarize_trace(
             assert ev.path is not None and ev.dst_path is not None
             src_scoped = scope_path(ev.path)
             dst_scoped = scope_path(ev.dst_path)
+            if is_shared is not None:
+                src_is_shared = src_scoped is not None and is_shared(src_scoped)
+                dst_is_shared = dst_scoped is not None and is_shared(dst_scoped)
+                if src_is_shared and dst_is_shared:
+                    continue
+                if dst_is_shared and src_scoped is None:
+                    continue
+                if src_is_shared and dst_scoped is None:
+                    continue
             if root is not None:
                 if src_scoped is None and dst_scoped is None:
                     continue
@@ -1826,12 +1846,12 @@ def summarize_trace(
         elif ev.kind == TraceEventKind.UNLINK:
             assert ev.path is not None
             scoped = scope_path(ev.path)
-            if scoped is not None:
+            if scoped is not None and not (is_shared is not None and is_shared(scoped)):
                 unlink_seen.setdefault(scoped, None)
         elif ev.kind == TraceEventKind.EXEC:
             assert ev.path is not None
             scoped = scope_path(ev.path)
-            if scoped is not None:
+            if scoped is not None and not (is_shared is not None and is_shared(scoped)):
                 exec_seen.setdefault(scoped, None)
         elif ev.kind == TraceEventKind.TRUNCATED:
             truncated = True
@@ -1859,11 +1879,15 @@ def summarize_trace(
         root_pid=root_pid,
         scope_cache=scope_cache,
     )
+    if is_shared is not None:
+        read_first_map = {p: ts for p, ts in read_first_map.items() if not is_shared(p)}
+        write_done_map = {p: ts for p, ts in write_done_map.items() if not is_shared(p)}
     if compute_causal:
         artifact_input_groups, artifact_to_input_group, exec_units = _compute_exact_causal_graph(
             events,
             root=root,
             is_scratch=is_scratch,
+            is_shared=is_shared,
             write_mtime_ns=write_mtime_ns,
             stdio_frames=stdio_frames,
             scope_cache=scope_cache,

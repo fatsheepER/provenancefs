@@ -18,11 +18,11 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import posixpath
 import shutil
 import stat
 import threading
 import time
-import tomllib
 import uuid
 from collections import deque
 from contextlib import contextmanager, suppress
@@ -49,10 +49,24 @@ from .store import (
 logger = logging.getLogger(__name__)
 
 SPILL_THRESHOLD = 256 * 1024  # 256 KiB before spilling provisional Tier 1 writes to staging disk
-SCRATCH_INODE_BASE = 1 << 48
 CMD_INODE_BASE = 1 << 40
+SCRATCH_INODE_BASE = 1 << 48
+SHARED_INODE_BASE = 1 << 52
+SHARED_CREATE_INODE_BASE = 1 << 53
 EPHEMERAL_PRUNED_CAP = 4096
 MISSING_PATHS_CAP = 16_384
+
+
+@dataclass(slots=True)
+class _SharedCreateState:
+    """In-flight `[shared]` regular file state during its initial `create()`..`release()` window."""
+
+    ino: int
+    refcnt: int
+    os_fd: int
+    mode: int
+    host_path: Path
+    key: str
 
 
 @dataclass(slots=True)
@@ -63,9 +77,11 @@ class OpenHandle:
     pid: int
     is_dir: bool = False
     is_scratch: bool = False
+    is_shared_create: bool = False
     os_fd: int | None = None
     scratch_path: Path | None = None
     scratch_key: str | None = None
+    shared_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +196,28 @@ def _ensure_parent_dirs(path: Path) -> None:
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
 
 
+def compute_st_blocks(mode: int, size: int, *, raw_blocks: int | None = None) -> int:
+    """Compute POSIX 512-byte `st_blocks` for FUSE `getattr()`.
+
+    - Directories and symlinks always return `0`.
+    - When `raw_blocks` is provided (Tier 3 scratch regular files passing through host
+      `os.lstat().st_blocks` / `os.fstat().st_blocks`), return `int(raw_blocks)` so
+      sparse files preserve their actual allocated block count.
+    - Regular files without `raw_blocks` return `0` when `size <= 0`, otherwise
+      `((int(size) + 4095) // 4096) * 8` (POSIX 512B block units aligned to 4 KiB).
+    """
+    if stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
+        return 0
+    if raw_blocks is not None:
+        return int(raw_blocks)
+    if stat.S_ISREG(mode):
+        nbytes = int(size)
+        if nbytes <= 0:
+            return 0
+        return ((nbytes + 4095) // 4096) * 8
+    return 0
+
+
 class View:
     """Durable per-session POSIX view supporting libfuse3, 3-Tier storage, CAS, and CPR."""
 
@@ -193,6 +231,7 @@ class View:
         auto_gc: bool = True,
         prefer_reflink: bool = True,
         strict_symlinks: bool = False,
+        shared_target_prefix: str | Path | None = None,
     ) -> None:
         self.store = store
         self.db = store.db
@@ -200,6 +239,8 @@ class View:
         self.auto_gc = auto_gc
         self.prefer_reflink = prefer_reflink
         self.strict_symlinks = strict_symlinks
+        raw_prefix = str(store.shared_dir) if shared_target_prefix is None else os.fspath(shared_target_prefix)
+        self._shared_target_prefix: str = raw_prefix.rstrip("/") or "/"
         self._lock = threading.RLock()
 
         # Verify session exists.
@@ -232,12 +273,25 @@ class View:
         self._scratch_inode_map: dict[tuple[int, int], int] = {}
         self._next_scratch_inode = SCRATCH_INODE_BASE
 
+        # Dual independent inode spaces for `[shared]`:
+        # - `SHARED_INODE_BASE`: virtual `S_IFLNK` redirection nodes
+        # - `SHARED_CREATE_INODE_BASE`: temporary `S_IFREG` nodes during initial `create()` window
+        self._shared_inode_map: dict[str, int] = {}
+        self._next_shared_inode = SHARED_INODE_BASE
+        self._open_shared_create: dict[str, _SharedCreateState] = {}
+        self._open_shared_create_by_ino: dict[int, _SharedCreateState] = {}
+        self._next_shared_create_inode = SHARED_CREATE_INODE_BASE
+
         # Active CPR command window (None when outside a command)
         self._cmd: _ActiveCommand | None = None
 
     @property
     def policy(self) -> PolicyEngine:
         return self._policy
+
+    @property
+    def shared_target_prefix(self) -> str:
+        return self._shared_target_prefix
 
     @property
     def in_command(self) -> bool:
@@ -335,6 +389,8 @@ class View:
         """Reload `PolicyEngine` from BUILTIN < HOST_TASK < live repo `pf.toml`."""
         with self._lock:
             self._policy = self.store.resolve_policy(self.session)
+            self._invalidate_cache()
+            self._kernel_cached_version.clear()
             return self._policy
 
     def _get_basis(self) -> int:
@@ -355,9 +411,11 @@ class View:
         pid: int,
         is_dir: bool = False,
         is_scratch: bool = False,
+        is_shared_create: bool = False,
         os_fd: int | None = None,
         scratch_path: Path | None = None,
         scratch_key: str | None = None,
+        shared_key: str | None = None,
     ) -> int:
         fh = self._next_fh
         self._next_fh += 1
@@ -368,9 +426,11 @@ class View:
             pid=pid,
             is_dir=is_dir,
             is_scratch=is_scratch,
+            is_shared_create=is_shared_create,
             os_fd=os_fd,
             scratch_path=scratch_path,
             scratch_key=scratch_key,
+            shared_key=shared_key,
         )
         if not is_dir:
             self._open_file_handle_counts[inode] = self._open_file_handle_counts.get(inode, 0) + 1
@@ -397,6 +457,119 @@ class View:
         sdir = self.store.session_staging_dir(self.session)
         sdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return sdir / f".pf-{prefix}-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+
+    # ------------------------------------------------------------------
+    # `[shared]` virtual symlink & create-window helpers
+    # ------------------------------------------------------------------
+
+    def _shared_inode(self, key: str) -> int:
+        existing = self._shared_inode_map.get(key)
+        if existing is not None:
+            return existing
+        ino = self._next_shared_inode
+        self._next_shared_inode += 1
+        self._shared_inode_map[key] = ino
+        return ino
+
+    def _alloc_shared_create_inode(self) -> int:
+        ino = self._next_shared_create_inode
+        self._next_shared_create_inode += 1
+        return ino
+
+    def _shared_symlink_target(self, key: str) -> str:
+        return posixpath.join(self._shared_target_prefix, key)
+
+    def _is_shared_path(self, key: str, *, mode: int = stat.S_IFREG | 0o644) -> bool:
+        if key == "/" or not self._policy.shared_patterns:
+            return False
+        return self._policy.is_shared(key, mode=mode)
+
+    def _shared_dir_is_world_writable(self) -> bool:
+        try:
+            return (os.stat(self.store.shared_dir).st_mode & 0o002) != 0
+        except OSError:
+            return False
+
+    def _ensure_shared_parent_dirs(self, target: Path) -> None:
+        base = self.store.shared_dir
+        if not base.exists():
+            base.mkdir(mode=0o755, parents=True, exist_ok=True)
+        world_writable = self._shared_dir_is_world_writable()
+        parent = target.parent
+        if parent == base:
+            return
+        missing: list[Path] = []
+        cur = parent
+        while cur != base and not cur.exists():
+            missing.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if world_writable:
+            for d in reversed(missing):
+                with suppress(OSError):
+                    os.chmod(d, 0o777)
+
+    def _chmod_new_shared_dir(self, path: Path, mode: int) -> None:
+        if self._shared_dir_is_world_writable():
+            with suppress(OSError):
+                os.chmod(path, 0o777)
+        else:
+            with suppress(OSError):
+                os.chmod(path, stat.S_IMODE(mode) or 0o755)
+
+    def _chmod_new_shared_file(self, path_or_fd: Path | int, mode: int) -> None:
+        eff_mode = (mode & 0o777) | 0o666 if self._shared_dir_is_world_writable() else (stat.S_IMODE(mode) or 0o644)
+        with suppress(OSError):
+            if isinstance(path_or_fd, int):
+                os.fchmod(path_or_fd, eff_mode)
+            else:
+                os.chmod(path_or_fd, eff_mode)
+
+    def _shared_symlink_row(self, key: str, st: os.stat_result) -> dict[str, Any]:
+        target = self._shared_symlink_target(key)
+        target_bytes = os.fsencode(target)
+        return {
+            "inode": self._shared_inode(key),
+            "path": key,
+            "live_path": key,
+            "mode": stat.S_IFLNK | 0o777,
+            "size": len(target_bytes),
+            "mtime_ns": int(st.st_mtime_ns),
+            "ctime_ns": int(st.st_ctime_ns),
+            "st_nlink": 1,
+            "st_blocks": 0,
+            "tier": int(Tier.SCRATCH),
+            "is_scratch": False,
+            "is_shared": True,
+            "is_shared_create": False,
+            "shared_target": target,
+            "host_mode": int(st.st_mode),
+        }
+
+    def _shared_create_stat_row(self, state: _SharedCreateState) -> dict[str, Any]:
+        try:
+            st = os.fstat(state.os_fd)
+        except OSError as exc:
+            fail(exc.errno or errno.EBADF, state.key)
+            raise AssertionError from exc
+        is_live = self._open_shared_create.get(state.key) is state
+        return {
+            "inode": state.ino,
+            "path": state.key,
+            "live_path": state.key if is_live else None,
+            "mode": stat.S_IFREG | stat.S_IMODE(st.st_mode),
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "ctime_ns": int(st.st_ctime_ns),
+            "st_nlink": 1 if is_live else 0,
+            "st_blocks": int(st.st_blocks),
+            "tier": int(Tier.SCRATCH),
+            "is_scratch": False,
+            "is_shared": True,
+            "is_shared_create": True,
+        }
 
     # ------------------------------------------------------------------
     # Tier 3 Scratch helpers (direct host pass-through, zero SQLite!)
@@ -435,6 +608,7 @@ class View:
             "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
             "mtime_ns": st.st_mtime_ns,
             "st_nlink": st.st_nlink,
+            "st_blocks": int(st.st_blocks),
             "tier": int(Tier.SCRATCH),
             "is_scratch": True,
         }
@@ -481,6 +655,7 @@ class View:
             fail(errno.EBADF, inode)
             raise AssertionError
         record = dict(row)
+        record["st_blocks"] = None
         if not self.db.in_transaction:
             self._node_by_inode_cache[inode] = record
             if record["live_path"] is not None:
@@ -512,6 +687,7 @@ class View:
                 self._missing_paths.add(key)
             return None
         record = dict(row)
+        record["st_blocks"] = None
         if not self.db.in_transaction:
             self._node_by_inode_cache[record["inode"]] = record
             self._node_by_path[key] = record
@@ -535,6 +711,7 @@ class View:
             "mode": entry.mode,
             "size": 0 if stat.S_ISDIR(entry.mode) else entry.size,
             "mtime_ns": entry.mtime_ns,
+            "st_blocks": None,
             "is_scratch": False,
         }
 
@@ -545,6 +722,31 @@ class View:
         return entry is not None and stat.S_ISDIR(entry.mode) and self._cmd.pre.get(key) is None
 
     def _lookup_node_or_none(self, key: str, *, sync: bool = True) -> dict[str, Any] | None:
+        if sync and not self.db.in_transaction:
+            self._sync_cache()
+
+        # 0. Trunk-global `[shared]` redirection takes precedence over _cmd / SQLite / scratch.
+        partial_shared = False
+        if key != "/" and self._policy.shared_patterns:
+            create_state = self._open_shared_create.get(key)
+            if create_state is not None:
+                return self._shared_create_stat_row(create_state)
+            match_reg = self._policy.is_shared(key, is_dir=False)
+            match_dir = self._policy.is_shared(key, is_dir=True)
+            if match_reg or match_dir:
+                shared_host = self.store.shared_file_path(key)
+                try:
+                    st = os.lstat(shared_host)
+                except OSError:
+                    st = None
+                if st is not None:
+                    host_is_dir = stat.S_ISDIR(st.st_mode)
+                    if (host_is_dir and match_dir) or (not host_is_dir and match_reg):
+                        return self._shared_symlink_row(key, st)
+                if match_reg and match_dir:
+                    return None
+                partial_shared = True
+
         # 1. Active CPR command overlay takes precedence for Tier 1/2 paths.
         if self._cmd is not None and key in self._cmd.entries:
             entry = self._cmd.entries[key]
@@ -559,6 +761,8 @@ class View:
                     if self._is_scratch_path(key, mode=st.st_mode):
                         return self._scratch_stat_row(key, host_p, st)
                 return None
+            if partial_shared and self._policy.is_shared(key, mode=entry.mode):
+                return None
             return self._cmd_entry_to_row(entry)
 
         # 2. Check SQLite committed/session nodes (skip DB + _missing_paths when parent is a new CPR dir).
@@ -569,8 +773,10 @@ class View:
                 skip_db = True
 
         if not skip_db:
-            db_row = self._db_node_by_path_or_none(key, sync=sync)
+            db_row = self._db_node_by_path_or_none(key, sync=False)
             if db_row is not None:
+                if partial_shared and self._policy.is_shared(key, mode=int(db_row["mode"])):
+                    return None
                 return self._overlay_dirty(db_row)
 
         # 3. Check Tier 3 scratch pass-through.
@@ -687,6 +893,29 @@ class View:
     def _node_unlocked(self, path: str | None = None, fh: int | None = None, *, sync: bool = True) -> dict[str, Any]:
         if fh is not None:
             handle = self._get_handle(fh)
+            if handle.is_shared_create:
+                state = self._open_shared_create_by_ino.get(handle.inode)
+                if state is not None:
+                    return self._shared_create_stat_row(state)
+                if handle.os_fd is not None:
+                    st = os.fstat(handle.os_fd)
+                    skey = handle.shared_key or ""
+                    return {
+                        "inode": handle.inode,
+                        "path": skey,
+                        "live_path": None,
+                        "mode": stat.S_IFREG | stat.S_IMODE(st.st_mode),
+                        "size": int(st.st_size),
+                        "mtime_ns": int(st.st_mtime_ns),
+                        "ctime_ns": int(st.st_ctime_ns),
+                        "st_nlink": 0,
+                        "st_blocks": int(st.st_blocks),
+                        "tier": int(Tier.SCRATCH),
+                        "is_scratch": False,
+                        "is_shared": True,
+                        "is_shared_create": True,
+                    }
+                fail(errno.EBADF, fh)
             if handle.is_scratch:
                 assert handle.os_fd is not None or handle.scratch_path is not None
                 st = os.fstat(handle.os_fd) if handle.os_fd is not None else handle.scratch_path.lstat()  # type: ignore[union-attr]
@@ -699,6 +928,7 @@ class View:
                     "size": 0 if stat.S_ISDIR(st.st_mode) else st.st_size,
                     "mtime_ns": st.st_mtime_ns,
                     "st_nlink": st.st_nlink,
+                    "st_blocks": int(st.st_blocks),
                     "is_scratch": True,
                 }
             if self._cmd is not None and handle.inode in self._cmd.inodes:
@@ -712,16 +942,24 @@ class View:
             return self._node_unlocked(path, fh, sync=True)
 
     def getattr_info(self, path: str | None = None, fh: int | None = None) -> tuple[dict[str, Any], int]:
-        """Return `(node_row, st_nlink)` under a single lock and single cache sync."""
+        """Return `(node_row, st_nlink)` under a single lock and single cache sync.
+
+        `node_row["st_blocks"]` passes through host `st_blocks` for Tier 3 scratch nodes
+        and is `None` when no real host stat is present.
+        """
         with self._lock:
             can_cache = not self.db.in_transaction
             if can_cache:
                 self._sync_cache()
             row = self._node_unlocked(path, fh, sync=False)
+            if "st_blocks" not in row:
+                row = {**row, "st_blocks": None}
             live_path = row["live_path"]
             if live_path is None:
                 return row, 0
             if not stat.S_ISDIR(row["mode"]):
+                if row.get("is_scratch"):
+                    return row, int(row.get("st_nlink") or 1)
                 return row, 1
             if row.get("is_scratch"):
                 return row, int(row["st_nlink"])
@@ -739,6 +977,8 @@ class View:
             key = path_key(path)
             if not self.db.in_transaction:
                 self._sync_cache()
+            if self._policy.shared_patterns:
+                return [name for name, _, _ in self.children_entries(path)]
             row = self._lookup_node(key, sync=False)
             if not stat.S_ISDIR(row["mode"]):
                 fail(errno.ENOTDIR, path)
@@ -860,6 +1100,41 @@ class View:
                 except OSError:
                     pass
 
+            if self._policy.shared_patterns:
+                # Filter out stale SQLite / _cmd / scratch entries now shadowed by `[shared]`.
+                for bname in list(entries):
+                    _ino, mode = entries[bname]
+                    if self._policy.is_shared(child_path(key, bname), mode=mode):
+                        entries.pop(bname, None)
+
+                # Merge live `[shared]` children currently existing under `store.shared_dir / dir_key`.
+                shared_dir = self.store.shared_file_path(key)
+                if shared_dir.is_dir() and not shared_dir.is_symlink():
+                    try:
+                        with os.scandir(shared_dir) as it:
+                            for entry in it:
+                                sh_name = entry.name
+                                if sh_name.startswith(".pf-shared-tmp."):
+                                    continue
+                                sh_key = child_path(key, sh_name)
+                                try:
+                                    sh_st = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if self._policy.is_shared(sh_key, mode=sh_st.st_mode):
+                                    cstate = self._open_shared_create.get(sh_key)
+                                    if cstate is not None:
+                                        entries[sh_name] = (cstate.ino, stat.S_IFREG | stat.S_IMODE(cstate.mode))
+                                    else:
+                                        entries[sh_name] = (self._shared_inode(sh_key), stat.S_IFLNK | 0o777)
+                    except OSError:
+                        pass
+
+                # Ensure any open `_open_shared_create` children under `dir_key` appear as `S_IFREG`.
+                for ckey, cstate in self._open_shared_create.items():
+                    if parent_path(ckey) == key:
+                        entries[basename_of(ckey)] = (cstate.ino, stat.S_IFREG | stat.S_IMODE(cstate.mode))
+
             return [(name, ino, mode) for name, (ino, mode) in sorted(entries.items())]
 
     def _compute_tier12_dir_links(self, key: str) -> int:
@@ -888,7 +1163,14 @@ class View:
                 else:
                     db_modes[bname] = int(entry.mode)
 
-        subdir_count = sum(1 for m in db_modes.values() if stat.S_ISDIR(m))
+        if self._policy.shared_patterns:
+            subdir_count = sum(
+                1
+                for bname, m in db_modes.items()
+                if stat.S_ISDIR(m) and not self._policy.is_shared(child_path(key, bname), mode=m)
+            )
+        else:
+            subdir_count = sum(1 for m in db_modes.values() if stat.S_ISDIR(m))
 
         host_dir = self._scratch_host_path(key)
         try:
@@ -923,6 +1205,8 @@ class View:
                 self._sync_cache()
             row = self._lookup_node(key, sync=False)
             if not stat.S_ISDIR(row["mode"]):
+                if row.get("is_scratch"):
+                    return int(row.get("st_nlink") or 1)
                 return 1
             if row.get("is_scratch"):
                 return int(row["st_nlink"])
@@ -964,6 +1248,8 @@ class View:
             row = self._lookup_node(key)
             if not stat.S_ISLNK(row["mode"]):
                 fail(errno.EINVAL, path)
+            if row.get("is_shared"):
+                return str(row["shared_target"])
             if row.get("is_scratch"):
                 return os.readlink(self._scratch_host_path(key))
             if self._cmd is not None and key in self._cmd.entries:
@@ -1164,6 +1450,12 @@ class View:
 
                 with self._mutation_tx(reload_policy=touches_policy):
                     row = self._db_node_by_inode(inode)
+                    if row["live_path"] is not None:
+                        commit_policy = self.store.resolve_policy(self.session)
+                        if commit_policy.is_shared(row["live_path"], mode=int(row["mode"])):
+                            self._coalesce_created.pop(inode, None)
+                            self._recent_trunc_zero.pop(inode, None)
+                            return
                     if final_tier == Tier.SOURCE:
                         if dirty.staging_fp is not None:
                             dirty.staging_fp.seek(0)
@@ -1514,26 +1806,17 @@ class View:
             superseded_tier2 = False
 
             try:
-                # Step 1: If `pf.toml` changed in this command, compute updated policy before classifying outputs.
-                effective_policy = self._policy
+                # Step 1: Resolve effective policy with trunk-global `[shared]` enforcement.
+                # Unpublished draft `pf.toml` can update Tier 1/2/3/`[derived]`/`[tests]` locally
+                # but can NEVER locally activate `[shared]`.
                 pf_entry = cmd.entries.get(REPO_POLICY_RELPATH)
+                draft_pf_bytes: bytes | None = None
                 if pf_entry is not None:
-                    if pf_entry.mode == 0 or not stat.S_ISREG(pf_entry.mode):
-                        effective_policy = PolicyEngine(host_task=self.store.host_task_layer)
-                    else:
-                        try:
-                            effective_policy = PolicyEngine(host_task=self.store.host_task_layer).with_repo_toml(
-                                self._cmd_entry_bytes(pf_entry)
-                            )
-                        except (tomllib.TOMLDecodeError, ValueError, UnicodeDecodeError) as exc:
-                            logger.warning(
-                                "Invalid repo %s in command %s (session=%s): %s; falling back to BUILTIN + HOST_TASK policy",
-                                REPO_POLICY_RELPATH,
-                                cmd.command_id,
-                                self.session,
-                                exc,
-                            )
-                            effective_policy = PolicyEngine(host_task=self.store.host_task_layer)
+                    if pf_entry.mode != 0 and stat.S_ISREG(pf_entry.mode):
+                        draft_pf_bytes = self._cmd_entry_bytes(pf_entry)
+                    effective_policy = self.store.resolve_policy_for_draft_toml(draft_pf_bytes)
+                else:
+                    effective_policy = self.store.resolve_policy(self.session)
 
                 # Step 2 + Step 3: Hold shared CAS ingest guard across Tier 2 CAS puts and atomic SQLite commit
                 # so concurrent CAS GC cannot delete freshly ingested objects before they become visible in SQLite.
@@ -1548,7 +1831,11 @@ class View:
 
                     blocked_scratch_paths: set[str] = set()
                     if pf_entry is not None and self._handles:
-                        open_cmd_inodes = {h.inode for h in self._handles.values() if not h.is_scratch}
+                        open_cmd_inodes = {
+                            h.inode
+                            for h in self._handles.values()
+                            if not h.is_scratch and not h.is_shared_create
+                        }
                         if open_cmd_inodes:
                             for p_open, e_open in cmd.entries.items():
                                 if e_open.mode != 0 and e_open.inode in open_cmd_inodes:
@@ -1564,15 +1851,20 @@ class View:
                                 ephemeral_pruned_count += 1
                                 if len(ephemeral_pruned) < EPHEMERAL_PRUNED_CAP:
                                     ephemeral_pruned.add(p)
-                            else:
+                            elif not effective_policy.is_shared(p, mode=int(pre["mode"])):
                                 deleted_paths.append(p)
+                            continue
+
+                        # Late-promote guard: skip any entry whose path has been promoted to
+                        # trunk `[shared]` during command execution.
+                        if effective_policy.is_shared(p, mode=entry.mode):
                             continue
 
                         if (
                             pf_entry is not None
                             and pre is None
                             and p not in blocked_scratch_paths
-                            and effective_policy.classify_path(p, mode=entry.mode).tier == Tier.SCRATCH
+                            and effective_policy.is_scratch(p, mode=entry.mode)
                         ):
                             scratch_routed.append((p, entry))
                             continue
@@ -1755,10 +2047,20 @@ class View:
                     # Step 3: Commit all folded net changes in a single atomic SQLite transaction.
                     # Order: live directories shallow->deep, live files/symlinks, deletions deep->shallow.
                     with self._mutation_tx(reload_policy=(pf_entry is not None)):
+                        # Refresh trunk policy under write lock for late-promote guard.
+                        commit_policy = (
+                            self.store.resolve_policy_for_draft_toml(draft_pf_bytes)
+                            if pf_entry is not None
+                            else self.store.resolve_policy(self.session)
+                        )
+                        effective_policy = commit_policy
+
                         # First handle deletions (deepest first so children disappear before parents).
                         for p in sorted(deleted_paths, key=lambda x: (-x.count("/"), x)):
                             pre = cmd.pre[p]
                             assert pre is not None
+                            if commit_policy.is_shared(p, mode=int(pre["mode"])):
+                                continue
                             pre_inode = int(pre["inode"])
                             if int(pre["tier"]) == int(Tier.ARTIFACT):
                                 superseded_tier2 = True
@@ -1796,6 +2098,8 @@ class View:
                             key=lambda kv: (0 if stat.S_ISDIR(kv[1][3]) else 1, kv[0].count("/"), kv[0]),
                         )
                         for p, (final_tier, sha, sz, mode, mtime_ns, entry) in ordered_live:
+                            if commit_policy.is_shared(p, mode=mode):
+                                continue
                             pre = cmd.pre.get(p)
                             # Net no-op check: same tier, mode, sha256, size -> skip version bump!
                             if (
@@ -1911,7 +2215,7 @@ class View:
 
                 # Step 4: Remap any still-open FUSE handles pointing to temporary command inodes.
                 for handle in self._handles.values():
-                    if not handle.is_scratch and handle.inode in inode_remap:
+                    if not handle.is_scratch and not handle.is_shared_create and handle.inode in inode_remap:
                         old_ino = handle.inode
                         new_ino = inode_remap[old_ino]
                         handle.inode = new_ino
@@ -1994,11 +2298,100 @@ class View:
     # Public POSIX mutating operations (create, open, read, write, ...)
     # ------------------------------------------------------------------
 
-    def create(self, path: str, mode: int, pid: int, data: bytes = b"") -> int:
+    def create(self, path: str, mode: int, pid: int, data: bytes = b"", *, flags: int = 0) -> int:
         with self._lock:
             key = path_key(path)
             parent = self._verify_parent_dir_exists(key)
-            if self._lookup_node_or_none(key) is not None:
+
+            # Trunk-global `[shared]` pass-through: direct host `shared_dir`, ZERO SQLite rows!
+            if self._is_shared_path(key, mode=mode):
+                shared_host = self.store.shared_file_path(key)
+                self._ensure_shared_parent_dirs(shared_host)
+                if stat.S_ISDIR(mode):
+                    if self._lookup_node_or_none(key, sync=False) is not None:
+                        fail(errno.EEXIST, path)
+                    dir_perm = stat.S_IMODE(mode) or 0o755
+                    try:
+                        os.mkdir(shared_host, dir_perm)
+                    except FileExistsError:
+                        fail(errno.EEXIST, path)
+                    self._chmod_new_shared_dir(shared_host, dir_perm)
+                    return self._shared_inode(key)
+                if stat.S_ISLNK(mode):
+                    if self._lookup_node_or_none(key, sync=False) is not None:
+                        fail(errno.EEXIST, path)
+                    try:
+                        os.symlink(os.fsdecode(data), shared_host)
+                    except FileExistsError:
+                        fail(errno.EEXIST, path)
+                    return self._shared_inode(key)
+                if stat.S_ISREG(mode):
+                    require_excl = (flags == 0) or bool(flags & os.O_EXCL)
+                    existing_state = self._open_shared_create.get(key)
+                    if existing_state is not None:
+                        if require_excl:
+                            fail(errno.EEXIST, path)
+                        open_flags = flags & ~(os.O_CREAT | os.O_EXCL)
+                        try:
+                            fd = os.open(existing_state.host_path, open_flags)
+                        except OSError as exc:
+                            fail(exc.errno or errno.EIO, path)
+                            raise AssertionError from exc
+                        existing_state.refcnt += 1
+                        return self._alloc_handle(
+                            existing_state.ino,
+                            writable=True,
+                            pid=pid,
+                            is_shared_create=True,
+                            os_fd=fd,
+                            shared_key=key,
+                        )
+
+                    file_perm = stat.S_IMODE(mode) or 0o644
+                    open_flags = os.O_CREAT | os.O_RDWR
+                    if require_excl:
+                        open_flags |= os.O_EXCL
+                    if flags & os.O_APPEND:
+                        open_flags |= os.O_APPEND
+                    if (flags & os.O_TRUNC) and not require_excl:
+                        open_flags |= os.O_TRUNC
+                    try:
+                        fd = os.open(shared_host, open_flags, file_perm)
+                    except OSError as exc:
+                        fail(exc.errno or errno.EIO, path)
+                        raise AssertionError from exc
+                    try:
+                        if self._shared_dir_is_world_writable():
+                            existing_perm = stat.S_IMODE(os.fstat(fd).st_mode)
+                            self._chmod_new_shared_file(fd, existing_perm | file_perm)
+                        if data:
+                            os.pwrite(fd, data, 0)
+                        ino = self._alloc_shared_create_inode()
+                        state = _SharedCreateState(
+                            ino=ino,
+                            refcnt=1,
+                            os_fd=fd,
+                            mode=stat.S_IFREG | file_perm,
+                            host_path=shared_host,
+                            key=key,
+                        )
+                        self._open_shared_create[key] = state
+                        self._open_shared_create_by_ino[ino] = state
+                        return self._alloc_handle(
+                            ino,
+                            writable=True,
+                            pid=pid,
+                            is_shared_create=True,
+                            os_fd=fd,
+                            shared_key=key,
+                        )
+                    except BaseException:
+                        with suppress(OSError):
+                            os.close(fd)
+                        raise
+                fail(errno.EOPNOTSUPP, path)
+
+            if self._lookup_node_or_none(key, sync=False) is not None:
                 fail(errno.EEXIST, path)
 
             # Tier 3 Scratch pass-through: direct host filesystem, ZERO SQLite rows!
@@ -2136,6 +2529,30 @@ class View:
                 fail(errno.EISDIR if stat.S_ISDIR(row["mode"]) else errno.ELOOP, path)
             writable = bool((flags & os.O_ACCMODE) != os.O_RDONLY or (flags & (os.O_TRUNC | os.O_APPEND)))
 
+            if row.get("is_shared_create"):
+                state = self._open_shared_create.get(key)
+                if state is None:
+                    fail(errno.ENOENT, path)
+                    raise AssertionError
+                open_flags = flags & ~(os.O_CREAT | os.O_EXCL)
+                try:
+                    fd = os.open(state.host_path, open_flags)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, path)
+                    raise AssertionError from exc
+                state.refcnt += 1
+                return (
+                    self._alloc_handle(
+                        state.ino,
+                        writable=writable,
+                        pid=pid,
+                        is_shared_create=True,
+                        os_fd=fd,
+                        shared_key=key,
+                    ),
+                    False,
+                )
+
             if row.get("is_scratch"):
                 host_p = self._scratch_host_path(key)
                 open_flags = flags & ~(os.O_CREAT | os.O_EXCL)
@@ -2196,7 +2613,7 @@ class View:
     def read(self, fh: int, size: int, offset: int, pid: int) -> bytes:
         with self._lock:
             handle = self._get_handle(fh)
-            if handle.is_scratch:
+            if handle.is_scratch or handle.is_shared_create:
                 assert handle.os_fd is not None
                 return os.pread(handle.os_fd, size, offset)
             inode = handle.inode
@@ -2217,7 +2634,7 @@ class View:
     def write(self, fh: int, data: bytes, offset: int, pid: int) -> int:
         with self._lock:
             handle = self._get_handle(fh)
-            if handle.is_scratch:
+            if handle.is_scratch or handle.is_shared_create:
                 assert handle.os_fd is not None
                 return os.pwrite(handle.os_fd, data, offset)
             inode = handle.inode
@@ -2255,7 +2672,7 @@ class View:
         with self._lock:
             if fh is not None:
                 handle = self._get_handle(fh)
-                if handle.is_scratch:
+                if handle.is_scratch or handle.is_shared_create:
                     assert handle.os_fd is not None
                     os.ftruncate(handle.os_fd, length)
                     return
@@ -2293,6 +2710,18 @@ class View:
             assert path is not None
             key = path_key(path)
             row = self._lookup_node(key)
+            if row.get("is_shared_create"):
+                state = self._open_shared_create.get(key)
+                if state is None:
+                    fail(errno.ENOENT, path)
+                    raise AssertionError
+                os.ftruncate(state.os_fd, length)
+                return
+            if row.get("is_shared"):
+                if stat.S_ISDIR(int(row.get("host_mode", 0))):
+                    fail(errno.EISDIR, path)
+                os.truncate(self.store.shared_file_path(key), length)
+                return
             if not stat.S_ISREG(row["mode"]):
                 fail(errno.EISDIR, path)
             if row.get("is_scratch"):
@@ -2345,6 +2774,17 @@ class View:
         with self._lock:
             if fh is not None:
                 handle = self._get_handle(fh)
+                if handle.is_shared_create:
+                    assert handle.os_fd is not None
+                    if permissions is not None:
+                        eff_perm = stat.S_IMODE(permissions)
+                        os.fchmod(handle.os_fd, eff_perm)
+                        state = self._open_shared_create_by_ino.get(handle.inode)
+                        if state is not None:
+                            state.mode = stat.S_IFREG | eff_perm
+                    if mtime is not None:
+                        os.utime(handle.os_fd, ns=(mtime, mtime))
+                    return
                 if handle.is_scratch:
                     if permissions is not None:
                         if handle.os_fd is not None:
@@ -2377,6 +2817,25 @@ class View:
                 assert path is not None
                 key = path_key(path)
                 row = self._lookup_node(key)
+                if row.get("is_shared_create"):
+                    state = self._open_shared_create.get(key)
+                    if state is not None:
+                        if permissions is not None:
+                            eff_perm = stat.S_IMODE(permissions)
+                            os.fchmod(state.os_fd, eff_perm)
+                            state.mode = stat.S_IFREG | eff_perm
+                        if mtime is not None:
+                            os.utime(state.os_fd, ns=(mtime, mtime))
+                    return
+                if row.get("is_shared"):
+                    shared_host = self.store.shared_file_path(key)
+                    if permissions is not None and not stat.S_ISLNK(int(row.get("host_mode", 0))):
+                        with suppress(OSError):
+                            os.chmod(shared_host, stat.S_IMODE(permissions))
+                    if mtime is not None:
+                        with suppress(OSError):
+                            os.utime(shared_host, ns=(mtime, mtime), follow_symlinks=False)
+                    return
                 if row.get("is_scratch"):
                     host_p = self._scratch_host_path(key)
                     if permissions is not None:
@@ -2423,7 +2882,40 @@ class View:
         with self._lock:
             key = path_key(path)
             parent = self._verify_parent_dir_exists(key)
-            row = self._lookup_node(key)
+            row = self._lookup_node(key, sync=False)
+            if row.get("is_shared"):
+                shared_host = self.store.shared_file_path(key)
+                create_state = self._open_shared_create.get(key)
+                if create_state is not None:
+                    if directory:
+                        fail(errno.ENOTDIR, path)
+                    with suppress(FileNotFoundError):
+                        os.unlink(shared_host)
+                    self._open_shared_create.pop(key, None)
+                    return
+                try:
+                    host_st = os.lstat(shared_host)
+                except FileNotFoundError as exc:
+                    fail(errno.ENOENT, path)
+                    raise AssertionError from exc
+                if stat.S_ISDIR(host_st.st_mode):
+                    if not directory:
+                        fail(errno.EISDIR, path)
+                    try:
+                        if os.listdir(shared_host):
+                            fail(errno.ENOTEMPTY, path)
+                        os.rmdir(shared_host)
+                    except OSError as exc:
+                        fail(exc.errno or errno.EIO, path)
+                    return
+                if directory:
+                    fail(errno.ENOTDIR, path)
+                try:
+                    os.unlink(shared_host)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, path)
+                return
+
             if stat.S_ISDIR(row["mode"]) != directory:
                 fail(errno.ENOTDIR if directory else errno.EISDIR, path)
             if directory and self.children(key):
@@ -2555,6 +3047,88 @@ class View:
 
         return sorted(live_keys, key=lambda x: (x.count("/"), x))
 
+    def _copy_non_shared_file_to_host(self, key: str, row: dict[str, Any], dst_host: Path) -> None:
+        """Copy a non-shared regular file (Tier 3 scratch, CPR `_cmd`, `_dirty`, or SQLite/CAS) to `dst_host`."""
+        if row.get("is_scratch"):
+            shutil.copyfile(self._scratch_host_path(key), dst_host)
+            return
+        if self._cmd is not None and key in self._cmd.entries:
+            entry = self._cmd.entries[key]
+            if entry.content_dirty:
+                if entry.staging_fp is not None:
+                    assert entry.staging_path is not None
+                    entry.staging_fp.flush()
+                    shutil.copyfile(entry.staging_path, dst_host)
+                else:
+                    dst_host.write_bytes(bytes(entry.buf or b""))
+            elif entry.clean_source is not None:
+                self.store.copy_version_to_file(entry.clean_source, dst_host, writable=True)
+            else:
+                dst_host.write_bytes(b"")
+            return
+        inode = int(row["inode"])
+        dirty = self._dirty.get(inode)
+        if dirty is not None:
+            if dirty.staging_fp is not None:
+                assert dirty.staging_path is not None
+                dirty.staging_fp.flush()
+                shutil.copyfile(dirty.staging_path, dst_host)
+            else:
+                dst_host.write_bytes(bytes(dirty.buf or b""))
+            return
+        db_r = self._db_node_by_path_or_none(key, sync=False)
+        if db_r is None:
+            fail(errno.ENOENT, key)
+            raise AssertionError
+        self.store.copy_version_to_file(db_r, dst_host, writable=True)
+
+    def _copy_non_shared_tree_to_shared(self, src_dir_key: str, dst_host_dir: Path, pid: int) -> None:
+        """Recursively copy a non-shared directory tree into `dst_host_dir` and unlink the source subtree."""
+        for child_name in self.children(src_dir_key):
+            c_key = child_path(src_dir_key, child_name)
+            c_row = self._lookup_node(c_key, sync=False)
+            c_dst = dst_host_dir / child_name
+            if stat.S_ISDIR(c_row["mode"]):
+                c_dst.mkdir(mode=stat.S_IMODE(c_row["mode"]) or 0o755, exist_ok=True)
+                self._chmod_new_shared_dir(c_dst, c_row["mode"])
+                self._copy_non_shared_tree_to_shared(c_key, c_dst, pid)
+                self.unlink(c_key, pid, directory=True)
+            elif stat.S_ISLNK(c_row["mode"]):
+                target = self.readlink(c_key)
+                _unlink_force(c_dst)
+                os.symlink(target, c_dst)
+                self.unlink(c_key, pid, directory=False)
+            else:
+                tmp_path = dst_host_dir / f".pf-shared-tmp.{uuid.uuid4().hex[:12]}"
+                try:
+                    self._copy_non_shared_file_to_host(c_key, c_row, tmp_path)
+                    self._chmod_new_shared_file(tmp_path, c_row["mode"])
+                    os.replace(tmp_path, c_dst)
+                except BaseException:
+                    _unlink_force(tmp_path)
+                    raise
+                self.unlink(c_key, pid, directory=False)
+
+    def _copy_shared_tree_to_view(self, src_host_dir: Path, dst_dir_key: str, pid: int) -> None:
+        """Recursively copy a host `[shared]` directory tree into normal non-shared FUSE space."""
+        with os.scandir(src_host_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            if entry.name.startswith(".pf-shared-tmp."):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            c_dst = child_path(dst_dir_key, entry.name)
+            if stat.S_ISDIR(st.st_mode):
+                self.create(c_dst, stat.S_IFDIR | stat.S_IMODE(st.st_mode), pid)
+                self._copy_shared_tree_to_view(Path(entry.path), c_dst, pid)
+            elif stat.S_ISLNK(st.st_mode):
+                target = os.readlink(entry.path)
+                self.create(c_dst, stat.S_IFLNK | 0o777, pid, os.fsencode(target))
+            elif stat.S_ISREG(st.st_mode):
+                data_bytes = Path(entry.path).read_bytes()
+                fh = self.create(c_dst, stat.S_IFREG | stat.S_IMODE(st.st_mode), pid, data_bytes)
+                self.release(fh, pid)
+
     def rename(self, old: str, new: str, pid: int, *, noreplace: bool = False) -> None:
         with self._lock:
             old_key = path_key(old)
@@ -2562,7 +3136,7 @@ class View:
             old_parent = self._verify_parent_dir_exists(old_key)
             new_parent = self._verify_parent_dir_exists(new_key)
 
-            src_row = self._lookup_node(old_key)
+            src_row = self._lookup_node(old_key, sync=False)
             if old_key == new_key:
                 if noreplace:
                     fail(errno.EEXIST, new)
@@ -2570,15 +3144,116 @@ class View:
             if new_key.startswith(old_key + "/"):
                 fail(errno.EINVAL, new)
 
-            dst_row = self._lookup_node_or_none(new_key)
+            src_is_shared = bool(src_row.get("is_shared"))
+            src_eff_mode = (
+                int(src_row["host_mode"])
+                if (src_is_shared and not src_row.get("is_shared_create"))
+                else int(src_row["mode"])
+            )
+
+            dst_row = self._lookup_node_or_none(new_key, sync=False)
             if dst_row is not None:
                 if noreplace:
                     fail(errno.EEXIST, new)
-                if stat.S_ISDIR(src_row["mode"]) != stat.S_ISDIR(dst_row["mode"]):
-                    fail(errno.ENOTDIR if stat.S_ISDIR(src_row["mode"]) else errno.EISDIR, new)
-                if stat.S_ISDIR(dst_row["mode"]) and self.children(new_key):
-                    fail(errno.ENOTEMPTY, new)
+                dst_eff_mode = (
+                    int(dst_row["host_mode"])
+                    if (dst_row.get("is_shared") and not dst_row.get("is_shared_create"))
+                    else int(dst_row["mode"])
+                )
+                if stat.S_ISDIR(src_eff_mode) != stat.S_ISDIR(dst_eff_mode):
+                    fail(errno.ENOTDIR if stat.S_ISDIR(src_eff_mode) else errno.EISDIR, new)
+                if stat.S_ISDIR(dst_eff_mode):
+                    if dst_row.get("is_shared"):
+                        if os.listdir(self.store.shared_file_path(new_key)):
+                            fail(errno.ENOTEMPTY, new)
+                    elif self.children(new_key):
+                        fail(errno.ENOTEMPTY, new)
 
+            dst_is_shared = self._is_shared_path(new_key, mode=src_eff_mode)
+
+            # Quadrant 1: shared -> shared
+            if src_is_shared and dst_is_shared:
+                shared_src = self.store.shared_file_path(old_key)
+                shared_dst = self.store.shared_file_path(new_key)
+                self._ensure_shared_parent_dirs(shared_dst)
+                if dst_row is not None and not dst_row.get("is_shared"):
+                    self.unlink(new_key, pid, directory=stat.S_ISDIR(dst_row["mode"]))
+                create_state = self._open_shared_create.get(old_key)
+                if create_state is not None:
+                    with suppress(OSError):
+                        os.fsync(create_state.os_fd)
+                os.replace(shared_src, shared_dst)
+                self._open_shared_create.pop(new_key, None)
+                if create_state is not None:
+                    self._open_shared_create.pop(old_key, None)
+                    create_state.key = new_key
+                    create_state.host_path = shared_dst
+                    self._open_shared_create[new_key] = create_state
+                    for h in self._handles.values():
+                        if h.is_shared_create and h.inode == create_state.ino:
+                            h.shared_key = new_key
+                return
+
+            # Quadrant 2: shared -> non_shared
+            if src_is_shared and not dst_is_shared:
+                shared_src = self.store.shared_file_path(old_key)
+                create_state = self._open_shared_create.get(old_key)
+                if create_state is not None:
+                    with suppress(OSError):
+                        os.fsync(create_state.os_fd)
+                if stat.S_ISDIR(src_eff_mode):
+                    if dst_row is not None:
+                        self.unlink(new_key, pid, directory=True)
+                    self.create(new_key, stat.S_IFDIR | stat.S_IMODE(src_eff_mode), pid)
+                    self._copy_shared_tree_to_view(shared_src, new_key, pid)
+                    _rmtree_force(shared_src)
+                    return
+                if dst_row is not None:
+                    self.unlink(new_key, pid, directory=False)
+                if stat.S_ISLNK(src_eff_mode):
+                    target = os.readlink(shared_src)
+                    self.create(new_key, stat.S_IFLNK | 0o777, pid, os.fsencode(target))
+                else:
+                    data_bytes = shared_src.read_bytes()
+                    fh = self.create(new_key, stat.S_IFREG | stat.S_IMODE(src_eff_mode), pid, data_bytes)
+                    self.release(fh, pid)
+                self._open_shared_create.pop(old_key, None)
+                _unlink_force(shared_src)
+                return
+
+            # Quadrant 3: non_shared -> shared (atomic temp file replace into `shared_dir`)
+            if not src_is_shared and dst_is_shared:
+                shared_dst = self.store.shared_file_path(new_key)
+                self._ensure_shared_parent_dirs(shared_dst)
+                if stat.S_ISDIR(src_eff_mode):
+                    if dst_row is not None and not dst_row.get("is_shared"):
+                        self.unlink(new_key, pid, directory=True)
+                    shared_dst.mkdir(mode=stat.S_IMODE(src_eff_mode) or 0o755, exist_ok=True)
+                    self._chmod_new_shared_dir(shared_dst, src_eff_mode)
+                    self._copy_non_shared_tree_to_shared(old_key, shared_dst, pid)
+                    self.unlink(old_key, pid, directory=True)
+                    self._dir_links_by_path.pop(old_parent, None)
+                    self._evict_dir_caches(old_key, include_descendants=True)
+                    return
+                if dst_row is not None and not dst_row.get("is_shared"):
+                    self.unlink(new_key, pid, directory=False)
+                tmp_path = shared_dst.parent / f".pf-shared-tmp.{uuid.uuid4().hex[:12]}"
+                try:
+                    if stat.S_ISLNK(src_eff_mode):
+                        target = self.readlink(old_key)
+                        os.symlink(target, tmp_path)
+                    else:
+                        self._copy_non_shared_file_to_host(old_key, src_row, tmp_path)
+                        self._chmod_new_shared_file(tmp_path, src_eff_mode)
+                    os.replace(tmp_path, shared_dst)
+                except BaseException:
+                    _unlink_force(tmp_path)
+                    raise
+                self._open_shared_create.pop(new_key, None)
+                self.unlink(old_key, pid, directory=False)
+                return
+
+            # Quadrant 4: non_shared -> non_shared
             src_is_scratch = bool(src_row.get("is_scratch"))
             dst_is_scratch = self._is_scratch_path(new_key, mode=src_row["mode"])
 
@@ -2812,12 +3487,276 @@ class View:
             if superseded_tier2 and self.auto_gc:
                 self._run_opportunistic_gc()
 
+    def link(self, target: str, source: str, pid: int) -> None:
+        """Create a hard link `target -> source` (POSIX `link(2)`).
+
+        - Shared -> Shared and Scratch -> Scratch delegate directly to host `os.link()`.
+        - Tier 1/2 (and cross-tier) links create a copy-on-link entry at `target`
+          preserving exact bytes/symlink target, file mode, and `mtime_ns`, reusing
+          content-addressed blobs/CAS (or CPR `clean_source`) without redundant hashing.
+        """
+        with self._lock:
+            src_key = path_key(source)
+            dst_key = path_key(target)
+            self._verify_parent_dir_exists(src_key)
+            self._verify_parent_dir_exists(dst_key)
+
+            src_row = self._lookup_node(src_key, sync=False)
+            src_is_shared = bool(src_row.get("is_shared"))
+            src_eff_mode = (
+                int(src_row["host_mode"])
+                if (src_is_shared and not src_row.get("is_shared_create"))
+                else int(src_row["mode"])
+            )
+            if stat.S_ISDIR(src_eff_mode):
+                fail(errno.EPERM, source)
+
+            if self._lookup_node_or_none(dst_key, sync=False) is not None:
+                fail(errno.EEXIST, target)
+
+            dst_is_shared = self._is_shared_path(dst_key, mode=src_eff_mode)
+
+            # Quadrant 1: shared -> shared (real host hard link)
+            if src_is_shared and dst_is_shared:
+                shared_src = self.store.shared_file_path(src_key)
+                shared_dst = self.store.shared_file_path(dst_key)
+                create_state = self._open_shared_create.get(src_key)
+                if create_state is not None:
+                    with suppress(OSError):
+                        os.fsync(create_state.os_fd)
+                self._ensure_shared_parent_dirs(shared_dst)
+                try:
+                    os.link(shared_src, shared_dst, follow_symlinks=False)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, target)
+                return
+
+            # Quadrant 2: shared -> non_shared (isolated copy into target tier)
+            if src_is_shared and not dst_is_shared:
+                shared_src = self.store.shared_file_path(src_key)
+                create_state = self._open_shared_create.get(src_key)
+                if create_state is not None:
+                    with suppress(OSError):
+                        os.fsync(create_state.os_fd)
+                st = os.lstat(shared_src)
+                if stat.S_ISLNK(src_eff_mode):
+                    link_target = os.readlink(shared_src)
+                    self.create(dst_key, stat.S_IFLNK | 0o777, pid, os.fsencode(link_target))
+                else:
+                    data_bytes = shared_src.read_bytes()
+                    fh = self.create(dst_key, stat.S_IFREG | stat.S_IMODE(src_eff_mode), pid, data_bytes)
+                    self.release(fh, pid)
+                    self.metadata(dst_key, pid, mtime=int(st.st_mtime_ns))
+                return
+
+            # Quadrant 3: non_shared -> shared (atomic exclusive link into `shared_dir`)
+            if not src_is_shared and dst_is_shared:
+                shared_dst = self.store.shared_file_path(dst_key)
+                self._ensure_shared_parent_dirs(shared_dst)
+                tmp_path = shared_dst.parent / f".pf-shared-tmp.{uuid.uuid4().hex[:12]}"
+                try:
+                    if stat.S_ISLNK(src_eff_mode):
+                        os.symlink(self.readlink(src_key), tmp_path)
+                    else:
+                        self._copy_non_shared_file_to_host(src_key, src_row, tmp_path)
+                        self._chmod_new_shared_file(tmp_path, src_eff_mode)
+                        src_mtime = int(src_row["mtime_ns"])
+                        with suppress(OSError):
+                            os.utime(tmp_path, ns=(src_mtime, src_mtime))
+                    try:
+                        os.link(tmp_path, shared_dst, follow_symlinks=False)
+                    except OSError as exc:
+                        fail(exc.errno or errno.EIO, target)
+                finally:
+                    _unlink_force(tmp_path)
+                return
+
+            # Quadrant 4: non_shared -> non_shared
+            src_is_scratch = bool(src_row.get("is_scratch"))
+            dst_is_scratch = self._is_scratch_path(dst_key, mode=src_eff_mode)
+
+            # Case 1: Scratch -> Scratch (real host hard link, zero SQLite!)
+            if src_is_scratch and dst_is_scratch:
+                src_host = self._scratch_host_path(src_key)
+                dst_host = self._scratch_host_path(dst_key)
+                _ensure_parent_dirs(dst_host)
+                try:
+                    os.link(src_host, dst_host, follow_symlinks=False)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, target)
+                return
+
+            # Case 2: Scratch -> Tier 1/2
+            if src_is_scratch and not dst_is_scratch:
+                src_host = self._scratch_host_path(src_key)
+                st = os.lstat(src_host)
+                if stat.S_ISLNK(src_eff_mode):
+                    self.create(dst_key, stat.S_IFLNK | 0o777, pid, os.fsencode(os.readlink(src_host)))
+                else:
+                    fh = self.create(dst_key, stat.S_IFREG | stat.S_IMODE(src_eff_mode), pid, src_host.read_bytes())
+                    self.release(fh, pid)
+                    self.metadata(dst_key, pid, mtime=int(st.st_mtime_ns))
+                return
+
+            # Case 3: Tier 1/2 -> Scratch
+            if not src_is_scratch and dst_is_scratch:
+                dst_host = self._scratch_host_path(dst_key)
+                _ensure_parent_dirs(dst_host)
+                if stat.S_ISLNK(src_eff_mode):
+                    os.symlink(self.readlink(src_key), dst_host)
+                else:
+                    self._copy_non_shared_file_to_host(src_key, src_row, dst_host)
+                    os.chmod(dst_host, stat.S_IMODE(src_eff_mode) or 0o644)
+                    src_mtime = int(src_row["mtime_ns"])
+                    with suppress(OSError):
+                        os.utime(dst_host, ns=(src_mtime, src_mtime))
+                return
+
+            # Case 4: Tier 1/2 -> Tier 1/2
+            if self._cmd is not None:
+                src_entry = self._cmd_ensure_entry_for_path(src_key)
+                if stat.S_ISLNK(src_entry.mode):
+                    raw_target = (
+                        bytes(src_entry.symlink_target)
+                        if src_entry.symlink_target is not None
+                        else self.store.read_version_bytes(int(src_entry.clean_source["id"]))  # type: ignore[index]
+                    )
+                    if self.strict_symlinks:
+                        check_relative_symlink(dst_key, os.fsdecode(raw_target))
+                    self._cmd_capture_pre(dst_key)
+                    self._cmd.folded_ops += 1
+                    ino = self._cmd_alloc_inode()
+                    dst_entry = _CmdEntry(
+                        inode=ino,
+                        path=dst_key,
+                        mode=src_entry.mode,
+                        mtime_ns=src_entry.mtime_ns,
+                        size=len(raw_target),
+                        symlink_target=raw_target,
+                        content_dirty=False,
+                        write_ts_ns=time.time_ns(),
+                    )
+                    self._cmd_set_entry(dst_key, dst_entry)
+                    return
+
+                self._cmd_capture_pre(dst_key)
+                self._cmd.folded_ops += 1
+                ino = self._cmd_alloc_inode()
+                now_ns = time.time_ns()
+                if not src_entry.content_dirty and src_entry.clean_source is not None:
+                    dst_entry = _CmdEntry(
+                        inode=ino,
+                        path=dst_key,
+                        mode=src_entry.mode,
+                        mtime_ns=src_entry.mtime_ns,
+                        size=src_entry.size,
+                        clean_source=dict(src_entry.clean_source),
+                        content_dirty=False,
+                        write_ts_ns=now_ns,
+                    )
+                else:
+                    dst_entry = _CmdEntry(
+                        inode=ino,
+                        path=dst_key,
+                        mode=src_entry.mode,
+                        mtime_ns=src_entry.mtime_ns,
+                        size=src_entry.size,
+                        content_dirty=True,
+                        write_ts_ns=now_ns,
+                    )
+                    if src_entry.staging_fp is not None:
+                        assert src_entry.staging_path is not None
+                        src_entry.staging_fp.flush()
+                        stg = self._alloc_staging_path(f"cmd-{ino}")
+                        shutil.copyfile(src_entry.staging_path, stg)
+                        dst_entry.staging_path = stg
+                        dst_entry.staging_fp = stg.open("r+b")
+                    else:
+                        dst_entry.buf = bytearray(src_entry.buf or b"")
+                self._cmd_set_entry(dst_key, dst_entry)
+                return
+
+            # Outside CPR command window: commit directly reusing content-addressed storage.
+            if self._dirty:
+                self._freeze_matching_paths(src_key)
+            db_r = self._db_node_by_path_or_none(src_key)
+            if db_r is None:
+                fail(errno.ENOENT, source)
+                raise AssertionError
+            mode = int(db_r["mode"])
+            mtime_ns = int(db_r["mtime_ns"])
+            src_tier = Tier(int(db_r["tier"]))
+            sha = db_r["sha256"]
+            sz = int(db_r["size"])
+
+            if stat.S_ISLNK(mode):
+                raw_target = self.store.read_version_bytes(int(db_r["id"]))
+                if self.strict_symlinks:
+                    check_relative_symlink(dst_key, os.fsdecode(raw_target))
+                with self._mutation_tx(reload_policy=(dst_key == REPO_POLICY_RELPATH)):
+                    vid = self.store.create_version(
+                        dst_key, Tier.SOURCE, mode, mtime_ns, sha256=sha, size=sz, author=self.session
+                    )
+                    self.db.execute(
+                        "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                        (self.session, dst_key, parent_path(dst_key), vid),
+                    )
+                    self._record_change(dst_key, vid)
+                    self._event("create", dst_key, vid, pid)
+                    self._touch_parent_db(dst_key)
+                return
+
+            with self.store.cas_ingest_guard():
+                dst_sha = sha
+                dst_sz = sz
+                if src_tier == Tier.SOURCE:
+                    raw = self.store.read_version_bytes(int(db_r["id"]))
+                    dec = self._policy.classify_content(dst_key, raw, mode=mode)
+                    dst_tier = Tier.ARTIFACT if dec.tier == Tier.SCRATCH else dec.tier
+                    if dst_tier == Tier.ARTIFACT:
+                        if raw:
+                            stg = self._alloc_staging_path("link-t2")
+                            try:
+                                stg.write_bytes(raw)
+                                put = self.store.ingest_tier2_file(stg, prefer_reflink=self.prefer_reflink)
+                                dst_sha, dst_sz = put.sha256, put.size
+                            finally:
+                                _unlink_force(stg)
+                        else:
+                            dst_sha, dst_sz = digest_bytes(b""), 0
+                else:
+                    dec = self._policy.classify_path(dst_key, mode=mode)
+                    if not dec.needs_content_check:
+                        dst_tier = Tier.ARTIFACT if dec.tier == Tier.SCRATCH else dec.tier
+                    elif sz > 0 and sha is not None and self.store.cas.object_path(sha).exists():
+                        cdec = self._policy.classify_file(dst_key, self.store.cas.object_path(sha), mode=mode)
+                        dst_tier = Tier.ARTIFACT if cdec.tier == Tier.SCRATCH else cdec.tier
+                    else:
+                        raw = self.store.read_version_bytes(int(db_r["id"]))
+                        cdec = self._policy.classify_content(dst_key, raw, mode=mode)
+                        dst_tier = Tier.ARTIFACT if cdec.tier == Tier.SCRATCH else cdec.tier
+                    if dst_tier == Tier.SOURCE:
+                        raw = self.store.read_version_bytes(int(db_r["id"]))
+                        dst_sha, dst_sz = self.store.ingest_tier1(raw)
+
+                with self._mutation_tx(reload_policy=(dst_key == REPO_POLICY_RELPATH)):
+                    vid = self.store.create_version(
+                        dst_key, dst_tier, mode, mtime_ns, sha256=dst_sha, size=dst_sz, author=self.session
+                    )
+                    self.db.execute(
+                        "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                        (self.session, dst_key, parent_path(dst_key), vid),
+                    )
+                    self._record_change(dst_key, vid)
+                    self._event("create", dst_key, vid, pid)
+                    self._touch_parent_db(dst_key)
+
     def flush(self, fh: int, pid: int = 0) -> None:
         with self._lock:
             handle = self._handles.get(fh)
             if handle is None:
                 return
-            if handle.is_scratch:
+            if handle.is_scratch or handle.is_shared_create:
                 return
             if self._cmd is not None:
                 entry = self._cmd.inodes.get(handle.inode)
@@ -2834,6 +3773,24 @@ class View:
                 return
             if not handle.is_dir:
                 self._decr_open_file_handle(handle.inode)
+            if handle.is_shared_create:
+                state = self._open_shared_create_by_ino.get(handle.inode)
+                if state is None:
+                    if handle.os_fd is not None:
+                        with suppress(OSError):
+                            os.close(handle.os_fd)
+                    return
+                state.refcnt -= 1
+                if handle.os_fd is not None and handle.os_fd != state.os_fd:
+                    with suppress(OSError):
+                        os.close(handle.os_fd)
+                if state.refcnt <= 0:
+                    with suppress(OSError):
+                        os.close(state.os_fd)
+                    if self._open_shared_create.get(state.key) is state:
+                        self._open_shared_create.pop(state.key, None)
+                    self._open_shared_create_by_ino.pop(state.ino, None)
+                return
             if handle.is_scratch:
                 if handle.os_fd is not None:
                     with suppress(OSError):
@@ -2864,7 +3821,7 @@ class View:
         with self._lock:
             handle = self._handles.get(fh)
             if handle is not None:
-                if handle.is_scratch:
+                if handle.is_scratch or handle.is_shared_create:
                     if handle.os_fd is not None:
                         os.fsync(handle.os_fd)
                     return
@@ -2884,10 +3841,23 @@ class View:
                 self.end_command()
             for inode in list(self._dirty):
                 self._freeze_inode(inode)
+            closed_fds: set[int] = set()
             for handle in list(self._handles.values()):
-                if handle.is_scratch and handle.os_fd is not None:
+                if (
+                    (handle.is_scratch or handle.is_shared_create)
+                    and handle.os_fd is not None
+                    and handle.os_fd not in closed_fds
+                ):
+                    closed_fds.add(handle.os_fd)
                     with suppress(OSError):
                         os.close(handle.os_fd)
+            for state in list(self._open_shared_create_by_ino.values()):
+                if state.os_fd not in closed_fds:
+                    closed_fds.add(state.os_fd)
+                    with suppress(OSError):
+                        os.close(state.os_fd)
+            self._open_shared_create.clear()
+            self._open_shared_create_by_ino.clear()
             self._handles.clear()
             self._open_file_handle_counts.clear()
             self._coalesce_created.clear()
