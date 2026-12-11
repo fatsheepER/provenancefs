@@ -958,6 +958,8 @@ class View:
             if live_path is None:
                 return row, 0
             if not stat.S_ISDIR(row["mode"]):
+                if row.get("is_scratch"):
+                    return row, int(row.get("st_nlink") or 1)
                 return row, 1
             if row.get("is_scratch"):
                 return row, int(row["st_nlink"])
@@ -1203,6 +1205,8 @@ class View:
                 self._sync_cache()
             row = self._lookup_node(key, sync=False)
             if not stat.S_ISDIR(row["mode"]):
+                if row.get("is_scratch"):
+                    return int(row.get("st_nlink") or 1)
                 return 1
             if row.get("is_scratch"):
                 return int(row["st_nlink"])
@@ -3482,6 +3486,270 @@ class View:
 
             if superseded_tier2 and self.auto_gc:
                 self._run_opportunistic_gc()
+
+    def link(self, target: str, source: str, pid: int) -> None:
+        """Create a hard link `target -> source` (POSIX `link(2)`).
+
+        - Shared -> Shared and Scratch -> Scratch delegate directly to host `os.link()`.
+        - Tier 1/2 (and cross-tier) links create a copy-on-link entry at `target`
+          preserving exact bytes/symlink target, file mode, and `mtime_ns`, reusing
+          content-addressed blobs/CAS (or CPR `clean_source`) without redundant hashing.
+        """
+        with self._lock:
+            src_key = path_key(source)
+            dst_key = path_key(target)
+            self._verify_parent_dir_exists(src_key)
+            self._verify_parent_dir_exists(dst_key)
+
+            src_row = self._lookup_node(src_key, sync=False)
+            src_is_shared = bool(src_row.get("is_shared"))
+            src_eff_mode = (
+                int(src_row["host_mode"])
+                if (src_is_shared and not src_row.get("is_shared_create"))
+                else int(src_row["mode"])
+            )
+            if stat.S_ISDIR(src_eff_mode):
+                fail(errno.EPERM, source)
+
+            if self._lookup_node_or_none(dst_key, sync=False) is not None:
+                fail(errno.EEXIST, target)
+
+            dst_is_shared = self._is_shared_path(dst_key, mode=src_eff_mode)
+
+            # Quadrant 1: shared -> shared (real host hard link)
+            if src_is_shared and dst_is_shared:
+                shared_src = self.store.shared_file_path(src_key)
+                shared_dst = self.store.shared_file_path(dst_key)
+                create_state = self._open_shared_create.get(src_key)
+                if create_state is not None:
+                    with suppress(OSError):
+                        os.fsync(create_state.os_fd)
+                self._ensure_shared_parent_dirs(shared_dst)
+                try:
+                    os.link(shared_src, shared_dst, follow_symlinks=False)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, target)
+                return
+
+            # Quadrant 2: shared -> non_shared (isolated copy into target tier)
+            if src_is_shared and not dst_is_shared:
+                shared_src = self.store.shared_file_path(src_key)
+                create_state = self._open_shared_create.get(src_key)
+                if create_state is not None:
+                    with suppress(OSError):
+                        os.fsync(create_state.os_fd)
+                st = os.lstat(shared_src)
+                if stat.S_ISLNK(src_eff_mode):
+                    link_target = os.readlink(shared_src)
+                    self.create(dst_key, stat.S_IFLNK | 0o777, pid, os.fsencode(link_target))
+                else:
+                    data_bytes = shared_src.read_bytes()
+                    fh = self.create(dst_key, stat.S_IFREG | stat.S_IMODE(src_eff_mode), pid, data_bytes)
+                    self.release(fh, pid)
+                    self.metadata(dst_key, pid, mtime=int(st.st_mtime_ns))
+                return
+
+            # Quadrant 3: non_shared -> shared (atomic exclusive link into `shared_dir`)
+            if not src_is_shared and dst_is_shared:
+                shared_dst = self.store.shared_file_path(dst_key)
+                self._ensure_shared_parent_dirs(shared_dst)
+                tmp_path = shared_dst.parent / f".pf-shared-tmp.{uuid.uuid4().hex[:12]}"
+                try:
+                    if stat.S_ISLNK(src_eff_mode):
+                        os.symlink(self.readlink(src_key), tmp_path)
+                    else:
+                        self._copy_non_shared_file_to_host(src_key, src_row, tmp_path)
+                        self._chmod_new_shared_file(tmp_path, src_eff_mode)
+                        src_mtime = int(src_row["mtime_ns"])
+                        with suppress(OSError):
+                            os.utime(tmp_path, ns=(src_mtime, src_mtime))
+                    try:
+                        os.link(tmp_path, shared_dst, follow_symlinks=False)
+                    except OSError as exc:
+                        fail(exc.errno or errno.EIO, target)
+                finally:
+                    _unlink_force(tmp_path)
+                return
+
+            # Quadrant 4: non_shared -> non_shared
+            src_is_scratch = bool(src_row.get("is_scratch"))
+            dst_is_scratch = self._is_scratch_path(dst_key, mode=src_eff_mode)
+
+            # Case 1: Scratch -> Scratch (real host hard link, zero SQLite!)
+            if src_is_scratch and dst_is_scratch:
+                src_host = self._scratch_host_path(src_key)
+                dst_host = self._scratch_host_path(dst_key)
+                _ensure_parent_dirs(dst_host)
+                try:
+                    os.link(src_host, dst_host, follow_symlinks=False)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, target)
+                return
+
+            # Case 2: Scratch -> Tier 1/2
+            if src_is_scratch and not dst_is_scratch:
+                src_host = self._scratch_host_path(src_key)
+                st = os.lstat(src_host)
+                if stat.S_ISLNK(src_eff_mode):
+                    self.create(dst_key, stat.S_IFLNK | 0o777, pid, os.fsencode(os.readlink(src_host)))
+                else:
+                    fh = self.create(dst_key, stat.S_IFREG | stat.S_IMODE(src_eff_mode), pid, src_host.read_bytes())
+                    self.release(fh, pid)
+                    self.metadata(dst_key, pid, mtime=int(st.st_mtime_ns))
+                return
+
+            # Case 3: Tier 1/2 -> Scratch
+            if not src_is_scratch and dst_is_scratch:
+                dst_host = self._scratch_host_path(dst_key)
+                _ensure_parent_dirs(dst_host)
+                if stat.S_ISLNK(src_eff_mode):
+                    os.symlink(self.readlink(src_key), dst_host)
+                else:
+                    self._copy_non_shared_file_to_host(src_key, src_row, dst_host)
+                    os.chmod(dst_host, stat.S_IMODE(src_eff_mode) or 0o644)
+                    src_mtime = int(src_row["mtime_ns"])
+                    with suppress(OSError):
+                        os.utime(dst_host, ns=(src_mtime, src_mtime))
+                return
+
+            # Case 4: Tier 1/2 -> Tier 1/2
+            if self._cmd is not None:
+                src_entry = self._cmd_ensure_entry_for_path(src_key)
+                if stat.S_ISLNK(src_entry.mode):
+                    raw_target = (
+                        bytes(src_entry.symlink_target)
+                        if src_entry.symlink_target is not None
+                        else self.store.read_version_bytes(int(src_entry.clean_source["id"]))  # type: ignore[index]
+                    )
+                    if self.strict_symlinks:
+                        check_relative_symlink(dst_key, os.fsdecode(raw_target))
+                    self._cmd_capture_pre(dst_key)
+                    self._cmd.folded_ops += 1
+                    ino = self._cmd_alloc_inode()
+                    dst_entry = _CmdEntry(
+                        inode=ino,
+                        path=dst_key,
+                        mode=src_entry.mode,
+                        mtime_ns=src_entry.mtime_ns,
+                        size=len(raw_target),
+                        symlink_target=raw_target,
+                        content_dirty=False,
+                        write_ts_ns=time.time_ns(),
+                    )
+                    self._cmd_set_entry(dst_key, dst_entry)
+                    return
+
+                self._cmd_capture_pre(dst_key)
+                self._cmd.folded_ops += 1
+                ino = self._cmd_alloc_inode()
+                now_ns = time.time_ns()
+                if not src_entry.content_dirty and src_entry.clean_source is not None:
+                    dst_entry = _CmdEntry(
+                        inode=ino,
+                        path=dst_key,
+                        mode=src_entry.mode,
+                        mtime_ns=src_entry.mtime_ns,
+                        size=src_entry.size,
+                        clean_source=dict(src_entry.clean_source),
+                        content_dirty=False,
+                        write_ts_ns=now_ns,
+                    )
+                else:
+                    dst_entry = _CmdEntry(
+                        inode=ino,
+                        path=dst_key,
+                        mode=src_entry.mode,
+                        mtime_ns=src_entry.mtime_ns,
+                        size=src_entry.size,
+                        content_dirty=True,
+                        write_ts_ns=now_ns,
+                    )
+                    if src_entry.staging_fp is not None:
+                        assert src_entry.staging_path is not None
+                        src_entry.staging_fp.flush()
+                        stg = self._alloc_staging_path(f"cmd-{ino}")
+                        shutil.copyfile(src_entry.staging_path, stg)
+                        dst_entry.staging_path = stg
+                        dst_entry.staging_fp = stg.open("r+b")
+                    else:
+                        dst_entry.buf = bytearray(src_entry.buf or b"")
+                self._cmd_set_entry(dst_key, dst_entry)
+                return
+
+            # Outside CPR command window: commit directly reusing content-addressed storage.
+            if self._dirty:
+                self._freeze_matching_paths(src_key)
+            db_r = self._db_node_by_path_or_none(src_key)
+            if db_r is None:
+                fail(errno.ENOENT, source)
+                raise AssertionError
+            mode = int(db_r["mode"])
+            mtime_ns = int(db_r["mtime_ns"])
+            src_tier = Tier(int(db_r["tier"]))
+            sha = db_r["sha256"]
+            sz = int(db_r["size"])
+
+            if stat.S_ISLNK(mode):
+                raw_target = self.store.read_version_bytes(int(db_r["id"]))
+                if self.strict_symlinks:
+                    check_relative_symlink(dst_key, os.fsdecode(raw_target))
+                with self._mutation_tx(reload_policy=(dst_key == REPO_POLICY_RELPATH)):
+                    vid = self.store.create_version(
+                        dst_key, Tier.SOURCE, mode, mtime_ns, sha256=sha, size=sz, author=self.session
+                    )
+                    self.db.execute(
+                        "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                        (self.session, dst_key, parent_path(dst_key), vid),
+                    )
+                    self._record_change(dst_key, vid)
+                    self._event("create", dst_key, vid, pid)
+                    self._touch_parent_db(dst_key)
+                return
+
+            with self.store.cas_ingest_guard():
+                dst_sha = sha
+                dst_sz = sz
+                if src_tier == Tier.SOURCE:
+                    raw = self.store.read_version_bytes(int(db_r["id"]))
+                    dec = self._policy.classify_content(dst_key, raw, mode=mode)
+                    dst_tier = Tier.ARTIFACT if dec.tier == Tier.SCRATCH else dec.tier
+                    if dst_tier == Tier.ARTIFACT:
+                        if raw:
+                            stg = self._alloc_staging_path("link-t2")
+                            try:
+                                stg.write_bytes(raw)
+                                put = self.store.ingest_tier2_file(stg, prefer_reflink=self.prefer_reflink)
+                                dst_sha, dst_sz = put.sha256, put.size
+                            finally:
+                                _unlink_force(stg)
+                        else:
+                            dst_sha, dst_sz = digest_bytes(b""), 0
+                else:
+                    dec = self._policy.classify_path(dst_key, mode=mode)
+                    if not dec.needs_content_check:
+                        dst_tier = Tier.ARTIFACT if dec.tier == Tier.SCRATCH else dec.tier
+                    elif sz > 0 and sha is not None and self.store.cas.object_path(sha).exists():
+                        cdec = self._policy.classify_file(dst_key, self.store.cas.object_path(sha), mode=mode)
+                        dst_tier = Tier.ARTIFACT if cdec.tier == Tier.SCRATCH else cdec.tier
+                    else:
+                        raw = self.store.read_version_bytes(int(db_r["id"]))
+                        cdec = self._policy.classify_content(dst_key, raw, mode=mode)
+                        dst_tier = Tier.ARTIFACT if cdec.tier == Tier.SCRATCH else cdec.tier
+                    if dst_tier == Tier.SOURCE:
+                        raw = self.store.read_version_bytes(int(db_r["id"]))
+                        dst_sha, dst_sz = self.store.ingest_tier1(raw)
+
+                with self._mutation_tx(reload_policy=(dst_key == REPO_POLICY_RELPATH)):
+                    vid = self.store.create_version(
+                        dst_key, dst_tier, mode, mtime_ns, sha256=dst_sha, size=dst_sz, author=self.session
+                    )
+                    self.db.execute(
+                        "INSERT INTO nodes(session, path, parent, version) VALUES(?, ?, ?, ?)",
+                        (self.session, dst_key, parent_path(dst_key), vid),
+                    )
+                    self._record_change(dst_key, vid)
+                    self._event("create", dst_key, vid, pid)
+                    self._touch_parent_db(dst_key)
 
     def flush(self, fh: int, pid: int = 0) -> None:
         with self._lock:

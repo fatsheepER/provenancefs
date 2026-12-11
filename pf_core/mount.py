@@ -282,6 +282,10 @@ class Workspace(Operations):
         self.view.create(target, stat.S_IFLNK | 0o777, self.pid(), os.fsencode(source))
         return 0
 
+    def link(self, target: str, source: str) -> int:
+        self.view.link(target=target, source=source, pid=self.pid())
+        return 0
+
     def chmod(self, path: str, mode: int) -> int:
         self.view.metadata(path, self.pid(), permissions=mode)
         return 0
