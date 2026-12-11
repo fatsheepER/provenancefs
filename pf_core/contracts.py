@@ -376,6 +376,24 @@ class RpcCancelFrame:
         return cls(cancel=True, signal=sig, reason=str(reason) if reason is not None else None)
 
 
+def _encode_rpc_stream_bytes(raw: bytes) -> tuple[str, str | None]:
+    """Encode raw stdout/stderr bytes for JSONL RPC without corrupting binary payloads.
+
+    Valid UTF-8 text without NUL bytes stays in the plain `stdout`/`stderr` JSON field
+    for zero overhead and full wire compatibility. Binary payloads (containing NUL bytes
+    or invalid UTF-8 sequences, e.g. `git show <ref>:data/erp.db`) use lossless base64
+    in `stdout_b64`/`stderr_b64`.
+    """
+    if not raw:
+        return "", None
+    if b"\x00" not in raw:
+        try:
+            return raw.decode("utf-8"), None
+        except UnicodeDecodeError:
+            pass
+    return "", base64.b64encode(raw).decode("ascii")
+
+
 @dataclass(frozen=True, slots=True)
 class RpcResponseFrame:
     """Line-delimited JSON response returned by host UDS RPC server."""
@@ -385,15 +403,60 @@ class RpcResponseFrame:
     stderr: str = ""
     cancelled: bool = False
     schema_version: str = RPC_SCHEMA_VERSION
+    stdout_b64: str | None = None
+    stderr_b64: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.stdout_b64 is not None:
+            base64.b64decode(self.stdout_b64.encode("ascii"), validate=True)
+        if self.stderr_b64 is not None:
+            base64.b64decode(self.stderr_b64.encode("ascii"), validate=True)
+
+    @classmethod
+    def from_raw_bytes(
+        cls,
+        *,
+        exit_code: int,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        cancelled: bool = False,
+        schema_version: str = RPC_SCHEMA_VERSION,
+    ) -> RpcResponseFrame:
+        out_str, out_b64 = _encode_rpc_stream_bytes(stdout)
+        err_str, err_b64 = _encode_rpc_stream_bytes(stderr)
+        return cls(
+            exit_code=exit_code,
+            stdout=out_str,
+            stderr=err_str,
+            cancelled=cancelled,
+            schema_version=schema_version,
+            stdout_b64=out_b64,
+            stderr_b64=err_b64,
+        )
+
+    def stdout_bytes(self) -> bytes:
+        if self.stdout_b64 is not None:
+            return base64.b64decode(self.stdout_b64.encode("ascii"), validate=True)
+        return self.stdout.encode("utf-8")
+
+    def stderr_bytes(self) -> bytes:
+        if self.stderr_b64 is not None:
+            return base64.b64decode(self.stderr_b64.encode("ascii"), validate=True)
+        return self.stderr.encode("utf-8")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "exit_code": self.exit_code,
             "stdout": self.stdout,
             "stderr": self.stderr,
             "cancelled": self.cancelled,
         }
+        if self.stdout_b64 is not None:
+            payload["stdout_b64"] = self.stdout_b64
+        if self.stderr_b64 is not None:
+            payload["stderr_b64"] = self.stderr_b64
+        return payload
 
     def to_jsonl(self) -> bytes:
         return (json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
@@ -404,12 +467,20 @@ class RpcResponseFrame:
         data = json.loads(text)
         if not isinstance(data, dict) or "exit_code" not in data:
             raise ValueError("invalid RPC response frame")
+        raw_out_b64 = data.get("stdout_b64")
+        raw_err_b64 = data.get("stderr_b64")
+        if raw_out_b64 is not None and not isinstance(raw_out_b64, str):
+            raise ValueError("invalid stdout_b64 in RPC response frame")
+        if raw_err_b64 is not None and not isinstance(raw_err_b64, str):
+            raise ValueError("invalid stderr_b64 in RPC response frame")
         return cls(
             exit_code=int(data["exit_code"]),
             stdout=str(data.get("stdout", "")),
             stderr=str(data.get("stderr", "")),
             cancelled=bool(data.get("cancelled", False)),
             schema_version=str(data.get("schema_version", RPC_SCHEMA_VERSION)),
+            stdout_b64=raw_out_b64,
+            stderr_b64=raw_err_b64,
         )
 
 

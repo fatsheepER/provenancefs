@@ -792,7 +792,8 @@ def test_run_host_git_and_git_rpc_server_handle_binary_show_output(tmp_path: Pat
     assert "\ufffd" in proc_pyc.stdout
     assert "pyc-payload" in proc_pyc.stdout
 
-    # 2. Full `GitRpcServer` over AF_UNIX serves binary `git show` without crashing `pf-git-rpc-conn`.
+    # 2. Full `GitRpcServer` over AF_UNIX serves binary `git show` losslessly via `stdout_b64`
+    #    without UTF-8 replacement corruption or crashing `pf-git-rpc-conn`.
     sock_path = tmp_path / "git.sock"
     events_log = tmp_path / "events.jsonl"
     server = GitRpcServer(
@@ -814,8 +815,9 @@ def test_run_host_git_and_git_rpc_server_handle_binary_show_output(tmp_path: Pat
             ),
         )
         assert resp_npz.exit_code == 0
-        assert "PK\x03\x04" in resp_npz.stdout
-        assert "\ufffd" in resp_npz.stdout
+        assert resp_npz.stdout == ""
+        assert resp_npz.stdout_b64 is not None
+        assert resp_npz.stdout_bytes() == npz_bytes
 
         resp_pyc = _send_git_rpc(
             sock_path,
@@ -827,7 +829,9 @@ def test_run_host_git_and_git_rpc_server_handle_binary_show_output(tmp_path: Pat
             ),
         )
         assert resp_pyc.exit_code == 0
-        assert "pyc-payload" in resp_pyc.stdout
+        assert resp_pyc.stdout == ""
+        assert resp_pyc.stdout_b64 is not None
+        assert resp_pyc.stdout_bytes() == pyc_bytes
 
         # Subsequent normal git commands continue to work smoothly.
         resp_status = _send_git_rpc(
