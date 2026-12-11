@@ -67,6 +67,8 @@ from pf_runner.contracts import (
     DEFAULT_WALL_TIMEOUT_SEC,
     INTEGRATION_TASK_TAG,
     PF_STATE_DIRNAME,
+    RUN_CONFIG_FILENAME,
+    RUN_CONFIG_SCHEMA_VERSION,
     RUN_STATE_FILENAME,
     RUNNER_REQUIRED_TABLES,
     SESSION_DB_FILENAME,
@@ -83,6 +85,7 @@ from pf_runner.contracts import (
     WorkerStatus,
     is_standard_run_id,
     utc_now_iso,
+    write_run_config,
 )
 from pf_runner.git_runtime import GitRuntime
 from pf_runner.host_archive import summarize_session_usage
@@ -100,8 +103,6 @@ from pf_runner.pf_runtime import PFRuntime
 
 logger = logging.getLogger(__name__)
 
-RUN_CONFIG_FILENAME = "run_config.json"
-RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS_ROOT = Path.home() / "codes" / "terminal-bench" / "tasks"
 
@@ -1072,6 +1073,7 @@ class MultiWorkerOrchestrator:
         persisted_wall_timeout = self._persisted_wall_timeout_sec()
         cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
+            "mode": RunMode.TRACK_A.value,
             "run_id": self.config.run_id,
             "task_dir": str(self.config.task_dir.resolve()),
             "task_slug": self.spec.slug,
@@ -1082,6 +1084,9 @@ class MultiWorkerOrchestrator:
             "policy_path": str(self.config.host_task_policy_path.resolve())
             if self.config.host_task_policy_path
             else None,
+            "checkpoint_dir": None,
+            "fork_at_turns": None,
+            "fork_at_tokens": None,
             "model": self.config.provider.model,
             "provider": self.config.provider.provider,
             "endpoint": self.config.provider.endpoint,
@@ -1107,10 +1112,7 @@ class MultiWorkerOrchestrator:
                 if self._last_resume_wall_timeout_sec is not None
                 else self.config.wall_timeout_sec
             )
-        _atomic_write_text(
-            self.run_dir / RUN_CONFIG_FILENAME,
-            json.dumps(cfg_payload, indent=2, ensure_ascii=False) + "\n",
-        )
+        write_run_config(self.run_dir, cfg_payload)
         return state
 
     def _persist_state(
