@@ -1346,6 +1346,7 @@ def _apply_tier2_compaction(
     reason: str,
     should_stop: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    pinned_task_context: str | None = None,
 ) -> None:
     effective_snap_cb = snapshot_callback
     if effective_snap_cb is None and callable(getattr(workspace, "compaction_status", None)):
@@ -1364,6 +1365,7 @@ def _apply_tier2_compaction(
         portable=portable,
         reason=reason,
         should_stop=should_stop,
+        pinned_task_context=pinned_task_context,
     )
     state["messages"] = res.messages
     state["last_prompt_tokens"] = 0
@@ -1466,6 +1468,7 @@ def run_session(
     on_progress: Callable[[int, int], None] | None = None,
     git_commit_short: str | None = None,
     tools: list[dict[str, Any]] = TOOLS,
+    pinned_task_context: str | None = None,
 ) -> dict[str, Any]:
     """Run or resume a host-driven agent session against `workspace`.
 
@@ -1519,12 +1522,23 @@ def run_session(
             pause_reason_fn=pause_reason_fn,
         )
 
+    cleaned_pinned_arg = (
+        str(clean(pinned_task_context) or "").strip() or None
+        if pinned_task_context is not None
+        else None
+    )
+
     with archive(directory) as db:
         row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
         ws_identity = getattr(workspace, "identity", {"kind": type(workspace).__name__})
 
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            if pinned_task_context is not None:
+                if cleaned_pinned_arg is not None:
+                    state["pinned_task_context"] = cleaned_pinned_arg
+                else:
+                    state.pop("pinned_task_context", None)
             saved_ws = state.get("workspace")
             old_cid = saved_ws.get("container_id") if isinstance(saved_ws, dict) else None
             new_cid = ws_identity.get("container_id") if isinstance(ws_identity, dict) else None
@@ -1618,10 +1632,18 @@ def run_session(
                 "total_tokens": 0,
                 "warnings": [w.to_dict() for w in integrity_warnings],
             }
+            if cleaned_pinned_arg is not None:
+                state["pinned_task_context"] = cleaned_pinned_arg
             if initial_messages and task is None:
                 if task_id is not None:
                     state["task_id"] = task_id
                 checkpoint(db, state, "fork_resume", {"initial_messages": len(seed_messages)})
+
+        effective_pinned_task_context: str | None = (
+            str(state["pinned_task_context"])
+            if isinstance(state.get("pinned_task_context"), str) and state["pinned_task_context"].strip()
+            else None
+        )
 
         if task is not None:
             if provider.protocol == "chat_completions":
@@ -1755,6 +1777,7 @@ def run_session(
                     reason=reason,
                     should_stop=_should_stop,
                     on_progress=on_progress,
+                    pinned_task_context=effective_pinned_task_context,
                 )
             except GoUsageLimitError as err:
                 state["pause"] = str(PauseReason.USAGE_LIMIT)

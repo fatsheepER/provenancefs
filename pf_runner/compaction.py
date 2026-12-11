@@ -66,8 +66,17 @@ DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS = 16_384
 
 logger = logging.getLogger(__name__)
 
+ORIGINAL_TASK_HEADER = "[Original Task Requirements]"
+FORK_CONTINUATION_HEADER = "[Session Continuation Handoff]"
+
 _COMPACTION_SUMMARY_HEADER = "[Compacted Session Handoff Summary]"
 _WORKSPACE_SNAPSHOT_HEADER = "[Host Objective Workspace Snapshot]"
+_SYNTHETIC_BLOCK_HEADERS: tuple[str, ...] = (
+    _COMPACTION_SUMMARY_HEADER,
+    _WORKSPACE_SNAPSHOT_HEADER,
+    ORIGINAL_TASK_HEADER,
+    FORK_CONTINUATION_HEADER,
+)
 
 _COMPACTION_SYSTEM_PROMPT = (
     "You are performing a lossless session context compaction handoff for an autonomous coding agent. "
@@ -602,15 +611,50 @@ def format_five_section_summary(sections: dict[str, str]) -> str:
     return "\n\n".join(blocks)
 
 
+def _find_header_offset(content: str, header: str) -> int:
+    """Return start index of `header` at string start or line boundary, or -1 if absent."""
+    if content.startswith(header):
+        return 0
+    idx = content.find(f"\n{header}")
+    return (idx + 1) if idx != -1 else -1
+
+
+def _is_synthetic_compaction_message(content: str) -> bool:
+    """Return True when a user message is a synthetic compaction/handoff/pinned block."""
+    stripped = content.lstrip()
+    if stripped.startswith(_SYNTHETIC_BLOCK_HEADERS):
+        return True
+    return (
+        _find_header_offset(stripped, _COMPACTION_SUMMARY_HEADER) != -1
+        or _find_header_offset(stripped, FORK_CONTINUATION_HEADER) != -1
+    )
+
+
 def _extract_prior_compaction_sections(messages: Sequence[dict[str, Any]]) -> dict[str, str] | None:
     """Return parsed 5 sections from the most recent prior compaction handoff message, if any."""
     for msg in reversed(messages):
         if msg.get("role") != "user":
             continue
         content = str(msg.get("content") or "")
-        if not content.startswith(_COMPACTION_SUMMARY_HEADER):
-            continue
-        body = content[len(_COMPACTION_SUMMARY_HEADER) :]
+        summary_idx = _find_header_offset(content, _COMPACTION_SUMMARY_HEADER)
+        if summary_idx != -1:
+            body = content[summary_idx + len(_COMPACTION_SUMMARY_HEADER) :]
+        else:
+            cont_idx = _find_header_offset(content, FORK_CONTINUATION_HEADER)
+            if cont_idx == -1:
+                continue
+            cont_body = content[cont_idx + len(FORK_CONTINUATION_HEADER) :]
+            snap_idx = cont_body.find(_WORKSPACE_SNAPSHOT_HEADER)
+            if snap_idx != -1:
+                cont_body = cont_body[:snap_idx]
+            heading_positions = [
+                pos
+                for title in COMPACTION_SECTION_TITLES
+                if (pos := cont_body.find(f"## {title}")) != -1
+            ]
+            if not heading_positions:
+                continue
+            body = cont_body[min(heading_positions) :]
         snap_idx = body.find(_WORKSPACE_SNAPSHOT_HEADER)
         if snap_idx != -1:
             body = body[:snap_idx]
@@ -636,7 +680,9 @@ def _build_empty_summary_fallback(messages: Sequence[dict[str, Any]]) -> dict[st
             if msg.get("role") != "user":
                 continue
             content = str(msg.get("content") or "").strip()
-            if not content or content.startswith((_COMPACTION_SUMMARY_HEADER, _WORKSPACE_SNAPSHOT_HEADER)):
+            if not content or content.startswith(
+                (_COMPACTION_SUMMARY_HEADER, _WORKSPACE_SNAPSHOT_HEADER, FORK_CONTINUATION_HEADER)
+            ):
                 continue
             excerpt = " ".join(line.strip() for line in content.splitlines()[:6] if line.strip()).strip()
             if len(excerpt) > 500:
@@ -760,10 +806,10 @@ def select_raw_tail(
 
     for group in reversed(groups):
         sanitized = _sanitize_tail_group(group, portable=portable)
-        # Do not carry forward old synthetic compaction summary/snapshot blocks into the new raw tail.
+        # Do not carry forward old synthetic compaction/handoff/pinned blocks into the new raw tail.
         if len(sanitized) == 1 and sanitized[0].get("role") == "user":
             content = str(sanitized[0].get("content") or "")
-            if content.startswith((_COMPACTION_SUMMARY_HEADER, _WORKSPACE_SNAPSHOT_HEADER)):
+            if _is_synthetic_compaction_message(content):
                 continue
         group_tokens = estimate_messages_tokens(sanitized)
         if used_tokens + group_tokens <= tail_tokens:
@@ -878,12 +924,13 @@ def compact_tier2(
     portable: bool = False,
     reason: str = "tier2_threshold",
     should_stop: Callable[[], bool] | None = None,
+    pinned_task_context: str | None = None,
 ) -> Tier2CompactionResult:
     """Run Tier 2 compaction using `provider`, accounting tokens in `attempts`, and rebuild messages.
 
     Rebuilt message layout:
         [System Prompt]
-        + [5-section structured summary + Host objective workspace snapshot (single user message)]
+        + [[Optional pinned task context] + 5-section structured summary + Host objective workspace snapshot (single user message)]
         + [Recent ~16K tokens raw tail]
     """
     if not messages:
@@ -1004,13 +1051,23 @@ def compact_tier2(
             snapshot_body = f"(workspace snapshot callback failed: {exc})"
     else:
         snapshot_body = "(no workspace snapshot callback configured)"
-    snapshot_text = f"{_WORKSPACE_SNAPSHOT_HEADER}\n{snapshot_body}"
+    snapshot_text = f"{_WORKSPACE_SNAPSHOT_HEADER}\n{snapshot_body}" if snapshot_body else ""
 
     raw_tail, tail_tokens_est = select_raw_tail(messages, tail_tokens=tail_tokens, portable=portable)
 
+    pinned_text = str(clean(pinned_task_context) or "").strip() if pinned_task_context else ""
+    rebuilt_parts: list[str] = []
+    if pinned_text:
+        rebuilt_parts.append(pinned_text)
+    if summary_text:
+        rebuilt_parts.append(summary_text)
+    if snapshot_text:
+        rebuilt_parts.append(snapshot_text)
+    compacted_user_content = "\n\n".join(rebuilt_parts)
+
     rebuilt: list[dict[str, Any]] = [
         system_msg,
-        {"role": "user", "content": f"{summary_text}\n\n{snapshot_text}"},
+        {"role": "user", "content": compacted_user_content},
         *raw_tail,
     ]
 
@@ -1024,6 +1081,7 @@ def compact_tier2(
             "compaction_usage": compaction_usage.to_dict(),
             "sections": list(COMPACTION_SECTION_TITLES),
             "empty_summary_fallback": used_empty_fallback,
+            "has_pinned_task_context": bool(pinned_text),
         }
         if used_empty_fallback:
             event_payload["fallback_note"] = (
