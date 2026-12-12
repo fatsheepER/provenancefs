@@ -72,7 +72,6 @@ NATIVE_DIR = REPO_ROOT / "native"
 BUILD_DIR = NATIVE_DIR / "build"
 
 BASE_LOCAL_PYTHON_IMAGES: tuple[str, ...] = (
-    "pf-harbor-agent/production-planning:9140c362f8ee",
     "pf-harbor-agent/production-planning:dffb2489920b",
     "pf-harbor-agent/batched-eval-parity:8290c2fe2608",
     "pf-harbor-agent/biped-contact-dynamics:37f553f3ce7d",

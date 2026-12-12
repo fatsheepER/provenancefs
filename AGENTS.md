@@ -9,6 +9,7 @@
 - `pf_plugins/`：可插拔适配器层，包括自包含 Harbor 适配器（`pf_plugins/harbor/`）、测试框架解析器（`pf_plugins/test_parsers/`）与多语言 AST 语义插件（`pf_plugins/semantics/`）。
 - `pf_runner/`：双臂 100% 对称的宿主机执行循环、Provider 适配、Codex 两级上下文压缩、无中心平权抢单板（`board.sqlite3`）、Track B 分叉接口、Git `worktree` vs PF 运行器与指标账本；运行态与监控契约定义在 `pf_runner/contracts.py`。
 - **外部只读基准仓库（严禁修改）**：`~/codes/terminal-bench`（Terminal-Bench 4.0 锁定提交 `def9e92`）与 `~/codes/Multi-step-SWE`（Harbor `schema_version = "1.4"` 兼容参照）均为只读数据源，只由 `pf_plugins/harbor/` 消费。
+- 检查外部基准的 SQLite 文件时，先复制到临时目录再打开。直接对原件使用 `mode=ro` 也会生成 `-wal`、`-shm` 并改变镜像构建输入。核对日志模式时在副本上执行 `PRAGMA journal_mode`，`immutable=1` 会改变该查询的结果。
 - **历史归档仓库**：`~/codes/SWE-Milestone` 冻结在已验收基线，仅作历史设计参照，不反向耦合。
 
 ## 实验文档与实施进度拆分

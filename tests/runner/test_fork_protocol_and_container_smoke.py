@@ -41,7 +41,7 @@ from pf_runner.fork_protocol import (
 )
 from pf_runner.host_archive import archive, summarize_session_usage
 from pf_runner.host_loop import DEFAULT_HOST_NATIVE_BIN_DIR, ContainerToolWorkspace, run_session
-from pf_runner.host_provider import Provider
+from pf_runner.host_provider import Provider, ProviderError
 
 ZERO_PYTHON_IMAGE = "swe-milestone-preflight/busybox:1.37.0"
 
@@ -253,6 +253,74 @@ def test_real_zero_python_container_smoke_all_six_tools_and_compaction(tmp_path:
         subprocess.run(["docker", "rm", "-f", container_id], capture_output=True, timeout=20.0, check=False)
 
     assert _list_labeled_containers(run_id) == []
+
+
+@pytest.mark.parametrize("trigger", ["turns", "tokens", "raised_turns"])
+def test_resume_failed_prefix_summary_keeps_exact_boundary(tmp_path: Path, trigger: str) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    ckpt = tmp_path / "checkpoint"
+    run_id = f"tb4-summary-{uuid.uuid4().hex[:8]}"
+    use_docker = trigger == "turns" and _docker_has_image(ZERO_PYTHON_IMAGE) and is_user_allow_other_enabled()
+    provider = Provider.opencode_deepseek_v41_flash(compact_tail_tokens=0)
+    summaries: list[str] = []
+    turns = 0
+
+    def transport(_prov: Provider, _sid: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        nonlocal turns
+        observed.update(http_status=200, done=True, usage={"prompt_tokens": 100, "completion_tokens": 20})
+        if "当前目标与子单" in json.loads(body)["messages"][0]["content"]:
+            summaries.append(body)
+            if len(summaries) == 1:
+                observed.update(finish="length", usage={"prompt_tokens": 500, "completion_tokens": 16_384})
+                raise ProviderError("incomplete", "finish_reason=length")
+            observed["finish"] = "stop"
+            return {"role": "assistant", "content": _mock_five_section_summary()}
+        turns += 1
+        assert turns <= (3 if trigger == "raised_turns" else 2), "worker ran past the checkpoint"
+        observed["finish"] = "tool_calls"
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                _make_tool_call(f"write{turns}", "write_file", {"path": f"step{turns}.txt", "content": "done"})
+            ],
+        }
+
+    def run(resume: bool):
+        return run_silent_prefix(
+            checkpoint_dir=ckpt,
+            source_dir=seed,
+            task="Write marker files.",
+            run_id=run_id,
+            provider=provider,
+            docker_image=ZERO_PYTHON_IMAGE if use_docker else None,
+            compact_tail_tokens=0,
+            fork_at_turns=None if trigger == "tokens" else (3 if resume and trigger == "raised_turns" else 2),
+            fork_at_tokens=200 if trigger == "tokens" else None,
+            transport=transport,
+            resume=resume,
+        )
+
+    with pytest.raises(ProviderError, match="finish_reason=length"):
+        run(False)
+    assert not (ckpt / FORK_MANIFEST_FILENAME).exists()
+    failed = json.loads((ckpt / "run_state.json").read_text())
+    assert failed["status"] == "failed"
+    assert failed["workers"][0]["turns"] == 2
+    assert failed["workers"][0]["total_tokens"] == 2 * 120 + 500 + 16_384
+    result = run(True)
+    expected = 3 if trigger == "raised_turns" else 2
+    assert turns == result.manifest.actual_turns == expected
+    assert result.manifest.actual_total_tokens == (expected + 1) * 120 + 500 + 16_384
+    assert len(summaries) == 2
+    if expected == 2:
+        assert summaries[0] == summaries[1]
+    assert sorted(p.name for p in (ckpt / "workspace").iterdir()) == [f"step{i+1}.txt" for i in range(expected)]
+    assert result.manifest.zero_pf_leakage["passed"] is True
+    assert _list_fuse_mounts_under(tmp_path) == []
+    if use_docker:
+        assert _list_labeled_containers(run_id) == []
 
 
 def test_track_b_silent_prefix_6_turns_and_symmetric_git_pf_resume(tmp_path: Path) -> None:

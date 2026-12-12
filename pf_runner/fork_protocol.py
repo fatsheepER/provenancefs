@@ -132,7 +132,7 @@ from pf_runner.git_runtime import (
     _worker_git_env,
     inspect_image_default_path,
 )
-from pf_runner.host_archive import archive, encode, summarize_session_usage
+from pf_runner.host_archive import archive, encode, event, summarize_session_usage
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -759,54 +759,94 @@ def _audit_zero_pf_leakage(
     bin_dir: Path | None,
     messages: Sequence[dict[str, Any]],
     container_id: str | None = None,
+    docker_bin: str = "docker",
 ) -> dict[str, Any]:
-    """Audit that the silent prefix had zero `pf` CLI mounted and zero `pf_context` leakage."""
-    mounted_bins = sorted(p.name for p in bin_dir.iterdir()) if (bin_dir is not None and bin_dir.is_dir()) else []
-    pf_cli_in_bin = "pf" in mounted_bins
+    """Report observed exposure separately from probes that could not establish absence."""
+    errors: list[str] = []
+    mounted_bins: list[str] = []
+    try:
+        if bin_dir is None:
+            errors.append("missing_bin_dir")
+        else:
+            mounted_bins = sorted(p.name for p in bin_dir.iterdir())
+    except OSError:
+        errors.append("unreadable_bin_dir")
 
-    pf_cli_in_container = False
-    pf_env_in_container: list[str] = []
+    def probe(action: str, *args: str) -> str | None:
+        # Never persist raw inspection data, environment values or Docker stderr.
+        try:
+            result = subprocess.run(
+                [docker_bin, action, *args], capture_output=True, text=True, timeout=10.0, check=False
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            errors.append(f"{action}:{type(exc).__name__}")
+            return None
+        if result.returncode:
+            errors.append(f"{action}:exit_{result.returncode}")
+            return None
+        return (result.stdout or "").strip()
+
+    pf_cli_in_container: bool | None = False
+    pf_env_in_container: list[str] | None = []
     if container_id is not None:
-        probe = subprocess.run(
-            ["docker", "exec", container_id, "/bin/sh", "-c", f"test -e {CONTAINER_BIN_DIR}/pf && echo PRESENT || echo ABSENT"],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
+        pf_cli_in_container = None
+        pf_env_in_container = None
+        cli = probe(
+            "exec",
+            container_id,
+            "/bin/sh",
+            "-c",
+            f"test -x {CONTAINER_BIN_DIR} || exit 1; "
+            f"if test -e {CONTAINER_BIN_DIR}/pf || command -v pf >/dev/null 2>&1; "
+            "then echo PRESENT; else echo ABSENT; fi",
         )
-        pf_cli_in_container = probe.stdout.strip() == "PRESENT"
-        insp = subprocess.run(
-            ["docker", "inspect", "--type=container", container_id],
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-        )
-        if insp.returncode == 0:
-            info = json.loads(insp.stdout)[0]
-            seen_pf_env: set[str] = set()
-            for entry in info.get("Config", {}).get("Env") or []:
-                k = entry.partition("=")[0]
-                if k.startswith("PF_") and k not in seen_pf_env:
-                    seen_pf_env.add(k)
-                    pf_env_in_container.append(k)
-            pf_env_in_container.sort()
+        if cli in ("PRESENT", "ABSENT"):
+            pf_cli_in_container = cli == "PRESENT"
+        elif cli is not None:
+            errors.append("exec:invalid_response")
 
-    pf_context_refs = 0
-    for msg in messages:
-        content = msg.get("content")
-        if isinstance(content, str) and "pf_context" in content:
-            pf_context_refs += 1
+        raw = probe("inspect", "--type=container", container_id)
+        if raw is not None:
+            try:
+                info = json.loads(raw)
+                if not isinstance(info, list) or len(info) != 1:
+                    raise ValueError
+                env = info[0]["Config"]["Env"]
+                if not isinstance(env, list) or not all(isinstance(e, str) and "=" in e for e in env):
+                    raise ValueError
+                pf_env_in_container = sorted({e.partition("=")[0] for e in env if e.startswith("PF_")})
+            except (ValueError, KeyError, TypeError):
+                errors.append("inspect:invalid_response")
 
-    clean = (not pf_cli_in_bin) and (not pf_cli_in_container) and (not pf_env_in_container) and (pf_context_refs == 0)
+    pf_context_refs = sum(
+        1 for msg in messages if isinstance(msg.get("content"), str) and "pf_context" in msg["content"]
+    )
+    leaked = bool("pf" in mounted_bins or pf_cli_in_container or pf_env_in_container or pf_context_refs)
+    status = "leaked" if leaked else "unverified" if errors else "passed"
     return {
-        "zero_pf_leakage_verified": clean,
+        "status": status,
+        "passed": status == "passed",
+        "zero_pf_leakage_verified": status == "passed",
+        "probe_errors": errors,
         "mounted_binaries": mounted_bins,
-        "pf_cli_in_bin": pf_cli_in_bin,
+        "pf_cli_in_bin": "pf" in mounted_bins,
         "pf_cli_in_container": pf_cli_in_container,
         "pf_env_in_container": pf_env_in_container,
         "pf_context_references": pf_context_refs,
     }
+
+
+def _record_prefix_audit(session_dir: Path, audit: dict[str, Any]) -> dict[str, Any]:
+    """A clean replacement container cannot certify an earlier prefix segment."""
+    with archive(session_dir) as db, db:
+        event(db, "prefix_leakage_audit", audit)
+        for (detail,) in db.execute("SELECT detail FROM events WHERE kind='prefix_leakage_audit' ORDER BY id"):
+            segment = json.loads(detail)
+            if segment.get("status") == "leaked":
+                return segment
+            if segment.get("zero_pf_leakage_verified") is not True:
+                audit = segment
+    return audit
 
 
 # ---------------------------------------------------------------------------
@@ -848,7 +888,13 @@ class ForkManifest:
 
     @property
     def zero_pf_leakage_verified(self) -> bool:
-        return bool(self.zero_pf_leakage.get("zero_pf_leakage_verified", False))
+        audit = self.zero_pf_leakage
+        return (
+            audit.get("zero_pf_leakage_verified") is True
+            and audit.get("passed", True) is True
+            and audit.get("status", "passed") == "passed"
+            and not audit.get("probe_errors")
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1752,6 +1798,7 @@ def run_silent_prefix(
             compact_tail_tokens=compact_tail_tokens,
             stop_after_turns=fork_at_turns,
             stop_at_tokens=fork_at_tokens,
+            preserve_fork_checkpoint=True,
             wall_timeout_sec=wall_timeout_sec,
             acknowledge_uncertain=acknowledge_uncertain,
             pause_requested=stop_event.is_set,
@@ -1766,7 +1813,18 @@ def run_silent_prefix(
             bin_dir=prefix_bin_dir,
             messages=prefix_state.get("messages") or [],
             container_id=container_id,
+            docker_bin=docker_bin_for_teardown,
         )
+        leakage_audit = _record_prefix_audit(session_dir, leakage_audit)
+        if leakage_audit.get("zero_pf_leakage_verified") is not True:
+            warn = IntegrityWarning(
+                code="checkpoint_pf_leakage_unverified",
+                message="Silent prefix did not pass the zero-PF-leakage audit. Inspect the checkpoint before pairing.",
+                expected="passed",
+                actual=leakage_audit.get("status", "unverified"),
+            )
+            logger.warning("[%s] %s: %s", warn.code, warn.message, warn.actual)
+            warnings.append(warn)
 
         stop_reason, completed_before_fork = _resolve_silent_prefix_stop_reason(prefix_state)
         if completed_before_fork:
@@ -1880,22 +1938,27 @@ def run_silent_prefix(
                 events_captured=events_captured,
             )
 
-        # 6. Produce final 5-section compacted handoff summary using the same provider.
+        # 6. Produce the final handoff. A failed summary is still chargeable,
+        # including on a resume that did not run another worker turn.
+        last_turns = int(prefix_state.get("turns", 0))
         with archive(session_dir) as db:
-            t2: Tier2CompactionResult = compact_tier2(
-                prefix_state["messages"],
-                provider,
-                session_id=prefix_state["id"],
-                db=db,
-                snapshot_callback=_neutral_snapshot,
-                tail_tokens=compact_tail_tokens,
-                transport=transport,
-                wait=wait,
-                portable=False,
-                reason="track_b_fork_checkpoint",
-                pinned_task_context=pinned_task_context,
-            )
-            usage_summary = summarize_session_usage(db)
+            try:
+                t2: Tier2CompactionResult = compact_tier2(
+                    prefix_state["messages"],
+                    provider,
+                    session_id=prefix_state["id"],
+                    db=db,
+                    snapshot_callback=_neutral_snapshot,
+                    tail_tokens=compact_tail_tokens,
+                    transport=transport,
+                    wait=wait,
+                    portable=False,
+                    reason="track_b_fork_checkpoint",
+                    pinned_task_context=pinned_task_context,
+                )
+            finally:
+                usage_summary = summarize_session_usage(db)
+                last_total_tokens = usage_summary.total_tokens
 
         # 7. Reclaim root-owned passthrough files BEFORE workspace export, then freeze FUSE and export pure `workspace/`.
         if passthrough_targets and runs_as_root:
@@ -1967,9 +2030,9 @@ def run_silent_prefix(
             "tail_tokens_est": t2.tail_tokens_est,
             "kept_tail_messages": t2.kept_tail_messages,
         }
-        (ckpt_dir / FORK_SUMMARY_FILENAME).write_text(
+        _atomic_write_text(
+            ckpt_dir / FORK_SUMMARY_FILENAME,
             json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
         )
 
         manifest = ForkManifest(
@@ -2000,7 +2063,7 @@ def run_silent_prefix(
             completed_before_fork=completed_before_fork,
             stop_reason=stop_reason,
         )
-        (ckpt_dir / FORK_MANIFEST_FILENAME).write_text(manifest.to_json(), encoding="utf-8")
+        _atomic_write_text(ckpt_dir / FORK_MANIFEST_FILENAME, manifest.to_json())
 
         _write_prefix_run_state(
             RunStatus.COMPLETED,

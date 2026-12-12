@@ -62,7 +62,6 @@ DEFAULT_TIER1_FOLD_TRIGGER_TOKENS = 40_000
 DEFAULT_TIER1_FOLD_TRIGGER_FRACTION = 0.50
 DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS = 16_000
 DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO = 0.25
-DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS = 16_384
 
 logger = logging.getLogger(__name__)
 
@@ -950,8 +949,9 @@ def compact_tier2(
     ]
 
     compaction_provider = replace(provider, reasoning_effort="low", reasoning_summary=None)
-    max_out = min(compaction_provider.max_output_tokens, DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS)
-    req_body = encode(compaction_provider.body(compaction_prompt_messages, tools=None, max_output_tokens=max_out))
+    # The provider's generation budget covers reasoning and visible text together.
+    # Use the normal request budget and ask for brevity in the handoff prompt.
+    req_body = encode(compaction_provider.body(compaction_prompt_messages, tools=None))
     logical_id = f"compact-{uuid.uuid4().hex[:12]}"
     observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
 

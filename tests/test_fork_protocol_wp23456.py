@@ -940,6 +940,57 @@ def test_wp5_audit_zero_pf_leakage_rejects_any_pf_env_var(
     res_clean = _run_audit_with_env(["PATH=/usr/bin", "HOME=/root", "NODE_ENV=test"])
     assert res_clean["zero_pf_leakage_verified"] is True
     assert res_clean["pf_env_in_container"] == []
+    assert res_clean["status"] == "passed" and res_clean["passed"] is True
+    assert res_shared["status"] == "leaked" and res_shared["passed"] is False
+
+
+@pytest.mark.parametrize(
+    ("action", "response"),
+    [
+        ("exec", "exit"),
+        ("inspect", "exit"),
+        ("exec", "timeout"),
+        ("inspect", "missing"),
+        ("exec", ""),
+        ("exec", "unexpected"),
+        ("inspect", "invalid json"),
+        ("inspect", "[]"),
+        ("inspect", '[{"Config": {}}]'),
+        ("inspect", '[{"Config": {"Env": "unexpected"}}]'),
+    ],
+)
+def test_prefix_probe_failure_never_certifies_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, response: str
+) -> None:
+    def probe(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1] != action:
+            stdout = "ABSENT" if cmd[1] == "exec" else '[{"Config":{"Env":["HOME=/root"]}}]'
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+        if response == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 10)
+        if response == "missing":
+            raise FileNotFoundError
+        if response == "exit":
+            return subprocess.CompletedProcess(cmd, 1, stdout="ABSENT", stderr="sensitive error details")
+        return subprocess.CompletedProcess(cmd, 0, stdout=response)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    result = _audit_zero_pf_leakage(bin_dir=tmp_path, messages=[], container_id="cid")
+    assert result["status"] == "unverified"
+    assert result["zero_pf_leakage_verified"] is result["passed"] is False
+    assert result["probe_errors"][0].startswith(action + ":")
+    assert "sensitive" not in json.dumps(result)
+    assert result["pf_cli_in_container" if action == "exec" else "pf_env_in_container"] is None
+
+
+def test_prefix_audit_preserves_failed_segment_across_container_replacement(tmp_path: Path) -> None:
+    clean = _audit_zero_pf_leakage(bin_dir=tmp_path, messages=[])
+    unknown = _audit_zero_pf_leakage(bin_dir=tmp_path / "missing", messages=[])
+    leaked = _audit_zero_pf_leakage(bin_dir=tmp_path, messages=[{"content": "pf_context"}])
+    assert fp_mod._record_prefix_audit(tmp_path, unknown)["status"] == "unverified"
+    assert fp_mod._record_prefix_audit(tmp_path, clean)["status"] == "unverified"
+    assert fp_mod._record_prefix_audit(tmp_path, leaked)["status"] == "leaked"
+    assert fp_mod._record_prefix_audit(tmp_path, clean)["status"] == "leaked"
 
 
 def test_wp5_silent_prefix_zero_pf_shared_dir_in_local_and_plain_container(

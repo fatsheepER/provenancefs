@@ -1436,6 +1436,12 @@ def _sleep_interruptible(
         wait(step)
 
 
+def _fork_trigger_reached(state: dict[str, Any], turns: int | None, tokens: int | None) -> bool:
+    return (turns is not None and int(state.get("turns", 0)) >= turns) or (
+        tokens is not None and int(state.get("total_tokens", 0)) >= tokens
+    )
+
+
 def run_session(
     directory: str | Path,
     provider: Provider,
@@ -1460,6 +1466,7 @@ def run_session(
     tier1_fold_min_savings_ratio: float = DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO,
     stop_after_turns: int | None = None,
     stop_at_tokens: int | None = None,
+    preserve_fork_checkpoint: bool = False,
     wall_timeout_sec: float | None = None,
     acknowledge_uncertain: bool = False,
     renew_paused_fuse: bool = False,
@@ -1532,8 +1539,17 @@ def run_session(
         row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
         ws_identity = getattr(workspace, "identity", {"kind": type(workspace).__name__})
 
+        resume_handoff = False
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            # A silent prefix can have finished its last tool turn but still need
+            # a summary/export. Retry that work on the original transcript. A
+            # raised trigger still lets the operator continue the prefix.
+            if preserve_fork_checkpoint and task is None:
+                resume_handoff = state.get("phase") == "complete" or (
+                    state.get("pause") == "fork_checkpoint"
+                    and _fork_trigger_reached(state, stop_after_turns, stop_at_tokens)
+                )
             if pinned_task_context is not None:
                 if cleaned_pinned_arg is not None:
                     state["pinned_task_context"] = cleaned_pinned_arg
@@ -1568,7 +1584,7 @@ def run_session(
             state["workspace"] = ws_identity
             if git_commit_short:
                 state["git_commit_short"] = git_commit_short
-            if container_recreated:
+            if container_recreated and not resume_handoff:
                 workdir_label = str(ws_identity.get("workdir") or "/app")
                 resume_notice = (
                     f"[Resume Notice] The execution container was recreated when resuming this session. "
@@ -1730,6 +1746,9 @@ def run_session(
                 state["total_tokens"] = summarize_session_usage(db).total_tokens
                 save(db, state)
 
+        if resume_handoff:
+            return state
+
         if renew_paused_fuse and state.get("pause") == str(PauseReason.TOKEN_FUSE):
             charged = int(db.execute("SELECT COALESCE(SUM(charge_for_fuse), 0) FROM attempts").fetchone()[0])
             state.update(fuse_start=charged, pause=None)
@@ -1858,9 +1877,7 @@ def run_session(
                 if state["phase"] == "model":
                     usage_now = summarize_session_usage(db)
                     state["total_tokens"] = usage_now.total_tokens
-                    if (stop_after_turns is not None and int(state.get("turns", 0)) >= stop_after_turns) or (
-                        stop_at_tokens is not None and usage_now.total_tokens >= stop_at_tokens
-                    ):
+                    if _fork_trigger_reached(state, stop_after_turns, stop_at_tokens):
                         state["pause"] = "fork_checkpoint"
                         checkpoint(
                             db,
@@ -2232,13 +2249,6 @@ def run_session(
             with db:
                 save(db, state)
             _notify_progress()
-
-            # If no tools were queued and fork threshold was hit, record cleanly.
-            if state["phase"] == "complete" and (
-                (stop_after_turns is not None and int(state.get("turns", 0)) >= stop_after_turns)
-                or (stop_at_tokens is not None and usage_summary.total_tokens >= stop_at_tokens)
-            ):
-                break
 
         return state
 
