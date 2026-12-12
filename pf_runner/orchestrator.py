@@ -567,9 +567,14 @@ class _LivenessGuardedWorkspace:
         self.in_flight_tool_name: str | None = None
         self.in_flight_tool_started_mono: float | None = None
         self.last_tool_finished_mono: float | None = None
+        self._last_observed_board_event_id: int = 0
         self._offboard_bash_streak = 0
         self._last_offboard_reminder_mono: float | None = None
         self.identity = getattr(inner, "identity", {"kind": type(inner).__name__})
+
+    def last_observed_board_event_id(self) -> int:
+        with self._state_lock:
+            return self._last_observed_board_event_id
 
     def _stopping(self) -> bool:
         return bool(self._is_stopping is not None and self._is_stopping())
@@ -652,9 +657,12 @@ class _LivenessGuardedWorkspace:
                 raise ToolCancelled("Worker container stopped during shutdown")
             raise _WorkerContainerDeadError("Worker container is no longer running before tool execution")
         before_event_id = 0
+        before_global_event_id = 0
         if self._board is not None and self._worker_id:
             with contextlib.suppress(Exception):
                 before_event_id = self._board.max_event_id(self._worker_id)
+                if name == "bash":
+                    before_global_event_id = self._board.max_event_id()
         with self._state_lock:
             self.in_flight_tool_name = name
             self.in_flight_tool_started_mono = self._monotonic()
@@ -681,6 +689,17 @@ class _LivenessGuardedWorkspace:
             raise _WorkerContainerDeadError(f"Worker container died during {name}")
         out = dict(res)
         if self._board is not None and self._worker_id:
+            with contextlib.suppress(Exception):
+                worker_after_event_id = self._board.max_event_id(self._worker_id)
+                obs_ev = 0
+                if name == "bash":
+                    obs_ev = max(before_global_event_id, worker_after_event_id)
+                elif worker_after_event_id > before_event_id:
+                    obs_ev = worker_after_event_id
+                if obs_ev > 0:
+                    with self._state_lock:
+                        if obs_ev > self._last_observed_board_event_id:
+                            self._last_observed_board_event_id = obs_ev
             with contextlib.suppress(Exception):
                 self._maybe_enqueue_offboard_work_reminder(name, before_event_id)
             with contextlib.suppress(Exception):
@@ -727,6 +746,7 @@ class RunConfig:
     max_midrun_idle_probes: int = DEFAULT_MAX_MIDRUN_IDLE_PROBES
     hold_reminder_age_sec: float = DEFAULT_HOLD_REMINDER_AGE_SEC
     hold_reminder_cooldown_sec: float = DEFAULT_HOLD_REMINDER_COOLDOWN_SEC
+    hold_wait_max_sec: float = 120.0
     offboard_bash_threshold: int = DEFAULT_OFFBOARD_BASH_THRESHOLD
     offboard_reminder_cooldown_sec: float = DEFAULT_OFFBOARD_REMINDER_COOLDOWN_SEC
     repo_root: str | Path | None = None
@@ -800,6 +820,8 @@ class MultiWorkerOrchestrator:
         self._worker_completed_sessions: set[str] = set()
         self._idle_parked_workers: set[str] = set()
         self._idle_parked_since: dict[str, float] = {}
+        self._hold_waiting_workers: set[str] = set()
+        self._exited_workers: set[str] = set()
         self._midrun_probe_count: dict[str, int] = {wid: 0 for wid in self.worker_ids}
         self._last_hold_reminder_mono: dict[str, float] = {}
         self._cold_start_barrier_released = threading.Event()
@@ -1180,7 +1202,13 @@ class MultiWorkerOrchestrator:
             last_prog = self._worker_last_progress_mono.get(leader_id)
             iso_ev = self._worker_isolated_events.get(leader_id)
             is_isolated_ev = iso_ev.is_set() if iso_ev is not None else False
-        if snap is None or is_isolated_ev or snap.status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED):
+            is_exited = leader_id in self._exited_workers
+        if (
+            snap is None
+            or is_isolated_ev
+            or is_exited
+            or snap.status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED)
+        ):
             return False, "leader_unhealthy"
 
         has_inflight_llm, ckpt_turns, has_draft_paths = self._inspect_worker_session_progress(leader_id)
@@ -1242,11 +1270,13 @@ class MultiWorkerOrchestrator:
                 leader_snap = self._worker_snapshots.get(leader_id)
                 leader_iso_ev = self._worker_isolated_events.get(leader_id)
                 leader_isolated = leader_iso_ev.is_set() if leader_iso_ev is not None else False
+                leader_exited = leader_id in self._exited_workers
                 leader_completed = leader_id in self._worker_completed_sessions
 
             if (
                 leader_snap is None
                 or leader_isolated
+                or leader_exited
                 or leader_snap.status
                 in (WorkerStatus.ISOLATED, WorkerStatus.FAILED, WorkerStatus.DONE, WorkerStatus.HOLD)
             ):
@@ -1414,6 +1444,13 @@ class MultiWorkerOrchestrator:
             return bounded
         return ""
 
+    def _sync_runtime_idle(self, worker_id: str) -> None:
+        """Synchronize runtime idle flag outside `self._lock`."""
+        with self._lock:
+            is_parked = (worker_id in self._idle_parked_workers) or (worker_id in self._hold_waiting_workers)
+        if callable(getattr(self._runtime, "set_worker_idle", None)):
+            self._runtime.set_worker_idle(worker_id, is_parked)
+
     def _enter_idle_parked(self, worker_id: str, now_mono: float) -> None:
         became_idle = False
         with self._lock:
@@ -1421,8 +1458,8 @@ class MultiWorkerOrchestrator:
                 self._idle_parked_workers.add(worker_id)
                 self._idle_parked_since[worker_id] = now_mono
                 became_idle = True
-        if became_idle and callable(getattr(self._runtime, "set_worker_idle", None)):
-            self._runtime.set_worker_idle(worker_id, True)
+        if became_idle:
+            self._sync_runtime_idle(worker_id)
 
     def _clear_idle_parked(self, worker_id: str) -> None:
         was_idle = False
@@ -1431,8 +1468,77 @@ class MultiWorkerOrchestrator:
                 self._idle_parked_workers.discard(worker_id)
                 was_idle = True
             self._idle_parked_since.pop(worker_id, None)
-        if was_idle and callable(getattr(self._runtime, "set_worker_idle", None)):
-            self._runtime.set_worker_idle(worker_id, False)
+        if was_idle:
+            self._sync_runtime_idle(worker_id)
+
+    def _is_worker_healthy_locked(self, worker_id: str) -> bool:
+        """Return True iff `worker_id` is alive/non-isolated (caller must hold `self._lock`)."""
+        if worker_id in self._exited_workers:
+            return False
+        iso_ev = self._worker_isolated_events.get(worker_id)
+        if iso_ev is not None and iso_ev.is_set():
+            return False
+        snap = self._worker_snapshots.get(worker_id)
+        if snap is None:
+            return False
+        return snap.status not in (WorkerStatus.ISOLATED, WorkerStatus.FAILED)
+
+    def _has_active_peer_progress_candidate_locked(
+        self,
+        worker_id: str,
+        all_tasks: Sequence[Any],
+    ) -> bool:
+        """Return True iff another healthy peer is actively working or free to claim open work.
+
+        Caller must hold `self._lock`. Used to prevent mutual-wait deadlocks when a worker
+        holding an `in_progress` task pauses waiting on a peer dependency: waiting is allowed
+        ONLY when at least one other healthy peer is actively working on an `in_progress` task
+        (not idle-parked, not hold-waiting, not isolated/exited), OR an `open` task exists and
+        at least one other healthy peer holds no `in_progress` task and is not in
+        `_hold_waiting_workers`.
+        """
+        other_healthy = [w for w in self.worker_ids if w != worker_id and self._is_worker_healthy_locked(w)]
+        if not other_healthy:
+            return False
+        other_healthy_set = set(other_healthy)
+        in_progress_owners: set[str] = set()
+        has_open = False
+        for task in all_tasks:
+            if task.status == BoardTaskStatus.IN_PROGRESS:
+                owner = task.claimed_by
+                if owner:
+                    in_progress_owners.add(owner)
+                if (
+                    owner
+                    and owner != worker_id
+                    and owner in other_healthy_set
+                    and owner not in self._idle_parked_workers
+                    and owner not in self._hold_waiting_workers
+                ):
+                    return True
+            elif task.status == BoardTaskStatus.OPEN:
+                has_open = True
+        if has_open:
+            return any(w not in in_progress_owners and w not in self._hold_waiting_workers for w in other_healthy)
+        return False
+
+    def _try_enter_hold_wait(self, worker_id: str, all_tasks: Sequence[Any]) -> bool:
+        """Atomically enter hold-wait ONLY if another healthy peer can still make progress."""
+        with self._lock:
+            if not self._has_active_peer_progress_candidate_locked(worker_id, all_tasks):
+                return False
+            self._hold_waiting_workers.add(worker_id)
+        self._sync_runtime_idle(worker_id)
+        return True
+
+    def _clear_hold_wait(self, worker_id: str) -> None:
+        was_waiting = False
+        with self._lock:
+            if worker_id in self._hold_waiting_workers:
+                self._hold_waiting_workers.discard(worker_id)
+                was_waiting = True
+        if was_waiting:
+            self._sync_runtime_idle(worker_id)
 
     def _maybe_enqueue_hold_reminders(self, now_mono: float) -> None:
         """Enqueue soft ghost-lock reminders when a normal task is long-held while peers sit idle."""
@@ -1486,6 +1592,8 @@ class MultiWorkerOrchestrator:
                 and wid in self._worker_snapshots
                 and self._worker_snapshots[wid].status == WorkerStatus.RUNNING
                 and wid not in self._idle_parked_workers
+                and wid not in self._hold_waiting_workers
+                and wid not in self._exited_workers
                 and not self._worker_isolated_events[wid].is_set()
             ]
         if not running_peers:
@@ -1516,6 +1624,8 @@ class MultiWorkerOrchestrator:
                 and wid in self._worker_snapshots
                 and self._worker_snapshots[wid].status == WorkerStatus.RUNNING
                 and wid not in self._idle_parked_workers
+                and wid not in self._hold_waiting_workers
+                and wid not in self._exited_workers
                 and not self._worker_isolated_events[wid].is_set()
             ]
         if not candidates:
@@ -1620,7 +1730,8 @@ class MultiWorkerOrchestrator:
             self._midrun_probe_count[worker_id] = self._midrun_probe_count.get(worker_id, 0) + 1
             self._idle_parked_workers.discard(worker_id)
             self._idle_parked_since.pop(worker_id, None)
-            return True
+        self._sync_runtime_idle(worker_id)
+        return True
 
     def _trigger_team_stop(self, reason: PauseReason, *, summary: str = "") -> None:
         with self._lock:
@@ -1642,11 +1753,15 @@ class MultiWorkerOrchestrator:
             self._worker_cancel_events[worker_id].set()
             self._idle_parked_workers.discard(worker_id)
             self._idle_parked_since.pop(worker_id, None)
+            self._hold_waiting_workers.discard(worker_id)
+            self._exited_workers.add(worker_id)
 
         released: list[str] = []
         if self._board is not None:
             with contextlib.suppress(Exception):
                 released = self._board.release_worker_tasks(worker_id, reason=f"worker_isolated:{reason_detail}")
+            with contextlib.suppress(Exception):
+                self._board.notify_waiters()
 
         warn = IntegrityWarning(
             code="worker_isolated",
@@ -1766,6 +1881,8 @@ class MultiWorkerOrchestrator:
         has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
         prompt_sent = has_saved_session
         idle_completions = 0
+        auto_release_count = 0
+        woke_from_peer_activity = False
         barrier_start = self._run_start_mono if self._run_start_mono is not None else time.monotonic()
         wall_budget_from_start = max(0.0, wall_deadline - barrier_start)
         barrier_soft_sec = max(0.0, float(self.config.cold_start_barrier_timeout_sec))
@@ -1833,7 +1950,7 @@ class MultiWorkerOrchestrator:
                     healthy_workers = [
                         w
                         for w in self.worker_ids
-                        if self._worker_snapshots[w].status not in (WorkerStatus.ISOLATED, WorkerStatus.FAILED)
+                        if self._is_worker_healthy_locked(w)
                     ]
                     first_healthy = healthy_workers[0] if healthy_workers else "w1"
                 is_kickoff_leader = worker_id == first_healthy
@@ -1923,7 +2040,15 @@ class MultiWorkerOrchestrator:
                         break
                     continue
 
+                # Capture global board watermark before rendering prompt snapshots so any peer
+                # board mutation arriving after the snapshot is never swallowed by hold-wait.
+                global_event_before = self._board.max_event_id()
+                board_event_before = self._board.max_event_id(worker_id)
+                active_before_id = active_task.id if active_task is not None else None
+
                 # Determine the prompt to send (initial task, resume, or continuation).
+                was_peer_wake = woke_from_peer_activity
+                woke_from_peer_activity = False
                 task_prompt: str | None
                 probe_claims_before = 0
                 probe_posts_before = 0
@@ -1960,16 +2085,53 @@ class MultiWorkerOrchestrator:
                     )
                     task_prompt = _build_midrun_idle_wake_prompt(self._render_compact_board_snapshot())
                 elif active_task is not None:
+                    board_snap = self._render_compact_board_snapshot()
+                    snap_block = (
+                        f"\n\nCurrent board snapshot (`board list`):\n```text\n{board_snap}\n```"
+                        if board_snap
+                        else ""
+                    )
+                    notice_block = ""
+                    with contextlib.suppress(Exception):
+                        pending_notices = self._board.consume_worker_notices(worker_id)
+                        notice_lines = [
+                            str(item.get("message") or "").strip()
+                            for item in pending_notices
+                            if str(item.get("message") or "").strip()
+                        ]
+                        if notice_lines:
+                            notice_block = "\n".join(f"[BOARD NOTICE] {ln}" for ln in notice_lines) + "\n\n"
                     if active_task.is_integration:
                         task_prompt = (
+                            f"{notice_block}"
                             f"You still hold `{active_task.id}` ({active_task.title}). "
                             "Sync trunk, verify deliverables, and run `board finalize -m \"<summary>\"` "
                             'or `board post "<title>" --desc "<scope>"` if a gap remains.'
+                            f"{snap_block}"
+                        )
+                    elif was_peer_wake:
+                        task_prompt = (
+                            f"{notice_block}"
+                            f"Peer board activity occurred while you were waiting on active task `{active_task.id}` "
+                            f"({active_task.title}). Sync trunk and inspect peer updates, then finish it with "
+                            f'`board done {active_task.id} -m "<summary>"` or release it with '
+                            f"`board release {active_task.id}`."
+                            f"{snap_block}"
                         )
                     else:
+                        with self._lock:
+                            has_active_peer = self._has_active_peer_progress_candidate_locked(worker_id, all_tasks)
+                        peer_hint = (
+                            ""
+                            if has_active_peer
+                            else " No peer worker is currently active to unblock you (peers are idle/waiting)."
+                        )
                         task_prompt = (
-                            f"You still hold active task `{active_task.id}` ({active_task.title}). "
-                            f'Finish it with `board done {active_task.id} -m "<summary>"` or release it with `board release {active_task.id}`.'
+                            f"{notice_block}"
+                            f"You still hold active task `{active_task.id}` ({active_task.title}).{peer_hint} "
+                            f'Finish it with `board done {active_task.id} -m "<summary>"` or release it with '
+                            f"`board release {active_task.id}`."
+                            f"{snap_block}"
                         )
                 elif open_tasks:
                     board_snap = self._render_compact_board_snapshot()
@@ -1994,6 +2156,9 @@ class MultiWorkerOrchestrator:
                 remaining_wall = max(0.0, wall_deadline - time.monotonic())
                 if remaining_wall <= 0.0:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    break
+
+                if self._is_stopping() or iso_event.is_set():
                     break
 
                 self._record_worker_progress(worker_id)
@@ -2101,10 +2266,139 @@ class MultiWorkerOrchestrator:
                         # Rational pass during mid-run probe: never count against max_idle_completions
                         # or kill the worker thread; return cleanly to must_wait_idle.
                     else:
-                        idle_completions += 1
-                        if idle_completions > self.config.max_idle_completions:
+                        if self.config.max_idle_completions <= 0:
                             self._update_worker_snapshot(worker_id, status=WorkerStatus.WAITING)
                             break
+
+                        cur_active = self._get_worker_active_task(worker_id)
+                        all_tasks_after = self._board.list_tasks(limit=1000)
+                        open_after = [t for t in all_tasks_after if t.status == BoardTaskStatus.OPEN]
+                        non_cancelled_after = [t for t in all_tasks_after if t.status != BoardTaskStatus.CANCELLED]
+                        board_event_after = self._board.max_event_id(worker_id)
+                        made_board_progress = (board_event_after > board_event_before) or (
+                            (cur_active.id if cur_active is not None else None) != active_before_id
+                        )
+                        if (active_before_id is not None and (cur_active is None or cur_active.id != active_before_id)) or (
+                            cur_active is None and board_event_after > board_event_before
+                        ):
+                            auto_release_count = 0
+                        with self._lock:
+                            healthy_after = [w for w in self.worker_ids if self._is_worker_healthy_locked(w)]
+                            first_healthy_after = healthy_after[0] if healthy_after else "w1"
+                            other_healthy_exist = any(w != worker_id for w in healthy_after)
+                        is_leader_after = worker_id == first_healthy_after
+
+                        # 1. Worker holds no task and no open tasks remain -> politely wait idle;
+                        #    reset `idle_completions` so healthy multi-task workers never die.
+                        if (
+                            cur_active is None
+                            and len(open_after) == 0
+                            and ((not is_leader_after) or len(non_cancelled_after) > 0)
+                        ):
+                            idle_completions = 0
+                            continue
+
+                        # 2. Worker holds a normal task and paused while at least one peer is actively
+                        #    making progress (e.g., waiting on a peer dependency). Park cleanly on board
+                        #    events instead of tight-spinning or killing the thread! Mutual-wait deadlocks
+                        #    are prevented atomically inside `_try_enter_hold_wait()`.
+                        if (
+                            cur_active is not None
+                            and (not cur_active.is_integration)
+                            and self.config.hold_wait_max_sec > 0
+                            and self._try_enter_hold_wait(worker_id, all_tasks_after)
+                        ):
+                            idle_completions = 0
+                            wait_since_event = max(
+                                global_event_before,
+                                guarded_ws.last_observed_board_event_id(),
+                                board_event_after,
+                            )
+                            hold_wait_ceiling = max(0.0, float(self.config.hold_wait_max_sec))
+                            hold_wait_deadline = min(wall_deadline, time.monotonic() + hold_wait_ceiling)
+                            self._update_worker_snapshot(worker_id, status=WorkerStatus.WAITING, clear_pause=True)
+                            try:
+                                while (
+                                    not self._is_stopping()
+                                    and not iso_event.is_set()
+                                    and time.monotonic() < hold_wait_deadline
+                                ):
+                                    if not handle.is_container_alive():
+                                        if self._is_stopping():
+                                            break
+                                        self._isolate_worker(worker_id, reason_detail="container_not_running")
+                                        return
+                                    latest_tasks = self._board.list_tasks(limit=1000)
+                                    with self._lock:
+                                        peer_still_active = self._has_active_peer_progress_candidate_locked(
+                                            worker_id, latest_tasks
+                                        )
+                                    if not peer_still_active:
+                                        break
+                                    slice_rem = max(0.01, min(0.25, hold_wait_deadline - time.monotonic()))
+                                    wake = self._board.wait_for_board_change(
+                                        since_event_id=wait_since_event,
+                                        timeout=slice_rem,
+                                        worker_id=worker_id,
+                                        poll_fallback_sec=min(0.05, slice_rem),
+                                    )
+                                    if wake.reason == "board_event":
+                                        woke_from_peer_activity = True
+                                        break
+                                    if wake.reason != "timeout":
+                                        break
+                            finally:
+                                self._clear_hold_wait(worker_id)
+                            if self._is_stopping() or iso_event.is_set():
+                                break
+                            continue
+
+                        # 3. Actionable work exists with no active peer to wait on (sole task holder,
+                        #    `[INTEGRATION]` holder, open tasks, or empty board). Reset on board progress;
+                        #    if unresponsive past `max_idle_completions`, NEVER kill thread while holding a task!
+                        if made_board_progress:
+                            idle_completions = 0
+                        else:
+                            idle_completions += 1
+                            if idle_completions > self.config.max_idle_completions:
+                                if cur_active is not None:
+                                    released = self._board.release_worker_tasks(
+                                        worker_id,
+                                        reason="worker_unresponsive_hold",
+                                    )
+                                    if released:
+                                        warn = IntegrityWarning(
+                                            code="worker_task_auto_released",
+                                            message=(
+                                                f"Worker '{worker_id}' returned {idle_completions} consecutive "
+                                                f"no-progress completions while holding {released} with no active "
+                                                "peers; auto-released task(s) back to open to prevent deadlock."
+                                            ),
+                                            expected="board_progress",
+                                            actual=f"auto_released:{','.join(released)}",
+                                        )
+                                        _emit_warnings([warn])
+                                        self._merge_warnings([warn])
+                                    idle_completions = 0
+                                    auto_release_count += 1
+                                    if auto_release_count >= 2 and self._get_worker_active_task(worker_id) is None:
+                                        self._update_worker_snapshot(worker_id, status=WorkerStatus.WAITING)
+                                        break
+                                    if other_healthy_exist and released:
+                                        # Give idle healthy peers a head start to claim the released task.
+                                        yield_since = self._board.max_event_id(worker_id)
+                                        yield_sec = min(2.0, max(0.2, float(self.config.watchdog_interval_sec) * 8.0))
+                                        self._update_worker_snapshot(
+                                            worker_id, status=WorkerStatus.WAITING, clear_pause=True
+                                        )
+                                        self._board.wait_for_board_change(
+                                            since_event_id=yield_since,
+                                            timeout=min(yield_sec, max(0.01, wall_deadline - time.monotonic())),
+                                            poll_fallback_sec=0.05,
+                                        )
+                                    continue
+                                self._update_worker_snapshot(worker_id, status=WorkerStatus.WAITING)
+                                break
                 else:
                     if self._is_stopping():
                         break
@@ -2130,6 +2424,35 @@ class MultiWorkerOrchestrator:
                 self._isolate_worker(worker_id, reason_detail=f"exception:{type(exc).__name__}:{exc}")
         finally:
             self._clear_idle_parked(worker_id)
+            self._clear_hold_wait(worker_id)
+            with self._lock:
+                self._exited_workers.add(worker_id)
+            if (
+                self.config.max_idle_completions > 0
+                and self._board is not None
+                and not self._is_stopping()
+                and not self._board.is_finalized()
+            ):
+                released_on_exit: list[str] = []
+                with contextlib.suppress(Exception):
+                    released_on_exit = self._board.release_worker_tasks(
+                        worker_id, reason="worker_thread_exited"
+                    )
+                if released_on_exit:
+                    warn = IntegrityWarning(
+                        code="worker_exit_task_released",
+                        message=(
+                            f"Worker '{worker_id}' thread exited while still holding {released_on_exit}; "
+                            "released task(s) back to open to prevent deadlock."
+                        ),
+                        expected="no_held_tasks_on_exit",
+                        actual=f"released:{','.join(released_on_exit)}",
+                    )
+                    _emit_warnings([warn])
+                    self._merge_warnings([warn])
+            if self._board is not None:
+                with contextlib.suppress(Exception):
+                    self._board.notify_waiters()
 
     # ------------------------------------------------------------------
     # Main run orchestration
@@ -2208,6 +2531,27 @@ class MultiWorkerOrchestrator:
             )
             self._board.register_integration_unlock_listener(self._on_integration_unlocked)
             self._board_rpc = BoardRpcServer(self._board, board_rpc_sock, socket_mode=0o666).start()
+
+            # Recover any orphan `in_progress` tasks (e.g. `--resume` with fewer workers or prior
+            # ungraceful crash) and ensure `[INTEGRATION]` is unlocked if all normal tasks are closed.
+            orphan_released = self._board.release_unowned_in_progress_tasks(
+                valid_workers=self.worker_ids,
+                reason="resume_orphan_owner",
+            )
+            if orphan_released:
+                desc = ", ".join(f"{tid}(was:{owner or 'none'})" for tid, owner in orphan_released)
+                warn = IntegrityWarning(
+                    code="orphan_task_released_on_resume",
+                    message=(
+                        f"Released {len(orphan_released)} orphaned in_progress task(s) [{desc}] "
+                        f"not owned by active worker set {list(self.worker_ids)} back to open."
+                    ),
+                    expected="active_worker_owner",
+                    actual=desc,
+                )
+                _emit_warnings([warn])
+                self._merge_warnings([warn])
+            self._board.ensure_integration_unlocked(triggered_by_worker="host")
 
             def _on_board_shutdown(sig: ShutdownSignal) -> None:
                 if sig.reason == "finalized":
@@ -2310,6 +2654,57 @@ class MultiWorkerOrchestrator:
                         ):
                             self._isolate_worker(wid, reason_detail="container_killed_detected_by_watchdog")
                     self._maybe_enqueue_hold_reminders(now)
+                    # Watchdog deadlock safety net: never allow a dead worker thread to hold an
+                    # `in_progress` task, and ensure `[INTEGRATION]` unlocks if all tasks closed.
+                    if self.config.max_idle_completions > 0 and not self._board.is_finalized():
+                        with contextlib.suppress(Exception):
+                            for in_prog in self._board.list_tasks(status=BoardTaskStatus.IN_PROGRESS):
+                                holder = in_prog.claimed_by
+                                if holder is None:
+                                    self._board.release_unowned_in_progress_tasks(
+                                        valid_workers=self.worker_ids,
+                                        reason="watchdog_unowned_task",
+                                    )
+                                    break
+                                holder_thread = worker_threads.get(holder)
+                                if holder_thread is None or not holder_thread.is_alive():
+                                    released = self._board.release_worker_tasks(
+                                        holder,
+                                        reason="watchdog_dead_holder",
+                                    )
+                                    if released:
+                                        warn = IntegrityWarning(
+                                            code="watchdog_dead_holder_released",
+                                            message=(
+                                                f"Watchdog detected dead worker '{holder}' holding "
+                                                f"{released}; released back to open to prevent deadlock."
+                                            ),
+                                            expected="alive_worker_thread",
+                                            actual=f"dead_holder:{holder}",
+                                        )
+                                        _emit_warnings([warn])
+                                        self._merge_warnings([warn])
+                        with self._lock:
+                            alive_healthy = [
+                                w
+                                for w in self.worker_ids
+                                if self._is_worker_healthy_locked(w)
+                                and w in worker_threads
+                                and worker_threads[w].is_alive()
+                            ]
+                            all_idle_parked = (
+                                bool(alive_healthy)
+                                and all(w in self._idle_parked_workers for w in alive_healthy)
+                                and not self._hold_waiting_workers
+                            )
+                        if all_idle_parked:
+                            with contextlib.suppress(Exception):
+                                unlocked = self._board.ensure_integration_unlocked(triggered_by_worker="host")
+                                if unlocked is not None:
+                                    logger.warning(
+                                        "Watchdog repaired missing [INTEGRATION] unlock (%s) while all workers were parked.",
+                                        unlocked.id,
+                                    )
 
                 if now - last_state_flush >= 1.0:
                     if not supports_on_progress:

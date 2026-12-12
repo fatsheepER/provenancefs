@@ -374,15 +374,20 @@ def _run_subprocess_cancellable(
     t_out.start()
     t_err.start()
 
+    t_in: threading.Thread | None = None
     if stdin_bytes is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_bytes)
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-        finally:
-            with contextlib.suppress(OSError):
-                proc.stdin.close()
+        def _feed_stdin(pipe: Any, payload: bytes) -> None:
+            try:
+                pipe.write(payload)
+                pipe.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()
+
+        t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_bytes), daemon=True)
+        t_in.start()
 
     deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
     timed_out = False
@@ -434,6 +439,8 @@ def _run_subprocess_cancellable(
         _run_on_abort()
         raise
     finally:
+        if t_in is not None:
+            t_in.join(timeout=1.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 

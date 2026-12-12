@@ -755,7 +755,7 @@ class BoardService:
             raise ValueError("notice kind cannot be empty")
         if not clean_message:
             raise ValueError("notice message cannot be empty")
-        with self._lock:
+        with self._cond:
             self._begin_immediate()
             try:
                 notice_id = self._insert_worker_notice_in_tx(
@@ -765,10 +765,11 @@ class BoardService:
                     created_at=utc_now_iso(),
                 )
                 self._conn.execute("COMMIT")
-                return notice_id
             except Exception:
                 self._rollback_quietly()
                 raise
+            self._cond.notify_all()
+            return notice_id
 
     def consume_worker_notices(self, worker_id: str) -> list[dict[str, Any]]:
         """Atomically fetch undelivered notices for `worker_id` in id order and mark delivered."""
@@ -1193,6 +1194,7 @@ class BoardService:
                 self._rollback_quietly()
                 raise
 
+            self._cond.notify_all()
             assert row is not None
             return _row_to_task(row)
 
@@ -1272,6 +1274,7 @@ class BoardService:
                 self._rollback_quietly()
                 raise
 
+            self._cond.notify_all()
             assert row is not None
             return _row_to_task(row)
 
@@ -1388,8 +1391,8 @@ class BoardService:
 
         if unlocked_integration is not None:
             self._notify_integration_unlocked(unlocked_integration, clean_worker)
-            with self._cond:
-                self._cond.notify_all()
+        with self._cond:
+            self._cond.notify_all()
         return done_task, False, unlocked_integration
 
     def cancel_task(
@@ -1562,6 +1565,7 @@ class BoardService:
                 self._rollback_quietly()
                 raise
 
+            self._cond.notify_all()
             assert row is not None
             return _row_to_note(row)
 
@@ -1691,6 +1695,93 @@ class BoardService:
             if released_ids:
                 self._cond.notify_all()
             return released_ids
+
+    def release_unowned_in_progress_tasks(
+        self,
+        *,
+        valid_workers: Sequence[str],
+        reason: str = "orphan_owner",
+    ) -> list[tuple[str, str | None]]:
+        """Host recovery API: release any `in_progress` task whose owner is NULL or not in `valid_workers`."""
+        valid_set = {w.strip() for w in valid_workers if w and w.strip()}
+        clean_reason = reason.strip() or "orphan_owner"
+        released: list[tuple[str, str | None]] = []
+
+        with self._cond:
+            self._begin_immediate()
+            try:
+                if self._get_meta("finalized") == "1":
+                    self._conn.execute("COMMIT")
+                    return []
+                rows = self._conn.execute(
+                    "SELECT id, claimed_by FROM tasks WHERE status = 'in_progress' ORDER BY seq ASC"
+                ).fetchall()
+                orphans = [
+                    (str(r["id"]), str(r["claimed_by"]) if r["claimed_by"] is not None else None)
+                    for r in rows
+                    if r["claimed_by"] is None or str(r["claimed_by"]) not in valid_set
+                ]
+                if not orphans:
+                    self._conn.execute("COMMIT")
+                    return []
+
+                now = utc_now_iso()
+                for tid, prev_owner in orphans:
+                    self._conn.execute(
+                        "UPDATE tasks SET status = ?, claimed_by = NULL, claimed_at = NULL, updated_at = ? WHERE id = ?",
+                        (str(BoardTaskStatus.OPEN), now, tid),
+                    )
+                    self._record_event(
+                        ts=now,
+                        worker_id=prev_owner or "host",
+                        action=BoardEventAction.RELEASE,
+                        task_id=tid,
+                        detail={
+                            "reason": clean_reason,
+                            "source": "host_recovery",
+                            "previous_claimer": prev_owner,
+                        },
+                    )
+                    released.append((tid, prev_owner))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+            if released:
+                self._cond.notify_all()
+            return released
+
+    def ensure_integration_unlocked(self, *, triggered_by_worker: str = "host") -> BoardTask | None:
+        """Idempotently repair missing `[INTEGRATION]` unlock when all normal tasks are already closed."""
+        unlocked_integration: BoardTask | None = None
+        with self._cond:
+            self._begin_immediate()
+            try:
+                if self._get_meta("finalized") == "1":
+                    self._conn.execute("COMMIT")
+                    return None
+                now = utc_now_iso()
+                unlocked_integration = self._maybe_unlock_integration(
+                    now=now,
+                    triggered_by_task_id="repair",
+                    triggered_by_worker=triggered_by_worker,
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+        if unlocked_integration is not None:
+            self._notify_integration_unlocked(unlocked_integration, triggered_by_worker)
+            with self._cond:
+                self._cond.notify_all()
+        return unlocked_integration
+
+    def notify_waiters(self) -> None:
+        """Wake any threads blocked in `wait_for_open_task()` or `wait_for_board_change()`."""
+        with self._cond:
+            self._cond.notify_all()
 
     def finalize(self, *, worker_id: str, summary: str = "") -> tuple[BoardTask, ShutdownSignal]:
         """Complete `[INTEGRATION]` and broadcast team-wide graceful shutdown.
@@ -1847,6 +1938,83 @@ class BoardService:
                         integration_unlocked=any(bool(r["is_integration"]) for r in rows),
                         waited_ms=(time.monotonic() - start) * 1000.0,
                     )
+
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return WakeupResult(
+                            woken=False,
+                            reason="timeout",
+                            waited_ms=(time.monotonic() - start) * 1000.0,
+                        )
+                    wait_slice = min(remaining, poll_fallback_sec)
+                else:
+                    wait_slice = poll_fallback_sec
+
+                self._cond.wait(timeout=wait_slice)
+
+    def wait_for_board_change(
+        self,
+        *,
+        since_event_id: int,
+        timeout: float | None = None,
+        worker_id: str | None = None,
+        poll_fallback_sec: float = 0.05,
+    ) -> WakeupResult:
+        """Block until a new board event (`events.id > since_event_id`), undelivered notice, or shutdown occurs."""
+        if poll_fallback_sec <= 0:
+            raise ValueError(f"poll_fallback_sec must be > 0: {poll_fallback_sec}")
+
+        start = time.monotonic()
+        deadline = None if timeout is None else start + max(0.0, timeout)
+
+        with self._cond:
+            while True:
+                if self._closed:
+                    return WakeupResult(
+                        woken=True,
+                        reason="shutdown",
+                        waited_ms=(time.monotonic() - start) * 1000.0,
+                    )
+                if self._get_meta("finalized") == "1":
+                    return WakeupResult(
+                        woken=True,
+                        reason="finalized",
+                        waited_ms=(time.monotonic() - start) * 1000.0,
+                    )
+                if self._shutdown_event.is_set():
+                    reason = self._shutdown_signal.reason if self._shutdown_signal else "shutdown"
+                    return WakeupResult(
+                        woken=True,
+                        reason=reason,
+                        waited_ms=(time.monotonic() - start) * 1000.0,
+                    )
+
+                ev_row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM events").fetchone()
+                cur_max_id = int(ev_row["max_id"] or 0) if ev_row is not None else 0
+                if cur_max_id > since_event_id:
+                    open_rows = self._conn.execute(
+                        "SELECT id, is_integration FROM tasks WHERE status = 'open' ORDER BY seq ASC"
+                    ).fetchall()
+                    return WakeupResult(
+                        woken=True,
+                        reason="board_event",
+                        open_task_ids=tuple(str(r["id"]) for r in open_rows),
+                        integration_unlocked=any(bool(r["is_integration"]) for r in open_rows),
+                        waited_ms=(time.monotonic() - start) * 1000.0,
+                    )
+
+                if worker_id:
+                    notice_row = self._conn.execute(
+                        "SELECT 1 FROM worker_notices WHERE worker_id = ? AND delivered_at IS NULL LIMIT 1",
+                        (worker_id,),
+                    ).fetchone()
+                    if notice_row is not None:
+                        return WakeupResult(
+                            woken=True,
+                            reason="worker_notice",
+                            waited_ms=(time.monotonic() - start) * 1000.0,
+                        )
 
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
