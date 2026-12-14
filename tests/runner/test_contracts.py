@@ -11,6 +11,7 @@ from pf_runner.contracts import (
     DEFAULT_BOARD_NOTE_MAX_CHARS,
     RUN_STATE_SCHEMA_VERSION,
     SUMMARY_SCHEMA_VERSION,
+    SYSTEMD_UNIT_PREFIXES,
     Arm,
     ArtifactFreshnessMetrics,
     BoardAction,
@@ -39,7 +40,21 @@ def test_standard_run_id_helper() -> None:
     assert is_standard_run_id("TB4-R1-4.2-PF-001")
     assert is_standard_run_id("TB4-R1-4.2-Git-002")
     assert is_standard_run_id("TB4-R1-1.4-001")
+    assert is_standard_run_id("TB4-R2-3.4-rs-PF-001")
+    assert is_standard_run_id("TB4-R2-3.4-pp-Git-008")
+    assert is_standard_run_id("TB4-R2-4.1-rlf-Prefix-003")
+    assert is_standard_run_id("TB4-R3-1.1-PF-001")
+    assert is_standard_run_id("TB4-R3-2.1-bep-PF-001")
+    assert is_standard_run_id("TB4-R3-2.1-retro-soc-Git-001")
+    assert is_standard_run_id("TB4-R3-2.1-batched-eval-parity-Prefix-001")
+    assert is_standard_run_id("TB4-R3-1.1-001")
     assert not is_standard_run_id("custom-local-smoke")
+    assert not is_standard_run_id("TB4-R0-1.1-PF-001")
+    assert not is_standard_run_id("TB4-R3-4.2-BAD-001")
+    assert not is_standard_run_id("TB4-R3-2.1--PF-001")
+    assert "tb4-r1-" in SYSTEMD_UNIT_PREFIXES
+    assert "tb4-r2-" in SYSTEMD_UNIT_PREFIXES
+    assert "tb4-r3-" in SYSTEMD_UNIT_PREFIXES
 
 
 def test_run_state_round_trip_with_integrity_warning() -> None:

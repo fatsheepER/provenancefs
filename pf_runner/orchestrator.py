@@ -867,8 +867,11 @@ class MultiWorkerOrchestrator:
             warnings.append(
                 IntegrityWarning(
                     code="non_standard_run_id",
-                    message=f"run_id {self.config.run_id!r} does not match TB4-R1-x.y-{{Git,PF}}-NNN convention; proceeding.",
-                    expected="TB4-R1-x.y-{Git,PF}-NNN",
+                    message=(
+                        f"run_id {self.config.run_id!r} does not match "
+                        "TB4-R<N>-x.y-[<task>-]{Git,PF,Prefix}-NNN convention; proceeding."
+                    ),
+                    expected="TB4-R<N>-x.y-[<task>-]{Git,PF,Prefix}-NNN",
                     actual=self.config.run_id,
                 )
             )

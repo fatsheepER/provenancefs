@@ -15,8 +15,7 @@
 ## 实验文档与实施进度拆分
 
 实验规划、进度与复盘文档统一维护在 Notion “ProvenanceFS 研究” 项目下：
-- 权威计划文档：Terminal-Bench 4.0 第一轮实验计划（NOTE-419）
-- 权威进度文档：Terminal-Bench 4.0 第一轮实施进度（NOTE-420）
+- 权威计划与实施进度文档按当前实验轮次动态定位（当前已进入 Terminal-Bench 4.0 第三轮 `TB4-R3`），开工前先在 Notion “ProvenanceFS 研究” 项目中检索并核对当前轮次的权威实验计划与实施进度文档；历史轮次（第一轮、第二轮等）文档仅作归档参照，不得沿用过时轮次的进度卡或配置。
 
 维护与推进实施进度时，除极短的单元测试或局部冒烟外，**长时运行实验必须与事后轨迹分析、工程演练及代码修改拆分为独立条目**：
 - **纯实验运行条目**：交由 `swe-watch` + Hermes Agent 负责启动、低 Token 监控、异常止血 / 续跑与完结汇报，不占用 coding agent 挂机盯跑；
@@ -44,12 +43,12 @@
 
 - **权威监控方案文档**：当前 `Hermes Agent + swe-watch` 实验监控与值守体系的完整架构、本机路径、告警分级处置与运维约定，统一维护在 Notion 文档 SWE-Milestone 实验监控方案（NOTE-385）。
 - **独立监控仓库**：监控代码保持独立在 `~/codes/swe-milestone-watch`（零第三方依赖，运行于系统 `/usr/bin/python3`，只读巡检落盘状态并按需唤醒 Hermes，故障域与本仓库完全隔离）。
-- **跨仓契约联动义务**：凡修改 `pf_core/contracts.py`、`pf_runner/contracts.py` 中的持久化 SQLite 表结构、运行目录布局、`run_state.json` / 暂停原因枚举、核心进程名、Docker 容器标签、FUSE 挂点约定或 `tb4-r1-*` systemd unit 命名，合并前必须同步核验 `~/codes/swe-milestone-watch/contracts.py` 是否需要更新。
+- **跨仓契约联动义务**：凡修改 `pf_core/contracts.py`、`pf_runner/contracts.py` 中的持久化 SQLite 表结构、运行目录布局、`run_state.json` / 暂停原因枚举、核心进程名、Docker 容器标签、FUSE 挂点约定或 `tb4-r<轮次>-*` systemd unit 命名，合并前必须同步核验 `~/codes/swe-milestone-watch/contracts.py` 是否需要更新。
 
 ### 实验命名与简称约定
 
-- **任务卡编号**：统一采用 `TB4-R1-x.y`（如 `TB4-R1-1.1`、`TB4-R1-4.2`）。
-- **标准实验运行名**：统一采用 `TB4-R1-<卡号>-{Git,PF}-<3位序号>`（如 `TB4-R1-4.2-Git-001`、`TB4-R1-4.2-PF-001`）；user systemd unit 统一采用小写前缀 `tb4-r1-*`（如 `tb4-r1-4.2-pf-001.service`）。
+- **任务卡编号**：统一采用 `TB4-R<轮次>-x.y`（如当前第三轮 `TB4-R3-1.1`、`TB4-R3-4.2`）。
+- **标准实验运行名**：统一采用 `TB4-R<轮次>-<卡号>-{Git,PF,Prefix}-<3位序号>`（如 `TB4-R3-2.1-Git-001`、`TB4-R3-2.1-PF-001`；需要区分题目时可带小写题目标识，如 `TB4-R3-2.1-bep-PF-001`、`TB4-R3-2.1-retro-soc-PF-001`、`TB4-R3-2.1-bep-Prefix-001`）；user systemd unit 统一采用小写前缀 `tb4-r<轮次>-*`（如 `tb4-r3-2.1-bep-pf-001.service`）。
 - **对话简称解析**：与用户、Hermes 或 coding agent 交流时，可用 `Git-001` / `PF-001` 指代当前最新阶段对应臂的第 `001` 次 attempt；执行分析或运维前须对照运行目录与 `~/.local/state/swe-milestone/watch/targets.json` 复述完整实验名及路径确认。
 
 ## 实验相关提问

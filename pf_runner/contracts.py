@@ -75,7 +75,7 @@ RUN_CONFIG_WP6_FIELDS: tuple[str, ...] = (
 
 # Runtime process / container / systemd conventions (monitored by swe-watch)
 SYSTEMD_UNIT_PREFIX = "tb4-r1-"
-SYSTEMD_UNIT_PREFIXES: tuple[str, ...] = ("tb4-r1-", "tb4-r2-")
+SYSTEMD_UNIT_PREFIXES: tuple[str, ...] = ("tb4-r1-", "tb4-r2-", "tb4-r3-")
 DOCKER_LABEL_RUN_ID = "org.provenancefs.run-id"
 DOCKER_LABEL_ARM = "org.provenancefs.arm"
 DOCKER_LABEL_WORKER_ID = "org.provenancefs.worker-id"
@@ -88,7 +88,9 @@ DEFAULT_COMPACT_TAIL_TOKENS = 16_000
 DEFAULT_BOARD_NOTE_MAX_CHARS = 1200
 INTEGRATION_TASK_TAG = "[INTEGRATION]"
 
-STANDARD_RUN_ID_RE = re.compile(r"^TB4-R[12]-[0-9]+\.[0-9]+[a-z]?-(?:(?:Git|PF)-)?[0-9]{3}$")
+STANDARD_RUN_ID_RE = re.compile(
+    r"^TB4-R[1-9][0-9]*-[0-9]+\.[0-9]+[a-z]?-(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?(?:(?:Git|PF|Prefix)-)?[0-9]{3}$"
+)
 
 # Required SQLite tables for read-only monitor schema_drift verification.
 RUNNER_REQUIRED_TABLES: dict[str, dict[str, frozenset[str]]] = {
@@ -196,7 +198,7 @@ def utc_now_iso() -> str:
 
 
 def is_standard_run_id(run_id: str) -> bool:
-    """Check whether `run_id` matches the TB4-R1 naming convention (advisory only)."""
+    """Check whether `run_id` matches the TB4-R<N> naming convention (advisory only)."""
     return bool(STANDARD_RUN_ID_RE.match(run_id))
 
 

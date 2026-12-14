@@ -834,7 +834,7 @@ class _SingleAgentRunner:
                         f"run_id {self.config.run_id!r} does not match TB4 standard naming; "
                         "continuing under operator sovereignty."
                     ),
-                    expected="TB4-R1-<card>-{Git|PF}-<NNN>",
+                    expected="TB4-R<N>-<card>-[<task>-]{Git|PF|Prefix}-<NNN>",
                     actual=self.config.run_id,
                 )
             )
