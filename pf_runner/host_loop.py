@@ -374,15 +374,20 @@ def _run_subprocess_cancellable(
     t_out.start()
     t_err.start()
 
+    t_in: threading.Thread | None = None
     if stdin_bytes is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_bytes)
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-        finally:
-            with contextlib.suppress(OSError):
-                proc.stdin.close()
+        def _feed_stdin(pipe: Any, payload: bytes) -> None:
+            try:
+                pipe.write(payload)
+                pipe.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()
+
+        t_in = threading.Thread(target=_feed_stdin, args=(proc.stdin, stdin_bytes), daemon=True)
+        t_in.start()
 
     deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
     timed_out = False
@@ -434,6 +439,8 @@ def _run_subprocess_cancellable(
         _run_on_abort()
         raise
     finally:
+        if t_in is not None:
+            t_in.join(timeout=1.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 
@@ -1346,6 +1353,7 @@ def _apply_tier2_compaction(
     reason: str,
     should_stop: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    pinned_task_context: str | None = None,
 ) -> None:
     effective_snap_cb = snapshot_callback
     if effective_snap_cb is None and callable(getattr(workspace, "compaction_status", None)):
@@ -1364,6 +1372,7 @@ def _apply_tier2_compaction(
         portable=portable,
         reason=reason,
         should_stop=should_stop,
+        pinned_task_context=pinned_task_context,
     )
     state["messages"] = res.messages
     state["last_prompt_tokens"] = 0
@@ -1434,6 +1443,12 @@ def _sleep_interruptible(
         wait(step)
 
 
+def _fork_trigger_reached(state: dict[str, Any], turns: int | None, tokens: int | None) -> bool:
+    return (turns is not None and int(state.get("turns", 0)) >= turns) or (
+        tokens is not None and int(state.get("total_tokens", 0)) >= tokens
+    )
+
+
 def run_session(
     directory: str | Path,
     provider: Provider,
@@ -1458,6 +1473,7 @@ def run_session(
     tier1_fold_min_savings_ratio: float = DEFAULT_TIER1_FOLD_MIN_SAVINGS_RATIO,
     stop_after_turns: int | None = None,
     stop_at_tokens: int | None = None,
+    preserve_fork_checkpoint: bool = False,
     wall_timeout_sec: float | None = None,
     acknowledge_uncertain: bool = False,
     renew_paused_fuse: bool = False,
@@ -1466,6 +1482,7 @@ def run_session(
     on_progress: Callable[[int, int], None] | None = None,
     git_commit_short: str | None = None,
     tools: list[dict[str, Any]] = TOOLS,
+    pinned_task_context: str | None = None,
 ) -> dict[str, Any]:
     """Run or resume a host-driven agent session against `workspace`.
 
@@ -1519,12 +1536,32 @@ def run_session(
             pause_reason_fn=pause_reason_fn,
         )
 
+    cleaned_pinned_arg = (
+        str(clean(pinned_task_context) or "").strip() or None
+        if pinned_task_context is not None
+        else None
+    )
+
     with archive(directory) as db:
         row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
         ws_identity = getattr(workspace, "identity", {"kind": type(workspace).__name__})
 
+        resume_handoff = False
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            # A silent prefix can have finished its last tool turn but still need
+            # a summary/export. Retry that work on the original transcript. A
+            # raised trigger still lets the operator continue the prefix.
+            if preserve_fork_checkpoint and task is None:
+                resume_handoff = state.get("phase") == "complete" or (
+                    state.get("pause") == "fork_checkpoint"
+                    and _fork_trigger_reached(state, stop_after_turns, stop_at_tokens)
+                )
+            if pinned_task_context is not None:
+                if cleaned_pinned_arg is not None:
+                    state["pinned_task_context"] = cleaned_pinned_arg
+                else:
+                    state.pop("pinned_task_context", None)
             saved_ws = state.get("workspace")
             old_cid = saved_ws.get("container_id") if isinstance(saved_ws, dict) else None
             new_cid = ws_identity.get("container_id") if isinstance(ws_identity, dict) else None
@@ -1554,7 +1591,7 @@ def run_session(
             state["workspace"] = ws_identity
             if git_commit_short:
                 state["git_commit_short"] = git_commit_short
-            if container_recreated:
+            if container_recreated and not resume_handoff:
                 workdir_label = str(ws_identity.get("workdir") or "/app")
                 resume_notice = (
                     f"[Resume Notice] The execution container was recreated when resuming this session. "
@@ -1618,10 +1655,18 @@ def run_session(
                 "total_tokens": 0,
                 "warnings": [w.to_dict() for w in integrity_warnings],
             }
+            if cleaned_pinned_arg is not None:
+                state["pinned_task_context"] = cleaned_pinned_arg
             if initial_messages and task is None:
                 if task_id is not None:
                     state["task_id"] = task_id
                 checkpoint(db, state, "fork_resume", {"initial_messages": len(seed_messages)})
+
+        effective_pinned_task_context: str | None = (
+            str(state["pinned_task_context"])
+            if isinstance(state.get("pinned_task_context"), str) and state["pinned_task_context"].strip()
+            else None
+        )
 
         if task is not None:
             if provider.protocol == "chat_completions":
@@ -1708,6 +1753,9 @@ def run_session(
                 state["total_tokens"] = summarize_session_usage(db).total_tokens
                 save(db, state)
 
+        if resume_handoff:
+            return state
+
         if renew_paused_fuse and state.get("pause") == str(PauseReason.TOKEN_FUSE):
             charged = int(db.execute("SELECT COALESCE(SUM(charge_for_fuse), 0) FROM attempts").fetchone()[0])
             state.update(fuse_start=charged, pause=None)
@@ -1755,6 +1803,7 @@ def run_session(
                     reason=reason,
                     should_stop=_should_stop,
                     on_progress=on_progress,
+                    pinned_task_context=effective_pinned_task_context,
                 )
             except GoUsageLimitError as err:
                 state["pause"] = str(PauseReason.USAGE_LIMIT)
@@ -1835,9 +1884,7 @@ def run_session(
                 if state["phase"] == "model":
                     usage_now = summarize_session_usage(db)
                     state["total_tokens"] = usage_now.total_tokens
-                    if (stop_after_turns is not None and int(state.get("turns", 0)) >= stop_after_turns) or (
-                        stop_at_tokens is not None and usage_now.total_tokens >= stop_at_tokens
-                    ):
+                    if _fork_trigger_reached(state, stop_after_turns, stop_at_tokens):
                         state["pause"] = "fork_checkpoint"
                         checkpoint(
                             db,
@@ -2209,13 +2256,6 @@ def run_session(
             with db:
                 save(db, state)
             _notify_progress()
-
-            # If no tools were queued and fork threshold was hit, record cleanly.
-            if state["phase"] == "complete" and (
-                (stop_after_turns is not None and int(state.get("turns", 0)) >= stop_after_turns)
-                or (stop_at_tokens is not None and usage_summary.total_tokens >= stop_at_tokens)
-            ):
-                break
 
         return state
 

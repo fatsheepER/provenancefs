@@ -14,7 +14,6 @@ import pytest
 from pf_core.contracts import STORE_DB_FILENAME
 from pf_runner.compaction import (
     COMPACTION_SECTION_TITLES,
-    DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS,
     compact_tier2,
 )
 from pf_runner.contracts import (
@@ -251,7 +250,7 @@ def test_honest_count_stale_mentions_ignores_truncated_top_counters() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Tier 2 compaction hardening (16384 max_out, low effort, empty fallback, single user msg)
+# 2. Tier 2 compaction (provider budget, low effort, empty fallback, single user msg)
 # ---------------------------------------------------------------------------
 
 
@@ -262,12 +261,11 @@ def test_honest_count_stale_mentions_ignores_truncated_top_counters() -> None:
         (Provider.openai_gpt_62_sol(), ("responses", "reasoning", "max_output_tokens")),
     ],
 )
-def test_compact_tier2_uses_low_reasoning_effort_and_16384_max_output(
+def test_compact_tier2_uses_low_reasoning_effort_and_normal_provider_budget(
     tmp_path: Path,
     provider: Provider,
     expected_effort_path: tuple[str, str, str],
 ) -> None:
-    assert DEFAULT_COMPACTION_MAX_OUTPUT_TOKENS == 16_384
     protocol, effort_key, max_tok_key = expected_effort_path
     orig_effort = provider.reasoning_effort
     captured: list[tuple[Provider, dict[str, Any]]] = []
@@ -311,7 +309,7 @@ def test_compact_tier2_uses_low_reasoning_effort_and_16384_max_output(
     assert used_prov.protocol == provider.protocol
     assert used_prov.endpoint == provider.endpoint
     assert used_prov.api_key_env == provider.api_key_env
-    assert req_json[max_tok_key] == 16_384
+    assert req_json[max_tok_key] == provider.max_output_tokens > 16_384
     if protocol == "chat_completions":
         assert req_json[effort_key] == "low"
     else:
@@ -375,7 +373,7 @@ def test_compact_tier2_empty_summary_fallback_preserves_prior_summary_and_recent
             db1.execute("SELECT detail FROM events WHERE kind='compaction_tier2'").fetchone()["detail"]
         )
 
-    assert captured_max_tokens == [8_192]  # Capped by provider.max_output_tokens < 16_384
+    assert captured_max_tokens == [8_192]  # Respect an operator-configured provider limit.
     assert not all(v.strip() == "- (无)" for v in res1.sections.values())
     assert "Implement biped jump controller" in res1.sections[COMPACTION_SECTION_TITLES[0]]
     assert "submission/jump.py" in res1.sections[COMPACTION_SECTION_TITLES[1]]

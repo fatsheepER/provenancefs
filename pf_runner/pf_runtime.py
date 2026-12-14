@@ -76,7 +76,7 @@ from pf_core.snapshot_view import MountedSnapshot
 from pf_core.store import Store, _clone_entry_reflink
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
-from pf_plugins.harbor.docker import AgentContainer, MountSpec
+from pf_plugins.harbor.docker import AgentContainer, ContainerRunConfig, MountSpec
 from pf_plugins.harbor.spec import HarborTaskSpec
 from pf_runner.board import BoardService, dispatch_board_cli
 from pf_runner.compaction import build_pf_workspace_snapshot, truncate_head_tail
@@ -221,7 +221,7 @@ def _is_passthrough_dep_entry(rel: str) -> bool:
     return p.name in _PASSTHROUGH_DEP_DIRNAMES
 
 
-def _select_passthrough_dep_entries(
+def select_passthrough_dep_entries(
     seed_scratch_entries: Sequence[str],
     scratch_root: Path,
 ) -> tuple[tuple[str, Path], ...]:
@@ -256,7 +256,10 @@ def _select_passthrough_dep_entries(
     return tuple(selected)
 
 
-def _build_trace_skip_prefixes(
+_select_passthrough_dep_entries = select_passthrough_dep_entries
+
+
+def build_trace_skip_prefixes(
     workdir: str,
     seed_scratch_entries: Sequence[str],
 ) -> tuple[str, ...]:
@@ -285,6 +288,9 @@ def _build_trace_skip_prefixes(
         MAX_PF_TRACE_SKIP_PREFIXES,
     )
     return tuple(prioritized[:MAX_PF_TRACE_SKIP_PREFIXES])
+
+
+_build_trace_skip_prefixes = build_trace_skip_prefixes
 
 
 def _chown_root_owned_best_effort(
@@ -555,6 +561,236 @@ def _exec_in_ephemeral_container(
         timed_out=timed_out,
         cancelled=cancelled,
     )
+
+
+def make_container_at_base_runner(
+    *,
+    adapter: HarborAdapter | None = None,
+    spec: HarborTaskSpec | None = None,
+    agent_image: str | None = None,
+    pf_state_dir: Path,
+    run_id: str,
+    worker_id: str,
+    session_id: str,
+    fuse_uid: int,
+    fuse_gid: int,
+    effective_user: str | None = None,
+    effective_home: str | None = None,
+    effective_allow_other: bool = False,
+    allow_internet: bool = False,
+    ac_mounts: Sequence[MountSpec] = (),
+    workdir: str | None = None,
+    docker_image: str | None = None,
+    docker_bin: str = "docker",
+    on_container_created: Callable[[AgentContainer, bool, tuple[str, ...]], None] | None = None,
+    on_container_removed: Callable[[AgentContainer], None] | None = None,
+) -> Callable[..., _AtBaseExecResult]:
+    """Create a standalone container-side `at_base_runner` for `ValidationRunner.run_at_base()`.
+
+    Supports both full Harbor task runs (`spec` + `adapter`) and pure `--docker-image` runs
+    (`spec is None`, falling back cleanly to `workdir` and `docker_image` via `ContainerRunConfig`).
+    """
+    resolved_image = agent_image or docker_image
+    if not resolved_image:
+        raise ValueError("make_container_at_base_runner requires agent_image or docker_image")
+
+    resolved_workdir = workdir or (spec.workdir if spec is not None else "/workspace")
+    resolved_docker_bin = adapter.docker_bin if adapter is not None else docker_bin
+    resolved_pf_state_dir = Path(pf_state_dir)
+    resolved_ac_mounts = tuple(ac_mounts)
+
+    def _runner(
+        *,
+        store: Store,
+        publication: int,
+        argv: Sequence[str],
+        command: str,
+        cwd: str,
+        extra_env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        stdin_bytes: bytes | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> _AtBaseExecResult:
+        del command  # `argv` is executed directly without extra shell wrapping.
+        if cancel_event is not None and cancel_event.is_set():
+            return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+        runs_as_root = effective_user is None and fuse_uid == 0
+
+        snap_parent = resolved_pf_state_dir / "snapshots-tmp"
+        snap_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(snap_parent, 0o700)
+        snap_root = Path(tempfile.mkdtemp(prefix=f"atbase-p{publication}-", dir=snap_parent))
+        os.chmod(snap_root, 0o700)
+        snap_mp = snap_root / "mnt"
+        snap_mp.mkdir(mode=0o755)
+
+        ctr: AgentContainer | None = None
+        snap: MountedSnapshot | None = None
+        snap_started = False
+        at_base_passthrough_rels: list[str] = []
+        at_base_passthrough_targets: list[str] = []
+        try:
+            at_base_extra_mounts: list[MountSpec] = []
+            if effective_allow_other and store.seed_scratch_dir.is_dir():
+                seed_entries = select_passthrough_dep_entries(
+                    store.seed_scratch_entries(),
+                    store.seed_scratch_dir,
+                )
+                if seed_entries:
+                    ephemeral_scratch_root = snap_root / "seed_scratch"
+                    for rel, seed_src in seed_entries:
+                        ephemeral_dst = ephemeral_scratch_root / rel
+                        _clone_entry_reflink(seed_src, ephemeral_dst, prefer_reflink=True)
+                        target = posixpath.join(resolved_workdir, rel)
+                        at_base_extra_mounts.append(
+                            MountSpec(source=str(ephemeral_dst), target=target, read_only=False)
+                        )
+                        at_base_passthrough_rels.append(rel)
+                        at_base_passthrough_targets.append(target)
+
+            snap = MountedSnapshot(
+                store.path,
+                publication,
+                snap_mp,
+                uid=fuse_uid,
+                gid=fuse_gid,
+                allow_other=effective_allow_other,
+                fallback_to_private=True,
+                upper_root=snap_root,
+            )
+
+            ctr_env: dict[str, str] = {
+                PF_WORKSPACE_ROOT_ENV: resolved_workdir,
+            }
+            if effective_home is not None:
+                ctr_env["HOME"] = effective_home
+
+            at_base_labels = {
+                "org.provenancefs.role": "at-base",
+                "org.provenancefs.parent-worker-id": worker_id,
+            }
+            if spec is not None and adapter is not None:
+                cfg_kwargs: dict[str, Any] = {
+                    "image": resolved_image,
+                    "container_name": _at_base_container_name(run_id, worker_id),
+                    "allow_internet": allow_internet,
+                    "host_user_fallback": not effective_allow_other,
+                    "run_id": run_id,
+                    "arm": Arm.PF,
+                    "worker_id": None,
+                    "session_id": session_id,
+                    "extra_mounts": tuple(at_base_extra_mounts),
+                    "extra_env": ctr_env,
+                    "anti_cheat_mounts": resolved_ac_mounts,
+                    "workspace_bind_propagation": None if effective_allow_other else "rslave",
+                }
+                if effective_user is not None:
+                    cfg_kwargs["user_override"] = effective_user
+                cfg = adapter.build_agent_container_config(spec, snap_mp, **cfg_kwargs)
+                cfg = replace(cfg, workdir=resolved_workdir, extra_labels=at_base_labels)
+            else:
+                fallback_user = (
+                    effective_user
+                    if effective_user is not None
+                    else (None if effective_allow_other else f"{os.getuid()}:{os.getgid()}")
+                )
+                cfg = ContainerRunConfig(
+                    image=resolved_image,
+                    container_name=_at_base_container_name(run_id, worker_id),
+                    workdir=resolved_workdir,
+                    workspace_mount=snap_mp.resolve(),
+                    workspace_bind_propagation=None if effective_allow_other else "rslave",
+                    allow_internet=allow_internet,
+                    user=fallback_user,
+                    env=ctr_env,
+                    extra_mounts=resolved_ac_mounts + tuple(at_base_extra_mounts),
+                    run_id=run_id,
+                    arm=Arm.PF,
+                    worker_id=None,
+                    session_id=session_id,
+                    extra_labels=at_base_labels,
+                )
+
+            if effective_allow_other:
+                snap.start()
+                snap_started = True
+                if cancel_event is not None and cancel_event.is_set():
+                    return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+                for rel in at_base_passthrough_rels:
+                    with contextlib.suppress(PermissionError):
+                        (snap_mp / rel).mkdir(parents=True, exist_ok=True)
+                exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
+                try:
+                    if not exec_cwd_host.is_dir():
+                        raise FileNotFoundError(
+                            f"directory does not exist in publication #{publication}: {cwd}"
+                        )
+                except PermissionError:
+                    # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
+                    pass
+                ctr = AgentContainer(cfg, docker_bin=resolved_docker_bin)
+                if on_container_created is not None:
+                    on_container_created(ctr, runs_as_root, tuple(at_base_passthrough_targets))
+                ctr.start()
+            else:
+                ctr = AgentContainer(cfg, docker_bin=resolved_docker_bin)
+                if on_container_created is not None:
+                    on_container_created(ctr, runs_as_root, tuple(at_base_passthrough_targets))
+                ctr.start()
+                if cancel_event is not None and cancel_event.is_set():
+                    return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+                snap.start()
+                snap_started = True
+                exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
+                try:
+                    if not exec_cwd_host.is_dir():
+                        raise FileNotFoundError(
+                            f"directory does not exist in publication #{publication}: {cwd}"
+                        )
+                except PermissionError:
+                    # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
+                    pass
+
+            if cancel_event is not None and cancel_event.is_set():
+                return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+
+            container_cwd = (
+                resolved_workdir if cwd == "." else posixpath.join(resolved_workdir, cwd)
+            )
+            return _exec_in_ephemeral_container(
+                ctr,
+                argv,
+                container_cwd=container_cwd,
+                effective_user=effective_user,
+                effective_home=effective_home,
+                extra_env=extra_env,
+                stdin_bytes=stdin_bytes,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                docker_bin=resolved_docker_bin,
+            )
+        finally:
+            # Always reclaim root-owned files on passthrough mounts and remove container
+            # BEFORE unmounting FUSE (critical for rslave mounts!).
+            if ctr is not None:
+                if at_base_passthrough_targets:
+                    _chown_root_owned_best_effort(
+                        ctr,
+                        at_base_passthrough_targets,
+                        runs_as_root=runs_as_root,
+                        timeout_sec=3.0,
+                    )
+                with contextlib.suppress(Exception):
+                    ctr.remove(force=True)
+                if on_container_removed is not None:
+                    on_container_removed(ctr)
+            if snap_started and snap is not None:
+                with contextlib.suppress(Exception):
+                    snap.stop()
+            shutil.rmtree(snap_root, ignore_errors=True)
+
+    return _runner
 
 
 def _short_control_sock_path(preferred: Path) -> tuple[Path, Path | None]:
@@ -972,185 +1208,45 @@ class PFRuntime:
         ac_mounts: tuple[MountSpec, ...],
     ) -> Callable[..., _AtBaseExecResult]:
         """Return a container-side `at_base_runner` for `ValidationRunner.run_at_base()`."""
+        assert self._agent_image is not None
 
-        def _runner(
-            *,
-            store: Store,
-            publication: int,
-            argv: Sequence[str],
-            command: str,
-            cwd: str,
-            extra_env: Mapping[str, str] | None = None,
-            timeout: float | None = None,
-            stdin_bytes: bytes | None = None,
-            cancel_event: threading.Event | None = None,
-        ) -> _AtBaseExecResult:
-            del command  # `argv` is executed directly without extra shell wrapping.
-            assert self._agent_image is not None
-            if cancel_event is not None and cancel_event.is_set():
-                return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
+        def _on_created(
+            ctr: AgentContainer,
+            runs_as_root: bool,
+            passthrough_targets: tuple[str, ...],
+        ) -> None:
+            with self._lock:
+                self._at_base_containers.add(ctr)
+                if passthrough_targets:
+                    ab_chown_map = getattr(self, "_at_base_container_chown", None)
+                    if isinstance(ab_chown_map, dict):
+                        ab_chown_map[ctr] = (runs_as_root, passthrough_targets)
 
-            runs_as_root = effective_user is None and fuse_uid == 0
+        def _on_removed(ctr: AgentContainer) -> None:
+            with self._lock:
+                self._at_base_containers.discard(ctr)
+                ab_chown_map = getattr(self, "_at_base_container_chown", None)
+                if isinstance(ab_chown_map, dict):
+                    ab_chown_map.pop(ctr, None)
 
-            snap_parent = self.pf_state_dir / "snapshots-tmp"
-            snap_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(snap_parent, 0o700)
-            snap_root = Path(tempfile.mkdtemp(prefix=f"atbase-p{publication}-", dir=snap_parent))
-            os.chmod(snap_root, 0o700)
-            snap_mp = snap_root / "mnt"
-            snap_mp.mkdir(mode=0o755)
-
-            ctr: AgentContainer | None = None
-            snap: MountedSnapshot | None = None
-            snap_started = False
-            at_base_passthrough_rels: list[str] = []
-            at_base_passthrough_targets: list[str] = []
-            try:
-                at_base_extra_mounts: list[MountSpec] = []
-                if self.effective_allow_other and store.seed_scratch_dir.is_dir():
-                    seed_entries = _select_passthrough_dep_entries(
-                        store.seed_scratch_entries(),
-                        store.seed_scratch_dir,
-                    )
-                    if seed_entries:
-                        ephemeral_scratch_root = snap_root / "seed_scratch"
-                        for rel, seed_src in seed_entries:
-                            ephemeral_dst = ephemeral_scratch_root / rel
-                            _clone_entry_reflink(seed_src, ephemeral_dst, prefer_reflink=True)
-                            target = posixpath.join(self.spec.workdir, rel)
-                            at_base_extra_mounts.append(
-                                MountSpec(source=str(ephemeral_dst), target=target, read_only=False)
-                            )
-                            at_base_passthrough_rels.append(rel)
-                            at_base_passthrough_targets.append(target)
-
-                snap = MountedSnapshot(
-                    store.path,
-                    publication,
-                    snap_mp,
-                    uid=fuse_uid,
-                    gid=fuse_gid,
-                    allow_other=self.effective_allow_other,
-                    fallback_to_private=True,
-                    upper_root=snap_root,
-                )
-
-                ctr_env: dict[str, str] = {
-                    PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
-                }
-                if effective_home is not None:
-                    ctr_env["HOME"] = effective_home
-
-                cfg = self.adapter.build_agent_container_config(
-                    self.spec,
-                    snap_mp,
-                    image=self._agent_image,
-                    container_name=_at_base_container_name(self.run_id, worker_id),
-                    allow_internet=self.allow_internet,
-                    host_user_fallback=not self.effective_allow_other,
-                    run_id=self.run_id,
-                    arm=Arm.PF,
-                    worker_id=None,
-                    session_id=session_id,
-                    extra_mounts=tuple(at_base_extra_mounts),
-                    extra_env=ctr_env,
-                    anti_cheat_mounts=ac_mounts,
-                    workspace_bind_propagation=None if self.effective_allow_other else "rslave",
-                )
-                cfg = replace(
-                    cfg,
-                    extra_labels={
-                        "org.provenancefs.role": "at-base",
-                        "org.provenancefs.parent-worker-id": worker_id,
-                    },
-                )
-
-                if self.effective_allow_other:
-                    snap.start()
-                    snap_started = True
-                    if cancel_event is not None and cancel_event.is_set():
-                        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
-                    for rel in at_base_passthrough_rels:
-                        with contextlib.suppress(PermissionError):
-                            (snap_mp / rel).mkdir(parents=True, exist_ok=True)
-                    exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
-                    try:
-                        if not exec_cwd_host.is_dir():
-                            raise FileNotFoundError(
-                                f"directory does not exist in publication #{publication}: {cwd}"
-                            )
-                    except PermissionError:
-                        # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
-                        pass
-                    ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
-                    with self._lock:
-                        self._at_base_containers.add(ctr)
-                        if at_base_passthrough_targets:
-                            ab_chown_map = getattr(self, "_at_base_container_chown", None)
-                            if isinstance(ab_chown_map, dict):
-                                ab_chown_map[ctr] = (runs_as_root, tuple(at_base_passthrough_targets))
-                    ctr.start()
-                else:
-                    ctr = AgentContainer(cfg, docker_bin=self.adapter.docker_bin)
-                    with self._lock:
-                        self._at_base_containers.add(ctr)
-                    ctr.start()
-                    if cancel_event is not None and cancel_event.is_set():
-                        return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
-                    snap.start()
-                    snap_started = True
-                    exec_cwd_host = snap_mp if cwd == "." else (snap_mp / cwd)
-                    try:
-                        if not exec_cwd_host.is_dir():
-                            raise FileNotFoundError(
-                                f"directory does not exist in publication #{publication}: {cwd}"
-                            )
-                    except PermissionError:
-                        # Container native UID (e.g. root) may traverse a 0700 dir unreadable by host UID.
-                        pass
-
-                if cancel_event is not None and cancel_event.is_set():
-                    return _AtBaseExecResult(143, b"", b"", 0, timed_out=False, cancelled=True)
-
-                container_cwd = (
-                    self.spec.workdir if cwd == "." else posixpath.join(self.spec.workdir, cwd)
-                )
-                return _exec_in_ephemeral_container(
-                    ctr,
-                    argv,
-                    container_cwd=container_cwd,
-                    effective_user=effective_user,
-                    effective_home=effective_home,
-                    extra_env=extra_env,
-                    stdin_bytes=stdin_bytes,
-                    timeout=timeout,
-                    cancel_event=cancel_event,
-                    docker_bin=self.adapter.docker_bin,
-                )
-            finally:
-                # Always reclaim root-owned files on passthrough mounts and remove container
-                # BEFORE unmounting FUSE (critical for rslave mounts!).
-                if ctr is not None:
-                    if at_base_passthrough_targets:
-                        _chown_root_owned_best_effort(
-                            ctr,
-                            at_base_passthrough_targets,
-                            runs_as_root=runs_as_root,
-                            timeout_sec=3.0,
-                        )
-                    with contextlib.suppress(Exception):
-                        ctr.remove(force=True)
-                    with self._lock:
-                        self._at_base_containers.discard(ctr)
-                        ab_chown_map = getattr(self, "_at_base_container_chown", None)
-                        if isinstance(ab_chown_map, dict):
-                            ab_chown_map.pop(ctr, None)
-                if snap_started and snap is not None:
-                    with contextlib.suppress(Exception):
-                        snap.stop()
-                shutil.rmtree(snap_root, ignore_errors=True)
-
-        return _runner
+        return make_container_at_base_runner(
+            adapter=self.adapter,
+            spec=self.spec,
+            agent_image=self._agent_image,
+            pf_state_dir=self.pf_state_dir,
+            run_id=self.run_id,
+            worker_id=worker_id,
+            session_id=session_id,
+            fuse_uid=fuse_uid,
+            fuse_gid=fuse_gid,
+            effective_user=effective_user,
+            effective_home=effective_home,
+            effective_allow_other=self.effective_allow_other,
+            allow_internet=self.allow_internet,
+            ac_mounts=ac_mounts,
+            on_container_created=_on_created,
+            on_container_removed=_on_removed,
+        )
 
     def start_worker(self, worker_id: str) -> PFWorkerHandle:
         """Start real `libfuse3` FUSE view + isolated Docker container for `worker_id`."""
@@ -1238,13 +1334,13 @@ class PFRuntime:
                 # for kernel bind-mount passthrough and pf-trace --skip-prefix wiring.
                 tool_store = Store(self.store_db_path, host_task_policy=self._active_policy_path)
                 seed_scratch_entries = tool_store.seed_scratch_entries()
-                trace_skip_prefixes = _build_trace_skip_prefixes(self.spec.workdir, seed_scratch_entries)
+                trace_skip_prefixes = build_trace_skip_prefixes(self.spec.workdir, seed_scratch_entries)
 
                 passthrough_mounts: list[MountSpec] = []
                 passthrough_target_list: list[str] = []
                 if self.effective_allow_other and seed_scratch_entries:
                     scratch_root = tool_store.session_scratch_dir(session_id)
-                    for rel, host_src in _select_passthrough_dep_entries(seed_scratch_entries, scratch_root):
+                    for rel, host_src in select_passthrough_dep_entries(seed_scratch_entries, scratch_root):
                         target = posixpath.join(self.spec.workdir, rel)
                         passthrough_mounts.append(
                             MountSpec(source=str(host_src), target=target, read_only=False)

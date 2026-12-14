@@ -11,24 +11,34 @@ here MUST be synchronized with `~/codes/swe-milestone-watch/contracts.py`.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
+import subprocess
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from pf_core.contracts import PassiveNoticeKind, validate_identifier, validate_sha256
+
+logger = logging.getLogger(__name__)
+_DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # ---------------------------------------------------------------------------
 # Schema versions & on-disk run layout constants
 # ---------------------------------------------------------------------------
 
 RUN_STATE_SCHEMA_VERSION = "pf.run_state.v1"
+RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 SUMMARY_SCHEMA_VERSION = "pf.summary.v1"
 BOARD_SCHEMA_VERSION = "pf.board.v1"
 RECOVERY_TAX_SCHEMA_VERSION = "pf.recovery_tax.v1"
 
 RUN_STATE_FILENAME = "run_state.json"
+RUN_CONFIG_FILENAME = "run_config.json"
 SUMMARY_FILENAME = "summary.json"
 RECOVERY_TAX_FILENAME = "recovery_tax.json"
 BOARD_DB_FILENAME = "board.sqlite3"
@@ -37,6 +47,31 @@ WORKERS_DIRNAME = "workers"
 SESSION_DB_FILENAME = "session.sqlite3"
 VERIFIER_DIRNAME = "verifier"
 CHECKPOINTS_DIRNAME = "checkpoints"
+
+RUN_CONFIG_WP6_FIELDS: tuple[str, ...] = (
+    "mode",
+    "run_id",
+    "task_slug",
+    "task_dir",
+    "arm",
+    "workers_count",
+    "model",
+    "provider",
+    "reasoning_effort",
+    "reasoning_summary",
+    "compact_threshold_tokens",
+    "compact_tail_tokens",
+    "wall_timeout_sec",
+    "max_total_tokens",
+    "allow_internet",
+    "host_user_fallback",
+    "checkpoint_dir",
+    "fork_at_turns",
+    "fork_at_tokens",
+    "repo_root",
+    "git_commit_short",
+    "git_dirty",
+)
 
 # Runtime process / container / systemd conventions (monitored by swe-watch)
 SYSTEMD_UNIT_PREFIX = "tb4-r1-"
@@ -83,9 +118,10 @@ class Arm(StrEnum):
 
 
 class RunMode(StrEnum):
-    """Execution mode covering Track A multi-agent and Track B fork interfaces."""
+    """Execution mode covering Track A multi-agent, single-agent, and Track B fork interfaces."""
 
     TRACK_A = "track-a"
+    SINGLE = "single"
     SILENT_PREFIX = "silent-prefix"
     RESUME_FORK = "resume-fork"
 
@@ -162,6 +198,107 @@ def utc_now_iso() -> str:
 def is_standard_run_id(run_id: str) -> bool:
     """Check whether `run_id` matches the TB4-R1 naming convention (advisory only)."""
     return bool(STANDARD_RUN_ID_RE.match(run_id))
+
+
+def collect_repo_git_metadata(repo_root: Path = _DEFAULT_REPO_ROOT) -> tuple[str, bool]:
+    """Return `(git_commit_short, git_dirty)` for `repo_root` with safe non-Git fallback.
+
+    `git_commit_short` is the 7-character HEAD commit hash (or `"unknown"` if unavailable),
+    and `git_dirty` is True when `git status --porcelain` reports uncommitted/untracked changes.
+    """
+    resolved = Path(repo_root).expanduser().resolve()
+    commit_short = "unknown"
+    dirty = False
+
+    try:
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"],
+            cwd=str(resolved),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if head_proc.returncode == 0:
+            val = head_proc.stdout.strip()
+            if val:
+                commit_short = val[:7]
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(resolved),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if status_proc.returncode == 0:
+            dirty = bool(status_proc.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return commit_short, dirty
+
+
+def _normalize_run_config_value(value: Any) -> Any:
+    """Recursively normalize `Path` and `StrEnum` values for clean UTF-8 JSON persistence."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, StrEnum):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _normalize_run_config_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_run_config_value(v) for v in value]
+    return value
+
+
+def write_run_config(run_dir: Path, config: dict[str, Any]) -> Path:
+    """Atomically write `<run_dir>/run_config.json` as UTF-8 JSON (indent=2).
+
+    Preserves all caller-provided keys (including all WP-6 fields such as `mode`, `run_id`,
+    `task_slug`, `task_dir`, `arm`, `workers_count`, `model`, `provider`, `reasoning_effort`,
+    `reasoning_summary`, `compact_threshold_tokens`, `compact_tail_tokens`, `wall_timeout_sec`,
+    `max_total_tokens`, `allow_internet`, `host_user_fallback`, `checkpoint_dir`,
+    `fork_at_turns`, `fork_at_tokens`, `repo_root`, `git_commit_short`, and `git_dirty`),
+    injecting `schema_version` if absent.
+    """
+    target_dir = Path(run_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / RUN_CONFIG_FILENAME
+
+    payload = _normalize_run_config_value(dict(config))
+    if "schema_version" not in payload or not payload["schema_version"]:
+        payload["schema_version"] = RUN_CONFIG_SCHEMA_VERSION
+
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    tmp_path = target_dir / f".{RUN_CONFIG_FILENAME}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        tmp_path.write_text(serialized, encoding="utf-8")
+        tmp_path.replace(target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target_path
+
+
+def load_run_config(run_dir: Path) -> dict[str, Any] | None:
+    """Read and parse `<run_dir>/run_config.json`, returning `None` if missing or invalid."""
+    cfg_path = Path(run_dir) / RUN_CONFIG_FILENAME
+    if not cfg_path.is_file():
+        return None
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Failed to load %s (%s); returning None.", cfg_path, exc)
+        return None
+    if not isinstance(parsed, dict):
+        logger.warning("Expected JSON object in %s, got %s; returning None.", cfg_path, type(parsed).__name__)
+        return None
+    return parsed
 
 
 @dataclass(frozen=True, slots=True)

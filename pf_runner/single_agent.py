@@ -1,0 +1,2305 @@
+"""Symmetric pure single-agent runner (`--mode single --arm {git,pf}`).
+
+Implements a single-worker (`w1`, `workers_count = 1`) execution harness with 100%
+arm symmetry between Git and ProvenanceFS v2:
+- ZERO coordination board (`board.sqlite3`, `board` binary, `[INTEGRATION]`,
+  `board finalize`, or `[shared]` mounts/prompts).
+- Byte-for-byte identical initial baseline extracted from the same Harbor task
+  agent image `WORKDIR`:
+  * PF arm: `Store.initialize()` seeds `publication #1` (preserving Tier 3 Seed
+    reflink and frozen `effective_policy.toml`), dispatches session `w1`, mounts
+    real `libfuse3` `MountedSession`, starts `PFRpcServer`, wires `pf-trace` +
+    `pf-fsop` + `pf` CLI + `PFAnnotatedToolWorkspace`, wires WP-3
+    `make_container_at_base_runner(...)` into both `rpc_runner` and `tool_runner`,
+    and wires WP-4 `select_passthrough_dep_entries(...)` +
+    `build_trace_skip_prefixes(...)` (with root-owned passthrough cleanup on teardown).
+  * Git arm: initializes `git-state/bare.git` (`main` initial commit from the
+    exact same seed workspace) and checks out `git-state/worktrees/w1`, starts
+    `GitRpcServer` + `pf-fsop` + `.git-rpc` shim with NO `pf-trace` and NO `pf` CLI.
+- Strictly symmetric prompts from `pf_runner.single_prompts` (`build_single_agent_system_prompt`,
+  `build_single_agent_task_prompt`) with `pinned_task_context` anchored across
+  repeated Tier-2 compactions (`[Original Task Requirements]`).
+- Direct live-workspace final export (`<run_dir>/final-workspace/`) for Harbor
+  verification without requiring `git commit` or `pf publish`.
+- Full WP-6 observability (`run_config.json`, real-time `run_state.json`,
+  `summary.json`, SIGINT/SIGTERM / `wall_timeout_sec` / `max_total_tokens` / `HOLD`
+  clean flush) and non-blocking Operator Sovereignty `--resume`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import math
+import os
+import posixpath
+import shutil
+import signal
+import sqlite3
+import stat
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from pf_core.cli import PFCliDispatcher
+from pf_core.cli_format import format_status_text
+from pf_core.contracts import (
+    CONTAINER_BIN_DIR,
+    CONTAINER_FSOP_BIN,
+    CONTAINER_TRACE_BIN,
+    PF_RPC_DIR,
+    PF_RPC_SOCK,
+    PF_RPC_SOCK_ENV,
+    PF_SESSION_ENV,
+    PF_TRACE_DIR,
+    PF_WORKSPACE_ROOT_ENV,
+    STORE_DB_FILENAME,
+    STORE_REQUIRED_TABLES,
+)
+from pf_core.mount import (
+    MountedSession,
+    ensure_private_mount_parent,
+    is_user_allow_other_enabled,
+    send_control_request,
+)
+from pf_core.rpc import PFRpcServer
+from pf_core.store import Store
+from pf_core.validation import ValidationRunner
+from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
+from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
+from pf_plugins.harbor.results import VerificationResult
+from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_runner.compaction import (
+    build_git_workspace_snapshot,
+    build_pf_workspace_snapshot,
+    truncate_head_tail,
+)
+from pf_runner.contracts import (
+    DEFAULT_COMPACT_TAIL_TOKENS,
+    DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_WALL_TIMEOUT_SEC,
+    PF_STATE_DIRNAME,
+    RUN_CONFIG_FILENAME,
+    RUN_CONFIG_SCHEMA_VERSION,
+    RUN_STATE_FILENAME,
+    RUNNER_REQUIRED_TABLES,
+    SESSION_DB_FILENAME,
+    VERIFIER_DIRNAME,
+    WORKERS_DIRNAME,
+    Arm,
+    IntegrityWarning,
+    PauseReason,
+    RunMode,
+    RunState,
+    RunStatus,
+    SummaryMetrics,
+    WorkerStateSnapshot,
+    WorkerStatus,
+    is_standard_run_id,
+    load_run_config,
+    utc_now_iso,
+    write_run_config,
+)
+from pf_runner.git_runtime import (
+    GIT_EVENTS_FILENAME,
+    GIT_RPC_DIR,
+    GIT_RPC_SOCK,
+    GIT_SHIM_MARKER,
+    GIT_STATE_DIRNAME,
+    GitRpcServer,
+    _chown_container_paths_best_effort,
+    _chown_worktree_owner_best_effort,
+    _copy_seed_without_git,
+    _run_host_git,
+    _worker_git_env,
+    inspect_image_default_path,
+)
+from pf_runner.host_archive import summarize_session_usage
+from pf_runner.host_loop import (
+    DEFAULT_BASH_TIMEOUT_SEC,
+    DEFAULT_FSOP_TIMEOUT_SEC,
+    DEFAULT_HOST_NATIVE_BIN_DIR,
+    ContainerToolWorkspace,
+    LocalToolWorkspace,
+    run_session,
+)
+from pf_runner.host_provider import Provider, send
+from pf_runner.metrics import write_summary_metrics
+from pf_runner.orchestrator import (
+    DEFAULT_TASKS_ROOT,
+    _atomic_write_text,
+    _bind_cancellable_transport,
+    _check_sqlite_required_tables,
+    _checkpoint_sqlite_wal,
+    _emit_warnings,
+    _sha256_bytes,
+    collect_repo_metadata,
+    default_run_id,
+    resolve_task_dir,
+)
+from pf_runner.pf_runtime import (
+    PFAnnotatedToolWorkspace,
+    _chown_root_owned_best_effort,
+    _LockedDispatcher,
+    _short_control_sock_path,
+    build_trace_skip_prefixes,
+    make_container_at_base_runner,
+    select_passthrough_dep_entries,
+)
+from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME, write_effective_policy
+from pf_runner.single_prompts import (
+    ORIGINAL_TASK_HEADER,
+    build_single_agent_system_prompt,
+    build_single_agent_task_prompt,
+)
+
+logger = logging.getLogger(__name__)
+
+SINGLE_AGENT_WORKER_ID = "w1"
+FINAL_WORKSPACE_DIRNAME = "final-workspace"
+PF_SINGLE_ALLOWED_BINS: tuple[str, ...] = ("pf", "pf-fsop", "pf-trace")
+_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
+
+
+def _coerce_arm(arm: Arm | str) -> Arm:
+    if isinstance(arm, Arm):
+        return arm
+    if isinstance(arm, str):
+        cleaned = arm.strip().lower()
+        try:
+            return Arm(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Unsupported arm {arm!r}; expected 'git' or 'pf'") from exc
+    raise ValueError(f"Unsupported arm type {type(arm).__name__}: {arm!r}")
+
+
+def _infer_preset_protocol(model: str | None) -> str:
+    raw = (model or "deepseek-v4.1-flash").strip().lower()
+    if "gpt-6.2-sol" in raw or "gpt" in raw or "codex" in raw:
+        return "responses"
+    return "chat_completions"
+
+
+def _resolve_single_provider(
+    *,
+    provider: Provider | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+    config_path: Path | str | None = None,
+    reasoning_effort: str | None = None,
+    reasoning_summary: str | None = None,
+    compact_threshold_tokens: int | None = None,
+    compact_tail_tokens: int | None = None,
+    max_request_seconds: float | None = None,
+) -> Provider:
+    """Resolve `Provider` from an explicit instance, YAML config, or built-in preset."""
+    if provider is not None:
+        prov = provider
+    elif config_path is not None:
+        prov = Provider.load(config_path)
+    elif _infer_preset_protocol(model) == "responses":
+        prov = Provider.openai_gpt_62_sol()
+    else:
+        prov = Provider.opencode_deepseek_v41_flash()
+
+    updates: dict[str, Any] = {}
+    if model is not None and str(model).strip():
+        updates["model"] = str(model).strip()
+    if provider_name is not None and str(provider_name).strip():
+        updates["provider"] = str(provider_name).strip()
+    if reasoning_effort is not None:
+        updates["reasoning_effort"] = reasoning_effort
+    if reasoning_summary is not None:
+        cleaned_summary = str(reasoning_summary).strip()
+        updates["reasoning_summary"] = None if cleaned_summary.lower() == "none" else cleaned_summary
+    if compact_threshold_tokens is not None:
+        updates["compact_threshold_tokens"] = int(compact_threshold_tokens)
+    if compact_tail_tokens is not None:
+        updates["compact_tail_tokens"] = int(compact_tail_tokens)
+    if max_request_seconds is not None:
+        updates["max_request_seconds"] = float(max_request_seconds)
+    if updates:
+        prov = replace(prov, **updates)
+    return prov
+
+
+def _build_single_container_name(
+    arm: Arm,
+    run_id: str,
+    worker_id: str = SINGLE_AGENT_WORKER_ID,
+) -> str:
+    raw = f"tb4-r1-{arm.value}-{run_id.lower()}-{worker_id}-{os.getpid()}"
+    return "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in raw)[:63].strip("-")
+
+
+def _prepare_pf_single_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
+    """Populate PF single-agent container bin dir (`pf`, `pf-fsop`, `pf-trace`; strictly NO `board`)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for name in PF_SINGLE_ALLOWED_BINS:
+        src = native_bin_dir / name
+        if not src.is_file():
+            raise FileNotFoundError(
+                f"Required C11 static binary missing: {src}. Run `make -C native all` first."
+            )
+        dst = target_dir / name
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+    # Strictly ensure `board` is NOT exposed in single-agent mode.
+    board_dst = target_dir / "board"
+    if board_dst.exists() or board_dst.is_symlink():
+        board_dst.unlink()
+
+
+def _prepare_git_single_bin_dir(
+    target_dir: Path,
+    native_bin_dir: Path,
+    *,
+    install_git_shim: bool = True,
+) -> None:
+    """Populate Git single-agent container bin dir (`pf-fsop`, `.git-rpc`, `git` shim; NO `board`/`pf`/`pf-trace`)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fsop_src = native_bin_dir / "pf-fsop"
+    if not fsop_src.is_file():
+        raise FileNotFoundError(
+            f"Required C11 static binary missing: {fsop_src}. Run `make -C native all` first."
+        )
+    fsop_dst = target_dir / "pf-fsop"
+    shutil.copy2(fsop_src, fsop_dst)
+    os.chmod(fsop_dst, 0o755)
+
+    for forbidden in ("board", "pf", "pf-trace"):
+        bad = target_dir / forbidden
+        if bad.exists() or bad.is_symlink():
+            bad.unlink()
+
+    if install_git_shim:
+        pf_src = native_bin_dir / "pf"
+        if not pf_src.is_file():
+            raise FileNotFoundError(
+                f"Required C11 static RPC binary missing: {pf_src}. Run `make -C native all` first."
+            )
+        git_rpc_dst = target_dir / ".git-rpc"
+        shutil.copy2(pf_src, git_rpc_dst)
+        os.chmod(git_rpc_dst, 0o755)
+        git_shim = target_dir / "git"
+        git_shim.write_text(
+            "#!/bin/sh\n"
+            f'exec env PF_RPC_SOCK="{GIT_RPC_SOCK}" "{CONTAINER_BIN_DIR}/.git-rpc" "{GIT_SHIM_MARKER}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(git_shim, 0o755)
+    else:
+        for shim_name in (".git-rpc", "git"):
+            old = target_dir / shim_name
+            if old.exists() or old.is_symlink():
+                old.unlink()
+
+
+def _copy_workspace_tree(
+    src: Path,
+    dst: Path,
+    *,
+    exclude_top_level_git: bool = False,
+) -> Path:
+    """Losslessly export a live workspace tree preserving files, symlinks, and permissions."""
+    src_root = Path(src).resolve()
+    dst_root = Path(dst).resolve()
+    if dst_root.exists():
+        shutil.rmtree(dst_root)
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    dir_modes: list[tuple[Path, int]] = []
+    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(src_root)
+        if exclude_top_level_git and rel_dir == Path("."):
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            filenames[:] = [f for f in filenames if f != ".git"]
+        target_dir = dst_root if rel_dir == Path(".") else (dst_root / rel_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            sp = cur / dname
+            dp = target_dir / dname
+            if sp.is_symlink():
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink()
+                os.symlink(os.readlink(sp), dp)
+            else:
+                dp.mkdir(parents=True, exist_ok=True)
+                st = os.lstat(sp)
+                dir_modes.append((dp, stat.S_IMODE(st.st_mode)))
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            sp = cur / fname
+            dp = target_dir / fname
+            st = os.lstat(sp)
+            if stat.S_ISLNK(st.st_mode):
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink()
+                os.symlink(os.readlink(sp), dp)
+            elif stat.S_ISREG(st.st_mode):
+                shutil.copyfile(sp, dp)
+                with contextlib.suppress(OSError):
+                    os.chmod(dp, stat.S_IMODE(st.st_mode))
+
+    # Apply directory permissions deepest-first so read-only directories do not block child writes.
+    for dpath, dmode in sorted(dir_modes, key=lambda item: len(item[0].parts), reverse=True):
+        with contextlib.suppress(OSError):
+            os.chmod(dpath, dmode)
+    return dst_root
+
+
+def _init_git_single_workspace(
+    git_state_dir: Path,
+    seed_dir: Path,
+    *,
+    slug: str,
+    worker_id: str = SINGLE_AGENT_WORKER_ID,
+) -> tuple[Path, Path, Path]:
+    """Idempotently initialize `git-state/bare.git`, `worktrees.git`, and `worktrees/w1`.
+
+    On `--resume`, if `bare.git` and `worktrees/w1/.git` already exist, preserves them
+    in place without clobbering uncommitted or committed edits.
+    """
+    git_state_dir.mkdir(parents=True, exist_ok=True)
+    bare_repo_dir = git_state_dir / "bare.git"
+    worktrees_repo_dir = git_state_dir / "worktrees.git"
+    worktrees_root = git_state_dir / "worktrees"
+    worktrees_root.mkdir(parents=True, exist_ok=True)
+
+    if not bare_repo_dir.exists():
+        _run_host_git(
+            ["init", "--quiet", "--bare", "--initial-branch=main", str(bare_repo_dir)],
+            cwd=git_state_dir,
+        )
+        tmp_seed = git_state_dir / f".seed-init-{os.getpid()}"
+        if tmp_seed.exists():
+            shutil.rmtree(tmp_seed)
+        tmp_seed.mkdir(parents=True, exist_ok=True)
+        try:
+            _run_host_git(["init", "--quiet", "--initial-branch=main"], cwd=tmp_seed)
+            _copy_seed_without_git(seed_dir, tmp_seed)
+            _run_host_git(["add", "-A"], cwd=tmp_seed, env=_worker_git_env("seed"))
+            _run_host_git(
+                ["commit", "--quiet", "--allow-empty", "-m", f"seed: initialize {slug}"],
+                cwd=tmp_seed,
+                env=_worker_git_env("seed"),
+            )
+            _run_host_git(["remote", "add", "origin", str(bare_repo_dir)], cwd=tmp_seed)
+            _run_host_git(
+                ["push", "--quiet", "-u", "origin", "main"],
+                cwd=tmp_seed,
+                env=_worker_git_env("seed"),
+            )
+        finally:
+            shutil.rmtree(tmp_seed, ignore_errors=True)
+
+    if not worktrees_repo_dir.exists():
+        _run_host_git(
+            ["clone", "--quiet", "--bare", str(bare_repo_dir), str(worktrees_repo_dir)],
+            cwd=git_state_dir,
+        )
+        _run_host_git(
+            ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+            cwd=worktrees_repo_dir,
+        )
+        _run_host_git(["fetch", "--quiet", "origin"], cwd=worktrees_repo_dir)
+        _run_host_git(["branch", "-f", "_worktree_base", "origin/main"], cwd=worktrees_repo_dir)
+        _run_host_git(
+            ["symbolic-ref", "HEAD", "refs/heads/_worktree_base"],
+            cwd=worktrees_repo_dir,
+        )
+        _run_host_git(["branch", "-D", "main"], cwd=worktrees_repo_dir, check=False)
+        _run_host_git(["config", "pull.rebase", "false"], cwd=worktrees_repo_dir)
+        _run_host_git(["config", "push.default", "upstream"], cwd=worktrees_repo_dir)
+
+    wt_dir = worktrees_root / worker_id
+    branch_name = f"worker/{worker_id}"
+    if not (wt_dir.is_dir() and (wt_dir / ".git").exists()):
+        _run_host_git(["worktree", "prune"], cwd=worktrees_repo_dir, check=False)
+        _run_host_git(["fetch", "--quiet", "origin"], cwd=worktrees_repo_dir)
+        branch_exists = (
+            _run_host_git(
+                ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+                cwd=worktrees_repo_dir,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if branch_exists:
+            _run_host_git(
+                ["worktree", "add", "--quiet", str(wt_dir), branch_name],
+                cwd=worktrees_repo_dir,
+            )
+        else:
+            _run_host_git(
+                ["worktree", "add", "--quiet", "-b", branch_name, str(wt_dir), "origin/main"],
+                cwd=worktrees_repo_dir,
+            )
+        _run_host_git(["config", f"branch.{branch_name}.remote", "origin"], cwd=wt_dir)
+        _run_host_git(["config", f"branch.{branch_name}.merge", "refs/heads/main"], cwd=wt_dir)
+        _run_host_git(["config", "pull.rebase", "false"], cwd=wt_dir)
+        _run_host_git(["config", "push.default", "upstream"], cwd=wt_dir)
+
+    return bare_repo_dir, worktrees_repo_dir, wt_dir
+
+
+def _init_pf_single_store(
+    pf_state_dir: Path,
+    effective_policy_path: Path,
+    *,
+    spec: HarborTaskSpec,
+    seed_dir: Path,
+    host_task_policy_path: Path | None,
+    session_id: str = SINGLE_AGENT_WORKER_ID,
+    worker_id: str = SINGLE_AGENT_WORKER_ID,
+) -> tuple[Path, Path | None]:
+    """Idempotently initialize or reattach `pf-state/store.sqlite3` and frozen policy.
+
+    Fresh run: initializes `publication #1` from `seed_dir` (preserving Seed Tier 3
+    reflink and `effective_policy.toml`) and dispatches `session_id`.
+    Resume: reuses `pf-state/` in place without clobbering prior edits or history.
+    """
+    pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(pf_state_dir, 0o700)
+    store_db_path = pf_state_dir / STORE_DB_FILENAME
+
+    if not store_db_path.is_file():
+        active_policy_path: Path | None = write_effective_policy(
+            effective_policy_path,
+            spec=spec,
+            seed_dir=seed_dir,
+            user_policy_path=host_task_policy_path,
+        )
+        store = Store.initialize(
+            store_db_path,
+            seed_dir,
+            origin=f"tb4:{spec.slug}",
+            host_task_policy=active_policy_path,
+        )
+        try:
+            store.dispatch(session_id, worker_id=worker_id)
+        finally:
+            store.close()
+        return store_db_path, active_policy_path
+
+    if effective_policy_path.is_file():
+        active_policy_path = effective_policy_path
+    elif seed_dir.is_dir():
+        active_policy_path = write_effective_policy(
+            effective_policy_path,
+            spec=spec,
+            seed_dir=seed_dir,
+            user_policy_path=host_task_policy_path,
+        )
+    else:
+        active_policy_path = host_task_policy_path
+
+    with Store(store_db_path, host_task_policy=active_policy_path) as store:
+        exists = store.db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if exists is None:
+            store.dispatch(session_id, worker_id=worker_id)
+    return store_db_path, active_policy_path
+
+
+def _has_saved_session_checkpoint(session_db: Path) -> bool:
+    if not session_db.is_file() or session_db.stat().st_size == 0:
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{session_db.resolve()}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return False
+    try:
+        row = conn.execute("SELECT 1 FROM checkpoint WHERE id = 1").fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def _read_saved_session_counters(session_db: Path) -> tuple[int, int]:
+    if not session_db.is_file() or session_db.stat().st_size == 0:
+        return 0, 0
+    try:
+        conn = sqlite3.connect(f"file:{session_db.resolve()}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return 0, 0
+    try:
+        usage = summarize_session_usage(conn)
+        turns = 0
+        row = conn.execute("SELECT state FROM checkpoint WHERE id = 1").fetchone()
+        if row and row[0]:
+            st = json.loads(str(row[0]))
+            if isinstance(st, dict):
+                turns = int(st.get("turns") or 0)
+        return turns, int(usage.total_tokens)
+    except (sqlite3.Error, ValueError, TypeError):
+        return 0, 0
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Public configuration and result dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SingleAgentConfig:
+    """Configuration for a symmetric single-agent (`--mode single`) run."""
+
+    task_dir: Path
+    arm: Arm
+    run_dir: Path
+    run_id: str
+    provider: Provider
+    wall_timeout_sec: float = float(DEFAULT_WALL_TIMEOUT_SEC)
+    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
+    allow_internet: bool = False
+    host_user_fallback: bool | None = None
+    host_task_policy_path: Path | None = None
+    compact_threshold_tokens: int | None = None
+    compact_tail_tokens: int = DEFAULT_COMPACT_TAIL_TOKENS
+    native_bin_dir: Path = DEFAULT_HOST_NATIVE_BIN_DIR
+    bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC
+    fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC
+    skip_verifier: bool = False
+    resume: bool = False
+    acknowledge_uncertain: bool = False
+    repo_root: str | None = None
+    git_commit_short: str | None = None
+    git_dirty: bool | None = None
+    use_local_workspace: bool = False
+    seed_dir_override: Path | None = None
+    transport: Callable[..., dict[str, Any]] = send
+    wait: Callable[[float], None] = time.sleep
+    verifier_fn: Callable[[Path], VerificationResult | float | None] | None = None
+    on_workspace_ready: Callable[[Any], None] | None = None
+
+    def __post_init__(self) -> None:
+        if self.wall_timeout_sec <= 0:
+            raise ValueError(f"wall_timeout_sec must be > 0: {self.wall_timeout_sec}")
+        if self.max_total_tokens <= 0:
+            raise ValueError(f"max_total_tokens must be > 0: {self.max_total_tokens}")
+
+
+@dataclass(frozen=True, slots=True)
+class SingleAgentResult:
+    """Terminal or paused outcome of a single-agent run."""
+
+    run_id: str
+    task_slug: str
+    arm: Arm
+    run_dir: Path
+    run_state: RunState
+    summary: SummaryMetrics
+    summary_path: Path
+    final_workspace_dir: Path | None
+    verification: VerificationResult | None
+    warnings: tuple[IntegrityWarning, ...]
+    turns: int
+    total_tokens: int
+    wall_clock_ms: int
+
+
+# ---------------------------------------------------------------------------
+# Internal runner implementation
+# ---------------------------------------------------------------------------
+
+
+class _SingleAgentRunner:
+    """Stateful executor implementing symmetric Git vs PF single-agent runs."""
+
+    def __init__(
+        self,
+        config: SingleAgentConfig,
+        *,
+        adapter: HarborAdapter | None = None,
+        spec: HarborTaskSpec | None = None,
+        workspace_override: Any = None,
+    ) -> None:
+        self.config = config
+        self.run_dir = Path(config.run_dir).expanduser().resolve()
+        self.adapter = adapter or HarborAdapter()
+        self.spec = spec if spec is not None else self.adapter.load_task(config.task_dir)
+        self._workspace_override = workspace_override
+
+        repo_meta = collect_repo_metadata()
+        self.repo_root = (
+            str(Path(config.repo_root).expanduser().resolve())
+            if config.repo_root is not None
+            else repo_meta.repo_root
+        )
+        self.git_commit_short = (
+            config.git_commit_short if config.git_commit_short is not None else repo_meta.git_commit_short
+        )
+        self.git_dirty = bool(config.git_dirty) if config.git_dirty is not None else repo_meta.git_dirty
+
+        allow_other_avail = is_user_allow_other_enabled()
+        self.host_user_fallback = (
+            (not allow_other_avail)
+            if config.host_user_fallback is None
+            else bool(config.host_user_fallback)
+        )
+        self.effective_allow_other = allow_other_avail and (not self.host_user_fallback)
+
+        self.worker_id = SINGLE_AGENT_WORKER_ID
+        self.session_id = SINGLE_AGENT_WORKER_ID
+        self.session_dir = self.run_dir / WORKERS_DIRNAME / self.worker_id
+        self.session_db = self.session_dir / SESSION_DB_FILENAME
+
+        self._lock = threading.RLock()
+        self._warnings: list[IntegrityWarning] = []
+        self._started_at: str = utc_now_iso()
+        self._segment_start_mono: float = time.monotonic()
+        self._accumulated_wall_ms: int = 0
+        self._original_wall_timeout_sec: int | None = None
+        self._last_resume_wall_timeout_sec: int | None = None
+
+        self._stop_event = threading.Event()
+        self._cancel_event = threading.Event()
+        self._stop_reason: PauseReason | None = None
+        self._signal_stop_requested = False
+
+        self._worker_snapshot = WorkerStateSnapshot(
+            worker_id=self.worker_id,
+            session_id=self.session_id,
+            status=WorkerStatus.WAITING,
+        )
+
+    # ------------------------------------------------------------------
+    # Warnings & state persistence
+    # ------------------------------------------------------------------
+
+    def _merge_warnings(self, items: Sequence[IntegrityWarning | dict[str, Any]]) -> None:
+        with self._lock:
+            seen = {(w.code, w.message, w.expected, w.actual) for w in self._warnings}
+            for item in items:
+                w = item if isinstance(item, IntegrityWarning) else IntegrityWarning.from_dict(item)
+                key = (w.code, w.message, w.expected, w.actual)
+                if key not in seen:
+                    self._warnings.append(w)
+                    seen.add(key)
+
+    def _current_wall_ms(self) -> int:
+        return self._accumulated_wall_ms + max(
+            0, round((time.monotonic() - self._segment_start_mono) * 1000.0)
+        )
+
+    def _persisted_wall_timeout_sec(self) -> int:
+        if self.config.resume and self._original_wall_timeout_sec is not None:
+            return self._original_wall_timeout_sec
+        return max(1, int(math.ceil(float(self.config.wall_timeout_sec))))
+
+    def _update_worker_snapshot(
+        self,
+        *,
+        status: WorkerStatus | None = None,
+        container_name: str | None = None,
+        pause_reason: PauseReason | None = None,
+        clear_pause: bool = False,
+        turns: int | None = None,
+        total_tokens: int | None = None,
+    ) -> WorkerStateSnapshot:
+        with self._lock:
+            cur = self._worker_snapshot
+            new_pause = None if clear_pause else (pause_reason if pause_reason is not None else cur.pause_reason)
+            updated = replace(
+                cur,
+                status=status if status is not None else cur.status,
+                container_name=container_name if container_name is not None else cur.container_name,
+                pause_reason=new_pause,
+                turns=int(turns) if turns is not None else cur.turns,
+                total_tokens=int(total_tokens) if total_tokens is not None else cur.total_tokens,
+                updated_at=utc_now_iso(),
+            )
+            self._worker_snapshot = updated
+            return updated
+
+    def _snapshot_run_state(
+        self,
+        *,
+        status: RunStatus,
+        pause_reason: PauseReason | None = None,
+        ended_at: str | None = None,
+    ) -> RunState:
+        with self._lock:
+            worker_snap = self._worker_snapshot
+            warnings = tuple(self._warnings)
+        return RunState(
+            run_id=self.config.run_id,
+            task_slug=self.spec.slug,
+            arm=self.config.arm,
+            mode=RunMode.SINGLE,
+            status=status,
+            workers_count=1,
+            model=self.config.provider.model,
+            provider=self.config.provider.provider,
+            git_commit_short=self.git_commit_short,
+            wall_timeout_sec=self._persisted_wall_timeout_sec(),
+            max_total_tokens=int(self.config.max_total_tokens),
+            pause_reason=pause_reason,
+            started_at=self._started_at,
+            updated_at=utc_now_iso(),
+            ended_at=ended_at,
+            workers=(worker_snap,),
+            warnings=warnings,
+        )
+
+    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
+        raw_state = state.to_json()
+        _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
+        persisted_wall_timeout = self._persisted_wall_timeout_sec()
+        cfg_payload: dict[str, Any] = {
+            "schema_version": RUN_CONFIG_SCHEMA_VERSION,
+            "mode": RunMode.SINGLE.value,
+            "run_id": self.config.run_id,
+            "task_slug": self.spec.slug,
+            "task_dir": str(self.config.task_dir.resolve()),
+            "arm": str(self.config.arm),
+            "workers_count": 1,
+            "model": self.config.provider.model,
+            "provider": self.config.provider.provider,
+            "endpoint": self.config.provider.endpoint,
+            "protocol": self.config.provider.protocol,
+            "reasoning_effort": self.config.provider.reasoning_effort,
+            "reasoning_summary": self.config.provider.reasoning_summary,
+            "api_key_env": self.config.provider.api_key_env,
+            "max_request_seconds": self.config.provider.max_request_seconds,
+            "compact_threshold_tokens": self.config.compact_threshold_tokens,
+            "compact_tail_tokens": self.config.compact_tail_tokens,
+            "wall_timeout_sec": persisted_wall_timeout,
+            "max_total_tokens": int(self.config.max_total_tokens),
+            "allow_internet": self.config.allow_internet,
+            "host_user_fallback": self.config.host_user_fallback,
+            "policy_path": str(self.config.host_task_policy_path.resolve())
+            if self.config.host_task_policy_path
+            else None,
+            "checkpoint_dir": None,
+            "fork_at_turns": None,
+            "fork_at_tokens": None,
+            "repo_root": self.repo_root,
+            "git_commit_short": self.git_commit_short,
+            "git_dirty": self.git_dirty,
+            "accumulated_wall_ms": self._current_wall_ms(),
+            "state_checksum": _sha256_bytes(raw_state.encode("utf-8")),
+            "updated_at": utc_now_iso(),
+        }
+        if self.config.resume:
+            cfg_payload["last_resume_wall_timeout_sec"] = (
+                self._last_resume_wall_timeout_sec
+                if self._last_resume_wall_timeout_sec is not None
+                else max(1, int(math.ceil(float(self.config.wall_timeout_sec))))
+            )
+        write_run_config(self.run_dir, cfg_payload)
+        return state
+
+    def _persist_state(
+        self,
+        *,
+        status: RunStatus,
+        pause_reason: PauseReason | None = None,
+        ended_at: str | None = None,
+    ) -> RunState:
+        state = self._snapshot_run_state(
+            status=status,
+            pause_reason=pause_reason,
+            ended_at=ended_at,
+        )
+        return self._persist_run_state_snapshot(state)
+
+    # ------------------------------------------------------------------
+    # Warn-only Operator Sovereignty audit (NEVER hard-blocks!)
+    # ------------------------------------------------------------------
+
+    def _audit_launch_and_resume(self) -> None:
+        warnings: list[IntegrityWarning] = []
+        if not is_standard_run_id(self.config.run_id):
+            warnings.append(
+                IntegrityWarning(
+                    code="non_standard_run_id",
+                    message=(
+                        f"run_id {self.config.run_id!r} does not match TB4 standard naming; "
+                        "continuing under operator sovereignty."
+                    ),
+                    expected="TB4-R1-<card>-{Git|PF}-<NNN>",
+                    actual=self.config.run_id,
+                )
+            )
+        if self.git_dirty:
+            warnings.append(
+                IntegrityWarning(
+                    code="git_dirty",
+                    message=(
+                        f"Repository at {self.repo_root} has uncommitted changes; "
+                        "continuing under operator sovereignty."
+                    ),
+                    expected="clean",
+                    actual="dirty",
+                )
+            )
+
+        if self.config.resume:
+            state_path = self.run_dir / RUN_STATE_FILENAME
+            cfg_path = self.run_dir / RUN_CONFIG_FILENAME
+            saved_state: RunState | None = None
+            saved_state_raw: bytes | None = None
+            saved_cfg: dict[str, Any] | None = None
+
+            if not state_path.is_file():
+                warnings.append(
+                    IntegrityWarning(
+                        code="run_state_missing",
+                        message=(
+                            f"{RUN_STATE_FILENAME} missing during --resume; "
+                            "continuing under operator sovereignty."
+                        ),
+                        expected=str(state_path),
+                        actual="missing",
+                    )
+                )
+            else:
+                try:
+                    saved_state_raw = state_path.read_bytes()
+                    saved_state = RunState.from_json(saved_state_raw.decode("utf-8"))
+                except Exception as exc:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="run_state_corrupted",
+                            message=(
+                                f"Saved {RUN_STATE_FILENAME} could not be parsed ({exc}); "
+                                "continuing under operator sovereignty."
+                            ),
+                            expected="valid_run_state_json",
+                            actual=str(exc),
+                        )
+                    )
+
+            if cfg_path.is_file():
+                parsed_cfg = load_run_config(self.run_dir)
+                if parsed_cfg is None:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="run_config_corrupted",
+                            message=(
+                                f"Saved {RUN_CONFIG_FILENAME} could not be parsed; "
+                                "continuing under operator sovereignty."
+                            ),
+                            expected="valid_run_config_json",
+                            actual="unreadable",
+                        )
+                    )
+                else:
+                    saved_cfg = parsed_cfg
+
+            self._last_resume_wall_timeout_sec = max(1, int(math.ceil(float(self.config.wall_timeout_sec))))
+            if saved_cfg is not None:
+                raw_orig_wall = saved_cfg.get("wall_timeout_sec")
+                if isinstance(raw_orig_wall, int) and not isinstance(raw_orig_wall, bool) and raw_orig_wall > 0:
+                    self._original_wall_timeout_sec = raw_orig_wall
+                if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
+                    self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
+                saved_repo_root = saved_cfg.get("repo_root")
+                if isinstance(saved_repo_root, str) and saved_repo_root and saved_repo_root != self.repo_root:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="repo_root_drift",
+                            message=(
+                                "Repository root changed since saved run_config.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=saved_repo_root,
+                            actual=self.repo_root,
+                        )
+                    )
+                saved_mode = saved_cfg.get("mode")
+                if isinstance(saved_mode, str) and saved_mode and saved_mode != RunMode.SINGLE.value:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="mode_drift",
+                            message=(
+                                "Execution mode differs from saved run_config.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=saved_mode,
+                            actual=RunMode.SINGLE.value,
+                        )
+                    )
+                if saved_state is None:
+                    saved_cfg_commit = saved_cfg.get("git_commit_short")
+                    if (
+                        isinstance(saved_cfg_commit, str)
+                        and saved_cfg_commit
+                        and saved_cfg_commit != self.git_commit_short
+                    ):
+                        warnings.append(
+                            IntegrityWarning(
+                                code="git_commit_drift",
+                                message=(
+                                    "Repository git commit changed since saved run_config.json; "
+                                    "allowing --resume under operator sovereignty."
+                                ),
+                                expected=saved_cfg_commit,
+                                actual=self.git_commit_short,
+                            )
+                        )
+                    saved_cfg_model = saved_cfg.get("model")
+                    if (
+                        isinstance(saved_cfg_model, str)
+                        and saved_cfg_model
+                        and saved_cfg_model != self.config.provider.model
+                    ):
+                        warnings.append(
+                            IntegrityWarning(
+                                code="model_config_drift",
+                                message=(
+                                    "Model differs from saved run_config.json; "
+                                    "allowing --resume under operator sovereignty."
+                                ),
+                                expected=saved_cfg_model,
+                                actual=self.config.provider.model,
+                            )
+                        )
+                    saved_cfg_arm = saved_cfg.get("arm")
+                    if isinstance(saved_cfg_arm, str) and saved_cfg_arm and saved_cfg_arm != str(self.config.arm):
+                        warnings.append(
+                            IntegrityWarning(
+                                code="arm_drift",
+                                message=(
+                                    "Arm differs from saved run_config.json; "
+                                    "allowing --resume under operator sovereignty."
+                                ),
+                                expected=saved_cfg_arm,
+                                actual=str(self.config.arm),
+                            )
+                        )
+
+            if saved_cfg is not None and saved_state_raw is not None:
+                expected_cs = saved_cfg.get("state_checksum")
+                actual_cs = _sha256_bytes(saved_state_raw)
+                if isinstance(expected_cs, str) and expected_cs and expected_cs != actual_cs:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="checkpoint_checksum_drift",
+                            message=(
+                                "run_state.json checksum differs from recorded run_config.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=expected_cs[:12],
+                            actual=actual_cs[:12],
+                        )
+                    )
+
+            if saved_state is not None:
+                self._started_at = saved_state.started_at
+                if self._original_wall_timeout_sec is None and saved_state.wall_timeout_sec > 0:
+                    self._original_wall_timeout_sec = int(saved_state.wall_timeout_sec)
+                self._merge_warnings(saved_state.warnings)
+                if saved_state.git_commit_short and saved_state.git_commit_short != self.git_commit_short:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="git_commit_drift",
+                            message=(
+                                "Repository git commit changed since saved run_state.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=saved_state.git_commit_short,
+                            actual=self.git_commit_short,
+                        )
+                    )
+                if saved_state.model != self.config.provider.model:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="model_config_drift",
+                            message=(
+                                "Model differs from saved run_state.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=saved_state.model,
+                            actual=self.config.provider.model,
+                        )
+                    )
+                if saved_state.provider != self.config.provider.provider:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="provider_config_drift",
+                            message=(
+                                "Provider differs from saved run_state.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=saved_state.provider,
+                            actual=self.config.provider.provider,
+                        )
+                    )
+                if saved_state.workers_count != 1:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="workers_count_drift",
+                            message=(
+                                "Worker count differs from saved run_state.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=str(saved_state.workers_count),
+                            actual="1",
+                        )
+                    )
+                if saved_state.arm != self.config.arm:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="arm_drift",
+                            message=(
+                                "Arm differs from saved run_state.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=str(saved_state.arm),
+                            actual=str(self.config.arm),
+                        )
+                    )
+                if saved_state.mode != RunMode.SINGLE:
+                    warnings.append(
+                        IntegrityWarning(
+                            code="mode_drift",
+                            message=(
+                                "Execution mode differs from saved run_state.json; "
+                                "allowing --resume under operator sovereignty."
+                            ),
+                            expected=str(saved_state.mode),
+                            actual=str(RunMode.SINGLE),
+                        )
+                    )
+
+            # Audit SQLite schemas (warn-only; zero board.sqlite3 in single-agent mode!).
+            if self.config.arm == Arm.PF:
+                warnings.extend(
+                    _check_sqlite_required_tables(
+                        self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME,
+                        STORE_REQUIRED_TABLES,
+                        label="store.sqlite3",
+                    )
+                )
+            warnings.extend(
+                _check_sqlite_required_tables(
+                    self.session_db,
+                    RUNNER_REQUIRED_TABLES["session"],
+                    label=f"workers/{self.worker_id}/session.sqlite3",
+                )
+            )
+
+        if warnings:
+            _emit_warnings(warnings)
+            self._merge_warnings(warnings)
+
+    # ------------------------------------------------------------------
+    # Seed workspace extraction (symmetric across Git and PF)
+    # ------------------------------------------------------------------
+
+    def _prepare_seed_workspace(
+        self,
+        seed_dir: Path,
+        *,
+        existing_state: bool,
+    ) -> tuple[str | None, str, SeedWorkspaceInfo | None]:
+        """Prepare seed directory & Harbor image metadata symmetrically for Git and PF."""
+        if self.config.use_local_workspace:
+            if not existing_state and not seed_dir.exists():
+                if self.config.seed_dir_override is not None:
+                    _copy_workspace_tree(self.config.seed_dir_override, seed_dir)
+                else:
+                    seed_dir.mkdir(parents=True, exist_ok=True)
+            return None, os.environ.get("PATH", "/usr/bin:/bin"), None
+
+        agent_image = self.adapter.ensure_agent_image(self.spec)
+        image_path = inspect_image_default_path(agent_image, docker_bin=self.adapter.docker_bin)
+
+        if (not existing_state) and (not seed_dir.exists()):
+            if self.config.seed_dir_override is not None:
+                _copy_workspace_tree(self.config.seed_dir_override, seed_dir)
+                runtime_info = self.adapter.inspect_agent_runtime(agent_image, workdir=self.spec.workdir)
+                ac_mounts = self.adapter.prepare_anti_cheat_mounts(runtime_info)
+                seed_info = SeedWorkspaceInfo(
+                    dest_dir=seed_dir,
+                    image=agent_image,
+                    workdir=self.spec.workdir,
+                    runtime_info=runtime_info,
+                    extracted_entries=0,
+                    skipped_protected_relpaths=(),
+                    anti_cheat_mounts=ac_mounts,
+                )
+            else:
+                seed_info = self.adapter.extract_seed_workspace(
+                    self.spec,
+                    seed_dir,
+                    image=agent_image,
+                )
+        else:
+            runtime_info = self.adapter.inspect_agent_runtime(agent_image, workdir=self.spec.workdir)
+            ac_mounts = self.adapter.prepare_anti_cheat_mounts(runtime_info)
+            seed_info = SeedWorkspaceInfo(
+                dest_dir=seed_dir,
+                image=agent_image,
+                workdir=self.spec.workdir,
+                runtime_info=runtime_info,
+                extracted_entries=0,
+                skipped_protected_relpaths=(),
+                anti_cheat_mounts=ac_mounts,
+            )
+        return agent_image, image_path, seed_info
+
+    # ------------------------------------------------------------------
+    # Terminal status resolution
+    # ------------------------------------------------------------------
+
+    def _resolve_terminal_status(
+        self,
+        session_state: dict[str, Any],
+    ) -> tuple[RunStatus, WorkerStatus, PauseReason | None]:
+        phase = str(session_state.get("phase") or "")
+        raw_pause = session_state.get("pause")
+        pause = str(raw_pause) if raw_pause else None
+        tokens = int(session_state.get("total_tokens") or 0)
+
+        with self._lock:
+            stop_reason = self._stop_reason
+
+        if pause == str(PauseReason.WALL_TIMEOUT) or stop_reason == PauseReason.WALL_TIMEOUT:
+            return RunStatus.CAP_REACHED, WorkerStatus.WAITING, PauseReason.WALL_TIMEOUT
+        if pause == str(PauseReason.USAGE_LIMIT) or stop_reason == PauseReason.USAGE_LIMIT:
+            return RunStatus.HOLD, WorkerStatus.HOLD, PauseReason.USAGE_LIMIT
+        if (
+            pause in (str(PauseReason.OPERATOR_STOP), "interrupted")
+            or stop_reason == PauseReason.OPERATOR_STOP
+            or self._signal_stop_requested
+        ):
+            return RunStatus.PAUSED, WorkerStatus.WAITING, PauseReason.OPERATOR_STOP
+        if pause == str(PauseReason.CONFIGURATION):
+            return RunStatus.FAILED, WorkerStatus.FAILED, PauseReason.CONFIGURATION
+        if pause == str(PauseReason.WORKSPACE_ERROR):
+            return RunStatus.FAILED, WorkerStatus.FAILED, PauseReason.WORKSPACE_ERROR
+        if phase == "complete" and pause is None:
+            return RunStatus.COMPLETED, WorkerStatus.DONE, None
+        if (
+            pause == str(PauseReason.TOKEN_FUSE)
+            or stop_reason == PauseReason.TOKEN_FUSE
+            or tokens >= int(self.config.max_total_tokens)
+        ):
+            return RunStatus.PAUSED, WorkerStatus.WAITING, PauseReason.TOKEN_FUSE
+        if pause in (str(PauseReason.TRANSIENT), str(PauseReason.CONTEXT_LENGTH)):
+            return RunStatus.PAUSED, WorkerStatus.WAITING, PauseReason(pause)
+        return RunStatus.PAUSED, WorkerStatus.WAITING, stop_reason
+
+    # ------------------------------------------------------------------
+    # Main execution lifecycle
+    # ------------------------------------------------------------------
+
+    def run(self) -> SingleAgentResult:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self._segment_start_mono = time.monotonic()
+
+        # 1. Warn-only launch / resume integrity audit (NEVER hard-blocks).
+        self._audit_launch_and_resume()
+
+        if self.config.resume and self.session_db.is_file():
+            saved_turns, saved_tokens = _read_saved_session_counters(self.session_db)
+            self._update_worker_snapshot(turns=saved_turns, total_tokens=saved_tokens)
+
+        self._persist_state(status=RunStatus.INITIALIZING)
+
+        # Install clean SIGINT / SIGTERM handlers when on the main thread.
+        in_main = threading.current_thread() is threading.main_thread()
+        prev_int = signal.getsignal(signal.SIGINT) if in_main else None
+        prev_term = signal.getsignal(signal.SIGTERM) if in_main else None
+
+        def _on_signal(_signum: int, _frame: Any) -> None:
+            self._signal_stop_requested = True
+            with self._lock:
+                if self._stop_reason is None:
+                    self._stop_reason = PauseReason.OPERATOR_STOP
+            self._stop_event.set()
+            self._cancel_event.set()
+
+        if in_main:
+            signal.signal(signal.SIGINT, _on_signal)
+            signal.signal(signal.SIGTERM, _on_signal)
+
+        # Resources tracked for guaranteed zero-leak teardown.
+        pf_rpc_server: PFRpcServer | None = None
+        git_rpc_server: GitRpcServer | None = None
+        mounted: MountedSession | None = None
+        tool_store: Store | None = None
+        rpc_store: Store | None = None
+        container: AgentContainer | None = None
+        container_removed = False
+        ctl_sock_tmp_dir: Path | None = None
+        rpc_sock_tmp_dir: Path | None = None
+
+        at_base_lock = threading.RLock()
+        at_base_containers: set[AgentContainer] = set()
+        at_base_container_chown: dict[AgentContainer, tuple[bool, tuple[str, ...]]] = {}
+
+        runs_as_root = False
+        container_uid: int | None = None
+        reclaim_exclude_paths: tuple[str, ...] = ()
+        passthrough_targets: tuple[str, ...] = ()
+
+        active_export_root: Path | None = None
+        final_ws_dir = self.run_dir / FINAL_WORKSPACE_DIRNAME
+        final_ws_exported = False
+        verification: VerificationResult | None = None
+        final_state: RunState | None = None
+        summary: SummaryMetrics | None = None
+        summary_path: Path | None = None
+        fatal_error = False
+
+        pf_trunk_frozen = threading.Event()
+        pf_freeze_reason = ""
+
+        def _cleanup_at_base_containers() -> None:
+            with at_base_lock:
+                ctrs = list(at_base_containers)
+                at_base_containers.clear()
+                chown_info = {c: at_base_container_chown.pop(c, (False, ())) for c in ctrs}
+            for ab_ctr in ctrs:
+                ab_root, ab_targets = chown_info.get(ab_ctr, (False, ()))
+                if ab_targets:
+                    _chown_root_owned_best_effort(
+                        ab_ctr,
+                        ab_targets,
+                        runs_as_root=ab_root,
+                        timeout_sec=3.0,
+                    )
+                with contextlib.suppress(Exception):
+                    ab_ctr.remove(force=True)
+
+        def _reclaim_and_remove_agent_container() -> None:
+            nonlocal container_removed
+            if container is None or container_removed:
+                return
+            if self.config.arm == Arm.PF:
+                _chown_container_paths_best_effort(
+                    container,
+                    (PF_TRACE_DIR,),
+                    runs_as_root=runs_as_root,
+                    timeout_sec=3.0,
+                )
+                if passthrough_targets:
+                    _chown_root_owned_best_effort(
+                        container,
+                        passthrough_targets,
+                        runs_as_root=runs_as_root,
+                        timeout_sec=5.0,
+                    )
+            else:
+                host_uid = os.getuid()
+                host_gid = os.getgid()
+                if host_uid != 0:
+                    needs_reclaim = runs_as_root or (container_uid is not None and container_uid != host_uid)
+                    if needs_reclaim:
+                        if reclaim_exclude_paths:
+                            _chown_worktree_owner_best_effort(
+                                container,
+                                self.spec.workdir,
+                                host_uid,
+                                host_gid,
+                                exclude_paths=reclaim_exclude_paths,
+                                timeout_sec=3.0,
+                            )
+                        else:
+                            _chown_container_paths_best_effort(
+                                container,
+                                (self.spec.workdir,),
+                                runs_as_root=True,
+                                host_uid=host_uid,
+                                host_gid=host_gid,
+                                timeout_sec=3.0,
+                            )
+            with contextlib.suppress(Exception):
+                container.remove(force=True)
+            container_removed = True
+
+        try:
+            runtime_dir = self.run_dir / "runtime"
+            bin_dir = runtime_dir / "bin"
+            native_bin_dir = Path(self.config.native_bin_dir).expanduser().resolve()
+
+            snapshot_cb: Callable[[], str]
+            workspace: Any
+            container_name_recorded: str | None = None
+
+            if self.config.arm == Arm.PF:
+                pf_state_dir = self.run_dir / PF_STATE_DIRNAME
+                store_db_path = pf_state_dir / STORE_DB_FILENAME
+                seed_dir = pf_state_dir / "seed"
+                mounts_dir = pf_state_dir / "mounts"
+                effective_policy_path = self.run_dir / EFFECTIVE_POLICY_FILENAME
+
+                agent_image, image_path, seed_info = self._prepare_seed_workspace(
+                    seed_dir,
+                    existing_state=store_db_path.is_file(),
+                )
+                store_db_path, active_policy_path = _init_pf_single_store(
+                    pf_state_dir,
+                    effective_policy_path,
+                    spec=self.spec,
+                    seed_dir=seed_dir,
+                    host_task_policy_path=self.config.host_task_policy_path,
+                    session_id=self.session_id,
+                    worker_id=self.worker_id,
+                )
+
+                _prepare_pf_single_bin_dir(bin_dir, native_bin_dir)
+
+                mounts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(mounts_dir, 0o700)
+                mountpoint = mounts_dir / self.worker_id
+                ensure_private_mount_parent(mountpoint)
+                mountpoint.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+                trace_dir = self.session_dir / "pf-trace"
+                trace_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(
+                    trace_dir,
+                    0o777 if (not self.config.use_local_workspace and self.effective_allow_other) else 0o755,
+                )
+
+                ctl_sock, ctl_sock_tmp_dir = _short_control_sock_path(
+                    pf_state_dir / "sessions" / self.session_id / "mount-ctl.sock"
+                )
+
+                if self.config.use_local_workspace:
+                    fuse_uid = os.getuid()
+                    fuse_gid = os.getgid()
+                    effective_user: str | None = None
+                    effective_home: str | None = None
+                    runs_as_root = False
+                    pf_rpc_sock, rpc_sock_tmp_dir = _short_control_sock_path(runtime_dir / "pf-rpc" / "pf.sock")
+                    pf_rpc_dir = pf_rpc_sock.parent
+                    rpc_sock_env_val = str(pf_rpc_sock)
+                    sock_mode = 0o600
+                    dir_mode = 0o700
+                else:
+                    if self.effective_allow_other and seed_info is not None:
+                        fuse_uid = seed_info.runtime_info.uid
+                        fuse_gid = seed_info.runtime_info.gid
+                        effective_user = None
+                        effective_home = None
+                    else:
+                        fuse_uid = os.getuid()
+                        fuse_gid = os.getgid()
+                        effective_user = f"{fuse_uid}:{fuse_gid}"
+                        effective_home = "/tmp"
+                    runs_as_root = effective_user is None and fuse_uid == 0
+                    pf_rpc_dir = runtime_dir / "pf-rpc"
+                    pf_rpc_sock = pf_rpc_dir / "pf.sock"
+                    rpc_sock_env_val = PF_RPC_SOCK
+                    sock_mode = 0o666 if self.effective_allow_other else 0o600
+                    dir_mode = 0o755 if self.effective_allow_other else 0o700
+
+                pf_rpc_server = PFRpcServer(
+                    pf_rpc_sock,
+                    session_dispatchers={},
+                    sock_mode=sock_mode,
+                    dir_mode=dir_mode,
+                ).start()
+
+                mounted = MountedSession(
+                    store_db_path,
+                    self.session_id,
+                    mountpoint,
+                    uid=fuse_uid,
+                    gid=fuse_gid,
+                    allow_other=(self.effective_allow_other if not self.config.use_local_workspace else False),
+                    fallback_to_private=True,
+                    host_task_policy_path=active_policy_path,
+                    control_sock=ctl_sock,
+                    shared_target_prefix=None,
+                )
+
+                def _reload_policy_cb() -> None:
+                    if mounted is not None and getattr(mounted, "control_sock", None) is not None:
+                        with contextlib.suppress(OSError, ValueError, RuntimeError):
+                            send_control_request(mounted.control_sock, {"op": "reload_policy"}, timeout=2.0)
+
+                # Open dedicated tool_store first to inspect seed_scratch entries for WP-4 passthrough & skip prefixes.
+                tool_store = Store(store_db_path, host_task_policy=active_policy_path)
+                seed_scratch_entries = tool_store.seed_scratch_entries()
+                workdir_for_trace = str(mountpoint) if self.config.use_local_workspace else self.spec.workdir
+                trace_skip_prefixes = build_trace_skip_prefixes(workdir_for_trace, seed_scratch_entries)
+
+                if self.config.use_local_workspace:
+                    mounted.start()
+                    rpc_store = Store(store_db_path, host_task_policy=active_policy_path)
+                    rpc_runner = ValidationRunner(
+                        rpc_store,
+                        self.session_id,
+                        mountpoint,
+                        boundary=mounted,
+                        trace_bin=str(bin_dir / "pf-trace"),
+                        trace_dir=trace_dir,
+                        trace_skip_prefixes=trace_skip_prefixes,
+                    )
+                    tool_runner = ValidationRunner(
+                        tool_store,
+                        self.session_id,
+                        mountpoint,
+                        boundary=mounted,
+                        trace_bin=str(bin_dir / "pf-trace"),
+                        trace_dir=trace_dir,
+                        trace_skip_prefixes=trace_skip_prefixes,
+                    )
+                    dispatcher = _LockedDispatcher(
+                        PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
+                        frozen_event=pf_trunk_frozen,
+                        freeze_reason_fn=lambda: pf_freeze_reason,
+                    )
+                    pf_rpc_server.register_session(self.session_id, dispatcher)
+
+                    def _pf_snap_local() -> str:
+                        with dispatcher.lock:
+                            raw = format_status_text(rpc_runner.status()).strip()
+                        bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+                        return build_pf_workspace_snapshot(lambda: bounded, board_list_fn=None)
+
+                    snapshot_cb = _pf_snap_local
+                    if self._workspace_override is not None:
+                        workspace = self._workspace_override
+                    else:
+                        local_env = {
+                            "PATH": f"{bin_dir}:{image_path}",
+                            "PF_WORKER_ID": self.worker_id,
+                            PF_SESSION_ENV: self.session_id,
+                            PF_RPC_SOCK_ENV: rpc_sock_env_val,
+                            PF_WORKSPACE_ROOT_ENV: str(mountpoint),
+                        }
+                        base_ws: Any = LocalToolWorkspace(
+                            mountpoint,
+                            fsop_bin=bin_dir / "pf-fsop",
+                            trace_bin=bin_dir / "pf-trace",
+                            trace_enabled=True,
+                            trace_dir=trace_dir,
+                            trace_skip_prefixes=trace_skip_prefixes,
+                            bash_timeout_sec=self.config.bash_timeout_sec,
+                            fsop_timeout_sec=self.config.fsop_timeout_sec,
+                            activity_recorder=tool_runner.recorder,
+                            boundary=mounted,
+                            snapshot_callback=_pf_snap_local,
+                            expose_act_id=True,
+                            extra_env=local_env,
+                        )
+                        workspace = PFAnnotatedToolWorkspace(base_ws, tool_store, self.session_id, str(mountpoint))
+                else:
+                    assert agent_image is not None
+                    ac_mounts = seed_info.anti_cheat_mounts if seed_info is not None else ()
+                    passthrough_mounts: list[MountSpec] = []
+                    passthrough_target_list: list[str] = []
+                    if self.effective_allow_other and seed_scratch_entries:
+                        scratch_root = tool_store.session_scratch_dir(self.session_id)
+                        for rel, host_src in select_passthrough_dep_entries(seed_scratch_entries, scratch_root):
+                            target = posixpath.join(self.spec.workdir, rel)
+                            passthrough_mounts.append(
+                                MountSpec(source=str(host_src), target=target, read_only=False)
+                            )
+                            passthrough_target_list.append(target)
+                    passthrough_targets = tuple(passthrough_target_list)
+
+                    # Strictly NO board RPC mount and NO PF_SHARED_DIR mount in single-agent mode!
+                    base_extra_mounts = (
+                        MountSpec(source=str(bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
+                        MountSpec(source=str(pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
+                        MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                    )
+                    all_extra_mounts = base_extra_mounts + tuple(passthrough_mounts)
+                    extra_env: dict[str, str] = {
+                        "PATH": f"{CONTAINER_BIN_DIR}:{image_path}",
+                        "PF_WORKER_ID": self.worker_id,
+                        PF_SESSION_ENV: self.session_id,
+                        PF_RPC_SOCK_ENV: rpc_sock_env_val,
+                        PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
+                    }
+                    if effective_home is not None:
+                        extra_env["HOME"] = effective_home
+
+                    cname = _build_single_container_name(Arm.PF, self.config.run_id, self.worker_id)
+                    container_name_recorded = cname
+
+                    if self.effective_allow_other:
+                        mounted.start()
+                        container = self.adapter.start_agent_container(
+                            self.spec,
+                            mountpoint,
+                            container_name=cname,
+                            allow_internet=self.config.allow_internet,
+                            host_user_fallback=False,
+                            run_id=self.config.run_id,
+                            arm=Arm.PF,
+                            worker_id=self.worker_id,
+                            session_id=self.session_id,
+                            extra_mounts=all_extra_mounts,
+                            extra_env=extra_env,
+                            protect_anti_cheat=bool(ac_mounts),
+                            image=agent_image,
+                            runtime_info=seed_info.runtime_info if seed_info is not None else None,
+                            cap_add=("SYS_PTRACE",),
+                            security_opt=("seccomp=unconfined",),
+                        )
+                    else:
+                        container = self.adapter.start_agent_container(
+                            self.spec,
+                            mountpoint,
+                            container_name=cname,
+                            allow_internet=self.config.allow_internet,
+                            host_user_fallback=True,
+                            run_id=self.config.run_id,
+                            arm=Arm.PF,
+                            worker_id=self.worker_id,
+                            session_id=self.session_id,
+                            extra_mounts=base_extra_mounts,
+                            extra_env=extra_env,
+                            protect_anti_cheat=bool(ac_mounts),
+                            image=agent_image,
+                            runtime_info=seed_info.runtime_info if seed_info is not None else None,
+                            cap_add=("SYS_PTRACE",),
+                            security_opt=("seccomp=unconfined",),
+                            workspace_bind_propagation="rslave",
+                        )
+                        mounted.start()
+
+                    assert container.container_id is not None
+                    rpc_store = Store(store_db_path, host_task_policy=active_policy_path)
+
+                    exec_prefix: list[str] = [self.adapter.docker_bin, "exec", "-i"]
+                    if effective_user is not None:
+                        exec_prefix.extend(["--user", effective_user])
+                    if effective_home is not None:
+                        exec_prefix.extend(["-e", f"HOME={effective_home}"])
+                    exec_prefix.extend(["-w", self.spec.workdir, container.container_id])
+
+                    def _on_at_base_created(
+                        ctr: AgentContainer,
+                        ab_runs_as_root: bool,
+                        ab_targets: tuple[str, ...],
+                    ) -> None:
+                        with at_base_lock:
+                            at_base_containers.add(ctr)
+                            if ab_targets:
+                                at_base_container_chown[ctr] = (ab_runs_as_root, ab_targets)
+
+                    def _on_at_base_removed(ctr: AgentContainer) -> None:
+                        with at_base_lock:
+                            at_base_containers.discard(ctr)
+                            at_base_container_chown.pop(ctr, None)
+
+                    at_base_runner = make_container_at_base_runner(
+                        adapter=self.adapter,
+                        spec=self.spec,
+                        agent_image=agent_image,
+                        pf_state_dir=pf_state_dir,
+                        run_id=self.config.run_id,
+                        worker_id=self.worker_id,
+                        session_id=self.session_id,
+                        fuse_uid=fuse_uid,
+                        fuse_gid=fuse_gid,
+                        effective_user=effective_user,
+                        effective_home=effective_home,
+                        effective_allow_other=self.effective_allow_other,
+                        allow_internet=self.config.allow_internet,
+                        ac_mounts=ac_mounts,
+                        on_container_created=_on_at_base_created,
+                        on_container_removed=_on_at_base_removed,
+                    )
+
+                    rpc_runner = ValidationRunner(
+                        rpc_store,
+                        self.session_id,
+                        self.spec.workdir,
+                        boundary=mounted,
+                        trace_bin=CONTAINER_TRACE_BIN,
+                        trace_dir=trace_dir,
+                        container_trace_dir=PF_TRACE_DIR,
+                        trace_skip_prefixes=trace_skip_prefixes,
+                        exec_prefix=exec_prefix,
+                        at_base_runner=at_base_runner,
+                        allow_other_snapshots=self.effective_allow_other,
+                    )
+                    tool_runner = ValidationRunner(
+                        tool_store,
+                        self.session_id,
+                        self.spec.workdir,
+                        boundary=mounted,
+                        trace_bin=CONTAINER_TRACE_BIN,
+                        trace_dir=trace_dir,
+                        container_trace_dir=PF_TRACE_DIR,
+                        trace_skip_prefixes=trace_skip_prefixes,
+                        exec_prefix=exec_prefix,
+                        at_base_runner=at_base_runner,
+                        allow_other_snapshots=self.effective_allow_other,
+                    )
+
+                    dispatcher = _LockedDispatcher(
+                        PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
+                        frozen_event=pf_trunk_frozen,
+                        freeze_reason_fn=lambda: pf_freeze_reason,
+                    )
+                    pf_rpc_server.register_session(self.session_id, dispatcher)
+
+                    def _pf_snap_docker() -> str:
+                        with dispatcher.lock:
+                            raw = format_status_text(rpc_runner.status()).strip()
+                        bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+                        return build_pf_workspace_snapshot(lambda: bounded, board_list_fn=None)
+
+                    snapshot_cb = _pf_snap_docker
+                    if self._workspace_override is not None:
+                        workspace = self._workspace_override
+                    else:
+                        base_ws = ContainerToolWorkspace(
+                            container.container_id,
+                            workdir=self.spec.workdir,
+                            user=effective_user,
+                            home=effective_home,
+                            fsop_bin=CONTAINER_FSOP_BIN,
+                            trace_bin=CONTAINER_TRACE_BIN,
+                            trace_enabled=True,
+                            host_trace_dir=trace_dir,
+                            container_trace_dir=PF_TRACE_DIR,
+                            trace_skip_prefixes=trace_skip_prefixes,
+                            bash_timeout_sec=self.config.bash_timeout_sec,
+                            fsop_timeout_sec=self.config.fsop_timeout_sec,
+                            activity_recorder=tool_runner.recorder,
+                            boundary=mounted,
+                            snapshot_callback=_pf_snap_docker,
+                            expose_act_id=True,
+                            allowed_bind_mounts=tuple(m.target for m in ac_mounts),
+                        )
+                        workspace = PFAnnotatedToolWorkspace(
+                            base_ws,
+                            tool_store,
+                            self.session_id,
+                            self.spec.workdir,
+                        )
+
+                active_export_root = mountpoint
+            else:
+                # Git arm: bare.git (main initial seed) + worktrees/w1 + GitRpcServer + pf-fsop (NO pf/pf-trace/board).
+                git_state_dir = self.run_dir / GIT_STATE_DIRNAME
+                bare_repo_dir = git_state_dir / "bare.git"
+                seed_dir = git_state_dir / "seed"
+                events_log_path = git_state_dir / GIT_EVENTS_FILENAME
+
+                agent_image, image_path, seed_info = self._prepare_seed_workspace(
+                    seed_dir,
+                    existing_state=bare_repo_dir.exists(),
+                )
+                bare_repo_dir, _wt_repo_dir, wt_dir = _init_git_single_workspace(
+                    git_state_dir,
+                    seed_dir,
+                    slug=self.spec.slug,
+                    worker_id=self.worker_id,
+                )
+                _prepare_git_single_bin_dir(
+                    bin_dir,
+                    native_bin_dir,
+                    install_git_shim=not self.config.use_local_workspace,
+                )
+
+                def _git_snap() -> str:
+                    if not wt_dir.is_dir():
+                        return build_git_workspace_snapshot(lambda: "", board_list_fn=None)
+                    proc = _run_host_git(["status", "-s"], cwd=wt_dir, timeout_sec=15.0, check=False)
+                    raw = (proc.stdout or proc.stderr).strip()
+                    bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
+                    return build_git_workspace_snapshot(lambda: bounded, board_list_fn=None)
+
+                snapshot_cb = _git_snap
+                active_export_root = wt_dir
+
+                if self.config.use_local_workspace:
+                    if self._workspace_override is not None:
+                        workspace = self._workspace_override
+                    else:
+                        workspace = LocalToolWorkspace(
+                            wt_dir,
+                            fsop_bin=bin_dir / "pf-fsop",
+                            trace_bin=bin_dir / "pf-trace",
+                            trace_enabled=False,
+                            bash_timeout_sec=self.config.bash_timeout_sec,
+                            fsop_timeout_sec=self.config.fsop_timeout_sec,
+                            snapshot_callback=_git_snap,
+                            extra_env={"PATH": f"{bin_dir}:{image_path}"},
+                        )
+                else:
+                    assert agent_image is not None
+                    git_rpc_dir = runtime_dir / "git-rpc"
+                    git_rpc_sock = git_rpc_dir / "git.sock"
+                    git_rpc_server = GitRpcServer(
+                        git_rpc_sock,
+                        container_workdir=self.spec.workdir,
+                        events_log_path=events_log_path,
+                        bare_repo_dir=bare_repo_dir,
+                        socket_mode=0o666,
+                    ).start()
+                    git_rpc_server.register_worker(self.worker_id, wt_dir)
+
+                    host_uid = os.getuid()
+                    host_gid = os.getgid()
+                    effective_user = f"{host_uid}:{host_gid}" if self.host_user_fallback else None
+                    effective_home = "/tmp" if self.host_user_fallback else None
+                    if self.host_user_fallback:
+                        container_uid = host_uid
+                        container_gid = host_gid
+                        runs_as_root = host_uid == 0
+                    elif seed_info is not None:
+                        container_uid = seed_info.runtime_info.uid
+                        container_gid = seed_info.runtime_info.gid
+                        runs_as_root = container_uid == 0
+                    else:
+                        container_uid = 0
+                        container_gid = 0
+                        runs_as_root = True
+
+                    needs_uid_reclaim = container_uid != host_uid
+                    needs_container_ownership = False
+                    if not self.host_user_fallback and container_uid != 0 and container_uid != host_uid:
+                        info = seed_info.runtime_info if seed_info is not None else None
+                        if info is None or info.workdir_mode is None:
+                            needs_container_ownership = True
+                        else:
+                            wd_uid = info.workdir_uid if info.workdir_uid is not None else 0
+                            wd_gid = info.workdir_gid if info.workdir_gid is not None else 0
+                            needs_container_ownership = is_dir_writable_by(
+                                info.workdir_mode, wd_uid, wd_gid, container_uid, container_gid
+                            )
+
+                    # Strictly NO board mount/env, NO pf/pf-trace!
+                    git_extra_mounts = (
+                        MountSpec(source=str(bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
+                        MountSpec(source=str(git_rpc_dir), target=GIT_RPC_DIR, read_only=False),
+                    )
+                    git_extra_env: dict[str, str] = {
+                        "PATH": f"{CONTAINER_BIN_DIR}:{image_path}",
+                        "PF_WORKER_ID": self.worker_id,
+                        PF_SESSION_ENV: self.session_id,
+                    }
+                    if effective_home is not None:
+                        git_extra_env["HOME"] = effective_home
+
+                    ac_mounts = seed_info.anti_cheat_mounts if seed_info is not None else ()
+                    cname = _build_single_container_name(Arm.GIT, self.config.run_id, self.worker_id)
+                    container_name_recorded = cname
+
+                    container = self.adapter.start_agent_container(
+                        self.spec,
+                        wt_dir,
+                        container_name=cname,
+                        allow_internet=self.config.allow_internet,
+                        host_user_fallback=self.host_user_fallback,
+                        run_id=self.config.run_id,
+                        arm=Arm.GIT,
+                        worker_id=self.worker_id,
+                        session_id=self.session_id,
+                        extra_mounts=git_extra_mounts,
+                        extra_env=git_extra_env,
+                        protect_anti_cheat=bool(ac_mounts),
+                        image=agent_image,
+                        runtime_info=seed_info.runtime_info if seed_info is not None else None,
+                    )
+                    assert container.container_id is not None
+
+                    ac_targets = tuple(m.target for m in ac_mounts)
+                    reclaim_exclude_paths = ac_targets
+                    norm_wd = posixpath.normpath(self.spec.workdir)
+                    wd_posix = PurePosixPath(norm_wd)
+                    ac_relpaths = tuple(
+                        PurePosixPath(posixpath.normpath(t)).relative_to(wd_posix).as_posix()
+                        for t in ac_targets
+                        if PurePosixPath(posixpath.normpath(t)) != wd_posix
+                        and PurePosixPath(posixpath.normpath(t)).is_relative_to(wd_posix)
+                    )
+
+                    reclaim_cb: Callable[[Sequence[str]], bool] | None = None
+                    if needs_uid_reclaim:
+
+                        def _reclaim_cb(
+                            container_paths: Sequence[str],
+                            _ctr: AgentContainer = container,
+                            _ac_targets: tuple[str, ...] = ac_targets,
+                            _wd: str = norm_wd,
+                            _host_uid: int = host_uid,
+                            _host_gid: int = host_gid,
+                        ) -> bool:
+                            if (
+                                len(container_paths) == 1
+                                and posixpath.normpath(container_paths[0]) == _wd
+                                and _ac_targets
+                            ):
+                                return _chown_worktree_owner_best_effort(
+                                    _ctr,
+                                    _wd,
+                                    _host_uid,
+                                    _host_gid,
+                                    exclude_paths=_ac_targets,
+                                )
+                            return _chown_container_paths_best_effort(
+                                _ctr,
+                                container_paths,
+                                runs_as_root=True,
+                                host_uid=_host_uid,
+                                host_gid=_host_gid,
+                            )
+
+                        reclaim_cb = _reclaim_cb
+
+                    grant_cb: Callable[[], bool] | None = None
+                    if needs_container_ownership:
+                        grant_excludes = (posixpath.join(norm_wd, ".git"), *ac_targets)
+                        _chown_worktree_owner_best_effort(
+                            container,
+                            norm_wd,
+                            container_uid,
+                            container_gid,
+                            exclude_paths=grant_excludes,
+                        )
+
+                        def _grant_cb(
+                            _ctr: AgentContainer = container,
+                            _wd: str = norm_wd,
+                            _uid: int = container_uid,
+                            _gid: int = container_gid,
+                            _excludes: tuple[str, ...] = grant_excludes,
+                            _host_uid: int = host_uid,
+                        ) -> bool:
+                            return _chown_worktree_owner_best_effort(
+                                _ctr,
+                                _wd,
+                                _uid,
+                                _gid,
+                                exclude_paths=_excludes,
+                                only_uid=_host_uid,
+                            )
+
+                        grant_cb = _grant_cb
+
+                    if reclaim_cb is not None or grant_cb is not None or ac_relpaths:
+                        git_rpc_server.register_worker(
+                            self.worker_id,
+                            wt_dir,
+                            reclaim_ownership=reclaim_cb,
+                            grant_ownership=grant_cb,
+                            exclude_relpaths=ac_relpaths,
+                        )
+
+                    if self._workspace_override is not None:
+                        workspace = self._workspace_override
+                    else:
+                        workspace = ContainerToolWorkspace(
+                            container.container_id,
+                            workdir=self.spec.workdir,
+                            user=effective_user,
+                            home=effective_home,
+                            fsop_bin=CONTAINER_FSOP_BIN,
+                            trace_bin=CONTAINER_TRACE_BIN,
+                            trace_enabled=False,
+                            bash_timeout_sec=self.config.bash_timeout_sec,
+                            fsop_timeout_sec=self.config.fsop_timeout_sec,
+                            snapshot_callback=_git_snap,
+                            allowed_bind_mounts=tuple(m.target for m in ac_mounts),
+                        )
+
+            if self.config.on_workspace_ready is not None:
+                self.config.on_workspace_ready(workspace)
+
+            # Update status to RUNNING before launching the host loop.
+            self._update_worker_snapshot(
+                status=WorkerStatus.RUNNING,
+                container_name=container_name_recorded,
+                clear_pause=True,
+            )
+            self._persist_state(status=RunStatus.RUNNING)
+
+            wall_start_mono = time.monotonic()
+            wall_deadline = wall_start_mono + float(self.config.wall_timeout_sec)
+
+            if callable(getattr(workspace, "configure_cancellation", None)):
+                workspace.configure_cancellation(
+                    cancel_event=self._cancel_event,
+                    wall_deadline=wall_deadline,
+                )
+
+            def _should_pause() -> bool:
+                return (
+                    self._signal_stop_requested
+                    or self._stop_event.is_set()
+                    or time.monotonic() >= wall_deadline
+                )
+
+            def _pause_reason() -> str | None:
+                with self._lock:
+                    if self._stop_reason is not None:
+                        return str(self._stop_reason)
+                if time.monotonic() >= wall_deadline:
+                    return str(PauseReason.WALL_TIMEOUT)
+                if self._signal_stop_requested:
+                    return str(PauseReason.OPERATOR_STOP)
+                return None
+
+            def _on_progress(turns_now: int, tokens_now: int) -> None:
+                self._update_worker_snapshot(turns=int(turns_now), total_tokens=int(tokens_now))
+                if int(tokens_now) >= int(self.config.max_total_tokens) and not self._stop_event.is_set():
+                    with self._lock:
+                        if self._stop_reason is None:
+                            self._stop_reason = PauseReason.TOKEN_FUSE
+                    self._stop_event.set()
+                    self._cancel_event.set()
+                self._persist_state(status=RunStatus.RUNNING)
+
+            session_transport = _bind_cancellable_transport(self.config.transport, _should_pause)
+
+            # Symmetric neutral prompts with pinned original task context across Tier-2 compactions.
+            system_prompt = build_single_agent_system_prompt(self.config.arm)
+            task_prompt = build_single_agent_task_prompt(self.spec)
+            pinned_task_context = f"{ORIGINAL_TASK_HEADER}\n\n{task_prompt}"
+
+            has_saved_ckpt = self.config.resume and _has_saved_session_checkpoint(self.session_db)
+            session_task: str | None = None if has_saved_ckpt else task_prompt
+
+            remaining_wall = max(0.0, wall_deadline - time.monotonic())
+            session_state = run_session(
+                self.session_dir,
+                self.config.provider,
+                workspace,
+                task=session_task,
+                transport=session_transport,
+                wait=self.config.wait,
+                system=system_prompt,
+                snapshot_callback=snapshot_cb,
+                compact_threshold_tokens=self.config.compact_threshold_tokens,
+                compact_tail_tokens=self.config.compact_tail_tokens,
+                wall_timeout_sec=remaining_wall,
+                acknowledge_uncertain=self.config.acknowledge_uncertain,
+                renew_paused_fuse=self.config.resume,
+                pause_requested=_should_pause,
+                pause_reason_fn=_pause_reason,
+                on_progress=_on_progress,
+                git_commit_short=self.git_commit_short,
+                pinned_task_context=pinned_task_context,
+            )
+
+            self._merge_warnings(session_state.get("warnings") or ())
+            final_turns = int(session_state.get("turns") or 0)
+            final_tokens = int(session_state.get("total_tokens") or 0)
+
+            run_status, worker_status, pause_reason = self._resolve_terminal_status(session_state)
+            self._update_worker_snapshot(
+                status=worker_status,
+                pause_reason=pause_reason,
+                clear_pause=(pause_reason is None),
+                turns=final_turns,
+                total_tokens=final_tokens,
+            )
+
+            # Quiescence: freeze & stop RPC servers, clean up at_base & agent containers FIRST.
+            pf_freeze_reason = str(pause_reason or run_status)
+            pf_trunk_frozen.set()
+            if pf_rpc_server is not None:
+                with contextlib.suppress(Exception):
+                    pf_rpc_server.stop()
+                pf_rpc_server = None
+            if git_rpc_server is not None:
+                with contextlib.suppress(Exception):
+                    git_rpc_server.freeze_trunk(pf_freeze_reason)
+                with contextlib.suppress(Exception):
+                    git_rpc_server.close()
+                git_rpc_server = None
+
+            _cleanup_at_base_containers()
+            _reclaim_and_remove_agent_container()
+
+            # Direct live-workspace final export (NO forced git commit or pf publish required!).
+            if run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) and active_export_root is not None:
+                if self.config.arm == Arm.PF:
+                    if mounted is not None:
+                        mounted.freeze()
+                    _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=False)
+                else:
+                    _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=True)
+                final_ws_exported = True
+
+            # Unmount FUSE & close stores cleanly before WAL checkpoint and verification.
+            if mounted is not None:
+                with contextlib.suppress(Exception):
+                    mounted.stop()
+                mounted = None
+            if tool_store is not None:
+                with contextlib.suppress(Exception):
+                    tool_store.close()
+                tool_store = None
+            if rpc_store is not None:
+                with contextlib.suppress(Exception):
+                    rpc_store.close()
+                rpc_store = None
+
+            if self.config.arm == Arm.PF:
+                _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+            _checkpoint_sqlite_wal(self.session_db)
+
+            # Run clean separate Harbor verifier (or injected verifier_fn) on live exported workspace.
+            if final_ws_exported and not self.config.skip_verifier:
+                verifier_root = self.run_dir / VERIFIER_DIRNAME
+                if self.config.verifier_fn is not None:
+                    raw_ver = self.config.verifier_fn(final_ws_dir)
+                    if isinstance(raw_ver, VerificationResult):
+                        verification = raw_ver
+                    elif raw_ver is not None:
+                        reward_val = float(raw_ver)
+                        verification = VerificationResult(
+                            reward=reward_val,
+                            verified=True,
+                            exit_code=0 if reward_val > 0.0 else 1,
+                        )
+                else:
+                    verification = self.adapter.verify_workspace(
+                        self.spec,
+                        final_ws_dir,
+                        log_dir=verifier_root / "logs",
+                        allow_internet=self.config.allow_internet,
+                        run_id=self.config.run_id,
+                        arm=self.config.arm,
+                    )
+                if verification is not None:
+                    ver_payload = {
+                        "verification": verification.to_dict(),
+                        "outcome_metrics": verification.to_outcome_metrics(
+                            cap_reached=(run_status == RunStatus.CAP_REACHED)
+                        ).to_dict(),
+                    }
+                    _atomic_write_text(
+                        verifier_root / "verification.json",
+                        json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                    )
+
+            ended_at = utc_now_iso()
+            wall_clock_ms = self._current_wall_ms()
+            pending_final_state = self._snapshot_run_state(
+                status=run_status,
+                pause_reason=pause_reason,
+                ended_at=ended_at,
+            )
+            summary, summary_path = write_summary_metrics(
+                self.run_dir,
+                run_state=pending_final_state,
+                verification=verification,
+                wall_clock_ms=wall_clock_ms,
+            )
+            final_state = self._persist_run_state_snapshot(pending_final_state)
+        except BaseException:
+            fatal_error = True
+            raise
+        finally:
+            if in_main:
+                if prev_int is not None:
+                    signal.signal(signal.SIGINT, prev_int)
+                if prev_term is not None:
+                    signal.signal(signal.SIGTERM, prev_term)
+
+            pf_trunk_frozen.set()
+            if pf_rpc_server is not None:
+                with contextlib.suppress(Exception):
+                    pf_rpc_server.stop()
+            if git_rpc_server is not None:
+                with contextlib.suppress(Exception):
+                    git_rpc_server.close()
+            _cleanup_at_base_containers()
+            _reclaim_and_remove_agent_container()
+            if mounted is not None:
+                with contextlib.suppress(Exception):
+                    mounted.stop()
+            if tool_store is not None:
+                with contextlib.suppress(Exception):
+                    tool_store.close()
+            if rpc_store is not None:
+                with contextlib.suppress(Exception):
+                    rpc_store.close()
+            if ctl_sock_tmp_dir is not None:
+                shutil.rmtree(ctl_sock_tmp_dir, ignore_errors=True)
+            if rpc_sock_tmp_dir is not None:
+                shutil.rmtree(rpc_sock_tmp_dir, ignore_errors=True)
+
+            if self.config.arm == Arm.PF:
+                _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+            _checkpoint_sqlite_wal(self.session_db)
+
+            if fatal_error and final_state is None:
+                with contextlib.suppress(Exception):
+                    err_reason = self._stop_reason or PauseReason.WORKSPACE_ERROR
+                    self._update_worker_snapshot(
+                        status=WorkerStatus.FAILED,
+                        pause_reason=err_reason,
+                    )
+                    self._persist_state(
+                        status=RunStatus.FAILED,
+                        pause_reason=err_reason,
+                        ended_at=utc_now_iso(),
+                    )
+
+        assert final_state is not None
+        assert summary is not None
+        assert summary_path is not None
+        return SingleAgentResult(
+            run_id=final_state.run_id,
+            task_slug=final_state.task_slug,
+            arm=final_state.arm,
+            run_dir=self.run_dir,
+            run_state=final_state,
+            summary=summary,
+            summary_path=summary_path,
+            final_workspace_dir=final_ws_dir if final_ws_exported else None,
+            verification=verification,
+            warnings=final_state.warnings,
+            turns=int(final_state.workers[0].turns) if final_state.workers else 0,
+            total_tokens=int(final_state.workers[0].total_tokens) if final_state.workers else 0,
+            wall_clock_ms=int(summary.cost_timing.wall_clock_ms),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Public entrypoint
+# ---------------------------------------------------------------------------
+
+
+def run_single_agent(
+    task_dir: Path | str,
+    arm: Arm | str,
+    run_dir: Path | str,
+    run_id: str | None = None,
+    model: str | None = None,
+    *,
+    provider: Provider | None = None,
+    provider_name: str | None = None,
+    config_path: Path | str | None = None,
+    reasoning_effort: str | None = None,
+    reasoning_summary: str | None = None,
+    compact_threshold_tokens: int | None = None,
+    compact_tail_tokens: int | None = DEFAULT_COMPACT_TAIL_TOKENS,
+    wall_timeout_sec: float | None = None,
+    max_total_tokens: int | None = None,
+    max_request_seconds: float | None = None,
+    allow_internet: bool = False,
+    host_user_fallback: bool | None = None,
+    host_task_policy_path: Path | str | None = None,
+    native_bin_dir: Path | str = DEFAULT_HOST_NATIVE_BIN_DIR,
+    bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
+    fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
+    skip_verifier: bool = False,
+    resume: bool = False,
+    acknowledge_uncertain: bool = False,
+    tasks_root: Path | str = DEFAULT_TASKS_ROOT,
+    repo_root: str | None = None,
+    git_commit_short: str | None = None,
+    git_dirty: bool | None = None,
+    transport: Callable[..., dict[str, Any]] = send,
+    wait: Callable[[float], None] = time.sleep,
+    adapter: HarborAdapter | None = None,
+    spec: HarborTaskSpec | None = None,
+    workspace_override: Any = None,
+    use_local_workspace: bool = False,
+    seed_dir_override: Path | str | None = None,
+    verifier_fn: Callable[[Path], VerificationResult | float | None] | None = None,
+    on_workspace_ready: Callable[[Any], None] | None = None,
+) -> SingleAgentResult:
+    """Execute or resume a strictly symmetric single-agent (`--mode single`) run."""
+    resolved_arm = _coerce_arm(arm)
+    resolved_task_dir = (
+        Path(task_dir).expanduser().resolve()
+        if spec is not None
+        else resolve_task_dir(task_dir, tasks_root=Path(tasks_root))
+    )
+    resolved_run_id = run_id or default_run_id(resolved_arm)
+    resolved_run_dir = Path(run_dir).expanduser().resolve()
+    resolved_tail = (
+        DEFAULT_COMPACT_TAIL_TOKENS if compact_tail_tokens is None else int(compact_tail_tokens)
+    )
+    resolved_wall = (
+        float(DEFAULT_WALL_TIMEOUT_SEC) if wall_timeout_sec is None else float(wall_timeout_sec)
+    )
+    resolved_max_tokens = (
+        DEFAULT_MAX_TOTAL_TOKENS if max_total_tokens is None else int(max_total_tokens)
+    )
+    resolved_provider = _resolve_single_provider(
+        provider=provider,
+        model=model,
+        provider_name=provider_name,
+        config_path=config_path,
+        reasoning_effort=reasoning_effort,
+        reasoning_summary=reasoning_summary,
+        compact_threshold_tokens=compact_threshold_tokens,
+        compact_tail_tokens=resolved_tail,
+        max_request_seconds=max_request_seconds,
+    )
+    resolved_policy = (
+        Path(host_task_policy_path).expanduser().resolve()
+        if host_task_policy_path is not None
+        else None
+    )
+    resolved_seed_override = (
+        Path(seed_dir_override).expanduser().resolve()
+        if seed_dir_override is not None
+        else None
+    )
+
+    cfg = SingleAgentConfig(
+        task_dir=resolved_task_dir,
+        arm=resolved_arm,
+        run_dir=resolved_run_dir,
+        run_id=resolved_run_id,
+        provider=resolved_provider,
+        wall_timeout_sec=resolved_wall,
+        max_total_tokens=resolved_max_tokens,
+        allow_internet=bool(allow_internet),
+        host_user_fallback=host_user_fallback,
+        host_task_policy_path=resolved_policy,
+        compact_threshold_tokens=compact_threshold_tokens,
+        compact_tail_tokens=resolved_tail,
+        native_bin_dir=Path(native_bin_dir).expanduser().resolve(),
+        bash_timeout_sec=float(bash_timeout_sec),
+        fsop_timeout_sec=float(fsop_timeout_sec),
+        skip_verifier=bool(skip_verifier),
+        resume=bool(resume),
+        acknowledge_uncertain=bool(acknowledge_uncertain),
+        repo_root=repo_root,
+        git_commit_short=git_commit_short,
+        git_dirty=git_dirty,
+        use_local_workspace=bool(use_local_workspace),
+        seed_dir_override=resolved_seed_override,
+        transport=transport,
+        wait=wait,
+        verifier_fn=verifier_fn,
+        on_workspace_ready=on_workspace_ready,
+    )
+    return _SingleAgentRunner(
+        cfg,
+        adapter=adapter,
+        spec=spec,
+        workspace_override=workspace_override,
+    ).run()
+
+
+__all__ = [
+    "FINAL_WORKSPACE_DIRNAME",
+    "PF_SINGLE_ALLOWED_BINS",
+    "SINGLE_AGENT_WORKER_ID",
+    "SingleAgentConfig",
+    "SingleAgentResult",
+    "run_single_agent",
+]
