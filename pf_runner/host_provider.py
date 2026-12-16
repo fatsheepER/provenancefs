@@ -281,10 +281,48 @@ RESPONSES_TOOLS = responses_tools(TOOLS)
 # ---------------------------------------------------------------------------
 
 
+OBSERVED_RESPONSE_HEADER_ALLOWLIST: tuple[str, ...] = (
+    "x-request-id",
+    "openai-version",
+    "openai-processing-ms",
+)
+
+
 def _valid_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
+
+
+def _valid_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _capture_whitelisted_response_headers(headers: Any, observed: dict[str, Any]) -> None:
+    """Record ONLY non-secret whitelisted provider response headers into `observed`."""
+    if headers is None:
+        return
+    captured: dict[str, str] = {}
+    existing = observed.get("response_headers")
+    if isinstance(existing, dict):
+        for k, v in existing.items():
+            lk = str(k).strip().lower()
+            if lk in OBSERVED_RESPONSE_HEADER_ALLOWLIST and isinstance(v, str) and v.strip():
+                captured[lk] = v.strip()
+    items: list[tuple[Any, Any]] = []
+    if hasattr(headers, "items") and callable(headers.items):
+        with contextlib.suppress(Exception):
+            items = list(headers.items())
+    for raw_k, raw_v in items:
+        lk = str(raw_k).strip().lower()
+        if lk in OBSERVED_RESPONSE_HEADER_ALLOWLIST and raw_v is not None:
+            val = str(raw_v).strip()
+            if val:
+                captured[lk] = val
+    if captured:
+        observed["response_headers"] = captured
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,10 +335,24 @@ class ModelUsage:
     reasoning_tokens: int = 0
     total_tokens: int = 0
     cost: float | None = None
+    cache_write_tokens: int = 0
+    cache_write_ttl_30m_tokens: int = 0
+    cache_write_ttl_12h_tokens: int = 0
+    billing_source: str | None = None
+    opencode_list_cost: float | None = None
+    opencode_allowance: float | None = None
 
     @property
     def uncached_input_tokens(self) -> int:
         return max(0, self.input_tokens - self.cached_tokens)
+
+    @property
+    def regular_uncached_input_tokens(self) -> int:
+        return max(0, self.input_tokens - self.cached_tokens - self.cache_write_tokens)
+
+    @property
+    def visible_output_tokens(self) -> int:
+        return max(0, self.output_tokens - self.reasoning_tokens)
 
     @property
     def fuse_charge(self) -> int:
@@ -314,9 +366,28 @@ class ModelUsage:
     def __add__(self, other: ModelUsage) -> ModelUsage:
         if not isinstance(other, ModelUsage):
             return NotImplemented
+        # Blank-when-missing invariant (DEF-1.1-02): never fold `None + 0.0 -> 0.0`.
         combined_cost = (
-            None if self.cost is None and other.cost is None else (self.cost or 0.0) + (other.cost or 0.0)
+            (self.cost + other.cost) if (self.cost is not None and other.cost is not None) else None
         )
+        combined_oc_list = (
+            (self.opencode_list_cost + other.opencode_list_cost)
+            if (self.opencode_list_cost is not None and other.opencode_list_cost is not None)
+            else None
+        )
+        combined_oc_allowance = (
+            (self.opencode_allowance + other.opencode_allowance)
+            if (self.opencode_allowance is not None and other.opencode_allowance is not None)
+            else None
+        )
+        if self.billing_source == other.billing_source:
+            combined_billing = self.billing_source
+        elif self.billing_source is None:
+            combined_billing = other.billing_source
+        elif other.billing_source is None:
+            combined_billing = self.billing_source
+        else:
+            combined_billing = "mixed"
         return ModelUsage(
             input_tokens=self.input_tokens + other.input_tokens,
             output_tokens=self.output_tokens + other.output_tokens,
@@ -324,6 +395,12 @@ class ModelUsage:
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
             total_tokens=self.total_tokens + other.total_tokens,
             cost=combined_cost,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+            cache_write_ttl_30m_tokens=self.cache_write_ttl_30m_tokens + other.cache_write_ttl_30m_tokens,
+            cache_write_ttl_12h_tokens=self.cache_write_ttl_12h_tokens + other.cache_write_ttl_12h_tokens,
+            billing_source=combined_billing,
+            opencode_list_cost=combined_oc_list,
+            opencode_allowance=combined_oc_allowance,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -331,13 +408,25 @@ class ModelUsage:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cached_tokens": self.cached_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
             "reasoning_tokens": self.reasoning_tokens,
             "total_tokens": self.total_tokens,
             "uncached_input_tokens": self.uncached_input_tokens,
+            "regular_uncached_input_tokens": self.regular_uncached_input_tokens,
+            "visible_output_tokens": self.visible_output_tokens,
             "fuse_charge": self.fuse_charge,
         }
+        if self.cache_write_ttl_30m_tokens or self.cache_write_ttl_12h_tokens:
+            payload["cache_write_ttl_30m_tokens"] = self.cache_write_ttl_30m_tokens
+            payload["cache_write_ttl_12h_tokens"] = self.cache_write_ttl_12h_tokens
         if self.cost is not None:
             payload["cost"] = self.cost
+        if self.billing_source is not None:
+            payload["billing_source"] = self.billing_source
+        if self.opencode_list_cost is not None:
+            payload["opencode_list_cost"] = self.opencode_list_cost
+        if self.opencode_allowance is not None:
+            payload["opencode_allowance"] = self.opencode_allowance
         return payload
 
     @classmethod
@@ -346,21 +435,53 @@ class ModelUsage:
         if not isinstance(usage, dict):
             return cls()
 
-        # Extract cached tokens from nested details or top-level keys (DeepSeek / OpenCode / OpenAI).
+        # Extract cached & cache-write tokens from nested details or top-level keys.
         cached = 0
+        cache_write = 0
+        cache_write_30m = 0
+        cache_write_12h = 0
         for details_key in ("prompt_tokens_details", "input_tokens_details"):
             details = usage.get(details_key)
             if isinstance(details, dict):
                 v = _valid_int(details.get("cached_tokens"))
                 if v is not None:
                     cached = max(0, v)
-                    break
+                cw = _valid_int(details.get("cache_write_tokens"))
+                if cw is not None:
+                    cache_write = max(0, cw)
+                cw_details = details.get("cache_write_tokens_details")
+                if isinstance(cw_details, dict):
+                    t30 = _valid_int(cw_details.get("ttl_30m_tokens"))
+                    t12 = _valid_int(cw_details.get("ttl_12h_tokens"))
+                    if t30 is not None:
+                        cache_write_30m = max(0, t30)
+                    if t12 is not None:
+                        cache_write_12h = max(0, t12)
+                break
         else:
             for key in ("cached_tokens", "prompt_cache_hit_tokens"):
                 v = _valid_int(usage.get(key))
                 if v is not None:
                     cached = max(0, v)
                     break
+
+        # Extract OpenCode Go subscription metadata & fallback cache-write counts if present.
+        billing_source: str | None = None
+        opencode_list_cost: float | None = None
+        opencode_allowance: float | None = None
+        oc = usage.get("opencode")
+        if isinstance(oc, dict):
+            raw_bs = oc.get("billing_source")
+            if isinstance(raw_bs, str) and raw_bs.strip():
+                billing_source = raw_bs.strip().lower()
+            opencode_list_cost = _valid_float(oc.get("list_cost"))
+            opencode_allowance = _valid_float(oc.get("allowance"))
+            oc_tokens = oc.get("tokens")
+            if isinstance(oc_tokens, dict) and cache_write == 0:
+                cw5 = _valid_int(oc_tokens.get("cache_write_5m")) or 0
+                cw1 = _valid_int(oc_tokens.get("cache_write_1h")) or 0
+                if cw5 > 0 or cw1 > 0:
+                    cache_write = max(0, cw5) + max(0, cw1)
 
         # Extract reasoning tokens from completion/output details if present.
         reasoning = 0
@@ -393,8 +514,10 @@ class ModelUsage:
             out = 0
 
         tot = max(0, total_tokens) if total_tokens is not None else (inp + out)
-        raw_cost = usage.get("cost")
-        cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
+        # DEF-1.1-02: OpenCode Go subscription returns `usage.cost = 0` (meaning zero per-call
+        # overage within subscription), NOT `$0.00` marginal cash spend. Keep `cost = None`
+        # and report `opencode_list_cost` / `opencode_allowance` separately.
+        cost = None if billing_source == "go" else _valid_float(usage.get("cost"))
 
         return cls(
             input_tokens=inp,
@@ -403,6 +526,12 @@ class ModelUsage:
             reasoning_tokens=reasoning,
             total_tokens=tot,
             cost=cost,
+            cache_write_tokens=cache_write,
+            cache_write_ttl_30m_tokens=cache_write_30m,
+            cache_write_ttl_12h_tokens=cache_write_12h,
+            billing_source=billing_source,
+            opencode_list_cost=opencode_list_cost,
+            opencode_allowance=opencode_allowance,
         )
 
 
@@ -1579,6 +1708,8 @@ def read_stream(
                 raise err
             made_progress = False
             observed["model"] = chunk.get("model") or observed.get("model")
+            if chunk.get("system_fingerprint"):
+                observed["system_fingerprint"] = chunk["system_fingerprint"]
             if chunk.get("usage") is not None:
                 observed["usage"] = chunk["usage"]
                 made_progress = True
@@ -1946,6 +2077,10 @@ def read_responses_stream(
                     observed["id"] = resp["id"]
                 if resp.get("model"):
                     observed["model"] = resp["model"]
+                if resp.get("service_tier"):
+                    observed["service_tier"] = resp["service_tier"]
+                if resp.get("system_fingerprint"):
+                    observed["system_fingerprint"] = resp["system_fingerprint"]
                 if resp.get("usage") is not None:
                     observed["usage"] = resp["usage"]
 
@@ -2120,9 +2255,13 @@ def send(
 ) -> dict[str, Any]:
     """Execute one streaming HTTP request against `provider` with layered timeouts and cancellation."""
     if should_cancel is not None and should_cancel():
+        observed["confirmed_zero_usage"] = True
+        observed["zero_usage_reason"] = "cancelled_before_http_dispatch"
         raise RequestCancelled("request cancelled")
     key = os.environ.get(provider.api_key_env)
     if not key:
+        observed["confirmed_zero_usage"] = True
+        observed["zero_usage_reason"] = "missing_api_key_before_http_dispatch"
         raise ProviderError("configuration", f"Set host variable {provider.api_key_env}")
     headers = {
         "Authorization": "Bearer " + key,
@@ -2148,6 +2287,7 @@ def send(
             )
             with opener.open(req, timeout=connect_timeout) as response:
                 observed["http_status"] = response.status
+                _capture_whitelisted_response_headers(getattr(response, "headers", None), observed)
                 if guard is not None:
                     guard.register_socket(_get_response_socket(response))
                     if guard.is_cancelled():
@@ -2171,6 +2311,7 @@ def send(
                 e.close()
             raise RequestCancelled("request cancelled", http_status=e.code) from None
         observed["http_status"] = e.code
+        _capture_whitelisted_response_headers(e.headers, observed)
         retry_after_header = _parse_retry_after(e.headers.get("Retry-After")) if e.headers else None
         raw = b""
         read_error: BaseException | None = None

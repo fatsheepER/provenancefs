@@ -56,7 +56,13 @@ from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_
 from pf_plugins.harbor.spec import HarborTaskSpec
 from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board_cli
 from pf_runner.compaction import build_git_workspace_snapshot, truncate_head_tail
-from pf_runner.contracts import BOARD_PROTOCOL_ENV, Arm, BoardProtocol, utc_now_iso
+from pf_runner.contracts import (
+    BOARD_PROTOCOL_ENV,
+    Arm,
+    BoardProtocol,
+    container_prefix_for_run_id,
+    utc_now_iso,
+)
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -1177,6 +1183,26 @@ class GitRuntime:
         self._freeze_reason: str = ""
         self._closed = False
         self._workers: dict[str, GitWorkerHandle] = {}
+        self._container_cpu_ms_by_worker: dict[str, int] = {}
+
+    def _record_container_cpu(self, worker_id: str, container: AgentContainer, *, docker_bin: str) -> None:
+        if getattr(container, "_cpu_collected", False):
+            return
+        from pf_runner.ledger import collect_container_cpu_ms
+
+        cid = getattr(container, "container_id", None) or getattr(container, "name", None)
+        ms = collect_container_cpu_ms(cid, docker_bin=docker_bin)
+        container._cpu_collected = True  # type: ignore[attr-defined]
+        if ms is not None:
+            with self._lock:
+                self._container_cpu_ms_by_worker[worker_id] = (
+                    self._container_cpu_ms_by_worker.get(worker_id, 0) + ms
+                )
+
+    def collected_container_cpu_ms(self) -> dict[str, int]:
+        """Return cumulative collected container CPU ms per worker."""
+        with self._lock:
+            return dict(self._container_cpu_ms_by_worker)
 
     def freeze_trunk(self, reason: str = "frozen") -> None:
         """Immediately reject all further Git push and mutating ref write ops."""
@@ -1409,7 +1435,7 @@ class GitRuntime:
                 extra_env["HOME"] = effective_home
 
             ac_mounts = self._seed_info.anti_cheat_mounts if self._seed_info is not None else ()
-            cname = f"tb4-r1-git-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
+            cname = f"{container_prefix_for_run_id(self.run_id)}git-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
             # Sanitize docker container name length/chars.
             cname = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in cname)[:63].strip("-")
 
@@ -1583,6 +1609,7 @@ class GitRuntime:
                 continue
             if handle.is_container_alive():
                 self._reclaim_worker_worktree_on_teardown(handle)
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1604,6 +1631,7 @@ class GitRuntime:
                     grant_ownership=None,
                 )
             if not getattr(handle, "_container_stopped", False):
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1662,6 +1690,7 @@ class GitRuntime:
         for handle in handles:
             if not getattr(handle, "_container_stopped", False):
                 self._reclaim_worker_worktree_on_teardown(handle)
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]

@@ -127,15 +127,19 @@ def _ensure_body_storage(db: sqlite3.Connection) -> None:
 
 
 def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
-    """Idempotently add v2 accounting columns (`purpose`, token breakdown, `usage_estimated`) on existing DBs."""
+    """Idempotently add v2/v3 accounting columns on existing DBs."""
     existing = {str(r[1]) for r in db.execute("PRAGMA table_info(attempts)").fetchall()}
     additions = [
         ("purpose", "TEXT NOT NULL DEFAULT 'turn'"),
         ("input_tokens", "INTEGER"),
         ("output_tokens", "INTEGER"),
         ("cached_tokens", "INTEGER"),
+        ("cache_write_tokens", "INTEGER"),
         ("reasoning_tokens", "INTEGER"),
         ("usage_estimated", "INTEGER NOT NULL DEFAULT 0"),
+        ("billing_source", "TEXT"),
+        ("opencode_list_cost", "REAL"),
+        ("opencode_allowance", "REAL"),
     ]
     for col, spec in additions:
         if col not in existing:
@@ -249,8 +253,12 @@ def archive(directory: str | Path) -> Iterator[sqlite3.Connection]:
                     input_tokens INTEGER,
                     output_tokens INTEGER,
                     cached_tokens INTEGER,
+                    cache_write_tokens INTEGER,
                     reasoning_tokens INTEGER,
-                    usage_estimated INTEGER NOT NULL DEFAULT 0
+                    usage_estimated INTEGER NOT NULL DEFAULT 0,
+                    billing_source TEXT,
+                    opencode_list_cost REAL,
+                    opencode_allowance REAL
                 );
                 CREATE TABLE IF NOT EXISTS receipts(
                     id INTEGER PRIMARY KEY,
@@ -461,7 +469,11 @@ def finish_attempt(
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
     reasoning_tokens: int | None = None
+    billing_source: str | None = None
+    opencode_list_cost: float | None = None
+    opencode_allowance: float | None = None
     charge: int | None = None
 
     if has_usage:
@@ -469,10 +481,16 @@ def finish_attempt(
         usage_obj = ModelUsage.from_usage_dict(raw_usage)
         usage_json = encode(raw_usage)
         usage_estimated = 0
-        input_tokens = usage_obj.input_tokens
-        output_tokens = usage_obj.output_tokens
-        cached_tokens = usage_obj.cached_tokens
-        reasoning_tokens = usage_obj.reasoning_tokens
+        has_inp = _is_valid_int(raw_usage.get("prompt_tokens")) or _is_valid_int(raw_usage.get("input_tokens"))
+        has_out = _is_valid_int(raw_usage.get("completion_tokens")) or _is_valid_int(raw_usage.get("output_tokens"))
+        input_tokens = usage_obj.input_tokens if has_inp else None
+        output_tokens = usage_obj.output_tokens if has_out else None
+        cached_tokens = usage_obj.cached_tokens if has_inp else None
+        cache_write_tokens = usage_obj.cache_write_tokens if has_inp else None
+        reasoning_tokens = usage_obj.reasoning_tokens if has_out else None
+        billing_source = usage_obj.billing_source
+        opencode_list_cost = usage_obj.opencode_list_cost
+        opencode_allowance = usage_obj.opencode_allowance
         charge = fuse_charge_from_usage(raw_usage)
         if charge is None and status != "ok":
             charge = 0
@@ -492,6 +510,7 @@ def finish_attempt(
         input_tokens = est_in
         output_tokens = est_out
         cached_tokens = None
+        cache_write_tokens = None
         reasoning_tokens = None
         charge = est_in + est_out
     else:
@@ -501,6 +520,7 @@ def finish_attempt(
         input_tokens = None
         output_tokens = None
         cached_tokens = None
+        cache_write_tokens = None
         reasoning_tokens = None
         charge = 0 if status != "ok" else None
 
@@ -518,8 +538,12 @@ def finish_attempt(
             input_tokens = ?,
             output_tokens = ?,
             cached_tokens = ?,
+            cache_write_tokens = ?,
             reasoning_tokens = ?,
-            usage_estimated = ?
+            usage_estimated = ?,
+            billing_source = ?,
+            opencode_list_cost = ?,
+            opencode_allowance = ?
         WHERE id = ?
         """,
         (
@@ -534,8 +558,12 @@ def finish_attempt(
             input_tokens,
             output_tokens,
             cached_tokens,
+            cache_write_tokens,
             reasoning_tokens,
             usage_estimated,
+            billing_source,
+            opencode_list_cost,
+            opencode_allowance,
             number,
         ),
     )
@@ -657,7 +685,7 @@ def check_session_integrity(
 
 @dataclass(frozen=True, slots=True)
 class SessionUsageSummary:
-    """Aggregated token, compaction, fuse, and timing totals read from `attempts`."""
+    """Aggregated deduplicated token, billing, timing, and telemetry totals read from `attempts` & `events`."""
 
     retained_input_tokens: int = 0
     retained_output_tokens: int = 0
@@ -675,31 +703,192 @@ class SessionUsageSummary:
     logical_llm_ms: int = 0
     turn_attempts_ok: int = 0
     failed_attempts: int = 0
+    # Extended TB4-R3-1.1 / 2.6 deduplicated accounting & blank-when-missing fields
+    retained_cache_write_tokens: int = 0
+    retained_cache_write_ttl_30m_tokens: int = 0
+    retained_cache_write_ttl_12h_tokens: int = 0
+    retained_uncached_input_tokens: int = 0
+    retained_regular_uncached_input_tokens: int = 0
+    retained_visible_output_tokens: int = 0
+    compaction_cache_write_tokens: int = 0
+    failed_exact_input_tokens: int = 0
+    failed_exact_output_tokens: int = 0
+    failed_exact_cached_tokens: int = 0
+    failed_exact_reasoning_tokens: int = 0
+    failed_estimated_input_tokens: int = 0
+    failed_estimated_output_tokens: int = 0
+    total_tokens_exact: int | None = None
+    total_tokens_with_estimated: int | None = None
+    total_tokens_complete: int | None = None
+    attempts_total: int = 0
+    exact_usage_attempts: int = 0
+    failed_exact_attempts: int = 0
+    usage_estimated_attempts: int = 0
+    failed_no_usage_attempts: int = 0
+    unknown_usage_attempts: int = 0
+    confirmed_zero_attempts: int = 0
+    missing_ok_usage_attempts: int = 0
+    usage_complete: bool = False
+    cost_complete: bool = False
+    billed_cost_usd: float | None = None
+    subscription_billed_usd: float | None = None
+    estimated_cost_usd: float | None = None
+    pricing_source: str | None = None
+    opencode_list_cost_usd: float | None = None
+    opencode_allowance_usd: float | None = None
+    direct_cost_attempts: int = 0
+    missing_cost_attempts: int = 0
+    subscription_attempts: int = 0
+    turn_llm_ms: int = 0
+    compaction_llm_ms: int = 0
+    failed_request_ms: int = 0
+    cancelled_request_ms: int = 0
+    retry_wait_ms: int | None = None
+    observed_models: tuple[str, ...] = ()
+    observed_system_fingerprints: tuple[str, ...] = ()
+    observed_service_tiers: tuple[str, ...] = ()
+    retry_counts_by_code: tuple[tuple[str, int], ...] = ()
+    rate_limit_429_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "retained_input_tokens": self.retained_input_tokens,
             "retained_output_tokens": self.retained_output_tokens,
             "retained_cached_tokens": self.retained_cached_tokens,
+            "retained_cache_write_tokens": self.retained_cache_write_tokens,
+            "retained_cache_write_ttl_30m_tokens": self.retained_cache_write_ttl_30m_tokens,
+            "retained_cache_write_ttl_12h_tokens": self.retained_cache_write_ttl_12h_tokens,
+            "retained_uncached_input_tokens": self.retained_uncached_input_tokens,
+            "retained_regular_uncached_input_tokens": self.retained_regular_uncached_input_tokens,
             "retained_reasoning_tokens": self.retained_reasoning_tokens,
+            "retained_visible_output_tokens": self.retained_visible_output_tokens,
             "compaction_input_tokens": self.compaction_input_tokens,
             "compaction_output_tokens": self.compaction_output_tokens,
             "compaction_cached_tokens": self.compaction_cached_tokens,
+            "compaction_cache_write_tokens": self.compaction_cache_write_tokens,
             "compaction_reasoning_tokens": self.compaction_reasoning_tokens,
             "compaction_tokens": self.compaction_tokens,
             "compaction_attempts": self.compaction_attempts,
+            "failed_exact_input_tokens": self.failed_exact_input_tokens,
+            "failed_exact_output_tokens": self.failed_exact_output_tokens,
+            "failed_exact_cached_tokens": self.failed_exact_cached_tokens,
+            "failed_exact_reasoning_tokens": self.failed_exact_reasoning_tokens,
+            "failed_estimated_input_tokens": self.failed_estimated_input_tokens,
+            "failed_estimated_output_tokens": self.failed_estimated_output_tokens,
             "waste_tokens": self.waste_tokens,
             "total_tokens": self.total_tokens,
+            "total_tokens_exact": self.total_tokens_exact,
+            "total_tokens_with_estimated": self.total_tokens_with_estimated,
+            "total_tokens_complete": self.total_tokens_complete,
             "total_fuse_charge": self.total_fuse_charge,
             "logical_llm_ms": self.logical_llm_ms,
+            "turn_llm_ms": self.turn_llm_ms,
+            "compaction_llm_ms": self.compaction_llm_ms,
+            "failed_request_ms": self.failed_request_ms,
+            "cancelled_request_ms": self.cancelled_request_ms,
+            "retry_wait_ms": self.retry_wait_ms,
             "turn_attempts_ok": self.turn_attempts_ok,
             "failed_attempts": self.failed_attempts,
+            "attempts_total": self.attempts_total,
+            "exact_usage_attempts": self.exact_usage_attempts,
+            "failed_exact_attempts": self.failed_exact_attempts,
+            "usage_estimated_attempts": self.usage_estimated_attempts,
+            "failed_no_usage_attempts": self.failed_no_usage_attempts,
+            "unknown_usage_attempts": self.unknown_usage_attempts,
+            "confirmed_zero_attempts": self.confirmed_zero_attempts,
+            "missing_ok_usage_attempts": self.missing_ok_usage_attempts,
+            "usage_complete": self.usage_complete,
+            "cost_complete": self.cost_complete,
+            "billed_cost_usd": self.billed_cost_usd,
+            "subscription_billed_usd": self.subscription_billed_usd,
+            "estimated_cost_usd": self.estimated_cost_usd,
+            "pricing_source": self.pricing_source,
+            "opencode_list_cost_usd": self.opencode_list_cost_usd,
+            "opencode_allowance_usd": self.opencode_allowance_usd,
+            "observed_models": list(self.observed_models),
+            "observed_system_fingerprints": list(self.observed_system_fingerprints),
+            "observed_service_tiers": list(self.observed_service_tiers),
+            "retry_counts_by_code": dict(self.retry_counts_by_code),
+            "rate_limit_429_count": self.rate_limit_429_count,
         }
 
 
+def _summarize_retry_wait_ms(db: sqlite3.Connection, *, failed_attempts: int) -> int | None:
+    """Aggregate explicitly recorded retry backoff waits from `events` (None when unrecorded)."""
+    has_events = (
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is not None
+    )
+    if not has_events:
+        return None if failed_attempts > 0 else 0
+
+    try:
+        rows = db.execute(
+            "SELECT id, kind, detail FROM events "
+            "WHERE kind IN ('retry_wait', 'retry_wait_done', 'interrupted', 'wall_timeout', 'operator_stop') "
+            "ORDER BY id ASC"
+        ).fetchall()
+    except sqlite3.Error:
+        return None if failed_attempts > 0 else 0
+
+    done_by_key: dict[tuple[int, int], int] = {}
+    planned_by_key: dict[tuple[int, int], int] = {}
+    interrupted_backoff_attempts: set[int] = set()
+    extra_done_ms = 0
+    saw_any_wait_record = False
+
+    for row in rows:
+        kind = str(row[1] or "")
+        raw_detail = row[2]
+        detail: dict[str, Any] = {}
+        if isinstance(raw_detail, str) and raw_detail:
+            with suppress(ValueError):
+                parsed = json.loads(raw_detail)
+                if isinstance(parsed, dict):
+                    detail = parsed
+        pa = detail.get("physical_attempt")
+        pa_int = int(pa) if isinstance(pa, int) and not isinstance(pa, bool) else None
+        retry_val = detail.get("retry")
+        retry_int = int(retry_val) if isinstance(retry_val, int) and not isinstance(retry_val, bool) else 0
+
+        if kind == "retry_wait_done":
+            actual_ms = detail.get("actual_wait_ms")
+            if isinstance(actual_ms, (int, float)) and not isinstance(actual_ms, bool):
+                saw_any_wait_record = True
+                ms_val = max(0, round(float(actual_ms)))
+                if pa_int is not None:
+                    done_by_key[(pa_int, retry_int)] = ms_val
+                else:
+                    extra_done_ms += ms_val
+        elif kind == "retry_wait":
+            secs = detail.get("seconds")
+            if isinstance(secs, (int, float)) and not isinstance(secs, bool) and pa_int is not None:
+                saw_any_wait_record = True
+                planned_by_key[(pa_int, retry_int)] = max(0, round(float(secs) * 1000.0))
+        elif detail.get("during") == "backoff" and pa_int is not None:
+            interrupted_backoff_attempts.add(pa_int)
+
+    if not saw_any_wait_record:
+        return None if failed_attempts > 0 else 0
+
+    total_ms = extra_done_ms
+    all_keys = set(done_by_key.keys()) | set(planned_by_key.keys())
+    has_resolved_entry = bool(done_by_key or extra_done_ms > 0)
+    for key in sorted(all_keys):
+        if key in done_by_key:
+            total_ms += done_by_key[key]
+            has_resolved_entry = True
+        elif key[0] not in interrupted_backoff_attempts:
+            total_ms += planned_by_key[key]
+            has_resolved_entry = True
+    if not has_resolved_entry:
+        return None
+    return total_ms
+
+
 def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
-    """Aggregate exact and HTTP-200 estimated token & compaction accounting from `attempts`."""
+    """Aggregate exact and HTTP-200 estimated token, billing, and timing accounting from `attempts`."""
     cols = {str(r[1]) for r in db.execute("PRAGMA table_info(attempts)").fetchall()}
+    sel_id = "id" if "id" in cols else "rowid AS id"
     sel_usage = "usage" if "usage" in cols else "NULL AS usage"
     sel_latency = "latency_s" if "latency_s" in cols else "NULL AS latency_s"
     sel_purpose = "purpose" if "purpose" in cols else "'turn' AS purpose"
@@ -709,31 +898,80 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     sel_in = "input_tokens" if "input_tokens" in cols else "NULL AS input_tokens"
     sel_out = "output_tokens" if "output_tokens" in cols else "NULL AS output_tokens"
     sel_cached = "cached_tokens" if "cached_tokens" in cols else "NULL AS cached_tokens"
+    sel_cache_write = "cache_write_tokens" if "cache_write_tokens" in cols else "NULL AS cache_write_tokens"
     sel_reasoning = "reasoning_tokens" if "reasoning_tokens" in cols else "NULL AS reasoning_tokens"
+    sel_estimated = "usage_estimated" if "usage_estimated" in cols else "0 AS usage_estimated"
+    sel_cost = "cost" if "cost" in cols else "NULL AS cost"
+    sel_billing = "billing_source" if "billing_source" in cols else "NULL AS billing_source"
+    sel_oc_list = "opencode_list_cost" if "opencode_list_cost" in cols else "NULL AS opencode_list_cost"
+    sel_oc_allow = "opencode_allowance" if "opencode_allowance" in cols else "NULL AS opencode_allowance"
     select_sql = (
-        f"SELECT status, {sel_usage}, {sel_latency}, charge_for_fuse, {sel_purpose}, "
-        f"{sel_body_hash}, {sel_observed}, {sel_response}, {sel_in}, {sel_out}, {sel_cached}, {sel_reasoning} "
+        f"SELECT {sel_id}, status, {sel_usage}, {sel_latency}, charge_for_fuse, {sel_purpose}, "
+        f"{sel_body_hash}, {sel_observed}, {sel_response}, {sel_in}, {sel_out}, {sel_cached}, "
+        f"{sel_cache_write}, {sel_reasoning}, {sel_estimated}, {sel_cost}, {sel_billing}, "
+        f"{sel_oc_list}, {sel_oc_allow} "
         "FROM attempts ORDER BY id ASC"
     )
     rows = db.execute(select_sql).fetchall()
 
+    seen_ids: set[int] = set()
     retained_in = 0
     retained_out = 0
     retained_cached = 0
+    retained_cw = 0
+    retained_cw_30m = 0
+    retained_cw_12h = 0
+    retained_uncached_in = 0
+    retained_reg_uncached_in = 0
     retained_reasoning = 0
+    retained_visible_out = 0
     comp_in = 0
     comp_out = 0
     comp_cached = 0
+    comp_cw = 0
     comp_reasoning = 0
     comp_attempts = 0
+    failed_exact_in = 0
+    failed_exact_out = 0
+    failed_exact_cached = 0
+    failed_exact_reasoning = 0
+    failed_est_in = 0
+    failed_est_out = 0
     waste = 0
     total_fuse = 0
-    llm_ms = 0
+    turn_llm_ms = 0
+    comp_llm_ms = 0
+    failed_request_ms = 0
+    cancelled_request_ms = 0
     ok_turns = 0
     failed = 0
+    attempts_total = 0
+    exact_usage_attempts = 0
+    failed_exact_attempts = 0
+    usage_estimated_attempts = 0
+    failed_no_usage_attempts = 0
+    unknown_usage_attempts = 0
+    confirmed_zero_attempts = 0
+    missing_ok_usage_attempts = 0
+
+    direct_cost_sum = 0.0
+    direct_cost_attempts = 0
+    missing_cost_attempts = 0
+    subscription_attempts = 0
+    opencode_list_cost_sum = 0.0
+    opencode_list_cost_rows = 0
+    opencode_allowance_sum = 0.0
+    opencode_allowance_rows = 0
+
+    observed_models_set: set[str] = set()
+    observed_fps_set: set[str] = set()
+    observed_tiers_set: set[str] = set()
+    retry_counts_by_code: dict[str, int] = {}
+    rate_limit_429_count = 0
 
     for row in rows:
         (
+            raw_id,
             raw_status,
             raw_usage_str,
             lat_s,
@@ -745,101 +983,256 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
             col_in,
             col_out,
             col_cached,
+            col_cw,
             col_reasoning,
+            col_estimated,
+            col_cost,
+            col_billing,
+            col_oc_list,
+            col_oc_allow,
         ) = row
+        att_id = int(raw_id) if raw_id is not None else len(seen_ids) + 1
+        if att_id in seen_ids:
+            continue
+        seen_ids.add(att_id)
+        attempts_total += 1
+
         status = str(raw_status)
         purpose = str(raw_purpose or "turn")
         charge = int(raw_charge or 0)
         total_fuse += charge
-        if isinstance(lat_s, (int, float)) and status == "ok":
-            llm_ms += max(0, round(float(lat_s) * 1000.0))
+        lat_ms = max(0, round(float(lat_s) * 1000.0)) if isinstance(lat_s, (int, float)) and not isinstance(lat_s, bool) else 0
+        if status == "ok":
+            if purpose == "compaction":
+                comp_llm_ms += lat_ms
+            else:
+                turn_llm_ms += lat_ms
+        elif status == "interrupted":
+            cancelled_request_ms += lat_ms
+        else:
+            failed_request_ms += lat_ms
 
-        # 3-tier token resolution:
-        # (1) Exact provider `usage` JSON;
-        # (2) Persisted `input_tokens` / `output_tokens` columns (covers `usage_estimated = 1`);
-        # (3) Lazy backward-compatible fallback for legacy HTTP-200 non-ok rows missing usage/columns.
+        obs_dict: dict[str, Any] | None = None
+        if isinstance(raw_observed, str) and raw_observed:
+            with suppress(ValueError):
+                parsed_obs = json.loads(raw_observed)
+                if isinstance(parsed_obs, dict):
+                    obs_dict = parsed_obs
+        if obs_dict is not None:
+            obs_model = obs_dict.get("model")
+            if isinstance(obs_model, str) and obs_model.strip():
+                observed_models_set.add(obs_model.strip())
+            obs_fp = obs_dict.get("system_fingerprint")
+            if isinstance(obs_fp, str) and obs_fp.strip():
+                observed_fps_set.add(obs_fp.strip())
+            obs_tier = obs_dict.get("service_tier")
+            if isinstance(obs_tier, str) and obs_tier.strip():
+                observed_tiers_set.add(obs_tier.strip())
+
+        if status != "ok":
+            raw_http = obs_dict.get("http_status") if obs_dict is not None else None
+            if isinstance(raw_http, int) and not isinstance(raw_http, bool):
+                code_key = str(raw_http)
+                if raw_http == 429:
+                    rate_limit_429_count += 1
+            else:
+                code_key = f"no_http_status:{status}"
+            retry_counts_by_code[code_key] = retry_counts_by_code.get(code_key, 0) + 1
+
+        # 3-tier token resolution with strict exact vs estimated vs confirmed-zero vs unknown separation.
         usage_dict: dict[str, Any] | None = None
         if isinstance(raw_usage_str, str) and raw_usage_str:
-            try:
+            with suppress(ValueError):
                 parsed = json.loads(raw_usage_str)
                 if isinstance(parsed, dict):
                     usage_dict = parsed
-            except ValueError:
-                usage_dict = None
 
-        if usage_dict is not None:
+        row_is_estimated = bool(col_estimated)
+        has_exact_usage = False
+        has_estimated_usage = False
+        is_confirmed_zero = False
+        row_in = 0
+        row_out = 0
+        row_cached = 0
+        row_cw = 0
+        row_cw_30m = 0
+        row_cw_12h = 0
+        row_reasoning = 0
+        mu: ModelUsage | None = None
+
+        if usage_dict is not None and not row_is_estimated:
+            has_inp = _is_valid_int(usage_dict.get("prompt_tokens")) or _is_valid_int(usage_dict.get("input_tokens"))
+            has_out = _is_valid_int(usage_dict.get("completion_tokens")) or _is_valid_int(usage_dict.get("output_tokens"))
             mu = ModelUsage.from_usage_dict(usage_dict)
-            row_in = mu.input_tokens
-            row_out = mu.output_tokens
-            row_cached = mu.cached_tokens
-            row_reasoning = mu.reasoning_tokens
-            if row_reasoning == 0 and col_reasoning is not None:
-                row_reasoning = max(0, int(col_reasoning))
-        elif col_in is not None or col_out is not None:
+            if has_inp and has_out:
+                has_exact_usage = True
+                row_in = mu.input_tokens
+                row_out = mu.output_tokens
+                row_cached = mu.cached_tokens
+                row_cw = mu.cache_write_tokens
+                row_cw_30m = mu.cache_write_ttl_30m_tokens
+                row_cw_12h = mu.cache_write_ttl_12h_tokens
+                row_reasoning = mu.reasoning_tokens
+                if row_reasoning == 0 and col_reasoning is not None:
+                    row_reasoning = max(0, int(col_reasoning))
+                if row_cw == 0 and col_cw is not None:
+                    row_cw = max(0, int(col_cw))
+        elif not row_is_estimated and col_in is not None and col_out is not None:
+            has_exact_usage = True
+            row_in = max(0, int(col_in))
+            row_out = max(0, int(col_out))
+            row_cached = max(0, int(col_cached or 0))
+            row_cw = max(0, int(col_cw or 0))
+            row_reasoning = max(0, int(col_reasoning or 0))
+        elif row_is_estimated and (col_in is not None or col_out is not None):
+            has_estimated_usage = True
             row_in = max(0, int(col_in or 0))
             row_out = max(0, int(col_out or 0))
-            row_cached = max(0, int(col_cached or 0))
-            row_reasoning = max(0, int(col_reasoning or 0))
-        elif status != "ok":
-            obs_dict: dict[str, Any] | None = None
-            if isinstance(raw_observed, str) and raw_observed:
-                try:
-                    parsed_obs = json.loads(raw_observed)
-                    if isinstance(parsed_obs, dict):
-                        obs_dict = parsed_obs
-                except ValueError:
-                    obs_dict = None
-            if obs_dict is not None and obs_dict.get("http_status") == 200:
-                resp_dict: dict[str, Any] | None = None
-                if isinstance(raw_response, str) and raw_response:
-                    try:
-                        parsed_resp = json.loads(raw_response)
-                        if isinstance(parsed_resp, dict):
-                            resp_dict = parsed_resp
-                    except ValueError:
-                        resp_dict = None
-                row_in, row_out = _estimate_http200_missing_usage(
-                    db,
-                    body_hash if isinstance(body_hash, str) else None,
-                    obs_dict,
-                    resp_dict,
-                )
-                row_cached = 0
-                row_reasoning = 0
-            else:
-                row_in = 0
-                row_out = 0
-                row_cached = 0
-                row_reasoning = 0
-        else:
-            row_in = 0
-            row_out = 0
-            row_cached = 0
-            row_reasoning = max(0, int(col_reasoning or 0))
+        elif status != "ok" and obs_dict is not None and obs_dict.get("http_status") == 200:
+            resp_dict: dict[str, Any] | None = None
+            if isinstance(raw_response, str) and raw_response:
+                with suppress(ValueError):
+                    parsed_resp = json.loads(raw_response)
+                    if isinstance(parsed_resp, dict):
+                        resp_dict = parsed_resp
+            est_in, est_out = _estimate_http200_missing_usage(
+                db,
+                body_hash if isinstance(body_hash, str) else None,
+                obs_dict,
+                resp_dict,
+            )
+            if est_in > 0 or est_out > 0:
+                has_estimated_usage = True
+                row_in = est_in
+                row_out = est_out
+        elif (
+            obs_dict is not None
+            and obs_dict.get("confirmed_zero_usage") is True
+            and obs_dict.get("http_status") is None
+            and isinstance(obs_dict.get("zero_usage_reason"), str)
+            and bool(obs_dict["zero_usage_reason"].strip())
+        ):
+            is_confirmed_zero = True
 
-        if purpose == "compaction":
-            if status == "ok":
-                comp_attempts += 1
+        # Mutually exclusive bucket assignment (A: retained ok turn, B: ok compaction, C: non-ok)
+        if purpose == "compaction" and status == "ok":
+            comp_attempts += 1
+            if has_exact_usage:
+                exact_usage_attempts += 1
                 comp_in += row_in
                 comp_out += row_out
                 comp_cached += row_cached
+                comp_cw += row_cw
                 comp_reasoning += row_reasoning
             else:
-                failed += 1
-                waste += row_in + row_out
-        else:
-            if status == "ok":
-                ok_turns += 1
+                missing_ok_usage_attempts += 1
+                unknown_usage_attempts += 1
+        elif status == "ok":
+            ok_turns += 1
+            if has_exact_usage:
+                exact_usage_attempts += 1
                 retained_in += row_in
                 retained_out += row_out
                 retained_cached += row_cached
+                retained_cw += row_cw
+                retained_cw_30m += row_cw_30m
+                retained_cw_12h += row_cw_12h
+                retained_uncached_in += max(0, row_in - row_cached)
+                retained_reg_uncached_in += max(0, row_in - row_cached - row_cw)
                 retained_reasoning += row_reasoning
+                retained_visible_out += max(0, row_out - row_reasoning)
             else:
-                failed += 1
+                missing_ok_usage_attempts += 1
+                unknown_usage_attempts += 1
+        else:
+            failed += 1
+            if has_exact_usage:
+                exact_usage_attempts += 1
+                failed_exact_attempts += 1
+                failed_exact_in += row_in
+                failed_exact_out += row_out
+                failed_exact_cached += row_cached
+                failed_exact_reasoning += row_reasoning
                 waste += row_in + row_out
+            elif has_estimated_usage:
+                usage_estimated_attempts += 1
+                failed_est_in += row_in
+                failed_est_out += row_out
+                waste += row_in + row_out
+            elif is_confirmed_zero:
+                failed_no_usage_attempts += 1
+                confirmed_zero_attempts += 1
+            else:
+                failed_no_usage_attempts += 1
+                unknown_usage_attempts += 1
+
+        # Cost & billing channel classification (never fold missing cost into 0.0!)
+        if not is_confirmed_zero:
+            row_billing = (
+                mu.billing_source
+                if (mu is not None and mu.billing_source)
+                else (str(col_billing).strip().lower() if isinstance(col_billing, str) and col_billing.strip() else None)
+            )
+            if row_billing == "go":
+                subscription_attempts += 1
+                oc_l = mu.opencode_list_cost if (mu is not None and mu.opencode_list_cost is not None) else (
+                    float(col_oc_list) if isinstance(col_oc_list, (int, float)) and not isinstance(col_oc_list, bool) else None
+                )
+                oc_a = mu.opencode_allowance if (mu is not None and mu.opencode_allowance is not None) else (
+                    float(col_oc_allow) if isinstance(col_oc_allow, (int, float)) and not isinstance(col_oc_allow, bool) else None
+                )
+                if oc_l is not None:
+                    opencode_list_cost_sum += oc_l
+                    opencode_list_cost_rows += 1
+                if oc_a is not None:
+                    opencode_allowance_sum += oc_a
+                    opencode_allowance_rows += 1
+            else:
+                row_cost: float | None = None
+                if has_exact_usage:
+                    if mu is not None:
+                        row_cost = mu.cost
+                    elif isinstance(col_cost, (int, float)) and not isinstance(col_cost, bool):
+                        row_cost = float(col_cost)
+                if row_cost is not None:
+                    direct_cost_sum += row_cost
+                    direct_cost_attempts += 1
+                else:
+                    missing_cost_attempts += 1
 
     comp_total = comp_in + comp_out
+    exact_sum = retained_in + retained_out + comp_total + failed_exact_in + failed_exact_out
+    est_sum = failed_est_in + failed_est_out
     grand_total = retained_in + retained_out + comp_total + waste
+
+    total_tokens_exact = exact_sum if exact_usage_attempts > 0 else None
+    total_tokens_with_estimated = (
+        (exact_sum + est_sum) if (exact_usage_attempts > 0 or usage_estimated_attempts > 0) else None
+    )
+    usage_complete = (
+        attempts_total > 0
+        and unknown_usage_attempts == 0
+        and usage_estimated_attempts == 0
+        and missing_ok_usage_attempts == 0
+    )
+    total_tokens_complete = total_tokens_exact if usage_complete else None
+
+    cost_complete = (
+        usage_complete
+        and subscription_attempts == 0
+        and missing_cost_attempts == 0
+        and direct_cost_attempts > 0
+    )
+    billed_cost_usd = round(direct_cost_sum, 6) if cost_complete else None
+    opencode_list_cost_usd = round(opencode_list_cost_sum, 6) if opencode_list_cost_rows > 0 else None
+    opencode_allowance_usd = round(opencode_allowance_sum, 6) if opencode_allowance_rows > 0 else None
+    pricing_source: str | None = None
+    if subscription_attempts > 0:
+        pricing_source = "opencode_go_subscription"
+    elif cost_complete:
+        pricing_source = "provider_reported_usage_cost"
+
+    retry_wait_ms = _summarize_retry_wait_ms(db, failed_attempts=failed)
 
     return SessionUsageSummary(
         retained_input_tokens=retained_in,
@@ -855,7 +1248,52 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
         waste_tokens=waste,
         total_tokens=grand_total,
         total_fuse_charge=total_fuse,
-        logical_llm_ms=llm_ms,
+        logical_llm_ms=turn_llm_ms + comp_llm_ms,
         turn_attempts_ok=ok_turns,
         failed_attempts=failed,
+        retained_cache_write_tokens=retained_cw,
+        retained_cache_write_ttl_30m_tokens=retained_cw_30m,
+        retained_cache_write_ttl_12h_tokens=retained_cw_12h,
+        retained_uncached_input_tokens=retained_uncached_in,
+        retained_regular_uncached_input_tokens=retained_reg_uncached_in,
+        retained_visible_output_tokens=retained_visible_out,
+        compaction_cache_write_tokens=comp_cw,
+        failed_exact_input_tokens=failed_exact_in,
+        failed_exact_output_tokens=failed_exact_out,
+        failed_exact_cached_tokens=failed_exact_cached,
+        failed_exact_reasoning_tokens=failed_exact_reasoning,
+        failed_estimated_input_tokens=failed_est_in,
+        failed_estimated_output_tokens=failed_est_out,
+        total_tokens_exact=total_tokens_exact,
+        total_tokens_with_estimated=total_tokens_with_estimated,
+        total_tokens_complete=total_tokens_complete,
+        attempts_total=attempts_total,
+        exact_usage_attempts=exact_usage_attempts,
+        failed_exact_attempts=failed_exact_attempts,
+        usage_estimated_attempts=usage_estimated_attempts,
+        failed_no_usage_attempts=failed_no_usage_attempts,
+        unknown_usage_attempts=unknown_usage_attempts,
+        confirmed_zero_attempts=confirmed_zero_attempts,
+        missing_ok_usage_attempts=missing_ok_usage_attempts,
+        usage_complete=usage_complete,
+        cost_complete=cost_complete,
+        billed_cost_usd=billed_cost_usd,
+        subscription_billed_usd=None,
+        estimated_cost_usd=None,
+        pricing_source=pricing_source,
+        opencode_list_cost_usd=opencode_list_cost_usd,
+        opencode_allowance_usd=opencode_allowance_usd,
+        direct_cost_attempts=direct_cost_attempts,
+        missing_cost_attempts=missing_cost_attempts,
+        subscription_attempts=subscription_attempts,
+        turn_llm_ms=turn_llm_ms,
+        compaction_llm_ms=comp_llm_ms,
+        failed_request_ms=failed_request_ms,
+        cancelled_request_ms=cancelled_request_ms,
+        retry_wait_ms=retry_wait_ms,
+        observed_models=tuple(sorted(observed_models_set)),
+        observed_system_fingerprints=tuple(sorted(observed_fps_set)),
+        observed_service_tiers=tuple(sorted(observed_tiers_set)),
+        retry_counts_by_code=tuple(sorted(retry_counts_by_code.items())),
+        rate_limit_429_count=rate_limit_429_count,
     )

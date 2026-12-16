@@ -1,0 +1,1326 @@
+"""Deterministic four-group ledger telemetry, traceability, and PF side-channel helpers.
+
+Strictly follows `VISION.md` and `TB4-R3-1.1`:
+- Records ONLY deterministic objective facts (grading provenance, token/cost completeness,
+  timing, host load, CPU, storage, CLI invocations, and exact cryptographic anchors).
+- Contains ZERO regex/sliding-window heuristics inferring agent intent, adoption, or
+  causal attribution.
+- Separates shared cross-arm evidence from PF-only side-channel provenance (`pf_evidence`).
+- Enforces Operator Sovereignty: every collector degrades safely and NEVER blocks launch
+  or `--resume`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import posixpath
+import resource
+import shlex
+import sqlite3
+import stat
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind
+from pf_runner.contracts import (
+    BOARD_DB_FILENAME,
+    BOARD_SCHEMA_VERSION_V2,
+    PF_STATE_DIRNAME,
+    VERIFIER_DIRNAME,
+    WORKERS_DIRNAME,
+    Arm,
+    BoardProtocol,
+    RunKind,
+    RunMode,
+    RunState,
+    RunStatus,
+    utc_now_iso,
+)
+from pf_runner.git_runtime import GIT_STATE_DIRNAME
+
+_CLI_FAMILIES = frozenset({"git", "board", "pf"})
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")"})
+_SHELL_WRAPPER_CMDS = frozenset({"command", "nohup", "sudo", "exec"})
+_GIT_GLOBAL_OPTS_WITH_ARG = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+_PF_GLOBAL_OPTS_WITH_ARG = frozenset({"--session", "--sock", "--format"})
+_BOARD_GLOBAL_OPTS_WITH_ARG = frozenset({"--worker", "--sock", "--format"})
+_TIMEOUT_OPTS_WITH_ARG = frozenset({"-k", "-s", "--kill-after", "--signal"})
+
+
+def _open_ro_sqlite(path: Path) -> sqlite3.Connection | None:
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        try:
+            conn = sqlite3.connect(str(path), timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            return conn
+        except sqlite3.Error:
+            return None
+
+
+def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    if not _has_table(conn, table_name):
+        return set()
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Host load, process CPU, container cgroup CPU, and storage telemetry
+# ---------------------------------------------------------------------------
+
+
+def collect_host_load_snapshot(*, docker_bin: str = "docker") -> dict[str, Any]:
+    """Capture an objective host load snapshot (`/proc/loadavg`, `MemAvailable`, active containers)."""
+    snap: dict[str, Any] = {
+        "captured_at": utc_now_iso(),
+        "loadavg_1m": None,
+        "loadavg_5m": None,
+        "loadavg_15m": None,
+        "mem_available_mb": None,
+        "mem_total_mb": None,
+        "active_containers": None,
+    }
+    with contextlib.suppress(OSError, ValueError):
+        raw_load = Path("/proc/loadavg").read_text(encoding="utf-8", errors="ignore").split()
+        if len(raw_load) >= 3:
+            snap["loadavg_1m"] = round(float(raw_load[0]), 2)
+            snap["loadavg_5m"] = round(float(raw_load[1]), 2)
+            snap["loadavg_15m"] = round(float(raw_load[2]), 2)
+
+    with contextlib.suppress(OSError, ValueError):
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    snap["mem_available_mb"] = round(int(parts[1]) / 1024.0, 1)
+            elif line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    snap["mem_total_mb"] = round(int(parts[1]) / 1024.0, 1)
+
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        proc = subprocess.run(
+            [docker_bin, "ps", "-q"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0:
+            snap["active_containers"] = len([ln for ln in proc.stdout.splitlines() if ln.strip()])
+
+    return snap
+
+
+def host_process_cpu_ms() -> int:
+    """Return cumulative host runner user+sys CPU time (self + waited children) in milliseconds."""
+    ru_self = resource.getrusage(resource.RUSAGE_SELF)
+    ru_child = resource.getrusage(resource.RUSAGE_CHILDREN)
+    total_s = (ru_self.ru_utime + ru_self.ru_stime) + (ru_child.ru_utime + ru_child.ru_stime)
+    return max(0, round(total_s * 1000.0))
+
+
+def _read_cgroup_cpu_ms_from_path(cg_dir: Path) -> int | None:
+    """Read cgroup v2 `cpu.stat` (`usage_usec`) or cgroup v1 `cpuacct.usage` (ns) as milliseconds."""
+    cpu_stat = cg_dir / "cpu.stat"
+    if cpu_stat.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            for line in cpu_stat.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "usage_usec":
+                    return max(0, int(parts[1]) // 1000)
+    cpuacct = cg_dir / "cpuacct.usage"
+    if cpuacct.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            val = cpuacct.read_text(encoding="utf-8", errors="ignore").strip()
+            if val.isdigit():
+                return max(0, int(val) // 1_000_000)
+    return None
+
+
+def collect_container_cpu_ms(
+    container_id_or_name: str | None,
+    *,
+    docker_bin: str = "docker",
+) -> int | None:
+    """Best-effort read of cumulative Docker container CPU time in milliseconds from host cgroups.
+
+    Returns `None` when unavailable (never fabricates `0`).
+    """
+    ref = (container_id_or_name or "").strip()
+    if not ref:
+        return None
+    try:
+        proc = subprocess.run(
+            [docker_bin, "inspect", "--format", "{{.State.Pid}} {{.Id}}", ref],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+
+    parts = proc.stdout.strip().split()
+    pid = int(parts[0]) if parts and parts[0].isdigit() else 0
+    cid = parts[1].strip() if len(parts) >= 2 else ""
+
+    candidate_dirs: list[Path] = []
+    if pid > 0:
+        proc_cg = Path(f"/proc/{pid}/cgroup")
+        with contextlib.suppress(OSError):
+            for line in proc_cg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                fields = line.split(":", 2)
+                if len(fields) != 3:
+                    continue
+                _, controllers, rel_path = fields
+                rel = rel_path.lstrip("/")
+                if controllers == "":
+                    # cgroup v2 unified hierarchy
+                    candidate_dirs.append(Path("/sys/fs/cgroup") / rel)
+                elif "cpuacct" in controllers.split(","):
+                    candidate_dirs.append(Path("/sys/fs/cgroup/cpuacct") / rel)
+                    candidate_dirs.append(Path("/sys/fs/cgroup/cpu,cpuacct") / rel)
+
+    if cid:
+        candidate_dirs.extend(
+            [
+                Path(f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"),
+                Path(f"/sys/fs/cgroup/docker/{cid}"),
+                Path(f"/sys/fs/cgroup/cpuacct/docker/{cid}"),
+                Path(f"/sys/fs/cgroup/cpu,cpuacct/docker/{cid}"),
+            ]
+        )
+
+    for cg_dir in candidate_dirs:
+        ms = _read_cgroup_cpu_ms_from_path(cg_dir)
+        if ms is not None:
+            return ms
+    return None
+
+
+def _dir_size_bytes(root: Path, *, exclude_root_names: frozenset[str] = frozenset()) -> tuple[int, int]:
+    """Return `(apparent_bytes, allocated_bytes)` for `root` without following symlinks."""
+    if not root.exists():
+        return 0, 0
+    if root.is_file() or root.is_symlink():
+        try:
+            st = root.lstat()
+        except OSError:
+            return 0, 0
+        blocks = getattr(st, "st_blocks", 0)
+        return int(st.st_size), int(blocks) * 512
+
+    apparent = 0
+    allocated = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        is_root = current == root
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if is_root and (
+                        entry.name in exclude_root_names
+                        or entry.name.startswith(".summary.json.")
+                    ):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    else:
+                        apparent += int(st.st_size)
+                        ino_key = (int(st.st_dev), int(st.st_ino))
+                        if ino_key not in seen_inodes:
+                            seen_inodes.add(ino_key)
+                            allocated += int(getattr(st, "st_blocks", 0)) * 512
+        except OSError:
+            continue
+    return apparent, allocated
+
+
+def _sqlite_files_bytes(db_path: Path) -> int | None:
+    if not db_path.is_file():
+        return None
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(str(db_path) + suffix)
+        if p.is_file():
+            with contextlib.suppress(OSError):
+                total += int(p.lstat().st_size)
+    return total
+
+
+def collect_storage_bytes(run_dir: Path, *, arm: Arm) -> dict[str, int | None]:
+    """Collect apparent and allocated storage byte footprints for `run_dir`."""
+    root = Path(run_dir).resolve()
+    total_app, total_alloc = _dir_size_bytes(root, exclude_root_names=frozenset({"summary.json"}))
+    workers_app, workers_alloc = _dir_size_bytes(root / WORKERS_DIRNAME)
+
+    git_state_dir = root / GIT_STATE_DIRNAME
+    pf_state_dir = root / PF_STATE_DIRNAME
+
+    git_state_bytes: int | None = None
+    bare_git_bytes: int | None = None
+    worktrees_bytes: int | None = None
+    if git_state_dir.is_dir() or arm == Arm.GIT:
+        git_state_bytes = _dir_size_bytes(git_state_dir)[0] if git_state_dir.is_dir() else 0
+        bare_dir = git_state_dir / "bare.git"
+        wt_dir = git_state_dir / "worktrees"
+        bare_git_bytes = _dir_size_bytes(bare_dir)[0] if bare_dir.is_dir() else 0
+        worktrees_bytes = _dir_size_bytes(wt_dir)[0] if wt_dir.is_dir() else 0
+
+    pf_state_bytes: int | None = None
+    store_sqlite3_bytes: int | None = None
+    cas_bytes: int | None = None
+    cas_allocated_bytes: int | None = None
+    if pf_state_dir.is_dir() or arm == Arm.PF:
+        pf_state_bytes = _dir_size_bytes(pf_state_dir)[0] if pf_state_dir.is_dir() else 0
+        store_sqlite3_bytes = _sqlite_files_bytes(pf_state_dir / STORE_DB_FILENAME)
+        cas_dir = pf_state_dir / "cas"
+        if cas_dir.is_dir():
+            cas_app, cas_alloc = _dir_size_bytes(cas_dir)
+            cas_bytes = cas_app
+            cas_allocated_bytes = cas_alloc
+        else:
+            cas_bytes = 0
+            cas_allocated_bytes = 0
+
+    return {
+        "run_dir_total_bytes": total_app,
+        "run_dir_allocated_bytes": total_alloc,
+        "sessions_bytes": workers_app,
+        "sessions_allocated_bytes": workers_alloc,
+        "git_state_bytes": git_state_bytes,
+        "bare_git_bytes": bare_git_bytes,
+        "worktrees_bytes": worktrees_bytes,
+        "pf_state_bytes": pf_state_bytes,
+        "store_sqlite3_bytes": store_sqlite3_bytes,
+        "cas_bytes": cas_bytes,
+        "cas_allocated_bytes": cas_allocated_bytes,
+        "board_sqlite3_bytes": _sqlite_files_bytes(root / BOARD_DB_FILENAME),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic POSIX shell CLI tokenizer (objective invocations only)
+# ---------------------------------------------------------------------------
+
+
+def _is_env_assignment(token: str) -> bool:
+    if "=" not in token or token.startswith("="):
+        return False
+    name = token.split("=", 1)[0]
+    return bool(name) and (name[0].isalpha() or name[0] == "_") and all(ch.isalnum() or ch == "_" for ch in name)
+
+
+def _extract_subcommand(family: str, args: Sequence[str]) -> str:
+    opts_with_arg = (
+        _GIT_GLOBAL_OPTS_WITH_ARG
+        if family == "git"
+        else (_PF_GLOBAL_OPTS_WITH_ARG if family == "pf" else _BOARD_GLOBAL_OPTS_WITH_ARG)
+    )
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            if idx < len(args):
+                return args[idx]
+            break
+        if tok in opts_with_arg:
+            idx += 2
+            continue
+        if tok in ("-h", "--help", "-v", "-V", "--version"):
+            return tok.lstrip("-")
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok
+    return "bare"
+
+
+def extract_shell_cli_invocations(command: str) -> list[tuple[str, str]]:
+    """Lexically extract `(family, subcommand)` invocations of `git`, `board`, and `pf` from a shell command.
+
+    Uses POSIX `shlex` tokenization rather than intent heuristics; never inspects arguments
+    to infer causality or agent intent.
+    """
+    if not command or not command.strip():
+        return []
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = False
+        lexer.whitespace = " \t\r"
+        tokens = list(lexer)
+    except ValueError:
+        # Unclosed quote fallback: deterministic whitespace split.
+        tokens = command.split()
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEPARATORS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+
+    out: list[tuple[str, str]] = []
+    for seg in segments:
+        idx = 0
+        while idx < len(seg):
+            tok = seg[idx]
+            if _is_env_assignment(tok):
+                idx += 1
+                continue
+            base = posixpath.basename(tok)
+            if base == "env":
+                idx += 1
+                while idx < len(seg) and (seg[idx].startswith("-") or _is_env_assignment(seg[idx])):
+                    if seg[idx] in ("-u", "-C", "--unset", "--chdir"):
+                        idx += 2
+                    else:
+                        idx += 1
+                continue
+            if base == "timeout":
+                idx += 1
+                while idx < len(seg) and seg[idx].startswith("-"):
+                    if seg[idx] in _TIMEOUT_OPTS_WITH_ARG:
+                        idx += 2
+                    else:
+                        idx += 1
+                if idx < len(seg):
+                    idx += 1  # skip duration argument
+                continue
+            if base in _SHELL_WRAPPER_CMDS:
+                idx += 1
+                while idx < len(seg) and seg[idx].startswith("-"):
+                    idx += 1
+                continue
+            if base in _CLI_FAMILIES:
+                subcmd = _extract_subcommand(base, seg[idx + 1 :])
+                out.append((base, subcmd))
+            break
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Session, Board, Trunk, and PF Side-Channel Traceability Collectors
+# ---------------------------------------------------------------------------
+
+
+def collect_session_traceability(
+    db_path: Path,
+    *,
+    worker_id: str,
+) -> dict[str, Any]:
+    """Collect deterministic input, receipt, tool-timing, and CLI-invocation anchors for one worker."""
+    result: dict[str, Any] = {
+        "worker_id": worker_id,
+        "db_path": f"{WORKERS_DIRNAME}/{worker_id}/{db_path.name}",
+        "present": db_path.is_file(),
+        "attempts_count": 0,
+        "distinct_body_hashes": 0,
+        "resolved_body_attempts": 0,
+        "unresolved_body_attempts": 0,
+        "all_attempts_have_body": False,
+        "body_entries_count": 0,
+        "body_messages_count": 0,
+        "receipts_count": 0,
+        "distinct_logical_ids": 0,
+        "error_receipts": 0,
+        "events_count": 0,
+        "tool_calls_total": 0,
+        "tool_exec_ms_total": 0,
+        "tool_calls_by_name": {},
+        "tool_exec_ms_by_name": {},
+        "cli_calls_by_family": {},
+        "cli_exec_ms_by_family": {},
+        "cli_invocations": [],
+        "pf_context_index": {},
+    }
+    conn = _open_ro_sqlite(db_path)
+    if conn is None:
+        return result
+
+    try:
+        logical_id_to_turn: dict[str, int] = {}
+        if _has_table(conn, "attempts"):
+            att_cols = _table_columns(conn, "attempts")
+            sel_bh = "body_hash" if "body_hash" in att_cols else "NULL AS body_hash"
+            att_rows = conn.execute(
+                f"SELECT id, logical_id, {sel_bh} FROM attempts ORDER BY id ASC"
+            ).fetchall()
+            seen_att_ids: set[int] = set()
+            body_hashes: list[str] = []
+            distinct_hashes: set[str] = set()
+            for r in att_rows:
+                aid = int(r["id"])
+                if aid in seen_att_ids:
+                    continue
+                seen_att_ids.add(aid)
+                lid = str(r["logical_id"] or "")
+                if lid and lid not in logical_id_to_turn:
+                    logical_id_to_turn[lid] = len(logical_id_to_turn) + 1
+                bh = str(r["body_hash"] or "").strip()
+                if bh:
+                    body_hashes.append(bh)
+                    distinct_hashes.add(bh)
+            result["attempts_count"] = len(seen_att_ids)
+            result["distinct_body_hashes"] = len(distinct_hashes)
+
+            known_body_hashes: set[str] = set()
+            if _has_table(conn, "body_entries"):
+                result["body_entries_count"] = int(conn.execute("SELECT COUNT(*) FROM body_entries").fetchone()[0])
+                for br in conn.execute("SELECT hash FROM body_entries").fetchall():
+                    known_body_hashes.add(str(br[0]))
+            if _has_table(conn, "body_messages"):
+                result["body_messages_count"] = int(conn.execute("SELECT COUNT(*) FROM body_messages").fetchone()[0])
+            if _has_table(conn, "bodies_legacy"):
+                for br in conn.execute("SELECT hash FROM bodies_legacy").fetchall():
+                    known_body_hashes.add(str(br[0]))
+            # Fallback for old DBs where `bodies` was still a table.
+            bodies_row = conn.execute("SELECT type FROM sqlite_master WHERE name='bodies'").fetchone()
+            if bodies_row is not None and str(bodies_row[0]) == "table":
+                for br in conn.execute("SELECT hash FROM bodies").fetchall():
+                    known_body_hashes.add(str(br[0]))
+
+            resolved = sum(1 for bh in body_hashes if bh in known_body_hashes)
+            unresolved = len(seen_att_ids) - resolved
+            result["resolved_body_attempts"] = resolved
+            result["unresolved_body_attempts"] = unresolved
+            result["all_attempts_have_body"] = len(seen_att_ids) > 0 and unresolved == 0
+
+        telemetry_duration_by_call: dict[tuple[str, str], int] = {}
+        if _has_table(conn, "events"):
+            result["events_count"] = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+            for er in conn.execute("SELECT detail FROM events WHERE kind = 'tool_telemetry' ORDER BY id ASC").fetchall():
+                raw_d = er[0]
+                if not isinstance(raw_d, str) or not raw_d:
+                    continue
+                with contextlib.suppress(ValueError):
+                    d = json.loads(raw_d)
+                    if isinstance(d, dict):
+                        lid = str(d.get("logical_id") or "")
+                        cid = str(d.get("call_id") or "")
+                        dms = d.get("duration_ms")
+                        if lid and cid and isinstance(dms, (int, float)) and not isinstance(dms, bool):
+                            telemetry_duration_by_call[(lid, cid)] = max(0, round(float(dms)))
+
+        if _has_table(conn, "receipts"):
+            rc_cols = _table_columns(conn, "receipts")
+            sel_call_id = "call_id" if "call_id" in rc_cols else "'' AS call_id"
+            sel_args = "arguments" if "arguments" in rc_cols else "'{}' AS arguments"
+            rows = conn.execute(
+                f"SELECT id, logical_id, {sel_call_id}, name, {sel_args}, result FROM receipts ORDER BY id ASC"
+            ).fetchall()
+            seen_rc_ids: set[int] = set()
+            seen_lids: set[str] = set()
+            tool_calls_by_name: dict[str, int] = {}
+            tool_exec_ms_by_name: dict[str, int] = {}
+            cli_calls_by_family: dict[str, int] = {}
+            cli_exec_ms_by_family: dict[str, int] = {}
+            cli_invocations: list[dict[str, Any]] = []
+            pf_context_index: dict[tuple[str, str, str], str] = {}
+            error_receipts = 0
+
+            for r in rows:
+                rid = int(r["id"])
+                if rid in seen_rc_ids:
+                    continue
+                seen_rc_ids.add(rid)
+                lid = str(r["logical_id"] or "")
+                cid = str(r["call_id"] or "")
+                tname = str(r["name"] or "")
+                if lid:
+                    seen_lids.add(lid)
+                if lid and lid not in logical_id_to_turn:
+                    logical_id_to_turn[lid] = len(logical_id_to_turn) + 1
+
+                args_obj: dict[str, Any] = {}
+                with contextlib.suppress(ValueError):
+                    parsed_a = json.loads(r["arguments"]) if r["arguments"] else {}
+                    if isinstance(parsed_a, dict):
+                        args_obj = parsed_a
+                res_obj: dict[str, Any] = {}
+                with contextlib.suppress(ValueError):
+                    parsed_r = json.loads(r["result"]) if r["result"] else {}
+                    if isinstance(parsed_r, dict):
+                        res_obj = parsed_r
+
+                if res_obj.get("error"):
+                    error_receipts += 1
+
+                pf_ctx = res_obj.get("pf_context")
+                if isinstance(pf_ctx, str) and pf_ctx and lid and cid:
+                    pf_context_index[(worker_id, lid, cid)] = _sha256_text(pf_ctx)
+
+                dur_raw = res_obj.get("duration_ms")
+                if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool):
+                    dur_ms = max(0, round(float(dur_raw)))
+                else:
+                    dur_ms = telemetry_duration_by_call.get((lid, cid), 0)
+
+                if tname:
+                    tool_calls_by_name[tname] = tool_calls_by_name.get(tname, 0) + 1
+                    tool_exec_ms_by_name[tname] = tool_exec_ms_by_name.get(tname, 0) + dur_ms
+
+                if tname == "bash":
+                    cmd = str(args_obj.get("command") or "")
+                    invocations = extract_shell_cli_invocations(cmd)
+                    if invocations:
+                        raw_ec = res_obj.get("exit_code")
+                        exit_code = int(raw_ec) if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) else None
+                        raw_bytes = res_obj.get("bytes")
+                        if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool):
+                            stdout_bytes = max(0, raw_bytes)
+                        else:
+                            stdout_bytes = len(str(res_obj.get("output") or "").encode("utf-8"))
+                        turn_idx = logical_id_to_turn.get(lid, 0)
+                        families_in_receipt: set[str] = set()
+                        for family, subcmd in invocations:
+                            cli_calls_by_family[family] = cli_calls_by_family.get(family, 0) + 1
+                            families_in_receipt.add(family)
+                            cli_invocations.append(
+                                {
+                                    "worker_id": worker_id,
+                                    "turn_idx": turn_idx,
+                                    "logical_id": lid,
+                                    "call_id": cid,
+                                    "family": family,
+                                    "subcommand": subcmd,
+                                    "exit_code": exit_code,
+                                    "duration_ms": dur_ms,
+                                    "stdout_bytes": stdout_bytes,
+                                }
+                            )
+                        # Attribute receipt duration once per distinct CLI family in the receipt.
+                        for fam in families_in_receipt:
+                            cli_exec_ms_by_family[fam] = cli_exec_ms_by_family.get(fam, 0) + dur_ms
+
+            result["receipts_count"] = len(seen_rc_ids)
+            result["distinct_logical_ids"] = len(seen_lids)
+            result["error_receipts"] = error_receipts
+            result["tool_calls_total"] = sum(tool_calls_by_name.values())
+            result["tool_exec_ms_total"] = sum(tool_exec_ms_by_name.values())
+            result["tool_calls_by_name"] = dict(sorted(tool_calls_by_name.items()))
+            result["tool_exec_ms_by_name"] = dict(sorted(tool_exec_ms_by_name.items()))
+            result["cli_calls_by_family"] = dict(sorted(cli_calls_by_family.items()))
+            result["cli_exec_ms_by_family"] = dict(sorted(cli_exec_ms_by_family.items()))
+            result["cli_invocations"] = cli_invocations
+            result["pf_context_index"] = pf_context_index
+    finally:
+        conn.close()
+
+    return result
+
+
+def collect_board_traceability(board_conn: sqlite3.Connection | None) -> dict[str, Any]:
+    """Collect deterministic objective metadata, messages, member states, and epochs from `board.sqlite3`."""
+    out: dict[str, Any] = {
+        "present": board_conn is not None,
+        "protocol": None,
+        "schema_version": None,
+        "global_phase": None,
+        "step_index": None,
+        "finalized": False,
+        "notes_count": 0,
+        "events_count": 0,
+        "notes": [],
+        "isolated_workers": [],
+        "isolation_reasons": {},
+        "member_states": {},
+        "final_acceptance_epoch": None,
+        "latest_acceptance_epoch": None,
+    }
+    if board_conn is None:
+        return out
+
+    meta: dict[str, str] = {}
+    if _has_table(board_conn, "meta"):
+        for r in board_conn.execute("SELECT key, value FROM meta").fetchall():
+            meta[str(r["key"])] = str(r["value"])
+
+    sv = meta.get("schema_version", "")
+    pm = meta.get("protocol_mode", "")
+    is_free = sv == BOARD_SCHEMA_VERSION_V2 or pm == str(BoardProtocol.FREE_COLLAB)
+    out["schema_version"] = sv or None
+    out["protocol"] = str(BoardProtocol.FREE_COLLAB) if is_free else str(BoardProtocol.CLAIM_BOARD)
+    out["global_phase"] = meta.get("global_phase") or None
+    if meta.get("step_index", "").isdigit():
+        out["step_index"] = int(meta["step_index"])
+    out["finalized"] = meta.get("finalized") == "1" or meta.get("global_phase") == "finalized"
+
+    if _has_table(board_conn, "events"):
+        out["events_count"] = int(board_conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+
+    if is_free and _has_table(board_conn, "notes"):
+        notes_rows = board_conn.execute(
+            "SELECT id, event_seq, ts, worker_id, step_index, body FROM notes ORDER BY id ASC"
+        ).fetchall()
+        notes_list: list[dict[str, Any]] = []
+        for nr in notes_rows:
+            body_text = str(nr["body"] or "")
+            notes_list.append(
+                {
+                    "id": int(nr["id"]),
+                    "event_seq": int(nr["event_seq"]),
+                    "ts": str(nr["ts"]),
+                    "worker_id": str(nr["worker_id"]),
+                    "step_index": int(nr["step_index"]),
+                    "body_chars": len(body_text),
+                    "body_sha256": _sha256_text(body_text),
+                }
+            )
+        out["notes_count"] = len(notes_list)
+        out["notes"] = notes_list
+    elif _has_table(board_conn, "events"):
+        ev_notes = board_conn.execute(
+            "SELECT id, ts, worker_id, detail FROM events WHERE action = 'note' ORDER BY id ASC"
+        ).fetchall()
+        notes_list = []
+        for idx, nr in enumerate(ev_notes, start=1):
+            body_text = str(nr["detail"] or "")
+            notes_list.append(
+                {
+                    "id": idx,
+                    "event_seq": int(nr["id"]),
+                    "ts": str(nr["ts"]),
+                    "worker_id": str(nr["worker_id"]),
+                    "step_index": 1,
+                    "body_chars": len(body_text),
+                    "body_sha256": _sha256_text(body_text),
+                }
+            )
+        out["notes_count"] = len(notes_list)
+        out["notes"] = notes_list
+
+    if is_free and _has_table(board_conn, "members"):
+        mem_cols = _table_columns(board_conn, "members")
+        sel_iso = "isolated_reason" if "isolated_reason" in mem_cols else "'' AS isolated_reason"
+        sel_rtv = "ready_trunk_version" if "ready_trunk_version" in mem_cols else "'' AS ready_trunk_version"
+        sel_lpt = "last_published_trunk" if "last_published_trunk" in mem_cols else "'' AS last_published_trunk"
+        for mr in board_conn.execute(
+            f"SELECT worker_id, state, {sel_iso}, {sel_rtv}, {sel_lpt} FROM members ORDER BY worker_id ASC"
+        ).fetchall():
+            wid = str(mr["worker_id"])
+            st = str(mr["state"])
+            iso_reason = str(mr["isolated_reason"] or "").strip()
+            out["member_states"][wid] = {
+                "state": st,
+                "ready_trunk_version": str(mr["ready_trunk_version"] or "") or None,
+                "last_published_trunk": str(mr["last_published_trunk"] or "") or None,
+                "isolated_reason": iso_reason or None,
+            }
+            if st == "isolated":
+                out["isolated_workers"].append(wid)
+                if iso_reason:
+                    out["isolation_reasons"][wid] = iso_reason
+
+    if is_free and _has_table(board_conn, "acceptance_epochs"):
+        ep_rows = board_conn.execute(
+            """
+            SELECT epoch, step_index, verifier_id, available_members, bound_trunk_version,
+                   review_manifest_digest, status, revoked_reason, export_state,
+                   export_manifest_digest, created_at, updated_at
+            FROM acceptance_epochs
+            ORDER BY epoch ASC
+            """
+        ).fetchall()
+        for er in ep_rows:
+            avail: list[str] = []
+            with contextlib.suppress(ValueError):
+                parsed_av = json.loads(str(er["available_members"] or "[]"))
+                if isinstance(parsed_av, list):
+                    avail = [str(x) for x in parsed_av]
+            rec = {
+                "epoch": int(er["epoch"]),
+                "step_index": int(er["step_index"]),
+                "verifier_id": str(er["verifier_id"]),
+                "available_members": avail,
+                "bound_trunk_version": str(er["bound_trunk_version"] or "") or None,
+                "review_manifest_digest": str(er["review_manifest_digest"] or "") or None,
+                "status": str(er["status"]),
+                "revoked_reason": str(er["revoked_reason"] or "") or None,
+                "export_state": str(er["export_state"] or "") or None,
+                "export_manifest_digest": str(er["export_manifest_digest"] or "") or None,
+                "created_at": str(er["created_at"] or "") or None,
+                "updated_at": str(er["updated_at"] or "") or None,
+            }
+            out["latest_acceptance_epoch"] = rec
+            if rec["status"] == "finalized":
+                out["final_acceptance_epoch"] = rec
+                out["finalized"] = True
+
+    return out
+
+
+def _git_rev_parse(git_dir: Path, ref: str = "HEAD") -> str | None:
+    if not git_dir.exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", f"--git-dir={git_dir}", "rev-parse", ref],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0:
+        val = proc.stdout.strip()
+        if val:
+            return val
+    return None
+
+
+def compute_workspace_manifest_digest(export_root: Path) -> str | None:
+    """Compute a deterministic SHA-256 manifest digest over an exported workspace directory."""
+    if not export_root.is_dir():
+        return None
+    manifest = hashlib.sha256()
+    try:
+        entries: list[tuple[str, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(export_root, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(export_root).as_posix()
+            if rel_dir != ".":
+                entries.append((rel_dir + "/", cur))
+            for dname in list(dirnames):
+                dp = cur / dname
+                if dp.is_symlink():
+                    dirnames.remove(dname)
+                    rel = dp.relative_to(export_root).as_posix()
+                    entries.append((rel, dp))
+            for fname in filenames:
+                fp = cur / fname
+                rel = fp.relative_to(export_root).as_posix()
+                entries.append((rel, fp))
+        entries.sort(key=lambda item: item[0])
+        for rel, path in entries:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(path)
+                manifest.update(f"L\t{rel}\t{target}\n".encode("utf-8", errors="surrogateescape"))
+            elif stat.S_ISDIR(st.st_mode):
+                manifest.update(f"D\t{rel}\n".encode("utf-8", errors="surrogateescape"))
+            elif stat.S_ISREG(st.st_mode):
+                file_h = hashlib.sha256()
+                with path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        file_h.update(chunk)
+                mode = stat.S_IMODE(st.st_mode) & 0o111
+                manifest.update(
+                    f"F\t{rel}\t{mode:o}\t{st.st_size}\t{file_h.hexdigest()}\n".encode(
+                        "utf-8", errors="surrogateescape"
+                    )
+                )
+    except OSError:
+        return None
+    return f"sha256:{manifest.hexdigest()}"
+
+
+def collect_trunk_provenance(
+    run_dir: Path,
+    *,
+    arm: Arm,
+    mode: RunMode,
+    run_state: RunState,
+    run_config: Mapping[str, Any] | None,
+    board_trace: Mapping[str, Any],
+    store_conn: sqlite3.Connection | None,
+) -> dict[str, Any]:
+    """Build deterministic provenance tying official grading back to the final submitted trunk version."""
+    root = Path(run_dir).resolve()
+    is_single = mode == RunMode.SINGLE or run_state.workers_count == 1
+    delivery_mode = "direct_workspace" if is_single else "shared_trunk"
+
+    final_ep = board_trace.get("final_acceptance_epoch")
+    latest_ep = board_trace.get("latest_acceptance_epoch")
+    active_ep = final_ep if isinstance(final_ep, dict) else (latest_ep if isinstance(latest_ep, dict) else None)
+
+    verifier_id = (
+        (active_ep.get("verifier_id") if isinstance(active_ep, dict) else None)
+        or run_state.verifier_id
+    )
+    acceptance_epoch = (
+        (active_ep.get("epoch") if isinstance(active_ep, dict) else None)
+        or run_state.acceptance_epoch
+    )
+    bound_trunk_version = (
+        (active_ep.get("bound_trunk_version") if isinstance(active_ep, dict) else None)
+        or run_state.bound_trunk_version
+    )
+    export_manifest_digest = (
+        active_ep.get("export_manifest_digest") if isinstance(active_ep, dict) else None
+    )
+
+    if is_single:
+        finalized = run_state.status == RunStatus.COMPLETED
+        export_candidate = root / "final-workspace"
+        export_dir = "final-workspace" if export_candidate.is_dir() else None
+    else:
+        finalized = bool(board_trace.get("finalized"))
+        export_candidate = root / VERIFIER_DIRNAME / "trunk-export"
+        export_dir = f"{VERIFIER_DIRNAME}/trunk-export" if export_candidate.is_dir() else None
+
+    if export_manifest_digest is None and export_dir is not None:
+        export_manifest_digest = compute_workspace_manifest_digest(export_candidate)
+
+    final_trunk_ref: str | None = None
+    latest_publication_id: int | None = None
+    if arm == Arm.GIT:
+        bare_git = root / GIT_STATE_DIRNAME / "bare.git"
+        main_sha = _git_rev_parse(bare_git, "refs/heads/main") or _git_rev_parse(bare_git, "HEAD")
+        final_trunk_ref = bound_trunk_version or main_sha
+    else:
+        if store_conn is not None and _has_table(store_conn, "publications"):
+            row = store_conn.execute("SELECT MAX(id) FROM publications").fetchone()
+            if row is not None and row[0] is not None:
+                latest_publication_id = int(row[0])
+        final_trunk_ref = bound_trunk_version or (
+            f"pub:{latest_publication_id}" if latest_publication_id is not None else None
+        )
+
+    ver_json = root / VERIFIER_DIRNAME / "verification.json"
+    step_index = (
+        run_state.step_index
+        if run_state.step_index is not None
+        else (
+            int(board_trace["step_index"])
+            if isinstance(board_trace.get("step_index"), int)
+            else (
+                int(run_config["step_index"])
+                if isinstance(run_config, Mapping)
+                and isinstance(run_config.get("step_index"), int)
+                and not isinstance(run_config.get("step_index"), bool)
+                else None
+            )
+        )
+    )
+    step_name = run_state.step_name or (
+        str(run_config["step_name"])
+        if isinstance(run_config, Mapping) and isinstance(run_config.get("step_name"), str)
+        else None
+    )
+
+    return {
+        "delivery_mode": delivery_mode,
+        "board_protocol": None if is_single else (board_trace.get("protocol") or run_state.board_protocol),
+        "finalized": finalized,
+        "verifier_id": verifier_id,
+        "acceptance_epoch": acceptance_epoch,
+        "bound_trunk_version": bound_trunk_version,
+        "final_trunk_ref": final_trunk_ref,
+        "latest_publication_id": latest_publication_id if arm == Arm.PF else None,
+        "export_dir": export_dir,
+        "export_manifest_digest": export_manifest_digest,
+        "verification_path": f"{VERIFIER_DIRNAME}/verification.json" if ver_json.is_file() else None,
+        "step_index": step_index,
+        "step_name": step_name,
+    }
+
+
+def collect_pf_side_channel_evidence(
+    store_conn: sqlite3.Connection | None,
+    *,
+    receipt_pf_context_index: Mapping[tuple[str, str, str], str],
+) -> dict[str, Any]:
+    """Collect PF-ONLY objective side-channel provenance facts (ZERO heuristic intent inference)."""
+    out: dict[str, Any] = {
+        "store_db_path": f"{PF_STATE_DIRNAME}/{STORE_DB_FILENAME}",
+        "store_present": store_conn is not None,
+        "publications_count": 0,
+        "latest_publication_id": None,
+        "activities_count": 0,
+        "pf_trace_overhead_ms": None,
+        "passive_notices_by_kind": {str(k): 0 for k in PassiveNoticeKind},
+        "passive_notice_anchors": [],
+        "stale_notice_events_total": 0,
+        "stale_notice_events": [],
+        "dead_ends": {"total": 0, "with_note": 0, "records": []},
+        "sync_events": {"total": 0, "synced": 0, "noop": 0, "conflict": 0},
+        "conflict_events": {"total": 0, "by_op": {"sync": 0, "publish": 0}},
+    }
+    if store_conn is None:
+        return out
+
+    # Map session_id -> worker_id so passive notice anchors join cleanly to `workers/<wid>/session.sqlite3`.
+    session_to_worker: dict[str, str] = {}
+    if _has_table(store_conn, "sessions"):
+        sess_cols = _table_columns(store_conn, "sessions")
+        if "worker_id" in sess_cols:
+            for sr in store_conn.execute("SELECT id, worker_id FROM sessions").fetchall():
+                sid = str(sr["id"])
+                wid = str(sr["worker_id"] or sid)
+                session_to_worker[sid] = wid
+        else:
+            for sr in store_conn.execute("SELECT id FROM sessions").fetchall():
+                sid = str(sr["id"])
+                session_to_worker[sid] = sid
+
+    if _has_table(store_conn, "publications"):
+        pub_row = store_conn.execute("SELECT COUNT(*), MAX(id) FROM publications").fetchone()
+        if pub_row is not None:
+            out["publications_count"] = int(pub_row[0] or 0)
+            out["latest_publication_id"] = int(pub_row[1]) if pub_row[1] is not None else None
+
+    if _has_table(store_conn, "activities"):
+        out["activities_count"] = int(store_conn.execute("SELECT COUNT(*) FROM activities").fetchone()[0])
+        act_cols = _table_columns(store_conn, "activities")
+        if "trace_overhead_ms" in act_cols:
+            ov_row = store_conn.execute(
+                "SELECT COUNT(trace_overhead_ms), COALESCE(SUM(trace_overhead_ms), 0) "
+                "FROM activities WHERE trace_overhead_ms IS NOT NULL"
+            ).fetchone()
+            if ov_row is not None and int(ov_row[0] or 0) > 0:
+                out["pf_trace_overhead_ms"] = int(ov_row[1] or 0)
+
+    if _has_table(store_conn, "pf_notice_deliveries"):
+        nd_cols = _table_columns(store_conn, "pf_notice_deliveries")
+        sel_lid = "logical_id" if "logical_id" in nd_cols else "NULL AS logical_id"
+        sel_cid = "call_id" if "call_id" in nd_cols else "NULL AS call_id"
+        sel_sha = "notice_sha256" if "notice_sha256" in nd_cols else "NULL AS notice_sha256"
+        anchors: list[dict[str, Any]] = []
+        for nr in store_conn.execute(
+            f"SELECT session, kind, target_key, delivered_at, {sel_lid}, {sel_cid}, {sel_sha} "
+            "FROM pf_notice_deliveries ORDER BY delivered_at ASC, session ASC, kind ASC, target_key ASC"
+        ).fetchall():
+            sess = str(nr["session"])
+            wid = session_to_worker.get(sess, sess)
+            kind = str(nr["kind"])
+            if kind in out["passive_notices_by_kind"]:
+                out["passive_notices_by_kind"][kind] += 1
+            lid = str(nr["logical_id"]) if nr["logical_id"] else None
+            cid = str(nr["call_id"]) if nr["call_id"] else None
+            sha = str(nr["notice_sha256"]) if nr["notice_sha256"] else None
+            matched: bool | None = None
+            if lid and cid:
+                expected_sha = receipt_pf_context_index.get((wid, lid, cid)) or receipt_pf_context_index.get(
+                    (sess, lid, cid)
+                )
+                if expected_sha is not None and sha is not None:
+                    matched = expected_sha == sha
+                elif expected_sha is not None:
+                    matched = True
+                else:
+                    matched = False
+            anchors.append(
+                {
+                    "session": sess,
+                    "worker_id": wid,
+                    "kind": kind,
+                    "target_key": str(nr["target_key"]),
+                    "delivered_at": str(nr["delivered_at"]),
+                    "logical_id": lid,
+                    "call_id": cid,
+                    "notice_sha256": sha,
+                    "receipt_matched": matched,
+                }
+            )
+        out["passive_notice_anchors"] = anchors
+
+    if _has_table(store_conn, "pf_stale_notice_events"):
+        st_rows = store_conn.execute(
+            """
+            SELECT id, session_id, cmd, attempt_id, stale_artifacts_count, stale_tests_count, created_at
+            FROM pf_stale_notice_events
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        out["stale_notice_events_total"] = len(st_rows)
+        out["stale_notice_events"] = [
+            {
+                "id": int(r["id"]),
+                "session_id": str(r["session_id"]),
+                "worker_id": session_to_worker.get(str(r["session_id"]), str(r["session_id"])),
+                "cmd": str(r["cmd"]),
+                "attempt_id": str(r["attempt_id"]) if r["attempt_id"] else None,
+                "stale_artifacts_count": int(r["stale_artifacts_count"]),
+                "stale_tests_count": int(r["stale_tests_count"]),
+                "created_at": float(r["created_at"]),
+            }
+            for r in st_rows
+        ]
+
+    if _has_table(store_conn, "pf_dead_ends"):
+        de_rows = store_conn.execute(
+            "SELECT dead_end_id, session_id, base_pub, note, created_at FROM pf_dead_ends ORDER BY created_at ASC"
+        ).fetchall()
+        records = []
+        with_note = 0
+        for r in de_rows:
+            has_note = bool(str(r["note"] or "").strip())
+            if has_note:
+                with_note += 1
+            records.append(
+                {
+                    "dead_end_id": str(r["dead_end_id"]),
+                    "session_id": str(r["session_id"]),
+                    "worker_id": session_to_worker.get(str(r["session_id"]), str(r["session_id"])),
+                    "base_pub": int(r["base_pub"]),
+                    "has_note": has_note,
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        out["dead_ends"] = {"total": len(records), "with_note": with_note, "records": records}
+
+    if _has_table(store_conn, "pf_sync_events"):
+        sync_counts = {"total": 0, "synced": 0, "noop": 0, "conflict": 0}
+        for r in store_conn.execute("SELECT state, COUNT(*) AS cnt FROM pf_sync_events GROUP BY state").fetchall():
+            st = str(r["state"])
+            cnt = int(r["cnt"])
+            sync_counts["total"] += cnt
+            if st in sync_counts:
+                sync_counts[st] = cnt
+        out["sync_events"] = sync_counts
+
+    if _has_table(store_conn, "pf_conflict_events"):
+        by_op = {"sync": 0, "publish": 0}
+        total_cf = 0
+        for r in store_conn.execute("SELECT op, COUNT(*) AS cnt FROM pf_conflict_events GROUP BY op").fetchall():
+            op = str(r["op"])
+            cnt = int(r["cnt"])
+            total_cf += cnt
+            if op in by_op:
+                by_op[op] = cnt
+        out["conflict_events"] = {"total": total_cf, "by_op": by_op}
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# End-to-end Model Input Resolution Helper (for Audit & Verification)
+# ---------------------------------------------------------------------------
+
+
+def resolve_attempt_model_inputs(session_db_path: Path | str, attempt_id: int) -> dict[str, Any]:
+    """Deterministically resolve an `attempts.id` back to its exact serialized LLM request messages.
+
+    Follows the canonical `attempts.body_hash -> body_entries.message_ids -> body_messages`
+    path (with `bodies` view fallback) strictly read-only.
+    """
+    db_path = Path(session_db_path).resolve()
+    conn = _open_ro_sqlite(db_path)
+    if conn is None:
+        raise FileNotFoundError(f"Cannot open session database read-only: {db_path}")
+    try:
+        row = conn.execute(
+            "SELECT id, logical_id, body_hash, status, purpose, observed FROM attempts WHERE id = ?",
+            (int(attempt_id),),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Attempt {attempt_id} not found in {db_path}")
+        body_hash = str(row["body_hash"])
+        obs: dict[str, Any] = {}
+        if isinstance(row["observed"], str) and row["observed"]:
+            with contextlib.suppress(ValueError):
+                parsed_obs = json.loads(row["observed"])
+                if isinstance(parsed_obs, dict):
+                    obs = parsed_obs
+
+        messages: list[Any] = []
+        request_body: dict[str, Any] | None = None
+        if _has_table(conn, "body_entries") and _has_table(conn, "body_messages"):
+            be = conn.execute(
+                "SELECT template_hash, message_ids FROM body_entries WHERE hash = ?",
+                (body_hash,),
+            ).fetchone()
+            if be is not None:
+                msg_ids = json.loads(str(be["message_ids"] or "[]"))
+                for mid in msg_ids:
+                    mrow = conn.execute("SELECT json FROM body_messages WHERE id = ?", (int(mid),)).fetchone()
+                    if mrow is not None and mrow["json"]:
+                        messages.append(json.loads(str(mrow["json"])))
+        if not messages:
+            with contextlib.suppress(sqlite3.Error, ValueError):
+                brow = conn.execute("SELECT json FROM bodies WHERE hash = ?", (body_hash,)).fetchone()
+                if brow is not None and brow["json"]:
+                    parsed_body = json.loads(str(brow["json"]))
+                    if isinstance(parsed_body, dict):
+                        request_body = parsed_body
+                        raw_msgs = parsed_body.get("messages") or parsed_body.get("input") or []
+                        if isinstance(raw_msgs, list):
+                            messages = raw_msgs
+        if request_body is None:
+            with contextlib.suppress(sqlite3.Error, ValueError):
+                brow = conn.execute("SELECT json FROM bodies WHERE hash = ?", (body_hash,)).fetchone()
+                if brow is not None and brow["json"]:
+                    parsed_body = json.loads(str(brow["json"]))
+                    if isinstance(parsed_body, dict):
+                        request_body = parsed_body
+
+        return {
+            "attempt_id": int(row["id"]),
+            "logical_id": str(row["logical_id"]),
+            "purpose": str(row["purpose"] or "turn"),
+            "status": str(row["status"]),
+            "body_hash": body_hash,
+            "observed_model": obs.get("model"),
+            "message_count": len(messages),
+            "messages": messages,
+            "request_body": request_body,
+        }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Resume-Segment & Pairing Metadata State Helpers
+# ---------------------------------------------------------------------------
+
+
+def normalize_run_kind(raw: str | None) -> str:
+    if not raw:
+        return str(RunKind.PRIMARY)
+    cleaned = str(raw).strip().lower()
+    valid = {str(k) for k in RunKind}
+    return cleaned if cleaned in valid else str(RunKind.PRIMARY)
+
+
+def init_segment_tracking(
+    *,
+    resume: bool,
+    saved_cfg: Mapping[str, Any] | None,
+    saved_state: RunState | None,
+    git_commit_short: str,
+    git_dirty: bool,
+) -> dict[str, Any]:
+    """Initialize per-segment commit, resume count, hold count, and CPU accumulation state."""
+    prior_commits: list[str] = []
+    if isinstance(saved_cfg, Mapping) and isinstance(saved_cfg.get("segment_commits"), list):
+        prior_commits = [str(c) for c in saved_cfg["segment_commits"] if isinstance(c, str) and c]
+    elif saved_state is not None and saved_state.segment_commits:
+        prior_commits = list(saved_state.segment_commits)
+    elif saved_state is not None and saved_state.git_commit_short:
+        prior_commits = [saved_state.git_commit_short]
+    elif (
+        isinstance(saved_cfg, Mapping)
+        and isinstance(saved_cfg.get("git_commit_short"), str)
+        and saved_cfg["git_commit_short"]
+    ):
+        prior_commits = [str(saved_cfg["git_commit_short"])]
+
+    if resume:
+        if git_commit_short and (not prior_commits or prior_commits[-1] != git_commit_short):
+            prior_commits.append(git_commit_short)
+        elif not prior_commits and git_commit_short:
+            prior_commits = [git_commit_short]
+        prev_resume_count = 0
+        if isinstance(saved_cfg, Mapping) and isinstance(saved_cfg.get("resume_count"), int):
+            prev_resume_count = max(0, int(saved_cfg["resume_count"]))
+        elif saved_state is not None:
+            prev_resume_count = max(0, int(saved_state.resume_count))
+        resume_count = prev_resume_count + 1
+    else:
+        prior_commits = [git_commit_short] if git_commit_short else []
+        resume_count = 0
+
+    hold_count = 0
+    if resume:
+        if isinstance(saved_cfg, Mapping) and isinstance(saved_cfg.get("hold_count"), int):
+            hold_count = max(0, int(saved_cfg["hold_count"]))
+        elif saved_state is not None:
+            hold_count = max(0, int(saved_state.hold_count))
+
+    prev_host_load_start: dict[str, Any] | None = None
+    if resume and isinstance(saved_cfg, Mapping) and isinstance(saved_cfg.get("host_load_start"), dict):
+        prev_host_load_start = dict(saved_cfg["host_load_start"])
+
+    prev_container_cpu: dict[str, int] = {}
+    if resume and isinstance(saved_cfg, Mapping) and isinstance(saved_cfg.get("container_cpu_ms_by_worker"), dict):
+        for k, v in saved_cfg["container_cpu_ms_by_worker"].items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                prev_container_cpu[str(k)] = max(0, int(v))
+
+    prev_host_cpu = 0
+    if (
+        resume
+        and isinstance(saved_cfg, Mapping)
+        and isinstance(saved_cfg.get("host_runner_cpu_ms"), (int, float))
+        and not isinstance(saved_cfg["host_runner_cpu_ms"], bool)
+    ):
+        prev_host_cpu = max(0, int(saved_cfg["host_runner_cpu_ms"]))
+
+    prev_segments: list[dict[str, Any]] = []
+    if resume and isinstance(saved_cfg, Mapping) and isinstance(saved_cfg.get("resume_segments"), list):
+        prev_segments = [dict(s) for s in saved_cfg["resume_segments"] if isinstance(s, dict)]
+
+    prior_dirty = bool(
+        resume
+        and (
+            (isinstance(saved_cfg, Mapping) and bool(saved_cfg.get("git_dirty")))
+            or (saved_state is not None and bool(saved_state.git_dirty))
+        )
+    )
+    distinct_commits = {c for c in prior_commits if c and c != "unknown"}
+    version_drift = bool(git_dirty or prior_dirty or len(distinct_commits) > 1)
+
+    return {
+        "segment_commits": prior_commits,
+        "resume_count": resume_count,
+        "resumed": resume_count > 0,
+        "hold_count": hold_count,
+        "version_drift": version_drift,
+        "host_load_start": prev_host_load_start if prev_host_load_start is not None else collect_host_load_snapshot(),
+        "prev_container_cpu_ms_by_worker": prev_container_cpu,
+        "prev_host_runner_cpu_ms": prev_host_cpu,
+        "segment_host_cpu_baseline_ms": host_process_cpu_ms(),
+        "resume_segments": prev_segments,
+    }
+
+
+__all__ = [
+    "collect_board_traceability",
+    "collect_container_cpu_ms",
+    "collect_host_load_snapshot",
+    "collect_pf_side_channel_evidence",
+    "collect_session_traceability",
+    "collect_storage_bytes",
+    "collect_trunk_provenance",
+    "extract_shell_cli_invocations",
+    "host_process_cpu_ms",
+    "init_segment_tracking",
+    "normalize_run_kind",
+    "resolve_attempt_model_inputs",
+]

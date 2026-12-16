@@ -86,6 +86,7 @@ from pf_runner.contracts import (
     WORKERS_DIRNAME,
     Arm,
     BoardProtocol,
+    container_prefix_for_run_id,
 )
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
@@ -417,8 +418,8 @@ class _AtBaseExecResult:
 
 
 def _at_base_container_name(run_id: str, worker_id: str) -> str:
-    """Build a Docker-safe ephemeral `--at-base` container name (`tb4-r1-*`, <= 63 chars)."""
-    prefix = "tb4-r1-pf-"
+    """Build a Docker-safe ephemeral `--at-base` container name (`tb4-r<N>-pf-*`, <= 63 chars)."""
+    prefix = f"{container_prefix_for_run_id(run_id)}pf-"
     uid8 = uuid.uuid4().hex[:8]
     wid_clean = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in worker_id.lower()).strip("-") or "w"
     suffix = f"-{wid_clean}-atbase-{uid8}"
@@ -880,7 +881,13 @@ class PFAnnotatedToolWorkspace:
         self._session_id = session_id
         self._workdir = workdir
         self._queries = FileQueries(store, session_id)
+        self._call_ctx = threading.local()
         self.identity = {**inner.identity, "arm": "pf", "pf_session_id": session_id}
+
+    def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
+        """Bind deterministic `(logical_id, call_id)` for anchoring `pf_notice_deliveries`."""
+        self._call_ctx.logical_id = logical_id
+        self._call_ctx.call_id = call_id
 
     def compaction_status(self) -> str:
         return self._inner.compaction_status()
@@ -903,7 +910,9 @@ class PFAnnotatedToolWorkspace:
         receipt = self._inner.call(name, arguments)
         if isinstance(receipt, dict):
             try:
-                receipt = self._queries.after_tool(touch, receipt)
+                lid = getattr(self._call_ctx, "logical_id", None)
+                cid = getattr(self._call_ctx, "call_id", None)
+                receipt = self._queries.after_tool(touch, receipt, logical_id=lid, call_id=cid)
             except Exception:
                 logger.debug("PF after_tool hook failed for %s", name, exc_info=True)
         return receipt
@@ -1049,6 +1058,26 @@ class PFRuntime:
         self._workers: dict[str, PFWorkerHandle] = {}
         self._at_base_containers: set[AgentContainer] = set()
         self._at_base_container_chown: dict[AgentContainer, tuple[bool, tuple[str, ...]]] = {}
+        self._container_cpu_ms_by_worker: dict[str, int] = {}
+
+    def _record_container_cpu(self, worker_id: str, container: AgentContainer, *, docker_bin: str) -> None:
+        if getattr(container, "_cpu_collected", False):
+            return
+        from pf_runner.ledger import collect_container_cpu_ms
+
+        cid = getattr(container, "container_id", None) or getattr(container, "name", None)
+        ms = collect_container_cpu_ms(cid, docker_bin=docker_bin)
+        container._cpu_collected = True  # type: ignore[attr-defined]
+        if ms is not None:
+            with self._lock:
+                self._container_cpu_ms_by_worker[worker_id] = (
+                    self._container_cpu_ms_by_worker.get(worker_id, 0) + ms
+                )
+
+    def collected_container_cpu_ms(self) -> dict[str, int]:
+        """Return cumulative collected container CPU ms per worker (including `--at-base` containers)."""
+        with self._lock:
+            return dict(self._container_cpu_ms_by_worker)
 
     def freeze_trunk(self, reason: str = "frozen") -> None:
         """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
@@ -1336,7 +1365,7 @@ class PFRuntime:
                 extra_env["HOME"] = effective_home
 
             ac_mounts = self._seed_info.anti_cheat_mounts if self._seed_info is not None else ()
-            cname = f"tb4-r1-pf-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
+            cname = f"{container_prefix_for_run_id(self.run_id)}pf-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
             cname = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in cname)[:63].strip("-")
 
             ctr: AgentContainer | None = None
@@ -1597,6 +1626,7 @@ class PFRuntime:
                         runs_as_root=handle.runs_as_root,
                         timeout_sec=3.0,
                     )
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1640,6 +1670,7 @@ class PFRuntime:
                 )
 
             # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
+            self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1735,6 +1766,7 @@ class PFRuntime:
                         runs_as_root=handle.runs_as_root,
                         timeout_sec=3.0,
                     )
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]

@@ -99,6 +99,7 @@ from pf_runner.contracts import (
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    container_prefix_for_run_id,
     is_standard_run_id,
     load_run_config,
     utc_now_iso,
@@ -128,6 +129,13 @@ from pf_runner.host_loop import (
     run_session,
 )
 from pf_runner.host_provider import Provider, send
+from pf_runner.ledger import (
+    collect_container_cpu_ms,
+    collect_host_load_snapshot,
+    host_process_cpu_ms,
+    init_segment_tracking,
+    normalize_run_kind,
+)
 from pf_runner.metrics import write_summary_metrics
 from pf_runner.orchestrator import (
     DEFAULT_TASKS_ROOT,
@@ -232,7 +240,8 @@ def _build_single_container_name(
     run_id: str,
     worker_id: str = SINGLE_AGENT_WORKER_ID,
 ) -> str:
-    raw = f"tb4-r1-{arm.value}-{run_id.lower()}-{worker_id}-{os.getpid()}"
+    prefix = container_prefix_for_run_id(run_id)
+    raw = f"{prefix}{arm.value}-{run_id.lower()}-{worker_id}-{os.getpid()}"
     return "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in raw)[:63].strip("-")
 
 
@@ -581,6 +590,15 @@ class SingleAgentConfig:
     repo_root: str | None = None
     git_commit_short: str | None = None
     git_dirty: bool | None = None
+    comparison_unit_id: str | None = None
+    model_batch_id: str | None = None
+    order_seed: str | None = None
+    order_slot: int | None = None
+    run_kind: str = "primary"
+    repeat_idx: int = 1
+    parent_unit_id: str | None = None
+    step_index: int | None = None
+    step_name: str | None = None
     use_local_workspace: bool = False
     seed_dir_override: Path | None = None
     transport: Callable[..., dict[str, Any]] = send
@@ -667,6 +685,17 @@ class _SingleAgentRunner:
         self._accumulated_wall_ms: int = 0
         self._original_wall_timeout_sec: int | None = None
         self._last_resume_wall_timeout_sec: int | None = None
+        self._segment_commits: list[str] = [self.git_commit_short] if self.git_commit_short else []
+        self._resume_count: int = 0
+        self._hold_count: int = 0
+        self._version_drift: bool = bool(self.git_dirty)
+        self._host_load_start: dict[str, Any] | None = None
+        self._host_load_end: dict[str, Any] | None = None
+        self._container_cpu_ms_by_worker: dict[str, int] = {}
+        self._prev_host_runner_cpu_ms: int = 0
+        self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
+        self._resume_segments: list[dict[str, Any]] = []
+        self._hold_counted_this_segment: bool = False
 
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
@@ -756,11 +785,31 @@ class _SingleAgentRunner:
             ended_at=ended_at,
             workers=(worker_snap,),
             warnings=warnings,
+            step_index=self.config.step_index,
+            step_name=self.config.step_name,
+            comparison_unit_id=self.config.comparison_unit_id,
+            model_batch_id=self.config.model_batch_id,
+            order_seed=self.config.order_seed,
+            order_slot=self.config.order_slot,
+            run_kind=normalize_run_kind(self.config.run_kind),
+            repeat_idx=self.config.repeat_idx,
+            parent_unit_id=self.config.parent_unit_id,
+            git_dirty=self.git_dirty,
+            segment_commits=tuple(self._segment_commits),
+            version_drift=self._version_drift,
+            resumed=self._resume_count > 0,
+            resume_count=self._resume_count,
+            hold_count=self._hold_count,
         )
 
-    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
-        raw_state = state.to_json()
-        _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
+    def _current_host_runner_cpu_ms(self) -> int:
+        return self._prev_host_runner_cpu_ms + max(0, host_process_cpu_ms() - self._segment_host_cpu_baseline_ms)
+
+    def _persist_run_config(self, *, state_checksum: str | None = None) -> None:
+        if state_checksum is None:
+            state_path = self.run_dir / RUN_STATE_FILENAME
+            if state_path.is_file():
+                state_checksum = _sha256_bytes(state_path.read_bytes())
         persisted_wall_timeout = self._persisted_wall_timeout_sec()
         cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
@@ -770,6 +819,15 @@ class _SingleAgentRunner:
             "task_dir": str(self.config.task_dir.resolve()),
             "arm": str(self.config.arm),
             "workers_count": 1,
+            "comparison_unit_id": self.config.comparison_unit_id,
+            "model_batch_id": self.config.model_batch_id,
+            "order_seed": self.config.order_seed,
+            "order_slot": self.config.order_slot,
+            "run_kind": normalize_run_kind(self.config.run_kind),
+            "repeat_idx": self.config.repeat_idx,
+            "parent_unit_id": self.config.parent_unit_id,
+            "step_index": self.config.step_index,
+            "step_name": self.config.step_name,
             "model": self.config.provider.model,
             "provider": self.config.provider.provider,
             "endpoint": self.config.provider.endpoint,
@@ -793,8 +851,21 @@ class _SingleAgentRunner:
             "repo_root": self.repo_root,
             "git_commit_short": self.git_commit_short,
             "git_dirty": self.git_dirty,
+            "segment_commits": list(self._segment_commits),
+            "version_drift": self._version_drift,
+            "resumed": self._resume_count > 0,
+            "resume_count": self._resume_count,
+            "hold_count": self._hold_count,
+            "resume_segments": list(self._resume_segments),
+            "host_load_start": self._host_load_start,
+            "host_load_end": self._host_load_end,
+            "container_cpu_ms_by_worker": dict(self._container_cpu_ms_by_worker),
+            "container_cpu_ms_total": (
+                sum(self._container_cpu_ms_by_worker.values()) if self._container_cpu_ms_by_worker else None
+            ),
+            "host_runner_cpu_ms": self._current_host_runner_cpu_ms(),
             "accumulated_wall_ms": self._current_wall_ms(),
-            "state_checksum": _sha256_bytes(raw_state.encode("utf-8")),
+            "state_checksum": state_checksum,
             "updated_at": utc_now_iso(),
         }
         if self.config.resume:
@@ -804,6 +875,11 @@ class _SingleAgentRunner:
                 else max(1, int(math.ceil(float(self.config.wall_timeout_sec))))
             )
         write_run_config(self.run_dir, cfg_payload)
+
+    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
+        raw_state = state.to_json()
+        _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
+        self._persist_run_config(state_checksum=_sha256_bytes(raw_state.encode("utf-8")))
         return state
 
     def _persist_state(
@@ -851,12 +927,12 @@ class _SingleAgentRunner:
                 )
             )
 
+        saved_state: RunState | None = None
+        saved_cfg: dict[str, Any] | None = None
         if self.config.resume:
             state_path = self.run_dir / RUN_STATE_FILENAME
             cfg_path = self.run_dir / RUN_CONFIG_FILENAME
-            saved_state: RunState | None = None
             saved_state_raw: bytes | None = None
-            saved_cfg: dict[str, Any] | None = None
 
             if not state_path.is_file():
                 warnings.append(
@@ -1097,6 +1173,23 @@ class _SingleAgentRunner:
                 )
             )
 
+        seg_info = init_segment_tracking(
+            resume=self.config.resume,
+            saved_cfg=saved_cfg,
+            saved_state=saved_state,
+            git_commit_short=self.git_commit_short,
+            git_dirty=self.git_dirty,
+        )
+        self._segment_commits = list(seg_info["segment_commits"])
+        self._resume_count = int(seg_info["resume_count"])
+        self._hold_count = int(seg_info["hold_count"])
+        self._version_drift = bool(seg_info["version_drift"])
+        self._host_load_start = seg_info["host_load_start"]
+        self._container_cpu_ms_by_worker = dict(seg_info["prev_container_cpu_ms_by_worker"])
+        self._prev_host_runner_cpu_ms = int(seg_info["prev_host_runner_cpu_ms"])
+        self._segment_host_cpu_baseline_ms = int(seg_info["segment_host_cpu_baseline_ms"])
+        self._resume_segments = list(seg_info["resume_segments"])
+
         if warnings:
             _emit_warnings(warnings)
             self._merge_warnings(warnings)
@@ -1325,6 +1418,14 @@ class _SingleAgentRunner:
                                 host_gid=host_gid,
                                 timeout_sec=3.0,
                             )
+            ctr_cpu_ms = collect_container_cpu_ms(
+                getattr(container, "container_id", None) or getattr(container, "name", None),
+                docker_bin=getattr(self.adapter, "docker_bin", "docker"),
+            )
+            if ctr_cpu_ms is not None:
+                self._container_cpu_ms_by_worker[self.worker_id] = (
+                    self._container_cpu_ms_by_worker.get(self.worker_id, 0) + ctr_cpu_ms
+                )
             with contextlib.suppress(Exception):
                 container.remove(force=True)
             container_removed = True
@@ -2091,11 +2192,29 @@ class _SingleAgentRunner:
 
             ended_at = utc_now_iso()
             wall_clock_ms = self._current_wall_ms()
+            if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
+                self._hold_count += 1
+                self._hold_counted_this_segment = True
+            self._host_load_end = collect_host_load_snapshot(docker_bin=getattr(self.adapter, "docker_bin", "docker"))
+            self._resume_segments.append(
+                {
+                    "segment_index": self._resume_count + 1,
+                    "ended_at": ended_at,
+                    "git_commit_short": self.git_commit_short,
+                    "git_dirty": self.git_dirty,
+                    "model": self.config.provider.model,
+                    "provider": self.config.provider.provider,
+                    "accumulated_wall_ms": wall_clock_ms,
+                    "end_status": str(run_status),
+                    "pause_reason": str(pause_reason) if pause_reason is not None else None,
+                }
+            )
             pending_final_state = self._snapshot_run_state(
                 status=run_status,
                 pause_reason=pause_reason,
                 ended_at=ended_at,
             )
+            self._persist_run_config()
             summary, summary_path = write_summary_metrics(
                 self.run_dir,
                 run_state=pending_final_state,
@@ -2208,6 +2327,15 @@ def run_single_agent(
     repo_root: str | None = None,
     git_commit_short: str | None = None,
     git_dirty: bool | None = None,
+    comparison_unit_id: str | None = None,
+    model_batch_id: str | None = None,
+    order_seed: str | None = None,
+    order_slot: int | None = None,
+    run_kind: str = "primary",
+    repeat_idx: int = 1,
+    parent_unit_id: str | None = None,
+    step_index: int | None = None,
+    step_name: str | None = None,
     transport: Callable[..., dict[str, Any]] = send,
     wait: Callable[[float], None] = time.sleep,
     adapter: HarborAdapter | None = None,
@@ -2280,6 +2408,15 @@ def run_single_agent(
         repo_root=repo_root,
         git_commit_short=git_commit_short,
         git_dirty=git_dirty,
+        comparison_unit_id=comparison_unit_id,
+        model_batch_id=model_batch_id,
+        order_seed=order_seed,
+        order_slot=order_slot,
+        run_kind=run_kind,
+        repeat_idx=repeat_idx,
+        parent_unit_id=parent_unit_id,
+        step_index=step_index,
+        step_name=step_name,
         use_local_workspace=bool(use_local_workspace),
         seed_dir_override=resolved_seed_override,
         transport=transport,
