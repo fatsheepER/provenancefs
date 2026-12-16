@@ -555,12 +555,14 @@ class GitRpcServer:
         events_log_path: Path,
         bare_repo_dir: Path | str | None = None,
         socket_mode: int = 0o666,
+        on_trunk_publish: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.sock_path = Path(sock_path)
         self.container_workdir = posixpath.normpath(container_workdir)
         self.events_log_path = Path(events_log_path)
         self.bare_repo_dir: Path | None = Path(bare_repo_dir).resolve() if bare_repo_dir is not None else None
         self.socket_mode = socket_mode
+        self._on_trunk_publish = on_trunk_publish
 
         self._worktrees: dict[str, Path] = {}
         self._reclaim_callbacks: dict[str, Callable[[Sequence[str]], bool]] = {}
@@ -908,6 +910,28 @@ class GitRpcServer:
                         and trunk_head_after is not None
                         and trunk_head_changed
                     )
+                    if effective_publish and trunk_head_after is not None and self._on_trunk_publish is not None:
+                        pub_summary = ""
+                        if bare_repo is not None:
+                            with contextlib.suppress(Exception):
+                                log_proc = _run_host_git(
+                                    [f"--git-dir={bare_repo}", "log", "-1", "--format=%s", trunk_head_after],
+                                    cwd=bare_repo,
+                                    env=env,
+                                    timeout_sec=5.0,
+                                    check=False,
+                                )
+                                if log_proc.returncode == 0:
+                                    pub_summary = (log_proc.stdout or "").strip()
+                        try:
+                            self._on_trunk_publish(worker_id, trunk_head_after, pub_summary)
+                        except Exception:
+                            logger.warning(
+                                "GitRpcServer on_trunk_publish callback failed for %s (%s)",
+                                worker_id,
+                                trunk_head_after,
+                                exc_info=True,
+                            )
         except subprocess.TimeoutExpired:
             dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
             timeout_record: dict[str, Any] = {
@@ -1403,6 +1427,16 @@ class GitRuntime:
         _run_host_git(["config", "push.default", "upstream"], cwd=wt_dir)
         return wt_dir
 
+    def current_trunk_version(self) -> str:
+        """Return authoritative `bare.git` `refs/heads/main` commit SHA (or empty string if absent)."""
+        if not self.bare_repo_dir.is_dir():
+            return ""
+        return _rev_parse_bare_ref(self.bare_repo_dir, "refs/heads/main") or ""
+
+    def _on_trunk_publish(self, worker_id: str, trunk_version: str, summary: str) -> None:
+        if isinstance(self.board, FreeCollabBoardService):
+            self.board.record_trunk_publish(worker_id, trunk_version, summary=summary)
+
     def prepare(self, worker_ids: Sequence[str]) -> None:
         """Initialize or reattach Git bare repo, worktrees, bin dir, and `GitRpcServer`."""
         with self._lock:
@@ -1416,6 +1450,7 @@ class GitRuntime:
                     events_log_path=self.events_log_path,
                     bare_repo_dir=self.bare_repo_dir,
                     socket_mode=0o666,
+                    on_trunk_publish=self._on_trunk_publish,
                 ).start()
                 if self._trunk_frozen.is_set():
                     self._rpc_server.freeze_trunk(self.freeze_reason)

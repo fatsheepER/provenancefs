@@ -1183,6 +1183,8 @@ def _execute_next_tool(
     tier1_max_tool_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
     should_stop: Callable[[], bool] | None = None,
     cancellation_pause_reason: Callable[[], str] | None = None,
+    finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
+    on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
     call = state["queue"][0]
     name = call["function"]["name"]
@@ -1250,6 +1252,8 @@ def _execute_next_tool(
         finish_after_tool,
         tier1_truncation_saved=tier1_truncation_saved,
         tool_elapsed_ms=tool_elapsed_ms,
+        finish_after_tool_cancel_message=finish_after_tool_cancel_message,
+        on_tool_recorded=on_tool_recorded,
     )
 
 
@@ -1261,6 +1265,8 @@ def _record_tool(
     *,
     tier1_truncation_saved: int = 0,
     tool_elapsed_ms: int | None = None,
+    finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
+    on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
     call = state["active_tool"]
     name, raw = call["function"]["name"], call["function"]["arguments"]
@@ -1277,9 +1283,16 @@ def _record_tool(
     state["queue"].pop(0)
     group = state["logical_id"]
     cancelled: list[dict[str, Any]] = []
+    cancel_msg = "Tool call cancelled after submission."
     if finish_after_tool and finish_after_tool(result):
         cancelled = state["queue"]
         state.update(phase="complete", answer=encoded_res, queue=[])
+        if callable(finish_after_tool_cancel_message):
+            resolved_msg = finish_after_tool_cancel_message(result)
+            if isinstance(resolved_msg, str) and resolved_msg.strip():
+                cancel_msg = resolved_msg.strip()
+        elif isinstance(finish_after_tool_cancel_message, str) and finish_after_tool_cancel_message.strip():
+            cancel_msg = finish_after_tool_cancel_message.strip()
     elif not state["queue"]:
         state.update(phase="model", logical_id=new_id())
     with db:
@@ -1303,7 +1316,7 @@ def _record_tool(
                 },
             )
         for skipped in cancelled:
-            receipt = encode({"error": "Tool call cancelled after submission."})
+            receipt = encode({"error": cancel_msg})
             state["messages"].append({"role": "tool", "tool_call_id": skipped["id"], "content": receipt})
             db.execute(
                 "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
@@ -1325,6 +1338,17 @@ def _record_tool(
                 },
             )
         save(db, state)
+    if on_tool_recorded is not None:
+        on_tool_recorded(
+            {
+                "session_id": str(state.get("id") or ""),
+                "logical_id": str(group),
+                "call_id": str(call["id"]),
+                "name": str(name),
+                "tier1_truncated": bool(isinstance(result, dict) and result.get("tier1_truncated")),
+            },
+            result,
+        )
 
 
 def _transport_accepts_should_cancel(transport: Callable[..., Any]) -> bool:
@@ -1496,6 +1520,9 @@ def run_session(
     transport: Callable[..., dict[str, Any]] = send,
     wait: Callable[[float], None] = time.sleep,
     finish_after_tool: Callable[[dict[str, Any]], bool] | None = None,
+    finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
+    on_task_persisted: Callable[[dict[str, Any]], None] | None = None,
+    on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     retry_tool: Callable[[dict[str, Any]], bool] | None = None,
     task_id: str | None = None,
     system: str = SYSTEM,
@@ -1722,6 +1749,16 @@ def run_session(
                 state["task_id"] = task_id
             state.update(phase="model", logical_id=new_id(), answer=None, pause=None)
             checkpoint(db, state, "task", clean_task)
+            if on_task_persisted is not None:
+                msg_idx = len(state["messages"]) - 1
+                on_task_persisted(
+                    {
+                        "session_id": str(state.get("id") or ""),
+                        "logical_id": str(state.get("logical_id") or ""),
+                        "message_index": msg_idx,
+                        "message_id": f"{state.get('id') or 'session'}:msg:{msg_idx}",
+                    }
+                )
 
         # Clean up any interrupted in_flight attempts from an unclean crash.
         with db:
@@ -1882,6 +1919,7 @@ def run_session(
                     "message": "This tool was interrupted. Inspect the saved workspace before choosing your next action.",
                 },
                 finish_after_tool,
+                finish_after_tool_cancel_message=finish_after_tool_cancel_message,
             )
         elif state.get("active_tool"):
             state["pause"] = str(PauseReason.WORKSPACE_ERROR)
@@ -1915,6 +1953,8 @@ def run_session(
                     tier1_max_tool_chars=tier1_max_tool_chars,
                     should_stop=_should_stop,
                     cancellation_pause_reason=_cancellation_pause_reason,
+                    finish_after_tool_cancel_message=finish_after_tool_cancel_message,
+                    on_tool_recorded=on_tool_recorded,
                 )
                 if state.get("active_tool"):
                     return state

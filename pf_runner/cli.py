@@ -24,12 +24,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from pf_runner.board import detect_board_protocol
 from pf_runner.contracts import (
+    BOARD_DB_FILENAME,
     DEFAULT_COMPACT_TAIL_TOKENS,
+    DEFAULT_MAX_ALL_WAITING_NUDGES,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_WALL_TIMEOUT_SEC,
     RUN_STATE_FILENAME,
     Arm,
+    BoardProtocol,
     RunKind,
     RunMode,
     RunStatus,
@@ -198,7 +202,17 @@ def _determine_resume_mode(
             )
         return explicit_mode
 
-    return saved_mode if saved_mode is not None else RunMode.TRACK_A
+    if saved_mode is not None:
+        return saved_mode
+    detected_proto, proto_src = detect_board_protocol(
+        run_dir / BOARD_DB_FILENAME,
+        run_config=saved_cfg,
+        run_state=saved_state,
+        default_protocol=BoardProtocol.CLAIM_BOARD,
+    )
+    if detected_proto == BoardProtocol.FREE_COLLAB and proto_src != "default":
+        return RunMode.FREE_COLLAB
+    return RunMode.TRACK_A
 
 
 def _log_resume_drift_warnings(
@@ -610,7 +624,7 @@ def build_parser() -> argparse.ArgumentParser:
         action=_ExplicitModeAction,
         choices=[str(m) for m in RunMode],
         default=str(RunMode.TRACK_A),
-        help="Execution mode: track-a (default), single, silent-prefix, or resume-fork",
+        help="Execution mode: track-a (default), free-collab, single, silent-prefix, or resume-fork",
     )
     parser.add_argument("--task", default=None, help="Harbor task slug (e.g. biped-contact-dynamics) or task directory")
     parser.add_argument(
@@ -702,6 +716,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Maximum seconds peer workers 2..N wait for Worker 1 to post initial tasks before "
             f"starting with fallback guidance (default: {DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC:g})"
+        ),
+    )
+    parser.add_argument(
+        "--max-all-waiting-nudges",
+        type=int,
+        default=None,
+        help=(
+            "Maximum consecutive single-member wakeups on all-waiting deadlock before entering HOLD "
+            f"(free-collab mode, default: {DEFAULT_MAX_ALL_WAITING_NUDGES})"
         ),
     )
     parser.add_argument("--skip-verifier", action="store_true", help="Skip separate Harbor verifier container")
@@ -1267,12 +1290,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         else (_parse_optional_positive_int(saved_cfg.get("step_index")) if is_resume else None)
     )
     step_name = args.step_name or (_parse_optional_str(saved_cfg.get("step_name")) if is_resume else None)
+
+    saved_nudges = _parse_optional_positive_int(saved_cfg.get("max_all_waiting_nudges"))
+    max_all_waiting_nudges = (
+        int(args.max_all_waiting_nudges)
+        if args.max_all_waiting_nudges is not None
+        else (saved_nudges if saved_nudges is not None else DEFAULT_MAX_ALL_WAITING_NUDGES)
+    )
     cfg = RunConfig(
         task_dir=task_dir,
         arm=arm,
         run_dir=run_dir,
         run_id=run_id,
         provider=common.provider,
+        mode=effective_mode,
         workers_count=workers_count,
         wall_timeout_sec=common.wall_timeout_sec,
         max_total_tokens=common.max_total_tokens,
@@ -1283,6 +1314,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         compact_tail_tokens=common.compact_tail_tokens,
         native_bin_dir=native_bin_dir,
         cold_start_barrier_timeout_sec=args.cold_start_barrier_timeout_sec,
+        max_all_waiting_nudges=max_all_waiting_nudges,
         resume=is_resume,
         skip_verifier=args.skip_verifier,
         repo_root=repo_meta.repo_root,
