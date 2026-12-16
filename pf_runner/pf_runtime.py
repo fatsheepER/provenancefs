@@ -1131,7 +1131,13 @@ class PFRuntime:
         self._container_cpu_ms_by_worker: dict[str, int] = {}
 
     def _record_container_cpu(self, worker_id: str, container: AgentContainer, *, docker_bin: str) -> None:
-        with self._lock:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(container, "_cpu_collected", False):
+                    return
+                container._cpu_collected = True  # type: ignore[attr-defined]
+        else:
             if getattr(container, "_cpu_collected", False):
                 return
             container._cpu_collected = True  # type: ignore[attr-defined]
@@ -1140,15 +1146,29 @@ class PFRuntime:
         cid = getattr(container, "container_id", None) or getattr(container, "name", None)
         ms = collect_container_cpu_ms(cid, docker_bin=docker_bin)
         if ms is not None:
-            with self._lock:
-                self._container_cpu_ms_by_worker[worker_id] = (
-                    self._container_cpu_ms_by_worker.get(worker_id, 0) + ms
-                )
+            if lock is not None:
+                with lock:
+                    cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                    if not isinstance(cpu_map, dict):
+                        cpu_map = {}
+                        self._container_cpu_ms_by_worker = cpu_map
+                    cpu_map[worker_id] = cpu_map.get(worker_id, 0) + ms
+            else:
+                cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                if not isinstance(cpu_map, dict):
+                    cpu_map = {}
+                    self._container_cpu_ms_by_worker = cpu_map
+                cpu_map[worker_id] = cpu_map.get(worker_id, 0) + ms
 
     def collected_container_cpu_ms(self) -> dict[str, int]:
         """Return cumulative collected container CPU ms per worker (including `--at-base` containers)."""
-        with self._lock:
-            return dict(self._container_cpu_ms_by_worker)
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                return dict(cpu_map) if isinstance(cpu_map, dict) else {}
+        cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+        return dict(cpu_map) if isinstance(cpu_map, dict) else {}
 
     def freeze_trunk(self, reason: str = "frozen") -> None:
         """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
@@ -1361,7 +1381,7 @@ class PFRuntime:
             self._record_container_cpu(
                 worker_id,
                 ctr,
-                docker_bin=getattr(self.adapter, "docker_bin", "docker"),
+                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker"),
             )
 
         def _on_removed(ctr: AgentContainer) -> None:
@@ -1849,7 +1869,7 @@ class PFRuntime:
                 if isinstance(ab_worker_map, dict)
                 else {}
             )
-        docker_bin_close = getattr(self.adapter, "docker_bin", "docker")
+        docker_bin_close = getattr(getattr(self, "adapter", None), "docker_bin", "docker")
         for ab_ctr in at_base_ctrs:
             ab_root, ab_targets = ab_chown_info.get(ab_ctr, (False, ()))
             if ab_targets:

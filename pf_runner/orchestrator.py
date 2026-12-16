@@ -4051,7 +4051,9 @@ class MultiWorkerOrchestrator:
             if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
                 self._hold_count += 1
                 self._hold_counted_this_segment = True
-            self._host_load_end = collect_host_load_snapshot(docker_bin=getattr(self.adapter, "docker_bin", "docker"))
+            self._host_load_end = collect_host_load_snapshot(
+                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker")
+            )
             wall_clock_ms = self._current_wall_ms()
             self._resume_segments.append(
                 {

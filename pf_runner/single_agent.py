@@ -1380,7 +1380,7 @@ class _SingleAgentRunner:
                 ctr._cpu_collected = True  # type: ignore[attr-defined]
             ctr_cpu_ms = collect_container_cpu_ms(
                 getattr(ctr, "container_id", None) or getattr(ctr, "name", None),
-                docker_bin=getattr(self.adapter, "docker_bin", "docker"),
+                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker"),
             )
             if ctr_cpu_ms is not None:
                 with at_base_lock:
@@ -2222,7 +2222,9 @@ class _SingleAgentRunner:
             if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
                 self._hold_count += 1
                 self._hold_counted_this_segment = True
-            self._host_load_end = collect_host_load_snapshot(docker_bin=getattr(self.adapter, "docker_bin", "docker"))
+            self._host_load_end = collect_host_load_snapshot(
+                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker")
+            )
             self._resume_segments.append(
                 {
                     "segment_index": self._resume_count + 1,
