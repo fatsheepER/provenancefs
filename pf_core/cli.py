@@ -83,7 +83,7 @@ _BOARD_MISUSE_ERROR = (
     "unknown command 'board' (board is a standalone CLI, not a pf subcommand)"
 )
 _BOARD_MISUSE_HINT = (
-    'run \'board <subcmd>\' directly (e.g. \'board list\', \'board note "..."\'); '
+    'run \'board <subcmd>\' directly when available (e.g. \'board status\', \'board note "..."\'); '
     "run 'pf --help' for pf commands"
 )
 
@@ -115,7 +115,7 @@ examples:
   pf run --at-base -- pytest tests/
 
 config:
-  pf.toml (repo root)     Ignore scratch ([scratch] ignore = ["..."]) like .gitignore; live-share on publish ([shared] paths = ["..."])
+  pf.toml (repo root)     Configure scratch ([scratch] ignore = ["..."]) like .gitignore, derived ([derived] include = ["..."]), and tests ([tests] include = ["..."])
 """
 
 _SUB_HELP: dict[str, str] = {
@@ -134,7 +134,7 @@ _SUB_HELP: dict[str, str] = {
     "sync": (
         "usage: pf sync [--ours | --theirs] [--resolve PATH]... [--json] [--] [paths...]\n"
         "Pull trunk publications into this session and 3-way merge non-overlapping drafts.\n"
-        "With `--theirs [paths...]` or `--ours [paths...]`, adopt trunk or keep local draft on conflicts.\n"
+        "With `--theirs [paths...]`, adopt trunk on conflicts; with `--ours [paths...]`, keep local output on binary/artifact conflicts.\n"
         "flags: --ours, --theirs, --resolve PATH, --json, --help\n"
     ),
     "discard": (

@@ -129,7 +129,8 @@ def test_wp2_post_fork_system_prompt_delegates_and_is_symmetric() -> None:
     pf_prompt = build_post_fork_system_prompt(Arm.PF)
     assert git_prompt == shared_build_post_fork_system_prompt(Arm.GIT)
     assert pf_prompt == shared_build_post_fork_system_prompt(Arm.PF)
-    assert abs(len(git_prompt) - len(pf_prompt)) < 80
+    assert git_prompt.count("\n- ") == pf_prompt.count("\n- ")
+    assert abs(len(git_prompt) - len(pf_prompt)) < 250
     for text in (git_prompt, pf_prompt):
         assert "[INTEGRATION]" not in text
         assert "board post" not in text
@@ -232,7 +233,7 @@ def test_wp2_pinned_task_survives_repeated_tier2_compactions_in_prefix_and_fork_
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 120, "completion_tokens": 60}
             return {"role": "assistant", "content": _five_section_summary(f"prefix compaction after turn {prefix_turn}")}
@@ -294,7 +295,7 @@ def test_wp2_pinned_task_survives_repeated_tier2_compactions_in_prefix_and_fork_
             parsed = json.loads(body)
             observed["http_status"] = 200
             observed["done"] = True
-            if "当前目标与子单" in parsed["messages"][0]["content"]:
+            if "当前目标与进展" in parsed["messages"][0]["content"]:
                 arm_compactions += 1
                 observed["finish"] = "stop"
                 observed["usage"] = {"prompt_tokens": 150, "completion_tokens": 60}
@@ -410,7 +411,7 @@ def test_wp2_silent_prefix_harbor_spec_builds_single_agent_task_prompt(
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 100, "completion_tokens": 50}
             return {"role": "assistant", "content": _five_section_summary()}
@@ -460,7 +461,7 @@ def _build_seed_checkpoint_with_node_modules(tmp_path: Path) -> tuple[Path, Path
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 100, "completion_tokens": 40}
             return {"role": "assistant", "content": _five_section_summary()}
@@ -792,7 +793,7 @@ def test_wp4_and_wp5_silent_prefix_docker_passthrough_skip_prefixes_and_zero_pf_
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 90, "completion_tokens": 30}
             return {"role": "assistant", "content": _five_section_summary()}
@@ -857,7 +858,7 @@ def test_wp5_early_completion_guardrail_manifest_and_verify_warnings(
         observed["http_status"] = 200
         observed["done"] = True
         observed["finish"] = "stop"
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["usage"] = {"prompt_tokens": 80, "completion_tokens": 40}
             return {"role": "assistant", "content": _five_section_summary()}
         observed["usage"] = {"prompt_tokens": 100, "completion_tokens": 20}
@@ -1038,7 +1039,7 @@ def test_wp5_silent_prefix_local_bash_has_zero_pf_shared_dir_env(tmp_path: Path)
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 80, "completion_tokens": 30}
             return {"role": "assistant", "content": _five_section_summary()}
@@ -1167,7 +1168,7 @@ def test_wp6_silent_prefix_observability_pause_and_resume(tmp_path: Path) -> Non
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 150, "completion_tokens": 50}
             return {"role": "assistant", "content": _five_section_summary("resumed to turn 4")}

@@ -329,7 +329,7 @@ def track_b_artifacts(btrfs_suite_root: Path, native_bin_dir: Path) -> _TrackBAr
         parsed = json.loads(body)
         msgs = parsed["messages"]
         prefix_tool_results.update(_extract_tool_results(msgs))
-        if "当前目标与子单" in str(msgs[0].get("content") or ""):
+        if "当前目标与进展" in str(msgs[0].get("content") or ""):
             return _chat_text(observed, _five_section_summary("react-lead-form silent prefix fork"))
 
         prefix_turn += 1
