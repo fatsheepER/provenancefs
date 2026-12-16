@@ -139,7 +139,7 @@ def test_tier2_compaction_template_git_vs_pf_and_16k_tail(tmp_path: Path) -> Non
 
     def mock_transport(_prov: Provider, _sid: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
         parsed = json.loads(body)
-        assert "当前目标与子单" in parsed["messages"][0]["content"]
+        assert "当前目标与进展" in parsed["messages"][0]["content"]
         observed["http_status"] = 200
         observed["done"] = True
         observed["finish"] = "stop"
@@ -698,7 +698,7 @@ def test_run_session_on_progress_fires_per_turn_and_enforces_live_stop(tmp_path:
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 500, "completion_tokens": 100}
             return {"role": "assistant", "content": _five_section_mock_summary("progress")}

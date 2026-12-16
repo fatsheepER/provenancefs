@@ -799,11 +799,13 @@ def test_top_help_includes_updated_shared_and_scratch_pf_toml_line(tmp_path: Pat
         help_out = disp.dispatch(["--help"]).stdout
         assert help_out == _TOP_HELP
         expected_line = (
-            '  pf.toml (repo root)     Ignore scratch ([scratch] ignore = ["..."]) like .gitignore; '
-            'live-share on publish ([shared] paths = ["..."])'
+            '  pf.toml (repo root)     Configure scratch ([scratch] ignore = ["..."]) like .gitignore, '
+            'derived ([derived] include = ["..."]), and tests ([tests] include = ["..."])'
         )
         assert help_out.splitlines()[-1] == expected_line
         assert '[scratch] ignore = ["..."]' in expected_line
-        assert '[shared] paths = ["..."]' in expected_line
+        assert '[derived] include = ["..."]' in expected_line
+        assert '[tests] include = ["..."]' in expected_line
+        assert "[shared]" not in help_out
     finally:
         store.close()

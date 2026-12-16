@@ -1,0 +1,436 @@
+"""Unified Level 1 English tool references and 4-group prompt builders (TB4-R3).
+
+Single source of truth for the symmetric 4-group experimental matrix:
+- N=1 Git (`mode="single"`, `arm="git"`)
+- N=1 PF  (`mode="single"`, `arm="pf"`)
+- N=3 Git (`mode="free-collab"`, `arm="git"`)
+- N=3 PF  (`mode="free-collab"`, `arm="pf"`)
+
+Design guarantees (NOTE-527, TB4-R3-1.2, VISION.md, AGENTS.md):
+1. Physical separation of shared collaboration/delivery boundary from arm-specific
+   Level 1 tool reference: for a given member count `N`, the task prompt and
+   collaboration/delivery boundary are byte-for-byte identical between Git and PF.
+2. Unified task objective framing across all 4 groups, while N=1 preserves direct
+   active-workspace delivery with ZERO board, peer, trunk, or multiplayer ceremony.
+3. Equal-depth Level 1 English tool teaching describing real container-verified
+   capabilities, syntax, and boundaries — ZERO task-specific leakage, ZERO legacy
+   claim-board or `[INTEGRATION]` copy, ZERO frozen `[shared]` promotion, and ZERO
+   prescriptive usage/frequency/read-avoidance/token-saving strategy advice.
+4. System-level tool reference placement (`SYSTEM + Level 1 Tool Reference`) plus
+   pinned `[Original Task Requirements]` so both survive Tier-2 compaction verbatim.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from pf_runner.contracts import Arm
+from pf_runner.host_loop import SYSTEM
+
+LEVEL1_PROMPT_VERSION = "tb4-r3-level1.v1"
+ORIGINAL_TASK_HEADER = "[Original Task Requirements]"
+FORK_CONTINUATION_HEADER = "[Session Continuation Handoff]"
+
+
+def coerce_arm(arm: Arm | str) -> Arm:
+    """Coerce an `Arm` enum or arm string (`git` / `pf`) cleanly."""
+    if isinstance(arm, Arm):
+        return arm
+    if isinstance(arm, str):
+        cleaned = arm.strip().lower()
+        try:
+            return Arm(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Unsupported arm {arm!r}; expected 'git' or 'pf'") from exc
+    raise ValueError(f"Unsupported arm type {type(arm).__name__}: {arm!r}")
+
+
+def _extract_spec_fields(spec: Any) -> tuple[str, str, str, str]:
+    slug = str(getattr(spec, "slug", "") or "task").strip()
+    workdir = str(getattr(spec, "workdir", "") or "/app").strip()
+    instruction = str(getattr(spec, "instruction_text", "") or "").strip()
+
+    raw_artifacts = getattr(spec, "artifacts", None) or ()
+    artifact_sources: list[str] = []
+    for item in raw_artifacts:
+        src = getattr(item, "source", None)
+        if isinstance(src, str) and src.strip():
+            artifact_sources.append(src.strip())
+        elif isinstance(item, str) and item.strip():
+            artifact_sources.append(item.strip())
+
+    deliverables_block = ", ".join(artifact_sources) if artifact_sources else workdir
+    return slug, workdir, instruction, deliverables_block
+
+
+def _peer_count_phrase(workers_count: int) -> str:
+    if workers_count == 3:
+        return "three peers"
+    if workers_count == 2:
+        return "two peers"
+    return f"{workers_count} peers"
+
+
+# ---------------------------------------------------------------------------
+# 1. Shared collaboration & delivery boundaries (byte-identical across arms)
+# ---------------------------------------------------------------------------
+
+
+def build_shared_collaboration_boundary(
+    *,
+    workdir: str = "/app",
+    workers_count: int = 3,
+) -> str:
+    """Return the arm-identical collaboration/delivery boundary for N=1 or N>1 free-collab."""
+    clean_workdir = (workdir or "/app").strip() or "/app"
+    if workers_count <= 1:
+        return (
+            f"Work independently in `{clean_workdir}`. Keep deliverables there. "
+            "Evaluation uses your active workspace directly. Local checkpoints are optional."
+        )
+
+    peers_phrase = _peer_count_phrase(int(workers_count))
+    return (
+        f"You are one of {peers_phrase}. Each has a private workspace at `{clean_workdir}`. "
+        "Deliver one shared trunk. You may divide work, overlap, review, or wait. "
+        "Keep deliverables in the workspace. Team messages carry text only.\n\n"
+        "- `board status` shows members, recent notes and review status. Use `--full` for full text.\n"
+        '- `board note "<message>"` broadcasts a short message.\n'
+        '- `board wait [-m "<reason>"]` pauses until a relevant event. Waiting does not declare readiness.\n'
+        '- `board ready [-m "<summary>"]` declares your intended changes published or set aside. '
+        "Only you can declare yourself ready.\n"
+        '- `board wake <worker|all> -m "<reason>"` requests help or rework and revokes the current review.\n'
+        "- Once all available peers are ready and writes have settled, one reviewer receives an epoch "
+        "and a read-only snapshot path. Review that snapshot as you see fit. "
+        '`board finalize --epoch <N> [-m "<summary>"]` confirms that exact snapshot. '
+        "A new publication, membership change or step invalidates the previous epoch."
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Symmetric Level 1 English tool references (N=1 and N=3)
+# ---------------------------------------------------------------------------
+
+
+def build_level1_workspace_reference(
+    arm: Arm | str,
+    *,
+    workers_count: int = 3,
+) -> str:
+    """Return the Level 1 English tool reference for Git or PF at member count `N`."""
+    resolved = coerce_arm(arm)
+    is_single = int(workers_count) <= 1
+
+    if resolved == Arm.GIT:
+        if is_single:
+            return (
+                "Workspace Tool Reference (Git)\n"
+                "Your local repository starts at the task seed. Delivery uses your active workspace directly, "
+                "including uncommitted files; committing or pushing is optional.\n\n"
+                "- Inspect: `git status -sb`, `git diff` (unstaged), `git diff --cached` (staged), "
+                "`git diff <ref> -- <path>`.\n"
+                "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`.\n"
+                '- Record: `git add <paths>` stages files. `git commit -m "<message>"` records the index. '
+                "`.gitignore` filters untracked paths.\n"
+                "- Restore: `git restore <paths>` restores working files from the index. "
+                "`git restore --source=HEAD <paths>` restores from HEAD. Neither changes the index.\n"
+                "- Stash: `git stash` sets aside tracked edits; `git stash pop` reapplies them. "
+                "Remove untracked temporary files with `rm`.\n"
+                "- Snapshot: `git archive <ref> | tar -x -C <tmp_dir>` extracts a commit into an empty directory.\n"
+                "- Git runs through a host bridge. Run it from the workspace. "
+                "Container paths outside the workspace and host remote paths may be unavailable."
+            )
+        return (
+            "Workspace Tool Reference (Git)\n"
+            "Your worktree is on `worker/<id>`, tracking `origin/main` (the sole shared trunk; "
+            "`origin` does not host peers' private branches). Local commits stay private until pushed.\n\n"
+            "- Inspect: `git status -sb`, `git diff` (unstaged), `git diff --cached` (staged), "
+            "`git diff <ref> -- <path>`.\n"
+            "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`.\n"
+            '- Record: `git add <paths>` stages files. `git commit -m "<message>"` records the index. '
+            "`.gitignore` filters untracked paths.\n"
+            "- Restore: `git restore <paths>` restores working files from the index. "
+            "`git restore --source=HEAD <paths>` restores from HEAD. Neither changes the index.\n"
+            "- Stash: `git stash` sets aside tracked edits; `git stash pop` reapplies them "
+            "(linked worktrees share `git stash list`; specify `stash@{n}` if needed). "
+            "Remove untracked temporary files with `rm`.\n"
+            "- Snapshot: `git archive <ref> | tar -x -C <tmp_dir>` extracts a commit into an empty directory.\n"
+            "- Share: `git fetch origin` updates remote refs. `git pull` merges trunk (`git merge` also merges "
+            "a fetched ref). `git pull --rebase --autostash` replays commits and reapplies tracked edits. "
+            "`git push` publishes to `main`.\n"
+            "- Conflicts: resolve the files (or `git checkout --ours/--theirs <paths>`), stage them, "
+            "then run `git commit` for a merge or `git rebase --continue` for a rebase. "
+            "Use `git merge --abort` or `git rebase --abort` to cancel.\n"
+            "- Git runs through a host bridge. Run it from the workspace. "
+            "Container paths outside the workspace and host remote paths may be unavailable."
+        )
+
+    # ProvenanceFS (PF) arm
+    if is_single:
+        return (
+            "Workspace Tool Reference (PF)\n"
+            "Your workspace is mounted on ProvenanceFS with a private version history starting from the task seed. "
+            "Delivery uses your active workspace directly, including unpublished drafts; publishing is optional. "
+            "PF records file versions, traced shell activity, and supported test results.\n\n"
+            "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
+            "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
+            '- Record: `pf publish [paths...] -m "<message>"` saves a local checkpoint.\n'
+            "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
+            'Use `-m "<lesson>"` to record context. Remove throwaway temporary files with `rm`.\n'
+            "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
+            "Stale means an upstream input changed; it does not imply failure or block publication.\n"
+            "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
+            "`pf run --at-base -- <cmd>` runs against the session baseline in isolation "
+            "without changing drafts or refreshing current results.\n"
+            "- Policy: root `pf.toml` configures `[scratch] ignore`, `[derived] include`, and `[tests] include`."
+        )
+    return (
+        "Workspace Tool Reference (PF)\n"
+        "Your private view is mounted on ProvenanceFS with a session baseline and a shared trunk. "
+        "Edits stay local until published. PF records file versions, traced shell activity, and supported test results.\n\n"
+        "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
+        "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
+        '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '
+        "`pf sync` integrates trunk updates while preserving nonconflicting drafts.\n"
+        "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
+        'An optional `-m "<lesson>"` can notify peers touching the same path. Remove throwaway temporary files '
+        'with `rm`. `pf note <path> "<text>"` attaches a per-file note.\n'
+        "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
+        "Stale means an upstream input changed; it does not imply failure or block publication.\n"
+        "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
+        "`pf run --at-base -- <cmd>` runs against the session baseline in isolation "
+        "without changing drafts or refreshing current results.\n"
+        "- Policy: root `pf.toml` configures `[scratch] ignore`, `[derived] include`, and `[tests] include`.\n"
+        "- Conflicts: edit conflict markers and retry the operation. `pf sync --theirs <paths>` adopts trunk; "
+        "`pf sync --ours <paths>` keeps local output for binary/artifact conflicts (passing path arguments to "
+        "`pf sync` requires `--ours` or `--theirs`). See `pf publish --help` for resolution flags.\n"
+        "- In-flight reminders show metadata about unpublished peer work, never draft contents. "
+        "They do not reserve files."
+    )
+
+
+def build_level1_system_prompt(
+    arm: Arm | str,
+    *,
+    workers_count: int = 3,
+    base_system: str = SYSTEM,
+) -> str:
+    """Build the unified system prompt (`SYSTEM` + Level 1 Tool Reference) for any of the 4 groups."""
+    ws_ref = build_level1_workspace_reference(arm, workers_count=workers_count)
+    return f"{base_system.rstrip()}\n\n{ws_ref}"
+
+
+# ---------------------------------------------------------------------------
+# 3. Unified task prompts & 4-group initial message assembly
+# ---------------------------------------------------------------------------
+
+
+def build_single_task_prompt(spec: Any) -> str:
+    """Build the N=1 single-agent task prompt (byte-for-byte identical across Git and PF)."""
+    slug, workdir, instruction, deliverables_block = _extract_spec_fields(spec)
+    boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=1)
+
+    sections = [f"# Task: {slug}"]
+    if instruction:
+        sections.append(instruction)
+    sections.append(
+        "## Expected Deliverables\n"
+        f"Deliverables are verified directly from the active workspace upon completion: `{deliverables_block}` "
+        f"(container workspace root: `{workdir}`). "
+        f"{boundary} "
+        f"Keep persistent source code, helper scripts, and required outputs inside `{workdir}` (NOT `/tmp`), "
+        f"as paths outside `{workdir}` are not persisted if the container is recreated on resume; "
+        "put throwaway temporary scratch directories under `/tmp`."
+    )
+    return "\n\n".join(sections) + "\n"
+
+
+def build_free_collab_task_prompt(
+    spec: Any,
+    *,
+    workers_count: int = 3,
+) -> str:
+    """Build the N>1 free-collaboration task prompt (byte-for-byte identical across Git and PF)."""
+    if int(workers_count) <= 1:
+        return build_single_task_prompt(spec)
+    slug, workdir, instruction, deliverables_block = _extract_spec_fields(spec)
+    boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=workers_count)
+
+    sections = [f"# Task: {slug}"]
+    if instruction:
+        sections.append(instruction)
+    sections.append(
+        "## Expected Deliverables\n"
+        f"Deliverables are verified from the confirmed shared trunk upon completion: `{deliverables_block}` "
+        f"(container workspace root: `{workdir}`). "
+        f"Keep persistent source code, helper scripts, and required outputs inside `{workdir}` (NOT `/tmp`), "
+        f"as paths outside `{workdir}` are not persisted if the container is recreated on resume; "
+        "put throwaway temporary scratch directories under `/tmp`."
+    )
+    sections.append(f"## Peer Collaboration\n{boundary}")
+    return "\n\n".join(sections) + "\n"
+
+
+def build_pinned_task_context(task_prompt: str) -> str:
+    """Wrap `task_prompt` with `[Original Task Requirements]` for Tier-2 compaction pinning."""
+    cleaned = (task_prompt or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(ORIGINAL_TASK_HEADER):
+        return cleaned
+    return f"{ORIGINAL_TASK_HEADER}\n\n{cleaned}"
+
+
+def assemble_group_initial_messages(
+    spec: Any,
+    *,
+    arm: Arm | str,
+    workers_count: int,
+    base_system: str = SYSTEM,
+) -> list[dict[str, str]]:
+    """Assemble the exact initial `[system, user]` messages for any of the 4 comparison groups."""
+    sys_prompt = build_level1_system_prompt(arm, workers_count=workers_count, base_system=base_system)
+    user_prompt = (
+        build_single_task_prompt(spec)
+        if int(workers_count) <= 1
+        else build_free_collab_task_prompt(spec, workers_count=workers_count)
+    )
+    return [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 4. Neutral free-collaboration runtime wakeup / review / continuation prompts
+# ---------------------------------------------------------------------------
+
+
+def _format_board_status_block(board_snapshot: str) -> str:
+    clean = (board_snapshot or "").strip()
+    if not clean:
+        return ""
+    return f"\n\nCurrent board status (`board status`):\n```text\n{clean}\n```"
+
+
+def _format_event_summary_line(ev: Mapping[str, Any]) -> str:
+    seq = ev.get("id") or ev.get("seq") or "?"
+    action = str(ev.get("action") or "event")
+    actor = str(ev.get("worker_id") or "system")
+    detail = ev.get("detail")
+    if isinstance(detail, Mapping):
+        body = str(
+            detail.get("body")
+            or detail.get("reason")
+            or detail.get("summary")
+            or detail.get("message")
+            or ""
+        ).strip()
+        if body:
+            return f"- #{seq} {action} ({actor}): {body}"
+    trunk = str(ev.get("trunk_version") or "").strip()
+    if trunk:
+        return f"- #{seq} {action} ({actor}, trunk {trunk})"
+    return f"- #{seq} {action} ({actor})"
+
+
+def build_free_collab_wakeup_prompt(
+    *,
+    reason: str,
+    events: Sequence[Mapping[str, Any]] = (),
+    notices: Sequence[str] = (),
+    board_snapshot: str = "",
+) -> str:
+    """Build a neutral factual wakeup message when a `WAITING` or `READY` peer resumes."""
+    parts: list[str] = []
+    clean_notices = [str(n).strip() for n in notices if str(n).strip()]
+    if clean_notices:
+        parts.append("\n".join(f"[BOARD NOTICE] {line}" for line in clean_notices))
+
+    clean_reason = (reason or "event").strip()
+    parts.append(f"You were woken from standby (reason: {clean_reason}).")
+
+    if events:
+        ev_lines = [_format_event_summary_line(ev) for ev in events]
+        parts.append("New board events:\n" + "\n".join(ev_lines))
+
+    parts.append(
+        "Continue working as needed, call `board wait [-m \"<reason>\"]` to pause for further updates, "
+        "or call `board ready [-m \"<summary>\"]` once your intended changes are published or set aside."
+    )
+    return "\n\n".join(parts) + _format_board_status_block(board_snapshot)
+
+
+def build_free_collab_all_waiting_nudge_prompt(
+    *,
+    nudge_count: int,
+    max_nudges: int,
+    board_snapshot: str = "",
+) -> str:
+    """Build an objective single-member wakeup prompt when no member is working and peers are waiting."""
+    return (
+        f"No member is currently working while one or more peers are waiting "
+        f"(mutual-wait check {int(nudge_count)}/{int(max_nudges)}). "
+        "Review the current team state below and decide your next step: continue working, "
+        "broadcast a `board note \"<message>\"`, wake a peer with `board wake <worker|all> -m \"<reason>\"`, "
+        "or declare readiness with `board ready [-m \"<summary>\"]` if your intended changes are already "
+        "published or set aside."
+        f"{_format_board_status_block(board_snapshot)}"
+    )
+
+
+def build_free_collab_empty_reply_prompt(
+    *,
+    worker_id: str,
+    board_snapshot: str = "",
+) -> str:
+    """Build a factual continuation prompt when a `WORKING` member ends a turn without a board transition."""
+    return (
+        f"Member `{worker_id}` is still `working`. Ending a turn without calling `board wait` or `board ready` "
+        "does not pause standby or declare readiness. "
+        "Continue working, call `board wait [-m \"<reason>\"]` to pause until a relevant event arrives, "
+        "or call `board ready [-m \"<summary>\"]` once your intended changes are published or set aside."
+        f"{_format_board_status_block(board_snapshot)}"
+    )
+
+
+def build_free_collab_review_prompt(
+    *,
+    epoch: int,
+    bound_trunk: str | None = None,
+    review_dir: str | None = None,
+    board_snapshot: str = "",
+) -> str:
+    """Build the neutral acceptance-review assignment prompt for the active verifier."""
+    trunk_clause = f" bound to trunk `{bound_trunk}`" if bound_trunk else ""
+    dir_clause = f" Read-only review snapshot path: `{review_dir}`." if review_dir else ""
+    return (
+        f"All available members are ready and trunk writes have settled. "
+        f"You have been assigned acceptance epoch `{int(epoch)}`{trunk_clause}.{dir_clause} "
+        "Review the snapshot as you see fit. "
+        f"Run `board finalize --epoch {int(epoch)} [-m \"<summary>\"]` to confirm this exact snapshot, "
+        "or run `board wake <worker|all> -m \"<reason>\"` (or publish a fix and re-run `board ready`) "
+        "if additional changes are needed."
+        f"{_format_board_status_block(board_snapshot)}"
+    )
+
+
+def build_free_collab_step_prompt(
+    *,
+    step_index: int,
+    step_name: str = "",
+    instruction_text: str = "",
+    board_snapshot: str = "",
+) -> str:
+    """Build the sequential-step disclosure prompt for Multi-step-SWE continuous collaboration."""
+    heading = f"# Step {int(step_index)}" + (f": {step_name.strip()}" if step_name.strip() else "")
+    sections = [heading]
+    clean_instr = (instruction_text or "").strip()
+    if clean_instr:
+        sections.append(clean_instr)
+    sections.append(
+        "Previous readiness and acceptance states have been cleared for this step. "
+        "Your workspace, version history, and session context carry forward from prior steps."
+    )
+    return "\n\n".join(sections) + _format_board_status_block(board_snapshot)
