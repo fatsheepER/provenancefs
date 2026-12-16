@@ -316,13 +316,41 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _load_saved_verification(path: Path) -> VerificationResult | None:
-    """Reconstruct a persisted `VerificationResult` from `verifier/verification.json` if intact."""
+def _load_saved_verification(
+    path: Path,
+    *,
+    expected_epoch: int | None = None,
+    expected_step_index: int | None = None,
+    expected_trunk_version: str | None = None,
+    expected_export_digest: str | None = None,
+    require_meta: bool = False,
+) -> VerificationResult | None:
+    """Reconstruct a persisted `VerificationResult` from `verifier/verification.json` if intact and matching."""
     if not path.is_file():
         return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        v = raw.get("verification") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            return None
+        meta = raw.get("finalized_meta")
+        if require_meta and not isinstance(meta, dict):
+            return None
+        if isinstance(meta, dict):
+            if expected_epoch is not None and int(meta.get("epoch") or 0) != int(expected_epoch):
+                return None
+            if expected_step_index is not None and int(meta.get("step_index") or 0) != int(expected_step_index):
+                return None
+            if (
+                expected_trunk_version
+                and str(meta.get("bound_trunk_version") or "") != str(expected_trunk_version)
+            ):
+                return None
+            if (
+                expected_export_digest
+                and str(meta.get("export_manifest_digest") or "") != str(expected_export_digest)
+            ):
+                return None
+        v = raw.get("verification")
         if not isinstance(v, dict):
             return None
         ctrf_tests_raw = v.get("ctrf_tests") or ()
@@ -1139,6 +1167,7 @@ class MultiWorkerOrchestrator:
         self._board: BoardService | FreeCollabBoardService | None = None
         self._board_rpc: BoardRpcServer | PerWorkerBoardRpcPool | None = None
         self._cached_free_board_meta: dict[str, Any] | None = None
+        self._resume_saved_state: RunState | None = None
         self._started_at: str = utc_now_iso()
         self._accumulated_wall_ms: int = 0
         self._segment_start_mono: float = time.monotonic()
@@ -1384,6 +1413,7 @@ class MultiWorkerOrchestrator:
                     )
                 )
 
+        self._resume_saved_state = saved_state
         seg_info = init_segment_tracking(
             resume=self.config.resume,
             saved_cfg=saved_cfg,
@@ -2317,7 +2347,10 @@ class MultiWorkerOrchestrator:
         """Isolate a single failed/killed worker cleanly in either free-collab or legacy mode."""
         with self._lock:
             snap = self._worker_snapshots.get(worker_id)
-            if snap is not None and snap.status == WorkerStatus.ISOLATED:
+            if (
+                self._worker_isolated_events[worker_id].is_set()
+                or (snap is not None and snap.status == WorkerStatus.ISOLATED)
+            ):
                 return
             self._worker_isolated_events[worker_id].set()
             self._worker_cancel_events[worker_id].set()
@@ -2434,13 +2467,13 @@ class MultiWorkerOrchestrator:
         elif self._stop_reason is not None:
             self._update_worker_snapshot(
                 worker_id,
-                status=WorkerStatus.WAITING,
+                status=WorkerStatus.PAUSED,
                 pause_reason=self._stop_reason,
             )
         elif self._signal_stop_requested:
             self._update_worker_snapshot(
                 worker_id,
-                status=WorkerStatus.WAITING,
+                status=WorkerStatus.PAUSED,
                 pause_reason=PauseReason.OPERATOR_STOP,
             )
 
@@ -2483,6 +2516,15 @@ class MultiWorkerOrchestrator:
         assert self._runtime is not None
         board = self._board
         iso_event = self._worker_isolated_events[worker_id]
+        if iso_event.is_set():
+            with self._lock:
+                self._exited_workers.add(worker_id)
+            self._update_worker_snapshot(
+                worker_id,
+                status=WorkerStatus.ISOLATED,
+                pause_reason=PauseReason.WORKER_ISOLATED,
+            )
+            return
         session_dir = self.run_dir / WORKERS_DIRNAME / worker_id
         session_dir.mkdir(parents=True, exist_ok=True)
         session_db = session_dir / SESSION_DB_FILENAME
@@ -2612,11 +2654,13 @@ class MultiWorkerOrchestrator:
                     return
 
                 # 1. Explicit WAITING or READY event-driven parking (0 LLM polling, 0 busy-spin).
+                # Authoritative board logical state wins on `--resume` even if the prior process died
+                # before writing `checkpoint.phase="complete"` after `board wait`/`board ready`.
                 if (
                     (prompt_sent or self.config.resume)
-                    and not has_unfinished_saved_session
                     and member.state in (MemberLogicalState.WAITING, MemberLogicalState.READY)
                 ):
+                    has_unfinished_saved_session = False
                     park_status = (
                         WorkerStatus.READY
                         if member.state == MemberLogicalState.READY
@@ -3082,6 +3126,15 @@ class MultiWorkerOrchestrator:
             self._run_worker_free_collab(worker_index, worker_id, wall_deadline)
             return
         iso_event = self._worker_isolated_events[worker_id]
+        if iso_event.is_set():
+            with self._lock:
+                self._exited_workers.add(worker_id)
+            self._update_worker_snapshot(
+                worker_id,
+                status=WorkerStatus.ISOLATED,
+                pause_reason=PauseReason.WORKER_ISOLATED,
+            )
+            return
         session_dir = self.run_dir / WORKERS_DIRNAME / worker_id
         session_dir.mkdir(parents=True, exist_ok=True)
         session_db = session_dir / SESSION_DB_FILENAME
@@ -3705,11 +3758,41 @@ class MultiWorkerOrchestrator:
         # 1. Audit launch / resume integrity (strictly warn-only, NEVER hard-blocks!).
         self._audit_launch_and_resume()
 
+        saved_workers_by_id = (
+            {w.worker_id: w for w in self._resume_saved_state.workers}
+            if (self.config.resume and self._resume_saved_state is not None)
+            else {}
+        )
         for wid in self.worker_ids:
+            saved_w = saved_workers_by_id.get(wid)
+            init_status = WorkerStatus.WAITING
+            init_pause: PauseReason | None = None
+            init_logical: str | None = None
+            init_ready_trunk: str | None = None
+            init_turns = 0
+            init_tokens = 0
+            if saved_w is not None:
+                init_logical = saved_w.logical_state
+                init_ready_trunk = saved_w.ready_trunk_version
+                init_turns = int(saved_w.turns or 0)
+                init_tokens = int(saved_w.total_tokens or 0)
+                if saved_w.status == WorkerStatus.ISOLATED or saved_w.logical_state == str(MemberLogicalState.ISOLATED):
+                    init_status = WorkerStatus.ISOLATED
+                    init_pause = saved_w.pause_reason or PauseReason.WORKER_ISOLATED
+                    self._worker_isolated_events[wid].set()
+                elif saved_w.status == WorkerStatus.READY or saved_w.logical_state == str(MemberLogicalState.READY):
+                    init_status = WorkerStatus.READY
+                elif saved_w.status == WorkerStatus.VERIFYING or saved_w.logical_state == str(MemberLogicalState.VERIFYING):
+                    init_status = WorkerStatus.VERIFYING
             self._worker_snapshots[wid] = WorkerStateSnapshot(
                 worker_id=wid,
                 session_id=wid,
-                status=WorkerStatus.WAITING,
+                status=init_status,
+                pause_reason=init_pause,
+                logical_state=init_logical,
+                ready_trunk_version=init_ready_trunk,
+                turns=init_turns,
+                total_tokens=init_tokens,
             )
             # Pre-populate turns/tokens on resume if session.sqlite3 exists.
             sdb = self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME
@@ -3935,11 +4018,49 @@ class MultiWorkerOrchestrator:
                     require_review_ready=has_prepare_review,
                 )
 
+            def _sync_free_member_snapshots() -> None:
+                assert isinstance(self._board, FreeCollabBoardService)
+                for wid in self.worker_ids:
+                    member = self._board.ensure_member(wid)
+                    if member.state == MemberLogicalState.ISOLATED:
+                        self._worker_isolated_events[wid].set()
+                        self._update_worker_snapshot(
+                            wid,
+                            status=WorkerStatus.ISOLATED,
+                            pause_reason=PauseReason.WORKER_ISOLATED,
+                        )
+                    elif member.state == MemberLogicalState.READY:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.READY, clear_pause=True)
+                    elif member.state == MemberLogicalState.VERIFYING:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.VERIFYING, clear_pause=True)
+                    elif member.state == MemberLogicalState.WAITING:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.WAITING, clear_pause=True)
+                    else:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.RUNNING, clear_pause=True)
+
             already_finalized_on_resume = (
                 isinstance(self._board, FreeCollabBoardService) and self._board.is_finalized()
             )
+            all_isolated_on_resume = False
             if already_finalized_on_resume:
                 assert isinstance(self._board, FreeCollabBoardService)
+                reconcile = self._board.reconcile_on_resume(
+                    self.worker_ids,
+                    actual_trunk_version=_get_runtime_trunk_version(),
+                    expected_step_index=self.config.step_index,
+                )
+                if reconcile.get("warnings"):
+                    rec_warns = [
+                        IntegrityWarning(
+                            code=str(w["code"]),
+                            message=str(w["message"]),
+                            expected=str(w.get("expected", "")),
+                            actual=str(w.get("actual", "")),
+                        )
+                        for w in reconcile["warnings"]
+                    ]
+                    _emit_warnings(rec_warns)
+                    self._merge_warnings(rec_warns)
                 bs_existing = self._board.summary()
                 _freeze_runtime_trunk("board_finalized", bs_existing.finalized_trunk_version or "")
                 self._run_start_mono = time.monotonic()
@@ -3951,11 +4072,44 @@ class MultiWorkerOrchestrator:
                 self._runtime.prepare(self.worker_ids)
                 self._merge_warnings(getattr(self._runtime, "policy_warnings", ()))
                 if isinstance(self._board, FreeCollabBoardService):
+                    if self.config.resume:
+                        reconcile = self._board.reconcile_on_resume(
+                            self.worker_ids,
+                            actual_trunk_version=_get_runtime_trunk_version(),
+                            expected_step_index=self.config.step_index,
+                        )
+                        if reconcile.get("warnings"):
+                            rec_warns = [
+                                IntegrityWarning(
+                                    code=str(w["code"]),
+                                    message=str(w["message"]),
+                                    expected=str(w.get("expected", "")),
+                                    actual=str(w.get("actual", "")),
+                                )
+                                for w in reconcile["warnings"]
+                            ]
+                            _emit_warnings(rec_warns)
+                            self._merge_warnings(rec_warns)
+                        _sync_free_member_snapshots()
+                        all_isolated_on_resume = bool(reconcile.get("all_isolated"))
                     with contextlib.suppress(Exception):
                         # Populate initial trunk version metadata once runtime is prepared.
                         self._board.status_snapshot(worker_id=None, notes_limit=0, record_call=False)
+                elif self.config.resume and all(self._worker_isolated_events[w].is_set() for w in self.worker_ids):
+                    all_isolated_on_resume = True
+
+            if (not already_finalized_on_resume) and all_isolated_on_resume:
+                _freeze_runtime_trunk("worker_isolated")
+                self._stop_reason = PauseReason.WORKER_ISOLATED
+                self._stop_event.set()
+                self._run_start_mono = time.monotonic()
+                worker_threads = {}
+                stop_triggered_at = None
+                containers_stopped_for_teardown = True
+                shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
+            elif not already_finalized_on_resume:
                 for wid in self.worker_ids:
-                    if isinstance(self._board, FreeCollabBoardService) and self._worker_isolated_events[wid].is_set():
+                    if self._worker_isolated_events[wid].is_set():
                         continue
                     handle = self._runtime.start_worker(wid)
                     self._handles[wid] = handle
@@ -4211,10 +4365,13 @@ class MultiWorkerOrchestrator:
                             status=WorkerStatus.HOLD,
                             pause_reason=self._stop_reason,
                         )
-                elif snap.status in (WorkerStatus.RUNNING, WorkerStatus.VERIFYING):
+                elif run_status in (RunStatus.PAUSED, RunStatus.CAP_REACHED) or snap.status in (
+                    WorkerStatus.RUNNING,
+                    WorkerStatus.VERIFYING,
+                ):
                     self._update_worker_snapshot(
                         wid,
-                        status=WorkerStatus.WAITING,
+                        status=WorkerStatus.PAUSED,
                         pause_reason=self._stop_reason or pause_reason,
                     )
                 elif self._stop_reason is not None and snap.pause_reason is None:
@@ -4241,11 +4398,30 @@ class MultiWorkerOrchestrator:
                         if bs_fin.finalized_epoch > 0
                         else None
                     )
-                    reused_verification = (
-                        _load_saved_verification(ver_json_path)
-                        if (fin_ep is not None and fin_ep.export_state == "verified")
-                        else None
-                    )
+                    reused_verification: VerificationResult | None = None
+                    if fin_ep is not None and fin_ep.export_state == "verified":
+                        reused_verification = _load_saved_verification(
+                            ver_json_path,
+                            expected_epoch=fin_ep.epoch,
+                            expected_step_index=fin_ep.step_index,
+                            expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
+                            require_meta=False,
+                        )
+                    elif fin_ep is not None and fin_ep.export_state == "exported":
+                        reused_verification = _load_saved_verification(
+                            ver_json_path,
+                            expected_epoch=fin_ep.epoch,
+                            expected_step_index=fin_ep.step_index,
+                            expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
+                            expected_export_digest=fin_ep.export_manifest_digest or None,
+                            require_meta=True,
+                        )
+                        if reused_verification is not None:
+                            self._board.record_export_state(
+                                fin_ep.epoch,
+                                export_state="verified",
+                                export_manifest_digest=fin_ep.export_manifest_digest,
+                            )
                     if reused_verification is not None:
                         verification = reused_verification
                     else:
@@ -4319,12 +4495,19 @@ class MultiWorkerOrchestrator:
                                 run_id=self.config.run_id,
                                 arm=self.config.arm,
                             )
-                            ver_payload = {
+                            ver_payload: dict[str, Any] = {
                                 "verification": verification.to_dict(),
                                 "outcome_metrics": verification.to_outcome_metrics(
                                     cap_reached=False
                                 ).to_dict(),
                             }
+                            if fin_ep is not None:
+                                ver_payload["finalized_meta"] = {
+                                    "epoch": fin_ep.epoch,
+                                    "step_index": fin_ep.step_index,
+                                    "bound_trunk_version": fin_ep.bound_trunk_version or expected_ver,
+                                    "export_manifest_digest": export_digest,
+                                }
                             _atomic_write_text(
                                 ver_json_path,
                                 json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",

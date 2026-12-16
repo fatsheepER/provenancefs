@@ -1281,7 +1281,7 @@ class _SingleAgentRunner:
             stop_reason = self._stop_reason
 
         if pause == str(PauseReason.WALL_TIMEOUT) or stop_reason == PauseReason.WALL_TIMEOUT:
-            return RunStatus.CAP_REACHED, WorkerStatus.WAITING, PauseReason.WALL_TIMEOUT
+            return RunStatus.CAP_REACHED, WorkerStatus.PAUSED, PauseReason.WALL_TIMEOUT
         if pause == str(PauseReason.USAGE_LIMIT) or stop_reason == PauseReason.USAGE_LIMIT:
             return RunStatus.HOLD, WorkerStatus.HOLD, PauseReason.USAGE_LIMIT
         if (
@@ -1289,7 +1289,7 @@ class _SingleAgentRunner:
             or stop_reason == PauseReason.OPERATOR_STOP
             or self._signal_stop_requested
         ):
-            return RunStatus.PAUSED, WorkerStatus.WAITING, PauseReason.OPERATOR_STOP
+            return RunStatus.PAUSED, WorkerStatus.PAUSED, PauseReason.OPERATOR_STOP
         if pause == str(PauseReason.CONFIGURATION):
             return RunStatus.FAILED, WorkerStatus.FAILED, PauseReason.CONFIGURATION
         if pause == str(PauseReason.WORKSPACE_ERROR):
@@ -1301,10 +1301,10 @@ class _SingleAgentRunner:
             or stop_reason == PauseReason.TOKEN_FUSE
             or tokens >= int(self.config.max_total_tokens)
         ):
-            return RunStatus.PAUSED, WorkerStatus.WAITING, PauseReason.TOKEN_FUSE
+            return RunStatus.PAUSED, WorkerStatus.PAUSED, PauseReason.TOKEN_FUSE
         if pause in (str(PauseReason.TRANSIENT), str(PauseReason.CONTEXT_LENGTH)):
-            return RunStatus.PAUSED, WorkerStatus.WAITING, PauseReason(pause)
-        return RunStatus.PAUSED, WorkerStatus.WAITING, stop_reason
+            return RunStatus.PAUSED, WorkerStatus.PAUSED, PauseReason(pause)
+        return RunStatus.PAUSED, WorkerStatus.PAUSED, stop_reason
 
     # ------------------------------------------------------------------
     # Main execution lifecycle

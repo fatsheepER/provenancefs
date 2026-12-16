@@ -2743,6 +2743,21 @@ class FreeCollabBoardService:
             try:
                 now = utc_now_iso()
                 member = self._ensure_member_in_tx(clean_worker, now=now)
+                if member.state == MemberLogicalState.ISOLATED:
+                    survivors = [m for m in self._list_members_in_tx() if m.state != MemberLogicalState.ISOLATED]
+                    self._conn.execute("COMMIT")
+                    return {
+                        "isolated_worker": clean_worker,
+                        "reason": member.isolated_reason or clean_reason,
+                        "event_seq": 0,
+                        "revoked_epoch": None,
+                        "all_isolated": len(survivors) == 0,
+                        "available_workers": [m.worker_id for m in survivors],
+                        "reassigned_verifier": None,
+                        "new_acceptance_epoch": None,
+                        "review_dir": None,
+                        "already_isolated": True,
+                    }
                 cur_step = int(self._get_meta("step_index") or "1")
                 cur_trunk = self._resolve_trunk_in_tx(probed_trunk)
                 effective_last_pub = (
@@ -2862,6 +2877,312 @@ class FreeCollabBoardService:
             "reassigned_verifier": new_epoch_rec.verifier_id if new_epoch_rec is not None else None,
             "new_acceptance_epoch": new_epoch_rec.epoch if new_epoch_rec is not None else None,
             "review_dir": (new_epoch_rec.review_dir or None) if new_epoch_rec is not None else None,
+        }
+
+    def reconcile_on_resume(
+        self,
+        active_worker_ids: Sequence[str],
+        *,
+        actual_trunk_version: str = "",
+        expected_step_index: int | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile persisted free-collab state against live trunk & active workers on `--resume`.
+
+        Preserves every member's persisted logical state (`WORKING` / `WAITING` / `READY` /
+        `VERIFYING` / `ISOLATED`), validates any active acceptance epoch against actual trunk,
+        step index, verifier availability, and available-member set, revokes stale epochs and
+        reassigns a successor verifier when appropriate, and rebuilds missing/stale review views
+        outside board/SQLite locks. Never hard-blocks `--resume`.
+        """
+        clean_active = tuple(self._validate_worker(w) for w in active_worker_ids)
+        active_set = set(clean_active)
+        probed_trunk, inflight = self._probe_runtime_trunk_and_inflight()
+        effective_trunk_probe = str(actual_trunk_version or "").strip() or probed_trunk
+
+        warnings: list[dict[str, str]] = []
+        revoked_epoch: int | None = None
+        revoke_reason: str | None = None
+        active_epoch_to_ensure: int | None = None
+        reassigned_verifier: str | None = None
+        all_isolated = False
+        review_view_rebuilt = False
+
+        with self._cond:
+            self._begin_immediate()
+            try:
+                now = utc_now_iso()
+                cur_step = int(self._get_meta("step_index") or "1")
+                if self._get_meta("finalized") == "1" or self._get_meta("global_phase") == str(BoardGlobalPhase.FINALIZED):
+                    fin_epoch = int(self._get_meta("finalized_epoch") or "0")
+                    fin_trunk = self._get_meta("finalized_trunk_version") or ""
+                    export_state = self._get_meta("export_state") or "pending"
+                    if expected_step_index is not None and int(expected_step_index) != cur_step:
+                        warnings.append(
+                            {
+                                "code": "resume_step_mismatch_finalized",
+                                "message": (
+                                    f"Persisted finalized step_index={cur_step} differs from requested "
+                                    f"step_index={expected_step_index}; keeping finalized step immutable."
+                                ),
+                                "expected": str(cur_step),
+                                "actual": str(expected_step_index),
+                            }
+                        )
+                    self._conn.execute("COMMIT")
+                    return {
+                        "action": "already_finalized",
+                        "finalized": True,
+                        "step_index": cur_step,
+                        "finalized_epoch": fin_epoch,
+                        "finalized_trunk_version": fin_trunk,
+                        "export_state": export_state,
+                        "revoked_epoch": None,
+                        "revoke_reason": None,
+                        "active_epoch": None,
+                        "verifier_id": None,
+                        "reassigned_verifier": None,
+                        "review_view_rebuilt": False,
+                        "all_isolated": False,
+                        "warnings": warnings,
+                    }
+
+                for wid in clean_active:
+                    self._ensure_member_in_tx(wid, now=now)
+
+                cur_trunk = self._resolve_trunk_in_tx(effective_trunk_probe)
+                if cur_trunk:
+                    self._set_meta("last_trunk_version", cur_trunk)
+
+                all_members = self._list_members_in_tx()
+                persisted_extra_active = [
+                    m.worker_id
+                    for m in all_members
+                    if m.worker_id not in active_set and m.state != MemberLogicalState.ISOLATED
+                ]
+                if persisted_extra_active:
+                    warnings.append(
+                        {
+                            "code": "resume_missing_persisted_member",
+                            "message": (
+                                f"Persisted non-isolated member(s) {persisted_extra_active} are absent from "
+                                f"resumed worker set {list(clean_active)}; continuing under operator sovereignty."
+                            ),
+                            "expected": ",".join(sorted(m.worker_id for m in all_members)),
+                            "actual": ",".join(clean_active),
+                        }
+                    )
+
+                avail = [
+                    m for m in all_members if m.worker_id in active_set and m.state != MemberLogicalState.ISOLATED
+                ]
+                avail_ids = {m.worker_id for m in avail}
+
+                if self._get_meta("global_phase") == str(BoardGlobalPhase.VERIFYING):
+                    cur_ep_num = int(self._get_meta("acceptance_epoch") or "0")
+                    cur_verifier = self._get_meta("verifier_id") or ""
+                    bound_trunk = self._get_meta("bound_trunk_version") or ""
+                    ep_row = (
+                        self._conn.execute(
+                            "SELECT * FROM acceptance_epochs WHERE epoch = ?",
+                            (cur_ep_num,),
+                        ).fetchone()
+                        if cur_ep_num > 0
+                        else None
+                    )
+                    ep_rec = _row_to_epoch(ep_row) if ep_row is not None else None
+                    verifier_member = next((m for m in all_members if m.worker_id == cur_verifier), None)
+
+                    verifier_unavailable = (
+                        not cur_verifier
+                        or cur_verifier not in avail_ids
+                        or ep_rec is None
+                        or ep_rec.status != "active"
+                    )
+                    step_mismatch = (
+                        expected_step_index is not None
+                        and ep_rec is not None
+                        and ep_rec.step_index != int(expected_step_index)
+                    )
+                    trunk_changed = bool(cur_trunk and bound_trunk and cur_trunk != bound_trunk)
+                    member_set_changed = bool(
+                        ep_rec is not None
+                        and ep_rec.available_members
+                        and set(ep_rec.available_members) != avail_ids
+                    )
+
+                    if trunk_changed:
+                        revoke_reason = "resume_trunk_version_changed"
+                        revoked_epoch, _ = self._revoke_active_verifier_in_tx(
+                            reason=revoke_reason,
+                            actor="host",
+                            now=now,
+                            trunk_version=cur_trunk,
+                            restore_verifier_state=(
+                                MemberLogicalState.ISOLATED
+                                if (verifier_member is not None and verifier_member.state == MemberLogicalState.ISOLATED)
+                                else MemberLogicalState.WORKING
+                            ),
+                            notify_verifier=(cur_verifier in avail_ids),
+                        )
+                        warnings.append(
+                            {
+                                "code": "resume_trunk_version_drift",
+                                "message": (
+                                    f"Actual trunk ({cur_trunk}) differs from verifying epoch {cur_ep_num} "
+                                    f"bound trunk ({bound_trunk}) on --resume; revoked stale epoch."
+                                ),
+                                "expected": bound_trunk,
+                                "actual": cur_trunk,
+                            }
+                        )
+                    elif verifier_unavailable:
+                        revoke_reason = "resume_verifier_unavailable"
+                        restore_st = (
+                            MemberLogicalState.ISOLATED
+                            if (verifier_member is not None and verifier_member.state == MemberLogicalState.ISOLATED)
+                            else MemberLogicalState.WORKING
+                        )
+                        revoked_epoch, _ = self._revoke_active_verifier_in_tx(
+                            reason=revoke_reason,
+                            actor="host",
+                            now=now,
+                            trunk_version=cur_trunk,
+                            restore_verifier_state=restore_st,
+                            notify_verifier=False,
+                        )
+                        warnings.append(
+                            {
+                                "code": "resume_verifier_unavailable",
+                                "message": (
+                                    f"Previous verifier '{cur_verifier or 'none'}' for epoch {cur_ep_num} "
+                                    "is unavailable on --resume; revoked stale epoch for re-evaluation."
+                                ),
+                                "expected": cur_verifier or "available_verifier",
+                                "actual": ",".join(sorted(avail_ids)) or "none",
+                            }
+                        )
+                    elif step_mismatch:
+                        revoke_reason = "resume_step_mismatch"
+                        revoked_epoch, _ = self._revoke_active_verifier_in_tx(
+                            reason=revoke_reason,
+                            actor="host",
+                            now=now,
+                            trunk_version=cur_trunk,
+                            restore_verifier_state=MemberLogicalState.WORKING,
+                            notify_verifier=True,
+                        )
+                        warnings.append(
+                            {
+                                "code": "resume_step_mismatch",
+                                "message": (
+                                    f"Verifying epoch {cur_ep_num} belongs to step {ep_rec.step_index if ep_rec else cur_step} "
+                                    f"but resumed step is {expected_step_index}; revoked stale epoch."
+                                ),
+                                "expected": str(expected_step_index),
+                                "actual": str(ep_rec.step_index if ep_rec else cur_step),
+                            }
+                        )
+                    elif member_set_changed:
+                        revoke_reason = "resume_member_set_changed"
+                        revoked_epoch, _ = self._revoke_active_verifier_in_tx(
+                            reason=revoke_reason,
+                            actor="host",
+                            now=now,
+                            trunk_version=cur_trunk,
+                            restore_verifier_state=MemberLogicalState.READY,
+                            notify_verifier=True,
+                        )
+                        warnings.append(
+                            {
+                                "code": "resume_member_set_changed",
+                                "message": (
+                                    f"Available member set changed from {list(ep_rec.available_members) if ep_rec else []} "
+                                    f"to {sorted(avail_ids)} on --resume; revoked epoch {cur_ep_num}."
+                                ),
+                                "expected": ",".join(ep_rec.available_members) if ep_rec else "",
+                                "actual": ",".join(sorted(avail_ids)),
+                            }
+                        )
+                    else:
+                        active_epoch_to_ensure = cur_ep_num
+
+                # Refresh available members after any revocation above.
+                all_members = self._list_members_in_tx()
+                avail = [
+                    m for m in all_members if m.worker_id in active_set and m.state != MemberLogicalState.ISOLATED
+                ]
+                all_isolated = len(avail) == 0
+
+                if (
+                    not all_isolated
+                    and self._get_meta("global_phase") == str(BoardGlobalPhase.RUNNING)
+                    and all(m.state == MemberLogicalState.READY for m in avail)
+                ):
+                    if len(inflight) == 0:
+                        chosen = sorted(avail, key=lambda m: (-m.ready_seq, m.worker_id))[0].worker_id
+                        new_ep = self._assign_verifier_in_tx(
+                            verifier_id=chosen,
+                            available_members=avail,
+                            trunk_version=cur_trunk,
+                            now=now,
+                            trigger="resume_reassignment",
+                        )
+                        active_epoch_to_ensure = new_ep.epoch
+                        reassigned_verifier = chosen
+                    else:
+                        self._set_meta("pending_verification", "1")
+
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._rollback_quietly()
+                raise
+
+        if revoked_epoch is not None and self._discard_review_view_fn is not None:
+            with contextlib.suppress(Exception):
+                self._discard_review_view_fn(revoked_epoch)
+
+        ensured_ep: AcceptanceEpochRecord | None = None
+        if active_epoch_to_ensure is not None and active_epoch_to_ensure > 0:
+            before_ep = self.get_acceptance_epoch(active_epoch_to_ensure)
+            needs_rebuild = before_ep is None or not before_ep.review_ready or not before_ep.review_dir
+            if not needs_rebuild and self._verify_review_view_fn is not None and before_ep is not None:
+                ok_view, _ = self._verify_review_view_fn(before_ep.epoch, before_ep.review_manifest_digest)
+                if not ok_view:
+                    needs_rebuild = True
+            ensured_ep = self.ensure_review_view_ready(active_epoch_to_ensure)
+            review_view_rebuilt = bool(needs_rebuild and ensured_ep is not None and ensured_ep.review_ready)
+
+        with self._cond:
+            self._cond.notify_all()
+
+        bs_after = self.summary()
+        action = "all_isolated" if all_isolated else (
+            "reassigned_verifier"
+            if reassigned_verifier is not None
+            else (
+                "revoked_stale_epoch"
+                if revoked_epoch is not None
+                else (
+                    "preserved_verifying"
+                    if bs_after.global_phase == BoardGlobalPhase.VERIFYING
+                    else "preserved_running"
+                )
+            )
+        )
+        return {
+            "action": action,
+            "finalized": False,
+            "step_index": bs_after.step_index,
+            "revoked_epoch": revoked_epoch,
+            "revoke_reason": revoke_reason,
+            "active_epoch": ensured_ep.epoch if ensured_ep is not None else (bs_after.acceptance_epoch or None),
+            "verifier_id": bs_after.verifier_id,
+            "bound_trunk_version": bs_after.bound_trunk_version,
+            "reassigned_verifier": reassigned_verifier,
+            "review_dir": (ensured_ep.review_dir or None) if ensured_ep is not None else None,
+            "review_view_rebuilt": review_view_rebuilt,
+            "all_isolated": all_isolated,
+            "warnings": warnings,
         }
 
     def finalize(
