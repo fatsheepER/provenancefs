@@ -1227,6 +1227,7 @@ class ActivityRecorder:
         events: Sequence[TraceEventFrame] = (),
         exit_code: int | None = None,
         duration_ms: int | None = None,
+        trace_overhead_ms: int | None = None,
         workspace_root: str | Path | None = None,
         stdout: str = "",
         stderr: str = "",
@@ -1842,15 +1843,16 @@ class ActivityRecorder:
                         in_vid = _resolve_in_vid_at_ts(in_rel, eff_ts)
                     test_input_rows.append((scope.act_id, group, in_rel, in_vid))
 
+        eff_overhead_ms = max(0, int(trace_overhead_ms)) if trace_overhead_ms is not None else None
         # Persist atomically: ONLY pure SQL writes inside BEGIN IMMEDIATE.
         with self.store.transaction():
             self.store.db.execute(
                 """
                 UPDATE activities
-                SET exit_code = ?, duration_ms = ?, ended_ns = ?
+                SET exit_code = ?, duration_ms = ?, trace_overhead_ms = ?, ended_ns = ?
                 WHERE act_id = ?
                 """,
-                (eff_exit_code, eff_duration_ms, ended_ns, scope.act_id),
+                (eff_exit_code, eff_duration_ms, eff_overhead_ms, ended_ns, scope.act_id),
             )
             if backfill_writes:
                 self.store.db.executemany(

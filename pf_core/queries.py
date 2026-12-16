@@ -1682,13 +1682,31 @@ class FileQueries:
         ).fetchone()
         return row is not None
 
-    def _claim_notice_delivery_in_tx(self, kind: PassiveNoticeKind, target_key: str) -> bool:
+    def _claim_notice_delivery_in_tx(
+        self,
+        kind: PassiveNoticeKind,
+        target_key: str,
+        *,
+        logical_id: str | None = None,
+        call_id: str | None = None,
+        notice_sha256: str | None = None,
+    ) -> bool:
         cur = self.db.execute(
             """
-            INSERT OR IGNORE INTO pf_notice_deliveries(session, kind, target_key, delivered_at)
-            VALUES(?, ?, ?, ?)
+            INSERT OR IGNORE INTO pf_notice_deliveries(
+                session, kind, target_key, delivered_at, logical_id, call_id, notice_sha256
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?)
             """,
-            (self.session, str(kind), target_key, _utc_now_iso()),
+            (
+                self.session,
+                str(kind),
+                target_key,
+                _utc_now_iso(),
+                logical_id or None,
+                call_id or None,
+                notice_sha256 or None,
+            ),
         )
         return bool(cur.rowcount)
 
@@ -2228,6 +2246,8 @@ class FileQueries:
         *,
         max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+        logical_id: str | None = None,
+        call_id: str | None = None,
     ) -> PassiveContextResult:
         """Sort by strict 6-level priority, deduplicate, cap, and claim ONLY rendered deliveries."""
         if not candidates:
@@ -2254,12 +2274,25 @@ class FileQueries:
             max_lines=max_lines,
             max_chars=max_chars,
         )
+        notice_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest() if text else None
         rendered: list[PassiveNotice] = []
         for idx in kept_indices:
             cand = deduped[idx]
-            if self._claim_notice_delivery_in_tx(cand.delivery_key[0], cand.delivery_key[1]):
+            if self._claim_notice_delivery_in_tx(
+                cand.delivery_key[0],
+                cand.delivery_key[1],
+                logical_id=logical_id,
+                call_id=call_id,
+                notice_sha256=notice_sha256,
+            ):
                 for extra_kind, extra_key in cand.extra_claim_keys:
-                    self._claim_notice_delivery_in_tx(extra_kind, extra_key)
+                    self._claim_notice_delivery_in_tx(
+                        extra_kind,
+                        extra_key,
+                        logical_id=logical_id,
+                        call_id=call_id,
+                        notice_sha256=notice_sha256,
+                    )
                 rendered.append(cand.notice)
 
         return PassiveContextResult(notices=tuple(rendered), text=text)
@@ -2295,6 +2328,8 @@ class FileQueries:
         record_touch: bool = True,
         max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+        logical_id: str | None = None,
+        call_id: str | None = None,
     ) -> PassiveContextResult:
         """Evaluate all high-SNR passive reminder channels when `session` reads or writes `path`."""
         _ = (op, touched_symbols)
@@ -2311,7 +2346,13 @@ class FileQueries:
             return PassiveContextResult(notices=(), text="")
         with self.store.transaction(invalidate_meta=False):
             self._persist_pending_touches_in_tx(pending_touches)
-            return self._finalize_candidates_in_tx(candidates, max_lines=max_lines, max_chars=max_chars)
+            return self._finalize_candidates_in_tx(
+                candidates,
+                max_lines=max_lines,
+                max_chars=max_chars,
+                logical_id=logical_id,
+                call_id=call_id,
+            )
 
     passive_context_for_path = on_file_touch
 
@@ -2325,6 +2366,8 @@ class FileQueries:
         record_touch: bool = True,
         max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+        logical_id: str | None = None,
+        call_id: str | None = None,
     ) -> PassiveContextResult:
         """Batch-evaluate gated passive notices across multiple touched paths (capture-after-cap)."""
         _ = (op, touched_symbols_by_path)
@@ -2406,6 +2449,8 @@ class FileQueries:
                 all_candidates,
                 max_lines=max_lines,
                 max_chars=max_chars,
+                logical_id=logical_id,
+                call_id=call_id,
             )
 
     def passive_context_for_activity(
@@ -2416,6 +2461,8 @@ class FileQueries:
         max_lines: int = DEFAULT_MAX_CONTEXT_LINES,
         max_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
         skip_control_plane: bool = True,
+        logical_id: str | None = None,
+        call_id: str | None = None,
     ) -> PassiveContextResult:
         """Evaluate gated passive notices across non-Tier-3 paths touched by activity `act_id`.
 
@@ -2473,6 +2520,8 @@ class FileQueries:
             record_touch=record_touch,
             max_lines=max_lines,
             max_chars=max_chars,
+            logical_id=logical_id,
+            call_id=call_id,
         )
 
     # ------------------------------------------------------------------
@@ -2516,6 +2565,9 @@ class FileQueries:
         self,
         touch: tuple[str, str, sqlite3.Row | None] | None,
         receipt: dict[str, Any],
+        *,
+        logical_id: str | None = None,
+        call_id: str | None = None,
     ) -> dict[str, Any]:
         if touch is None or "error" in receipt or receipt.get("timeout"):
             return receipt
@@ -2524,14 +2576,14 @@ class FileQueries:
             act_id = receipt.get("act_id")
             if not isinstance(act_id, str) or not act_id.strip():
                 return receipt
-            ctx = self.passive_context_for_activity(act_id)
+            ctx = self.passive_context_for_activity(act_id, logical_id=logical_id, call_id=call_id)
             if ctx.text:
                 return {"pf_context": ctx.text, **receipt}
             return receipt
         if receipt.get("exit_code", 0):
             return receipt
         op = "write" if name in {"edit_file", "write_file"} else "read"
-        ctx = self.on_file_touch(rel, op=op)
+        ctx = self.on_file_touch(rel, op=op, logical_id=logical_id, call_id=call_id)
         if ctx.text:
             return {"pf_context": ctx.text, **receipt}
         return receipt

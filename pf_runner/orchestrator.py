@@ -112,6 +112,12 @@ from pf_runner.host_loop import (
     run_session,
 )
 from pf_runner.host_provider import Provider, send
+from pf_runner.ledger import (
+    collect_host_load_snapshot,
+    host_process_cpu_ms,
+    init_segment_tracking,
+    normalize_run_kind,
+)
 from pf_runner.level1_prompts import (
     build_free_collab_all_waiting_nudge_prompt,
     build_free_collab_empty_reply_prompt,
@@ -741,6 +747,11 @@ class _LivenessGuardedWorkspace:
     def compaction_status(self) -> str:
         return str(self._inner.compaction_status())
 
+    def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
+        setter = getattr(self._inner, "set_call_context", None)
+        if callable(setter):
+            setter(logical_id=logical_id, call_id=call_id)
+
     def activity_snapshot(self) -> dict[str, Any]:
         """Return thread-safe read-only snapshot of current in-flight / last tool timestamps."""
         with self._state_lock:
@@ -973,6 +984,15 @@ class RunConfig:
     repo_root: str | Path | None = None
     git_commit_short: str | None = None
     git_dirty: bool | None = None
+    comparison_unit_id: str | None = None
+    model_batch_id: str | None = None
+    order_seed: str | None = None
+    order_slot: int | None = None
+    run_kind: str = "primary"
+    repeat_idx: int = 1
+    parent_unit_id: str | None = None
+    step_index: int | None = None
+    step_name: str | None = None
     # Injectable hooks for deterministic unit & Mock Provider E2E testing.
     transport: Callable[..., dict[str, Any]] = send
     transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
@@ -1070,6 +1090,17 @@ class MultiWorkerOrchestrator:
         self._run_start_mono: float | None = None
         self._original_wall_timeout_sec: int | None = None
         self._last_resume_wall_timeout_sec: int | None = None
+        self._segment_commits: list[str] = [self.git_commit_short] if self.git_commit_short else []
+        self._resume_count: int = 0
+        self._hold_count: int = 0
+        self._version_drift: bool = bool(self.git_dirty)
+        self._host_load_start: dict[str, Any] | None = None
+        self._host_load_end: dict[str, Any] | None = None
+        self._prev_container_cpu_ms_by_worker: dict[str, int] = {}
+        self._prev_host_runner_cpu_ms: int = 0
+        self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
+        self._resume_segments: list[dict[str, Any]] = []
+        self._hold_counted_this_segment: bool = False
 
     def _merge_warnings(self, raw_warnings: Iterable[IntegrityWarning | dict[str, Any]]) -> None:
         parsed: list[IntegrityWarning] = []
@@ -1121,12 +1152,12 @@ class MultiWorkerOrchestrator:
                 )
             )
 
+        saved_state: RunState | None = None
+        saved_cfg: dict[str, Any] | None = None
         if self.config.resume:
             state_path = self.run_dir / RUN_STATE_FILENAME
             cfg_path = self.run_dir / RUN_CONFIG_FILENAME
             saved_state_raw: bytes | None = None
-            saved_state: RunState | None = None
-            saved_cfg: dict[str, Any] | None = None
 
             if state_path.is_file():
                 saved_state_raw = state_path.read_bytes()
@@ -1298,6 +1329,23 @@ class MultiWorkerOrchestrator:
                     )
                 )
 
+        seg_info = init_segment_tracking(
+            resume=self.config.resume,
+            saved_cfg=saved_cfg,
+            saved_state=saved_state,
+            git_commit_short=self.git_commit_short,
+            git_dirty=self.git_dirty,
+        )
+        self._segment_commits = list(seg_info["segment_commits"])
+        self._resume_count = int(seg_info["resume_count"])
+        self._hold_count = int(seg_info["hold_count"])
+        self._version_drift = bool(seg_info["version_drift"])
+        self._host_load_start = seg_info["host_load_start"]
+        self._prev_container_cpu_ms_by_worker = dict(seg_info["prev_container_cpu_ms_by_worker"])
+        self._prev_host_runner_cpu_ms = int(seg_info["prev_host_runner_cpu_ms"])
+        self._segment_host_cpu_baseline_ms = int(seg_info["segment_host_cpu_baseline_ms"])
+        self._resume_segments = list(seg_info["resume_segments"])
+
         if warnings:
             _emit_warnings(warnings)
             self._merge_warnings(warnings)
@@ -1313,6 +1361,16 @@ class MultiWorkerOrchestrator:
         if self.config.resume and self._original_wall_timeout_sec is not None:
             return self._original_wall_timeout_sec
         return self.config.wall_timeout_sec
+
+    def _merged_container_cpu_ms_by_worker(self) -> dict[str, int]:
+        merged = dict(self._prev_container_cpu_ms_by_worker)
+        if self._runtime is not None and callable(getattr(self._runtime, "collected_container_cpu_ms", None)):
+            for wid, ms in self._runtime.collected_container_cpu_ms().items():
+                merged[wid] = merged.get(wid, 0) + int(ms)
+        return merged
+
+    def _current_host_runner_cpu_ms(self) -> int:
+        return self._prev_host_runner_cpu_ms + max(0, host_process_cpu_ms() - self._segment_host_cpu_baseline_ms)
 
     def _capture_free_board_meta(self) -> dict[str, Any] | None:
         if isinstance(self._board, FreeCollabBoardService):
@@ -1355,11 +1413,28 @@ class MultiWorkerOrchestrator:
         with self._lock:
             workers = tuple(self._worker_snapshots[wid] for wid in self.worker_ids if wid in self._worker_snapshots)
             warnings = tuple(self._warnings)
-        extra_kwargs: dict[str, Any] = {}
+        isolated_from_workers = tuple(sorted(w.worker_id for w in workers if w.status == WorkerStatus.ISOLATED))
+        extra_kwargs: dict[str, Any] = {
+            "degraded": bool(isolated_from_workers),
+            "available_workers_count": max(0, self.config.workers_count - len(isolated_from_workers)),
+            "isolated_workers": isolated_from_workers,
+            "step_index": self.config.step_index,
+        }
         if self._effective_protocol == BoardProtocol.FREE_COLLAB:
             extra_kwargs["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
             if free_meta is not None:
+                merged_iso = tuple(
+                    sorted(set(isolated_from_workers) | set(free_meta.get("isolated_workers") or ()))
+                )
                 extra_kwargs.update(free_meta)
+                extra_kwargs["isolated_workers"] = merged_iso
+                extra_kwargs["degraded"] = bool(free_meta.get("degraded")) or bool(merged_iso)
+                extra_kwargs["available_workers_count"] = min(
+                    int(free_meta.get("available_workers_count", self.config.workers_count)),
+                    max(0, self.config.workers_count - len(merged_iso)),
+                )
+                if extra_kwargs.get("step_index") is None and self.config.step_index is not None:
+                    extra_kwargs["step_index"] = self.config.step_index
         return RunState(
             run_id=self.config.run_id,
             task_slug=self.spec.slug,
@@ -1378,13 +1453,36 @@ class MultiWorkerOrchestrator:
             ended_at=ended_at,
             workers=workers,
             warnings=warnings,
+            step_name=self.config.step_name,
+            comparison_unit_id=self.config.comparison_unit_id,
+            model_batch_id=self.config.model_batch_id,
+            order_seed=self.config.order_seed,
+            order_slot=self.config.order_slot,
+            run_kind=normalize_run_kind(self.config.run_kind),
+            repeat_idx=self.config.repeat_idx,
+            parent_unit_id=self.config.parent_unit_id,
+            git_dirty=self.git_dirty,
+            segment_commits=tuple(self._segment_commits),
+            version_drift=self._version_drift,
+            resumed=self._resume_count > 0,
+            resume_count=self._resume_count,
+            hold_count=self._hold_count,
             **extra_kwargs,
         )
 
-    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
-        raw_state = state.to_json()
-        _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
+    def _persist_run_config(
+        self,
+        *,
+        state_checksum: str | None = None,
+        accumulated_wall_ms: int | None = None,
+    ) -> None:
+        if state_checksum is None:
+            state_path = self.run_dir / RUN_STATE_FILENAME
+            if state_path.is_file():
+                state_checksum = _sha256_bytes(state_path.read_bytes())
         persisted_wall_timeout = self._persisted_wall_timeout_sec()
+        eff_wall_ms = accumulated_wall_ms if accumulated_wall_ms is not None else self._current_wall_ms()
+        ctr_cpu_map = self._merged_container_cpu_ms_by_worker()
         cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
             "mode": self._effective_mode.value,
@@ -1393,6 +1491,15 @@ class MultiWorkerOrchestrator:
             "task_slug": self.spec.slug,
             "arm": str(self.config.arm),
             "workers_count": self.config.workers_count,
+            "comparison_unit_id": self.config.comparison_unit_id,
+            "model_batch_id": self.config.model_batch_id,
+            "order_seed": self.config.order_seed,
+            "order_slot": self.config.order_slot,
+            "run_kind": normalize_run_kind(self.config.run_kind),
+            "repeat_idx": self.config.repeat_idx,
+            "parent_unit_id": self.config.parent_unit_id,
+            "step_index": self.config.step_index,
+            "step_name": self.config.step_name,
             "allow_internet": self.config.allow_internet,
             "host_user_fallback": self.config.host_user_fallback,
             "policy_path": str(self.config.host_task_policy_path.resolve())
@@ -1412,12 +1519,23 @@ class MultiWorkerOrchestrator:
             "repo_root": self.repo_root,
             "git_commit_short": self.git_commit_short,
             "git_dirty": self.git_dirty,
+            "segment_commits": list(self._segment_commits),
+            "version_drift": self._version_drift,
+            "resumed": self._resume_count > 0,
+            "resume_count": self._resume_count,
+            "hold_count": self._hold_count,
+            "resume_segments": list(self._resume_segments),
+            "host_load_start": self._host_load_start,
+            "host_load_end": self._host_load_end,
+            "container_cpu_ms_by_worker": ctr_cpu_map,
+            "container_cpu_ms_total": sum(ctr_cpu_map.values()) if ctr_cpu_map else None,
+            "host_runner_cpu_ms": self._current_host_runner_cpu_ms(),
             "wall_timeout_sec": persisted_wall_timeout,
             "max_total_tokens": self.config.max_total_tokens,
             "compact_threshold_tokens": self.config.compact_threshold_tokens,
             "compact_tail_tokens": self.config.compact_tail_tokens,
-            "accumulated_wall_ms": self._current_wall_ms(),
-            "state_checksum": _sha256_bytes(raw_state.encode("utf-8")),
+            "accumulated_wall_ms": eff_wall_ms,
+            "state_checksum": state_checksum,
             "updated_at": utc_now_iso(),
         }
         if self._effective_protocol == BoardProtocol.FREE_COLLAB:
@@ -1430,6 +1548,19 @@ class MultiWorkerOrchestrator:
                 else self.config.wall_timeout_sec
             )
         write_run_config(self.run_dir, cfg_payload)
+
+    def _persist_run_state_snapshot(
+        self,
+        state: RunState,
+        *,
+        accumulated_wall_ms: int | None = None,
+    ) -> RunState:
+        raw_state = state.to_json()
+        _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
+        self._persist_run_config(
+            state_checksum=_sha256_bytes(raw_state.encode("utf-8")),
+            accumulated_wall_ms=accumulated_wall_ms,
+        )
         return state
 
     def _persist_state(
@@ -3917,6 +4048,26 @@ class MultiWorkerOrchestrator:
             for wid in self.worker_ids:
                 _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
 
+            if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
+                self._hold_count += 1
+                self._hold_counted_this_segment = True
+            self._host_load_end = collect_host_load_snapshot(
+                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker")
+            )
+            wall_clock_ms = self._current_wall_ms()
+            self._resume_segments.append(
+                {
+                    "segment_index": self._resume_count + 1,
+                    "ended_at": ended_at,
+                    "git_commit_short": self.git_commit_short,
+                    "git_dirty": self.git_dirty,
+                    "model": self.config.provider.model,
+                    "provider": self.config.provider.provider,
+                    "accumulated_wall_ms": wall_clock_ms,
+                    "end_status": str(run_status),
+                    "pause_reason": str(pause_reason) if pause_reason is not None else None,
+                }
+            )
             pending_final_state = self._snapshot_run_state(
                 status=run_status,
                 pause_reason=pause_reason,
@@ -3947,13 +4098,17 @@ class MultiWorkerOrchestrator:
                     json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
                 )
 
+            self._persist_run_config(accumulated_wall_ms=wall_clock_ms)
             summary, summary_path = write_summary_metrics(
                 self.run_dir,
                 run_state=pending_final_state,
                 verification=verification,
-                wall_clock_ms=self._current_wall_ms(),
+                wall_clock_ms=wall_clock_ms,
             )
-            final_state = self._persist_run_state_snapshot(pending_final_state)
+            final_state = self._persist_run_state_snapshot(
+                pending_final_state,
+                accumulated_wall_ms=wall_clock_ms,
+            )
         except BaseException:
             fatal_error = True
             raise

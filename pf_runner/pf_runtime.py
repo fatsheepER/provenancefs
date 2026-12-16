@@ -86,6 +86,7 @@ from pf_runner.contracts import (
     WORKERS_DIRNAME,
     Arm,
     BoardProtocol,
+    container_prefix_for_run_id,
 )
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
@@ -429,8 +430,8 @@ class _AtBaseExecResult:
 
 
 def _at_base_container_name(run_id: str, worker_id: str) -> str:
-    """Build a Docker-safe ephemeral `--at-base` container name (`tb4-r1-*`, <= 63 chars)."""
-    prefix = "tb4-r1-pf-"
+    """Build a Docker-safe ephemeral `--at-base` container name (`tb4-r<N>-pf-*`, <= 63 chars)."""
+    prefix = f"{container_prefix_for_run_id(run_id)}pf-"
     uid8 = uuid.uuid4().hex[:8]
     wid_clean = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in worker_id.lower()).strip("-") or "w"
     suffix = f"-{wid_clean}-atbase-{uid8}"
@@ -601,6 +602,7 @@ def make_container_at_base_runner(
     docker_image: str | None = None,
     docker_bin: str = "docker",
     on_container_created: Callable[[AgentContainer, bool, tuple[str, ...]], None] | None = None,
+    on_container_before_remove: Callable[[AgentContainer], None] | None = None,
     on_container_removed: Callable[[AgentContainer], None] | None = None,
 ) -> Callable[..., _AtBaseExecResult]:
     """Create a standalone container-side `at_base_runner` for `ValidationRunner.run_at_base()`.
@@ -799,6 +801,9 @@ def make_container_at_base_runner(
                         runs_as_root=runs_as_root,
                         timeout_sec=3.0,
                     )
+                if on_container_before_remove is not None:
+                    with contextlib.suppress(Exception):
+                        on_container_before_remove(ctr)
                 with contextlib.suppress(Exception):
                     ctr.remove(force=True)
                 if on_container_removed is not None:
@@ -945,7 +950,13 @@ class PFAnnotatedToolWorkspace:
         self._session_id = session_id
         self._workdir = workdir
         self._queries = FileQueries(store, session_id)
+        self._call_ctx = threading.local()
         self.identity = {**inner.identity, "arm": "pf", "pf_session_id": session_id}
+
+    def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
+        """Bind deterministic `(logical_id, call_id)` for anchoring `pf_notice_deliveries`."""
+        self._call_ctx.logical_id = logical_id
+        self._call_ctx.call_id = call_id
 
     def compaction_status(self) -> str:
         return self._inner.compaction_status()
@@ -968,7 +979,9 @@ class PFAnnotatedToolWorkspace:
         receipt = self._inner.call(name, arguments)
         if isinstance(receipt, dict):
             try:
-                receipt = self._queries.after_tool(touch, receipt)
+                lid = getattr(self._call_ctx, "logical_id", None)
+                cid = getattr(self._call_ctx, "call_id", None)
+                receipt = self._queries.after_tool(touch, receipt, logical_id=lid, call_id=cid)
             except Exception:
                 logger.debug("PF after_tool hook failed for %s", name, exc_info=True)
         return receipt
@@ -1114,6 +1127,48 @@ class PFRuntime:
         self._workers: dict[str, PFWorkerHandle] = {}
         self._at_base_containers: set[AgentContainer] = set()
         self._at_base_container_chown: dict[AgentContainer, tuple[bool, tuple[str, ...]]] = {}
+        self._at_base_container_workers: dict[AgentContainer, str] = {}
+        self._container_cpu_ms_by_worker: dict[str, int] = {}
+
+    def _record_container_cpu(self, worker_id: str, container: AgentContainer, *, docker_bin: str) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(container, "_cpu_collected", False):
+                    return
+                container._cpu_collected = True  # type: ignore[attr-defined]
+        else:
+            if getattr(container, "_cpu_collected", False):
+                return
+            container._cpu_collected = True  # type: ignore[attr-defined]
+        from pf_runner.ledger import collect_container_cpu_ms
+
+        cid = getattr(container, "container_id", None) or getattr(container, "name", None)
+        ms = collect_container_cpu_ms(cid, docker_bin=docker_bin)
+        if ms is not None:
+            if lock is not None:
+                with lock:
+                    cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                    if not isinstance(cpu_map, dict):
+                        cpu_map = {}
+                        self._container_cpu_ms_by_worker = cpu_map
+                    cpu_map[worker_id] = cpu_map.get(worker_id, 0) + ms
+            else:
+                cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                if not isinstance(cpu_map, dict):
+                    cpu_map = {}
+                    self._container_cpu_ms_by_worker = cpu_map
+                cpu_map[worker_id] = cpu_map.get(worker_id, 0) + ms
+
+    def collected_container_cpu_ms(self) -> dict[str, int]:
+        """Return cumulative collected container CPU ms per worker (including `--at-base` containers)."""
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                return dict(cpu_map) if isinstance(cpu_map, dict) else {}
+        cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+        return dict(cpu_map) if isinstance(cpu_map, dict) else {}
 
     def freeze_trunk(self, reason: str = "frozen") -> None:
         """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
@@ -1314,14 +1369,27 @@ class PFRuntime:
         ) -> None:
             with self._lock:
                 self._at_base_containers.add(ctr)
+                ab_worker_map = getattr(self, "_at_base_container_workers", None)
+                if isinstance(ab_worker_map, dict):
+                    ab_worker_map[ctr] = worker_id
                 if passthrough_targets:
                     ab_chown_map = getattr(self, "_at_base_container_chown", None)
                     if isinstance(ab_chown_map, dict):
                         ab_chown_map[ctr] = (runs_as_root, passthrough_targets)
 
+        def _on_before_remove(ctr: AgentContainer) -> None:
+            self._record_container_cpu(
+                worker_id,
+                ctr,
+                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker"),
+            )
+
         def _on_removed(ctr: AgentContainer) -> None:
             with self._lock:
                 self._at_base_containers.discard(ctr)
+                ab_worker_map = getattr(self, "_at_base_container_workers", None)
+                if isinstance(ab_worker_map, dict):
+                    ab_worker_map.pop(ctr, None)
                 ab_chown_map = getattr(self, "_at_base_container_chown", None)
                 if isinstance(ab_chown_map, dict):
                     ab_chown_map.pop(ctr, None)
@@ -1342,6 +1410,7 @@ class PFRuntime:
             allow_internet=self.allow_internet,
             ac_mounts=ac_mounts,
             on_container_created=_on_created,
+            on_container_before_remove=_on_before_remove,
             on_container_removed=_on_removed,
         )
 
@@ -1425,7 +1494,7 @@ class PFRuntime:
                 extra_env["HOME"] = effective_home
 
             ac_mounts = self._seed_info.anti_cheat_mounts if self._seed_info is not None else ()
-            cname = f"tb4-r1-pf-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
+            cname = f"{container_prefix_for_run_id(self.run_id)}pf-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
             cname = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in cname)[:63].strip("-")
 
             ctr: AgentContainer | None = None
@@ -1688,6 +1757,7 @@ class PFRuntime:
                         runs_as_root=handle.runs_as_root,
                         timeout_sec=3.0,
                     )
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1731,6 +1801,7 @@ class PFRuntime:
                 )
 
             # Always stop/remove container BEFORE unmounting FUSE (critical for rslave mounts!).
+            self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1792,6 +1863,13 @@ class PFRuntime:
                 if isinstance(ab_chown_map, dict)
                 else {}
             )
+            ab_worker_map = getattr(self, "_at_base_container_workers", None)
+            ab_worker_info = (
+                {c: ab_worker_map.pop(c, "") for c in at_base_ctrs}
+                if isinstance(ab_worker_map, dict)
+                else {}
+            )
+        docker_bin_close = getattr(getattr(self, "adapter", None), "docker_bin", "docker")
         for ab_ctr in at_base_ctrs:
             ab_root, ab_targets = ab_chown_info.get(ab_ctr, (False, ()))
             if ab_targets:
@@ -1801,6 +1879,9 @@ class PFRuntime:
                     runs_as_root=ab_root,
                     timeout_sec=3.0,
                 )
+            ab_wid = ab_worker_info.get(ab_ctr) or ""
+            if ab_wid:
+                self._record_container_cpu(ab_wid, ab_ctr, docker_bin=docker_bin_close)
             with contextlib.suppress(Exception):
                 ab_ctr.remove(force=True)
 
@@ -1826,6 +1907,7 @@ class PFRuntime:
                         runs_as_root=handle.runs_as_root,
                         timeout_sec=3.0,
                     )
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]

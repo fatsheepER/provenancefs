@@ -176,6 +176,7 @@ CREATE TABLE activities(
     cwd TEXT NOT NULL,
     exit_code INTEGER,
     duration_ms INTEGER,
+    trace_overhead_ms INTEGER,
     started_ns INTEGER NOT NULL,
     ended_ns INTEGER
 );
@@ -314,6 +315,9 @@ CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
     kind TEXT NOT NULL,
     target_key TEXT NOT NULL,
     delivered_at TEXT NOT NULL,
+    logical_id TEXT,
+    call_id TEXT,
+    notice_sha256 TEXT,
     PRIMARY KEY(session, kind, target_key)
 );
 
@@ -402,6 +406,9 @@ CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
     kind TEXT NOT NULL,
     target_key TEXT NOT NULL,
     delivered_at TEXT NOT NULL,
+    logical_id TEXT,
+    call_id TEXT,
+    notice_sha256 TEXT,
     PRIMARY KEY(session, kind, target_key)
 );
 
@@ -844,6 +851,17 @@ class Store:
         if self._read_only:
             return
         self.db.executescript(COLLAB_SATELLITE_SCHEMA)
+        for column, col_type in (
+            ("logical_id", "TEXT"),
+            ("call_id", "TEXT"),
+            ("notice_sha256", "TEXT"),
+        ):
+            cols = {
+                str(row["name"])
+                for row in self.db.execute("PRAGMA table_info(pf_notice_deliveries)").fetchall()
+            }
+            if cols and column not in cols:
+                self.db.execute(f"ALTER TABLE pf_notice_deliveries ADD COLUMN {column} {col_type}")
         if self.db.execute("SELECT 1 FROM pf_conflict_events LIMIT 1").fetchone() is None:
             sync_conflicts = self.db.execute(
                 """
@@ -881,6 +899,7 @@ class Store:
             return
         self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column, col_type in (
+            ("activities", "trace_overhead_ms", "INTEGER"),
             ("pf_activity_reads", "first_read_ns", "INTEGER"),
             ("pf_activity_writes", "write_done_ns", "INTEGER"),
             ("pf_activity_writes", "exact_causal", "INTEGER"),

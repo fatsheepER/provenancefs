@@ -9,10 +9,12 @@ from .contracts import (
     FreeBoardAction,
     MemberLogicalState,
     PauseReason,
+    RunKind,
     RunMode,
     RunStatus,
     SummaryMetrics,
     WorkerStatus,
+    container_prefix_for_run_id,
 )
 
 __all__ = [
@@ -24,8 +26,10 @@ __all__ = [
     "FreeBoardAction",
     "MemberLogicalState",
     "PauseReason",
+    "RunKind",
     "RunMode",
     "RunStatus",
     "SummaryMetrics",
     "WorkerStatus",
+    "container_prefix_for_run_id",
 ]

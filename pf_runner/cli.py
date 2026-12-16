@@ -34,6 +34,7 @@ from pf_runner.contracts import (
     RUN_STATE_FILENAME,
     Arm,
     BoardProtocol,
+    RunKind,
     RunMode,
     RunStatus,
     load_run_config,
@@ -728,6 +729,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--skip-verifier", action="store_true", help="Skip separate Harbor verifier container")
 
+    # Four-group comparison & pairing provenance metadata flags (TB4-R3-1.1 / 2.6)
+    parser.add_argument("--comparison-unit-id", default=None, help="Comparison unit pairing key (e.g. UNIT-A-...)")
+    parser.add_argument("--model-batch-id", default=None, help="Model batch identifier (e.g. opencode-ds41flash-high-YYYYMMDD)")
+    parser.add_argument("--order-seed", default=None, help="Pre-registered deterministic randomization seed")
+    parser.add_argument("--order-slot", type=int, default=None, help="Pre-registered arm slot position (1..4)")
+    parser.add_argument(
+        "--run-kind",
+        choices=[str(k) for k in RunKind],
+        default=None,
+        help="Run classification: primary, rerun_after_fix, or independent_repeat",
+    )
+    parser.add_argument("--repeat-idx", type=int, default=None, help="Repeat ordinal within comparison unit (default: 1)")
+    parser.add_argument("--parent-unit-id", default=None, help="Optional superseded unit ID for defect reruns")
+    parser.add_argument("--step-index", type=int, default=None, help="Optional 1-based step index (Multi-step-SWE)")
+    parser.add_argument("--step-name", default=None, help="Optional step name (Multi-step-SWE)")
+
     # Track B fork protocol flags
     parser.add_argument("--fork-at-tokens", type=int, default=None, help="Track B silent-prefix token checkpoint")
     parser.add_argument("--fork-at-turns", type=int, default=None, help="Track B silent-prefix turn checkpoint")
@@ -1097,6 +1114,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             default_wall_timeout=DEFAULT_WALL_TIMEOUT_SEC,
             default_max_tokens=DEFAULT_MAX_TOTAL_TOKENS,
         )
+        comparison_unit_id = args.comparison_unit_id or (
+            _parse_optional_str(saved_cfg.get("comparison_unit_id")) if is_resume else None
+        )
+        model_batch_id = args.model_batch_id or (
+            _parse_optional_str(saved_cfg.get("model_batch_id")) if is_resume else None
+        )
+        order_seed = args.order_seed or (_parse_optional_str(saved_cfg.get("order_seed")) if is_resume else None)
+        order_slot = (
+            args.order_slot
+            if args.order_slot is not None
+            else (_parse_optional_positive_int(saved_cfg.get("order_slot")) if is_resume else None)
+        )
+        run_kind = (
+            args.run_kind
+            or (_parse_optional_str(saved_cfg.get("run_kind")) if is_resume else None)
+            or str(RunKind.PRIMARY)
+        )
+        repeat_idx = (
+            args.repeat_idx
+            if args.repeat_idx is not None
+            else ((_parse_optional_positive_int(saved_cfg.get("repeat_idx")) if is_resume else None) or 1)
+        )
+        parent_unit_id = args.parent_unit_id or (
+            _parse_optional_str(saved_cfg.get("parent_unit_id")) if is_resume else None
+        )
+        step_index = (
+            args.step_index
+            if args.step_index is not None
+            else (_parse_optional_positive_int(saved_cfg.get("step_index")) if is_resume else None)
+        )
+        step_name = args.step_name or (_parse_optional_str(saved_cfg.get("step_name")) if is_resume else None)
         single_res = run_single_agent(
             task_dir=task_dir,
             arm=arm,
@@ -1122,6 +1170,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_root=repo_meta.repo_root,
             git_commit_short=repo_meta.git_commit_short,
             git_dirty=repo_meta.git_dirty,
+            comparison_unit_id=comparison_unit_id,
+            model_batch_id=model_batch_id,
+            order_seed=order_seed,
+            order_slot=order_slot,
+            run_kind=run_kind,
+            repeat_idx=repeat_idx,
+            parent_unit_id=parent_unit_id,
+            step_index=step_index,
+            step_name=step_name,
         )
         out_payload = {
             "mode": str(RunMode.SINGLE),
@@ -1202,13 +1259,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     assert common.wall_timeout_sec is not None
     assert common.max_total_tokens is not None
 
+    comparison_unit_id = args.comparison_unit_id or (
+        _parse_optional_str(saved_cfg.get("comparison_unit_id")) if is_resume else None
+    )
+    model_batch_id = args.model_batch_id or (
+        _parse_optional_str(saved_cfg.get("model_batch_id")) if is_resume else None
+    )
+    order_seed = args.order_seed or (_parse_optional_str(saved_cfg.get("order_seed")) if is_resume else None)
+    order_slot = (
+        args.order_slot
+        if args.order_slot is not None
+        else (_parse_optional_positive_int(saved_cfg.get("order_slot")) if is_resume else None)
+    )
+    run_kind = (
+        args.run_kind
+        or (_parse_optional_str(saved_cfg.get("run_kind")) if is_resume else None)
+        or str(RunKind.PRIMARY)
+    )
+    repeat_idx = (
+        args.repeat_idx
+        if args.repeat_idx is not None
+        else ((_parse_optional_positive_int(saved_cfg.get("repeat_idx")) if is_resume else None) or 1)
+    )
+    parent_unit_id = args.parent_unit_id or (
+        _parse_optional_str(saved_cfg.get("parent_unit_id")) if is_resume else None
+    )
+    step_index = (
+        args.step_index
+        if args.step_index is not None
+        else (_parse_optional_positive_int(saved_cfg.get("step_index")) if is_resume else None)
+    )
+    step_name = args.step_name or (_parse_optional_str(saved_cfg.get("step_name")) if is_resume else None)
+
     saved_nudges = _parse_optional_positive_int(saved_cfg.get("max_all_waiting_nudges"))
     max_all_waiting_nudges = (
         int(args.max_all_waiting_nudges)
         if args.max_all_waiting_nudges is not None
         else (saved_nudges if saved_nudges is not None else DEFAULT_MAX_ALL_WAITING_NUDGES)
     )
-
     cfg = RunConfig(
         task_dir=task_dir,
         arm=arm,
@@ -1232,6 +1320,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root=repo_meta.repo_root,
         git_commit_short=repo_meta.git_commit_short,
         git_dirty=repo_meta.git_dirty,
+        comparison_unit_id=comparison_unit_id,
+        model_batch_id=model_batch_id,
+        order_seed=order_seed,
+        order_slot=order_slot,
+        run_kind=run_kind,
+        repeat_idx=repeat_idx,
+        parent_unit_id=parent_unit_id,
+        step_index=step_index,
+        step_name=step_name,
     )
     result = run_multi_worker(cfg)
 
