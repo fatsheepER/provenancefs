@@ -988,6 +988,15 @@ def test_single_agent_config_validation() -> None:
             provider=_mock_provider(),
             wall_timeout_sec=0,
         )
+    cfg_unlimited = SingleAgentConfig(
+        task_dir=Path("/tmp"),
+        arm=Arm.PF,
+        run_dir=Path("/tmp/r"),
+        run_id="r1",
+        provider=_mock_provider(),
+        max_total_tokens=0,
+    )
+    assert cfg_unlimited.max_total_tokens == 0
     with pytest.raises(ValueError, match="max_total_tokens"):
         SingleAgentConfig(
             task_dir=Path("/tmp"),
@@ -995,7 +1004,7 @@ def test_single_agent_config_validation() -> None:
             run_dir=Path("/tmp/r"),
             run_id="r1",
             provider=_mock_provider(),
-            max_total_tokens=0,
+            max_total_tokens=-1,
         )
 
 

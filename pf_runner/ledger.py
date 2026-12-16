@@ -44,8 +44,15 @@ from pf_runner.git_runtime import GIT_STATE_DIRNAME
 from pf_runner.trunk_gate import compute_workspace_manifest_digest
 
 _CLI_FAMILIES = frozenset({"git", "board", "pf"})
-_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")"})
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "\n", "(", ")"})
+_SHELL_PIPE_SEPARATORS = frozenset({"|", "|&"})
+_SHELL_CHAIN_MASK_SEPARATORS = frozenset({";", "||", "\n", "&"})
+_SHELL_REDIRECT_OPS = frozenset({">", ">>", ">&", "<", "<<", "<<<", "<&", "<>", "&>", "&>>", ">|"})
 _SHELL_WRAPPER_CMDS = frozenset({"command", "nohup", "sudo", "exec"})
+_TRIVIAL_SHELL_BUILTINS = frozenset({"cd", "pwd", "echo", "printf", "true", "false", ":", "export", "unset", "set"})
+_PIPE_SINK_CMDS = frozenset({"head", "tail", "wc"})
+_PF_RAW_CONTENT_SUBCMDS = frozenset({"cat", "show"})
+_GIT_RAW_CONTENT_SUBCMDS = frozenset({"show", "cat-file", "grep", "blame", "log", "diff"})
 _GIT_GLOBAL_OPTS_WITH_ARG = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 )
@@ -370,72 +377,272 @@ def _extract_subcommand(family: str, args: Sequence[str]) -> str:
     return "bare"
 
 
+def _strip_shell_redirections(seg: Sequence[str]) -> list[str]:
+    """Strip POSIX redirection operators (`>`, `2>&1`, `2>/dev/null`, etc.) and their targets."""
+    cleaned: list[str] = []
+    idx = 0
+    n = len(seg)
+    while idx < n:
+        tok = seg[idx]
+        if tok.isdigit() and idx + 1 < n and seg[idx + 1] in _SHELL_REDIRECT_OPS:
+            idx += 2
+            if idx < n and seg[idx] not in _SHELL_REDIRECT_OPS:
+                idx += 1
+            continue
+        if tok in _SHELL_REDIRECT_OPS:
+            idx += 1
+            if idx < n and seg[idx] not in _SHELL_REDIRECT_OPS:
+                idx += 1
+            continue
+        cleaned.append(tok)
+        idx += 1
+    return cleaned
+
+
+def _extract_segment_command(seg: Sequence[str]) -> tuple[str | None, str | None]:
+    """Return `(command_basename, subcommand_if_cli)` for one redirection-stripped shell segment."""
+    idx = 0
+    while idx < len(seg):
+        tok = seg[idx]
+        if _is_env_assignment(tok):
+            idx += 1
+            continue
+        base = posixpath.basename(tok)
+        if base == "env":
+            idx += 1
+            while idx < len(seg) and (seg[idx].startswith("-") or _is_env_assignment(seg[idx])):
+                if seg[idx] in ("-u", "-C", "--unset", "--chdir"):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx >= len(seg):
+                return ("env", None)
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < len(seg) and seg[idx].startswith("-"):
+                if seg[idx] in _TIMEOUT_OPTS_WITH_ARG:
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(seg):
+                idx += 1  # skip duration argument
+            if idx >= len(seg):
+                return ("timeout", None)
+            continue
+        if base in _SHELL_WRAPPER_CMDS:
+            idx += 1
+            while idx < len(seg) and seg[idx].startswith("-"):
+                idx += 1
+            if idx >= len(seg):
+                return (base, None)
+            continue
+        if base in _CLI_FAMILIES:
+            return (base, _extract_subcommand(base, seg[idx + 1 :]))
+        return (base, None)
+    return (None, None)
+
+
+def _analyze_shell_cli_command(command: str) -> dict[str, Any]:
+    """Lexically parse a shell command into CLI invocations, purity, and exit-masking metadata.
+
+    A receipt is considered a *pure single-family CLI command* when:
+    - POSIX `shlex` tokenization succeeds cleanly (no unclosed-quote fallback),
+    - at least one CLI invocation (`git` / `board` / `pf`) is present and all CLI invocations
+      belong to the same single family, and
+    - every other non-empty segment is either a trivial shell builtin (`cd`, `echo`, `true`, ...)
+      or a piped output sink (`head`, `tail`, `wc` preceded by `|` or `|&`).
+    """
+    if not command or not command.strip():
+        return {
+            "invocations": [],
+            "pure_single_family": None,
+            "has_non_cli_cmd": False,
+            "multi_segment": False,
+        }
+
+    parse_fallback = False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
+        lexer.whitespace_split = False
+        lexer.whitespace = " \t\r"
+        tokens = list(lexer)
+    except ValueError:
+        # Unclosed quote fallback: deterministic whitespace split.
+        parse_fallback = True
+        tokens = command.split()
+
+    raw_entries: list[dict[str, Any]] = []
+    current: list[str] = []
+    pending_prev_sep: str | None = None
+    for tok in tokens:
+        if tok in ("(", ")"):
+            if current:
+                raw_entries.append({"tokens": current, "prev_sep": pending_prev_sep, "next_sep": None})
+                current = []
+                pending_prev_sep = None
+            continue
+        if tok in _SHELL_SEPARATORS:
+            if current:
+                raw_entries.append({"tokens": current, "prev_sep": pending_prev_sep, "next_sep": tok})
+                current = []
+            elif raw_entries and raw_entries[-1]["next_sep"] is None:
+                raw_entries[-1]["next_sep"] = tok
+            pending_prev_sep = tok
+        else:
+            current.append(tok)
+    if current:
+        raw_entries.append({"tokens": current, "prev_sep": pending_prev_sep, "next_sep": None})
+
+    parsed_entries: list[dict[str, Any]] = []
+    for entry in raw_entries:
+        cleaned = _strip_shell_redirections(entry["tokens"])
+        cmd_base, subcmd = _extract_segment_command(cleaned)
+        parsed_entries.append(
+            {
+                "cmd_base": cmd_base,
+                "subcmd": subcmd,
+                "prev_sep": entry["prev_sep"],
+                "next_sep": entry["next_sep"],
+            }
+        )
+
+    n_entries = len(parsed_entries)
+    invocations: list[dict[str, Any]] = []
+    families: set[str] = set()
+    has_non_cli_cmd = False
+    non_empty_segments = 0
+
+    for idx, entry in enumerate(parsed_entries):
+        cmd_base = entry["cmd_base"]
+        if cmd_base is None:
+            continue
+        non_empty_segments += 1
+        if cmd_base in _CLI_FAMILIES:
+            families.add(cmd_base)
+            exit_masked = any(
+                parsed_entries[k]["next_sep"] in (_SHELL_PIPE_SEPARATORS | _SHELL_CHAIN_MASK_SEPARATORS)
+                and (k + 1) < n_entries
+                for k in range(idx, n_entries)
+            )
+            invocations.append(
+                {
+                    "family": cmd_base,
+                    "subcommand": str(entry["subcmd"] or "bare"),
+                    "exit_masked": exit_masked,
+                }
+            )
+        elif cmd_base in _TRIVIAL_SHELL_BUILTINS or (
+            cmd_base in _PIPE_SINK_CMDS and entry["prev_sep"] in _SHELL_PIPE_SEPARATORS
+        ):
+            continue
+        else:
+            has_non_cli_cmd = True
+
+    pure_single_family: str | None = None
+    if not parse_fallback and not has_non_cli_cmd and len(families) == 1:
+        pure_single_family = next(iter(families))
+
+    return {
+        "invocations": invocations,
+        "pure_single_family": pure_single_family,
+        "has_non_cli_cmd": has_non_cli_cmd,
+        "has_output_builtin": any(entry["cmd_base"] in ("echo", "printf") for entry in parsed_entries),
+    }
+
+
+def _line_is_deterministic_json_cli_error(line: str) -> bool:
+    stripped = line.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return False
+    with contextlib.suppress(ValueError):
+        obj = json.loads(stripped)
+        if (
+            isinstance(obj, dict)
+            and isinstance(obj.get("error"), str)
+            and obj["error"].strip()
+            and ("error_code" in obj or "kind" in obj or "help" in obj or set(obj.keys()) == {"error"})
+        ):
+            return True
+    return False
+
+
+def _output_is_pure_cli_error_block(lines: Sequence[str], *, prefixes: tuple[str, ...]) -> bool:
+    """Return True when non-empty output consists solely of a deterministic CLI error block."""
+    body_lines = [ln for ln in lines if not ln.startswith("[BOARD NOTICE] ")]
+    if not body_lines:
+        return False
+    first = body_lines[0]
+    if _line_is_deterministic_json_cli_error(first):
+        return len(body_lines) == 1
+    if not first.startswith(prefixes):
+        return False
+    allowed_tail_prefixes = (*prefixes, "help:", "hint:", "usage:", "flags:", "  ", "exit:")
+    return all(ln.startswith(allowed_tail_prefixes) for ln in body_lines[1:])
+
+
+def _detect_masked_cli_error(
+    family: str,
+    subcommand: str,
+    output: str,
+    *,
+    multi_cli_in_receipt: bool,
+) -> bool:
+    """Deterministically detect a CLI error whose exit code was masked by shell piping/chaining.
+
+    Only called for pure single-family CLI receipts when the segment's exit status is structurally
+    masked (e.g. `board note "..." 2>&1 | tail -2` or `pf diff bad; pf diff good`) and bash
+    returned `exit_code == 0`. Uses ONLY the CLI's own deterministic error prefixes / JSON error
+    schema — zero free-text heuristics.
+    """
+    if not output:
+        return False
+    if family == "pf" and subcommand == "run":
+        return False
+
+    non_empty_lines = [ln for ln in output.splitlines() if ln.strip()]
+    if not non_empty_lines:
+        return False
+
+    if family == "board":
+        prefixes = ("error: ",)
+        body_lines = [ln for ln in non_empty_lines if not ln.startswith("[BOARD NOTICE] ")]
+        if not body_lines:
+            return False
+        if not multi_cli_in_receipt:
+            first = body_lines[0]
+            return first.startswith(prefixes) or _line_is_deterministic_json_cli_error(first)
+        return any(
+            ln.startswith(prefixes) or _line_is_deterministic_json_cli_error(ln)
+            for ln in body_lines
+        )
+
+    if family == "pf":
+        prefixes = ("error: ", "pf: error: ")
+        if subcommand in _PF_RAW_CONTENT_SUBCMDS:
+            return _output_is_pure_cli_error_block(non_empty_lines, prefixes=prefixes)
+        return any(
+            ln.startswith(prefixes) or _line_is_deterministic_json_cli_error(ln)
+            for ln in non_empty_lines
+        )
+
+    if family == "git":
+        prefixes = ("fatal: ", "error: ")
+        if subcommand in _GIT_RAW_CONTENT_SUBCMDS:
+            return _output_is_pure_cli_error_block(non_empty_lines, prefixes=prefixes)
+        return any(ln.startswith(prefixes) for ln in non_empty_lines)
+
+    return False
+
+
 def extract_shell_cli_invocations(command: str) -> list[tuple[str, str]]:
     """Lexically extract `(family, subcommand)` invocations of `git`, `board`, and `pf` from a shell command.
 
     Uses POSIX `shlex` tokenization rather than intent heuristics; never inspects arguments
     to infer causality or agent intent.
     """
-    if not command or not command.strip():
-        return []
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
-        lexer.whitespace_split = False
-        lexer.whitespace = " \t\r"
-        tokens = list(lexer)
-    except ValueError:
-        # Unclosed quote fallback: deterministic whitespace split.
-        tokens = command.split()
-
-    segments: list[list[str]] = []
-    current: list[str] = []
-    for tok in tokens:
-        if tok in _SHELL_SEPARATORS:
-            if current:
-                segments.append(current)
-                current = []
-        else:
-            current.append(tok)
-    if current:
-        segments.append(current)
-
-    out: list[tuple[str, str]] = []
-    for seg in segments:
-        idx = 0
-        while idx < len(seg):
-            tok = seg[idx]
-            if _is_env_assignment(tok):
-                idx += 1
-                continue
-            base = posixpath.basename(tok)
-            if base == "env":
-                idx += 1
-                while idx < len(seg) and (seg[idx].startswith("-") or _is_env_assignment(seg[idx])):
-                    if seg[idx] in ("-u", "-C", "--unset", "--chdir"):
-                        idx += 2
-                    else:
-                        idx += 1
-                continue
-            if base == "timeout":
-                idx += 1
-                while idx < len(seg) and seg[idx].startswith("-"):
-                    if seg[idx] in _TIMEOUT_OPTS_WITH_ARG:
-                        idx += 2
-                    else:
-                        idx += 1
-                if idx < len(seg):
-                    idx += 1  # skip duration argument
-                continue
-            if base in _SHELL_WRAPPER_CMDS:
-                idx += 1
-                while idx < len(seg) and seg[idx].startswith("-"):
-                    idx += 1
-                continue
-            if base in _CLI_FAMILIES:
-                subcmd = _extract_subcommand(base, seg[idx + 1 :])
-                out.append((base, subcmd))
-            break
-    return out
+    analysis = _analyze_shell_cli_command(command)
+    return [(item["family"], item["subcommand"]) for item in analysis["invocations"]]
 
 
 # ---------------------------------------------------------------------------
@@ -601,20 +808,43 @@ def collect_session_traceability(
 
                 if tname == "bash":
                     cmd = str(args_obj.get("command") or "")
-                    invocations = extract_shell_cli_invocations(cmd)
+                    analysis = _analyze_shell_cli_command(cmd)
+                    invocations = analysis["invocations"]
                     if invocations:
+                        pure_family: str | None = analysis["pure_single_family"]
                         raw_ec = res_obj.get("exit_code")
                         exit_code = int(raw_ec) if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) else None
+                        output_text = str(res_obj.get("output") or "")
                         raw_bytes = res_obj.get("bytes")
                         if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool):
                             stdout_bytes = max(0, raw_bytes)
                         else:
-                            stdout_bytes = len(str(res_obj.get("output") or "").encode("utf-8"))
+                            stdout_bytes = len(output_text.encode("utf-8"))
                         turn_idx = logical_id_to_turn.get(lid, 0)
-                        families_in_receipt: set[str] = set()
-                        for family, subcmd in invocations:
+                        multi_cli = len(invocations) > 1 or bool(analysis["has_output_builtin"])
+                        for inv in invocations:
+                            family = str(inv["family"])
+                            subcmd = str(inv["subcommand"])
+                            seg_exit_masked = bool(inv["exit_masked"])
+                            dur_attributed = pure_family == family
+                            exit_code_masked = False
+                            if dur_attributed:
+                                if exit_code is not None and exit_code != 0:
+                                    cli_error = True
+                                elif (exit_code is None or exit_code == 0) and seg_exit_masked:
+                                    exit_code_masked = _detect_masked_cli_error(
+                                        family,
+                                        subcmd,
+                                        output_text,
+                                        multi_cli_in_receipt=multi_cli,
+                                    )
+                                    cli_error = exit_code_masked
+                                else:
+                                    cli_error = False
+                            else:
+                                cli_error = False
+
                             cli_calls_by_family[family] = cli_calls_by_family.get(family, 0) + 1
-                            families_in_receipt.add(family)
                             cli_invocations.append(
                                 {
                                     "worker_id": worker_id,
@@ -624,13 +854,18 @@ def collect_session_traceability(
                                     "family": family,
                                     "subcommand": subcmd,
                                     "exit_code": exit_code,
+                                    "cli_error": cli_error,
+                                    "exit_code_masked": exit_code_masked,
                                     "duration_ms": dur_ms,
+                                    "duration_attributed": dur_attributed,
                                     "stdout_bytes": stdout_bytes,
                                 }
                             )
-                        # Attribute receipt duration once per distinct CLI family in the receipt.
-                        for fam in families_in_receipt:
-                            cli_exec_ms_by_family[fam] = cli_exec_ms_by_family.get(fam, 0) + dur_ms
+                        # Attribute receipt duration ONLY when the bash command is a pure single-family
+                        # CLI command (excluding compound commands mixed with python/pytest/cat/diff or
+                        # multiple CLI families).
+                        if pure_family is not None:
+                            cli_exec_ms_by_family[pure_family] = cli_exec_ms_by_family.get(pure_family, 0) + dur_ms
 
             result["receipts_count"] = len(seen_rc_ids)
             result["distinct_logical_ids"] = len(seen_lids)

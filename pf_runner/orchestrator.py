@@ -1053,6 +1053,7 @@ class RunConfig:
     max_all_waiting_nudges: int = DEFAULT_MAX_ALL_WAITING_NUDGES
     empty_reply_backoff_sec: float = 0.05
     watchdog_interval_sec: float = 0.25
+    container_liveness_interval_sec: float = 5.0
     cold_start_barrier_timeout_sec: float = DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC
     cold_start_stall_timeout_sec: float = DEFAULT_COLD_START_STALL_TIMEOUT_SEC
     cold_start_settle_sec: float = DEFAULT_COLD_START_SETTLE_SEC
@@ -1081,6 +1082,14 @@ class RunConfig:
     transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
     wait: Callable[[float], None] = time.sleep
     on_workers_ready: Callable[[dict[str, Any]], None] | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_total_tokens < 0:
+            raise ValueError(f"max_total_tokens must be >= 0: {self.max_total_tokens}")
+        if self.container_liveness_interval_sec < 0:
+            raise ValueError(
+                f"container_liveness_interval_sec must be >= 0: {self.container_liveness_interval_sec}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1130,6 +1139,8 @@ class MultiWorkerOrchestrator:
         )
 
         self._lock = threading.RLock()
+        self._liveness_lock = threading.Lock()
+        self._worker_liveness_cache: dict[str, tuple[bool, float]] = {}
         self._stop_event: threading.Event = _SignalSafeEvent()
         self._teardown_started = threading.Event()
         self._signal_stop_requested = False
@@ -2481,6 +2492,40 @@ class MultiWorkerOrchestrator:
         with self._lock:
             return sum(s.total_tokens for s in self._worker_snapshots.values())
 
+    def _is_global_token_fuse_tripped(self) -> bool:
+        limit = int(self.config.max_total_tokens)
+        return limit > 0 and self._active_total_tokens() >= limit
+
+    def _is_worker_container_alive(
+        self,
+        worker_id: str,
+        handle: Any,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Check worker container liveness with per-worker monotonic TTL caching.
+
+        Shared across watchdog and worker threads to avoid `docker inspect` polling storms
+        in 0.25s loops. Always probes immediately when `force=True`, when no cached result
+        exists yet, when the last cached result was `False`, or when the TTL has expired.
+        """
+        interval = float(self.config.container_liveness_interval_sec)
+        now_mono = time.monotonic()
+        if not force and interval > 0.0:
+            with self._liveness_lock:
+                cached = self._worker_liveness_cache.get(worker_id)
+                if cached is not None:
+                    cached_alive, cached_mono = cached
+                    if cached_alive and (now_mono - cached_mono) < interval:
+                        return True
+        probe_started_mono = time.monotonic()
+        alive = bool(handle.is_container_alive())
+        with self._liveness_lock:
+            prev = self._worker_liveness_cache.get(worker_id)
+            if prev is None or not alive or (prev[0] and probe_started_mono >= prev[1]):
+                self._worker_liveness_cache[worker_id] = (alive, probe_started_mono)
+        return alive
+
     def _get_worker_active_task(self, worker_id: str) -> Any | None:
         assert self._board is not None
         for t in self._board.list_tasks(status=BoardTaskStatus.IN_PROGRESS):
@@ -2560,7 +2605,7 @@ class MultiWorkerOrchestrator:
         )
         guarded_ws = _LivenessGuardedWorkspace(
             handle.workspace,
-            handle.is_container_alive,
+            lambda: self._is_worker_container_alive(worker_id, handle, force=True),
             is_stopping=self._is_stopping,
             board=board,
             worker_id=worker_id,
@@ -2623,7 +2668,7 @@ class MultiWorkerOrchestrator:
         def _on_progress(turns_now: int, tokens_now: int) -> None:
             self._record_worker_progress(worker_id)
             self._update_worker_snapshot(worker_id, turns=int(turns_now), total_tokens=int(tokens_now))
-            if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+            if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
                 self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
 
         try:
@@ -2637,7 +2682,7 @@ class MultiWorkerOrchestrator:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
-                if not handle.is_container_alive():
+                if not self._is_worker_container_alive(worker_id, handle):
                     if self._is_stopping():
                         break
                     self._isolate_worker(worker_id, reason_detail="container_not_running")
@@ -2682,7 +2727,7 @@ class MultiWorkerOrchestrator:
                                     summary="Wall-clock timeout reached",
                                 )
                                 break
-                            if not handle.is_container_alive():
+                            if not self._is_worker_container_alive(worker_id, handle):
                                 if self._is_stopping():
                                     break
                                 self._isolate_worker(worker_id, reason_detail="container_not_running")
@@ -3003,7 +3048,7 @@ class MultiWorkerOrchestrator:
                 self._record_worker_progress(worker_id)
                 self._update_worker_snapshot(worker_id, turns=turns, total_tokens=tokens)
 
-                if self._active_total_tokens() >= self.config.max_total_tokens:
+                if self._is_global_token_fuse_tripped():
                     self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
                     break
 
@@ -3042,7 +3087,11 @@ class MultiWorkerOrchestrator:
                     )
                     break
 
-                if pause == str(PauseReason.WORKSPACE_ERROR) or iso_event.is_set() or (not handle.is_container_alive()):
+                if (
+                    pause == str(PauseReason.WORKSPACE_ERROR)
+                    or iso_event.is_set()
+                    or (not self._is_worker_container_alive(worker_id, handle, force=bool(pause)))
+                ):
                     if self._is_stopping():
                         break
                     self._isolate_worker(worker_id, reason_detail=str(pause or "container_dead"))
@@ -3158,7 +3207,7 @@ class MultiWorkerOrchestrator:
         )
         guarded_ws = _LivenessGuardedWorkspace(
             handle.workspace,
-            handle.is_container_alive,
+            lambda: self._is_worker_container_alive(worker_id, handle, force=True),
             is_stopping=self._is_stopping,
             board=self._board,
             worker_id=worker_id,
@@ -3212,7 +3261,7 @@ class MultiWorkerOrchestrator:
         def _on_progress(turns_now: int, tokens_now: int) -> None:
             self._record_worker_progress(worker_id)
             self._update_worker_snapshot(worker_id, turns=int(turns_now), total_tokens=int(tokens_now))
-            if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+            if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
                 self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
 
         try:
@@ -3226,7 +3275,7 @@ class MultiWorkerOrchestrator:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
-                if not handle.is_container_alive():
+                if not self._is_worker_container_alive(worker_id, handle):
                     if self._is_stopping():
                         break
                     self._isolate_worker(worker_id, reason_detail="container_not_running")
@@ -3492,7 +3541,7 @@ class MultiWorkerOrchestrator:
                 self._record_worker_progress(worker_id)
                 self._update_worker_snapshot(worker_id, turns=turns, total_tokens=tokens)
 
-                if self._active_total_tokens() >= self.config.max_total_tokens:
+                if self._is_global_token_fuse_tripped():
                     self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
                     break
 
@@ -3531,7 +3580,11 @@ class MultiWorkerOrchestrator:
                     )
                     break
 
-                if pause == str(PauseReason.WORKSPACE_ERROR) or iso_event.is_set() or (not handle.is_container_alive()):
+                if (
+                    pause == str(PauseReason.WORKSPACE_ERROR)
+                    or iso_event.is_set()
+                    or (not self._is_worker_container_alive(worker_id, handle, force=bool(pause)))
+                ):
                     if self._is_stopping():
                         break
                     self._isolate_worker(worker_id, reason_detail=str(pause or "container_dead"))
@@ -3615,7 +3668,7 @@ class MultiWorkerOrchestrator:
                                     and not iso_event.is_set()
                                     and time.monotonic() < hold_wait_deadline
                                 ):
-                                    if not handle.is_container_alive():
+                                    if not self._is_worker_container_alive(worker_id, handle):
                                         if self._is_stopping():
                                             break
                                         self._isolate_worker(worker_id, reason_detail="container_not_running")
@@ -3753,6 +3806,8 @@ class MultiWorkerOrchestrator:
     def run(self) -> RunResult:
         """Execute (or resume) the complete symmetric multi-worker run."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        with self._liveness_lock:
+            self._worker_liveness_cache.clear()
         self._segment_start_mono = time.monotonic()
 
         # 1. Audit launch / resume integrity (strictly warn-only, NEVER hard-blocks!).
@@ -4149,7 +4204,7 @@ class MultiWorkerOrchestrator:
                         self._trigger_team_stop(PauseReason.OPERATOR_STOP, summary="Received termination signal")
                     if now >= wall_deadline and not self._stop_event.is_set():
                         self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
-                    if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+                    if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
                         self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
 
                     # Proactively detect externally killed worker containers (skip once stopping!).
@@ -4161,7 +4216,7 @@ class MultiWorkerOrchestrator:
                                 break
                             if (
                                 not self._worker_isolated_events[wid].is_set()
-                                and not handle.is_container_alive()
+                                and not self._is_worker_container_alive(wid, handle)
                                 and not self._is_stopping()
                             ):
                                 self._isolate_worker(wid, reason_detail="container_killed_detected_by_watchdog")
@@ -4253,7 +4308,7 @@ class MultiWorkerOrchestrator:
                     if now - last_state_flush >= 1.0:
                         if not supports_on_progress:
                             self._refresh_worker_snapshots_from_db()
-                            if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+                            if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
                                 self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
                         self._persist_state(status=RunStatus.RUNNING)
                         last_state_flush = now
@@ -4324,7 +4379,10 @@ class MultiWorkerOrchestrator:
                 self._runtime.close()
 
             # 6. Determine terminal/paused RunStatus and normalize worker snapshots (never leave "running").
+            # Capture `agent_wall_clock_ms` right alongside `ended_at` BEFORE Harbor verifier runs
+            # so active wall clock excludes verifier time (recorded separately in `verification.duration_ms`).
             ended_at = utc_now_iso()
+            agent_wall_clock_ms = self._current_wall_ms()
             if self._board.is_finalized():
                 run_status = RunStatus.COMPLETED
                 pause_reason = None
@@ -4557,7 +4615,7 @@ class MultiWorkerOrchestrator:
             self._host_load_end = collect_host_load_snapshot(
                 docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker")
             )
-            wall_clock_ms = self._current_wall_ms()
+            wall_clock_ms = agent_wall_clock_ms
             self._resume_segments.append(
                 {
                     "segment_index": self._resume_count + 1,

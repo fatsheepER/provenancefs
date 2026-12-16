@@ -609,8 +609,8 @@ class SingleAgentConfig:
     def __post_init__(self) -> None:
         if self.wall_timeout_sec <= 0:
             raise ValueError(f"wall_timeout_sec must be > 0: {self.wall_timeout_sec}")
-        if self.max_total_tokens <= 0:
-            raise ValueError(f"max_total_tokens must be > 0: {self.max_total_tokens}")
+        if self.max_total_tokens < 0:
+            raise ValueError(f"max_total_tokens must be >= 0: {self.max_total_tokens}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1296,10 +1296,11 @@ class _SingleAgentRunner:
             return RunStatus.FAILED, WorkerStatus.FAILED, PauseReason.WORKSPACE_ERROR
         if phase == "complete" and pause is None:
             return RunStatus.COMPLETED, WorkerStatus.DONE, None
+        max_tokens = int(self.config.max_total_tokens)
         if (
             pause == str(PauseReason.TOKEN_FUSE)
             or stop_reason == PauseReason.TOKEN_FUSE
-            or tokens >= int(self.config.max_total_tokens)
+            or (max_tokens > 0 and tokens >= max_tokens)
         ):
             return RunStatus.PAUSED, WorkerStatus.PAUSED, PauseReason.TOKEN_FUSE
         if pause in (str(PauseReason.TRANSIENT), str(PauseReason.CONTEXT_LENGTH)):
@@ -2081,7 +2082,8 @@ class _SingleAgentRunner:
 
             def _on_progress(turns_now: int, tokens_now: int) -> None:
                 self._update_worker_snapshot(turns=int(turns_now), total_tokens=int(tokens_now))
-                if int(tokens_now) >= int(self.config.max_total_tokens) and not self._stop_event.is_set():
+                max_tokens = int(self.config.max_total_tokens)
+                if max_tokens > 0 and int(tokens_now) >= max_tokens and not self._stop_event.is_set():
                     with self._lock:
                         if self._stop_reason is None:
                             self._stop_reason = PauseReason.TOKEN_FUSE
@@ -2179,8 +2181,10 @@ class _SingleAgentRunner:
                 _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
             _checkpoint_sqlite_wal(self.session_db)
 
-            # Freeze active wall clock BEFORE separate Harbor verification so live summary.json,
-            # run_config.json["accumulated_wall_ms"], and offline recomputation match identically.
+            # Freeze active wall clock and ended_at BEFORE separate Harbor verification so live
+            # summary.json, run_config.json["accumulated_wall_ms"], calendar_span_ms, and offline
+            # recomputation match identically (verifier runtime stays in verification.duration_ms).
+            ended_at = utc_now_iso()
             wall_clock_ms = self._current_wall_ms()
 
             # Run clean separate Harbor verifier (or injected verifier_fn) on live exported workspace.
@@ -2218,7 +2222,6 @@ class _SingleAgentRunner:
                         json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
                     )
 
-            ended_at = utc_now_iso()
             if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
                 self._hold_count += 1
                 self._hold_counted_this_segment = True

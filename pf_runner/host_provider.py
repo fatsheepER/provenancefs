@@ -592,7 +592,7 @@ class Provider:
     compact_threshold_tokens: int | None = None
     compact_tail_tokens: int = DEFAULT_COMPACT_TAIL_TOKENS
     max_input_messages: int = 800
-    token_fuse: int = 25_000_000
+    token_fuse: int | None = None
     max_output_tokens: int = 32_768
     max_retries: int | None = None  # None => infinite exponential-backoff retry on transient errors
     max_incomplete_retries: int = 2
@@ -706,7 +706,11 @@ class Provider:
             raise ValueError("Invalid prompt_cache_ttl")
         if (
             not 0 < self.compact_fraction < 1
-            or min(self.max_output_tokens, self.context_window, self.token_fuse) <= 0
+            or min(self.max_output_tokens, self.context_window) <= 0
+            or (
+                self.token_fuse is not None
+                and (isinstance(self.token_fuse, bool) or self.token_fuse < 0)
+            )
             or (self.compact_threshold_tokens is not None and self.compact_threshold_tokens <= 0)
             or self.compact_tail_tokens < 0
             or self.max_input_messages <= 4
