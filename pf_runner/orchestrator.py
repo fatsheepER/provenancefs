@@ -98,7 +98,6 @@ from pf_runner.contracts import (
 )
 from pf_runner.free_board import (
     FreeBoardSummary,
-    _format_event_oneliner,
     _format_status_text,
 )
 from pf_runner.git_runtime import GitRuntime
@@ -112,6 +111,15 @@ from pf_runner.host_loop import (
     run_session,
 )
 from pf_runner.host_provider import Provider, send
+from pf_runner.level1_prompts import (
+    build_free_collab_all_waiting_nudge_prompt,
+    build_free_collab_empty_reply_prompt,
+    build_free_collab_review_prompt,
+    build_free_collab_task_prompt,
+    build_free_collab_wakeup_prompt,
+    build_level1_system_prompt,
+    build_pinned_task_context,
+)
 from pf_runner.metrics import write_summary_metrics
 from pf_runner.pf_runtime import PFRuntime
 
@@ -551,38 +559,10 @@ def _build_midrun_idle_wake_prompt(board_snapshot: str = "") -> str:
 def _build_free_collab_initial_prompt(
     spec: HarborTaskSpec,
     *,
-    worker_id: str,
     workers_count: int,
-    workspace_prompt: str,
 ) -> str:
-    """Build peer-equal free-collaboration kickoff prompt (identical task & zero claim-board rules)."""
-    artifacts_block = ", ".join(a.source for a in spec.artifacts) if spec.artifacts else spec.workdir
-    return (
-        f"# Task: {spec.slug}\n\n"
-        f"{spec.instruction_text.strip()}\n\n"
-        f"## Expected Deliverables\n"
-        f"Artifacts verified from the confirmed shared trunk after completion: `{artifacts_block}` "
-        f"(workspace root: `{spec.workdir}`). "
-        f"Each member runs in an isolated container with its own workspace view of `{spec.workdir}`; "
-        "local edits remain private to your workspace until published to the shared trunk. "
-        f"Keep persistent source code, helper scripts, and intermediate artifacts inside `{spec.workdir}` (NOT `/tmp`), "
-        f"as ephemeral paths outside `{spec.workdir}` are lost if the container is recreated on resume; "
-        "place throwaway temporary scratch directories under `/tmp`.\n\n"
-        "## Peer Collaboration\n"
-        f"You are `{worker_id}`, one of {workers_count} equal peer members starting simultaneously on the same task "
-        "to deliver one shared trunk. There is no designated leader, no fixed split requirement, and no restriction on "
-        "how you divide, overlap, review, or coordinate work.\n"
-        "Coordinate via the attachment-free `board` CLI:\n"
-        "- `board` or `board status [--notes <N>] [--since <seq>] [--full] [--json]`: inspect global phase, member states, trunk version, and recent notes.\n"
-        '- `board note "<message>"`: broadcast a short text message (wakes `WAITING` peers; does not wake `READY` peers).\n'
-        '- `board wait [-m "<reason>"] [--since <seq>]`: pause without polling until a peer note, trunk update, wake, or phase change arrives (returns immediately if unread events already exist).\n'
-        '- `board ready [-m "<summary>"]`: explicitly declare your deliverables are published to trunk (or dropped). When all available members are `READY` and zero trunk writes are in flight, the last ready member receives unique acceptance authority (`VERIFYING`).\n'
-        '- `board wake <worker_id|all> -m "<reason>"`: wake one peer or all available peers back to `WORKING` and revoke any active acceptance epoch.\n'
-        '- `board finalize --epoch <N> [-m "<summary>"]`: confirm the bound trunk snapshot for epoch `<N>` and finish (active verifier only).\n'
-        "Plain-text replies, command timeouts, or clean workspaces never mark you `READY` or pause polling; "
-        "call `board wait` to pause for updates or `board ready` when you have finished.\n\n"
-        f"## {workspace_prompt}\n"
-    )
+    """Build peer-equal free-collaboration kickoff prompt via Level 1 single source of truth."""
+    return build_free_collab_task_prompt(spec, workers_count=workers_count)
 
 
 def _build_free_collab_wakeup_prompt(
@@ -593,66 +573,42 @@ def _build_free_collab_wakeup_prompt(
     max_all_waiting_nudges: int,
 ) -> str:
     """Build neutral event-driven wakeup prompt for a `free-collab` member."""
-    snapshot_block = (
-        f"\n\nCurrent board status (`board status`):\n```text\n{board_snapshot}\n```"
-        if board_snapshot
-        else ""
-    )
-    notice_lines = [
-        f"[BOARD NOTICE] {str(item.get('message') or '').strip()}"
+    del worker_id
+    notice_texts = [
+        str(item.get("message") or "").strip()
         for item in wake.notices
         if isinstance(item, dict) and str(item.get("message") or "").strip()
     ]
-    notice_block = ("\n".join(notice_lines) + "\n\n") if notice_lines else ""
+    notice_block = ("\n".join(f"[BOARD NOTICE] {line}" for line in notice_texts) + "\n\n") if notice_texts else ""
 
     if wake.reason == "all_waiting_break":
-        return (
-            f"{notice_block}"
-            f"All available members were parked with no active member working, so `{worker_id}` was selected "
-            f"as the single member to wake (nudge {wake.all_waiting_nudges} of {max_all_waiting_nudges}). "
-            "You are now `WORKING`. Review the current objective team state below and choose your next step: "
-            "continue working, run `board wake <worker_id|all> -m \"<reason>\"` to request peer collaboration, "
-            'or run `board ready -m "<summary>"` if your deliverables are already published or dropped.'
-            f"{snapshot_block}"
+        return notice_block + build_free_collab_all_waiting_nudge_prompt(
+            nudge_count=wake.all_waiting_nudges,
+            max_nudges=max_all_waiting_nudges,
+            board_snapshot=board_snapshot,
         )
 
     if wake.reason == "verifier_assigned":
-        epoch = wake.acceptance_epoch or 0
-        bound = wake.bound_trunk_version or "current trunk"
-        review_hint = (
-            f" Review directory: `{wake.review_dir}`."
-            if wake.review_dir
-            else ""
-        )
-        return (
-            f"{notice_block}"
-            f"All available members are `READY`. `{worker_id}` has been assigned unique acceptance authority "
-            f"(epoch `{epoch}`, bound trunk `{bound}`).{review_hint} "
-            f'Inspect the bound trunk snapshot and run `board finalize --epoch {epoch} -m "<summary>"` to confirm, '
-            'or `board wake <worker_id|all> -m "<reason>"` (or publish a fix and re-run `board ready`) if a gap remains.'
-            f"{snapshot_block}"
+        return notice_block + build_free_collab_review_prompt(
+            epoch=wake.acceptance_epoch or 0,
+            bound_trunk=wake.bound_trunk_version,
+            review_dir=wake.review_dir,
+            board_snapshot=board_snapshot,
         )
 
-    event_lines = [f"- {_format_event_oneliner(ev)}" for ev in wake.events]
-    events_block = (
-        "New board events:\n" + "\n".join(event_lines) + "\n\n"
-        if event_lines
-        else ""
+    base = build_free_collab_wakeup_prompt(
+        reason=wake.reason,
+        events=wake.events,
+        notices=notice_texts,
+        board_snapshot=board_snapshot,
     )
-    more_block = (
-        f"Additional unread events remain starting at seq #{wake.next_unread_seq} "
-        "(inspect with `board status --since <seq> --full` or `board wait`).\n\n"
-        if wake.has_more and wake.next_unread_seq is not None
-        else ""
-    )
-    return (
-        f"{notice_block}"
-        f"{events_block}"
-        f"{more_block}"
-        f"`{worker_id}` is now `WORKING`. Continue as needed, run `board wait -m \"<reason>\"` to pause for further updates, "
-        'or run `board ready -m "<summary>"` once your deliverables are published or dropped.'
-        f"{snapshot_block}"
-    )
+    if wake.has_more and wake.next_unread_seq is not None:
+        more_hint = (
+            f"\n\nAdditional unread events remain starting at seq #{wake.next_unread_seq} "
+            "(inspect with `board status --since <seq> --full` or `board wait`)."
+        )
+        return base + more_hint
+    return base
 
 
 def _build_free_collab_empty_reply_prompt(
@@ -664,11 +620,6 @@ def _build_free_collab_empty_reply_prompt(
     board_snapshot: str,
 ) -> str:
     """Build neutral continuation prompt after a plain-text / empty reply (anti-implicit-ready)."""
-    snapshot_block = (
-        f"\n\nCurrent board status (`board status`):\n```text\n{board_snapshot}\n```"
-        if board_snapshot
-        else ""
-    )
     notice_lines = [
         f"[BOARD NOTICE] {str(item.get('message') or '').strip()}"
         for item in notices
@@ -677,24 +628,21 @@ def _build_free_collab_empty_reply_prompt(
     notice_block = ("\n".join(notice_lines) + "\n\n") if notice_lines else ""
 
     if member_state == MemberLogicalState.VERIFYING:
-        bound = summary.bound_trunk_version or "current trunk"
+        review_prompt = build_free_collab_review_prompt(
+            epoch=summary.acceptance_epoch,
+            bound_trunk=summary.bound_trunk_version,
+            board_snapshot=board_snapshot,
+        )
         return (
             f"{notice_block}"
-            f"Your previous reply did not invoke a board action; `{worker_id}` still holds active acceptance "
-            f"authority (`VERIFYING`, epoch `{summary.acceptance_epoch}`, bound trunk `{bound}`). "
-            "Plain-text replies do not finalize the run or mark you ready. "
-            f'Run `board finalize --epoch {summary.acceptance_epoch} -m "<summary>"` when satisfied, '
-            'or `board wake <worker_id|all> -m "<reason>"` (or publish a fix and re-run `board ready`) if rework is needed.'
-            f"{snapshot_block}"
+            f"Member `{worker_id}` still holds acceptance authority (`verifying`, epoch `{summary.acceptance_epoch}`). "
+            "Ending a turn without calling `board finalize` or `board wake` does not finalize or clear readiness.\n\n"
+            f"{review_prompt}"
         )
 
-    return (
-        f"{notice_block}"
-        f"Your previous reply did not change your board state; `{worker_id}` remains `WORKING`. "
-        "Plain-text replies, timeouts, and clean workspaces never mark you `READY` or pause polling. "
-        'Continue working, run `board wait -m "<reason>"` to pause for peer updates, '
-        'or run `board ready -m "<summary>"` when your deliverables are published or dropped.'
-        f"{snapshot_block}"
+    return notice_block + build_free_collab_empty_reply_prompt(
+        worker_id=worker_id,
+        board_snapshot=board_snapshot,
     )
 
 
@@ -2497,13 +2445,13 @@ class MultiWorkerOrchestrator:
                 ack_event_seqs: tuple[int, ...] = ()
                 ack_notice_ids: tuple[int, ...] = ()
                 task_prompt: str | None
+                pinned_ctx: str | None = None
                 if not prompt_sent:
                     task_prompt = _build_free_collab_initial_prompt(
                         self.spec,
-                        worker_id=worker_id,
                         workers_count=self.config.workers_count,
-                        workspace_prompt=self._runtime.workspace_prompt(),
                     )
+                    pinned_ctx = build_pinned_task_context(task_prompt)
                     prompt_sent = True
                 elif has_unfinished_saved_session:
                     logger.info(
@@ -2624,12 +2572,17 @@ class MultiWorkerOrchestrator:
                     if attached_notice_ids:
                         board.acknowledge_notices(worker_id, attached_notice_ids)
 
+                free_system_prompt = build_level1_system_prompt(
+                    self.config.arm,
+                    workers_count=self.config.workers_count,
+                    base_system=SYSTEM,
+                )
                 session_kwargs: dict[str, Any] = {
                     "task": task_prompt,
                     "transport": worker_transport,
                     "wait": self.config.wait,
                     "finish_after_tool": _finish_after_tool,
-                    "system": SYSTEM,
+                    "system": free_system_prompt,
                     "snapshot_callback": handle.compaction_snapshot,
                     "compact_threshold_tokens": self.config.compact_threshold_tokens,
                     "compact_tail_tokens": self.config.compact_tail_tokens,
@@ -2638,6 +2591,8 @@ class MultiWorkerOrchestrator:
                     "pause_requested": _should_pause,
                     "git_commit_short": self.git_commit_short,
                 }
+                if pinned_ctx is not None and _callable_accepts_kwarg(run_session, "pinned_task_context"):
+                    session_kwargs["pinned_task_context"] = pinned_ctx
                 if _callable_accepts_kwarg(run_session, "on_progress"):
                     session_kwargs["on_progress"] = _on_progress
                 if _callable_accepts_kwarg(run_session, "pause_reason_fn"):

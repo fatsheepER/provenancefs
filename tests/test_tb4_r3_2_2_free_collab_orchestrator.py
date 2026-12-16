@@ -367,6 +367,7 @@ def test_free_collab_three_member_ticketless_simultaneous_start_and_channel_supp
 
     cold_start_barrier = threading.Barrier(3, timeout=5.0)
     first_prompts: dict[str, str] = {}
+    first_system_prompts: dict[str, str] = {}
     first_prompts_lock = threading.Lock()
     all_ready_phase = threading.Event()
     turn_counts: dict[str, int] = {"w1": 0, "w2": 0, "w3": 0}
@@ -387,6 +388,7 @@ def test_free_collab_three_member_ticketless_simultaneous_start_and_channel_supp
 
             if step == 1:
                 with first_prompts_lock:
+                    first_system_prompts[wid] = str(msgs[0]["content"])
                     first_prompts[wid] = str(msgs[1]["content"])
                 # Proves ALL 3 workers reach their first LLM request simultaneously without any Worker-1 barrier!
                 cold_start_barrier.wait()
@@ -457,11 +459,17 @@ def test_free_collab_three_member_ticketless_simultaneous_start_and_channel_supp
         "non-overlapping",
         "without duplicating",
     )
+    from pf_runner.level1_prompts import build_free_collab_task_prompt, build_level1_system_prompt
+
+    expected_system = build_level1_system_prompt(Arm.PF, workers_count=3)
+    expected_task = build_free_collab_task_prompt(spec, workers_count=3)
     for wid, prompt in first_prompts.items():
+        assert prompt == expected_task
+        assert first_system_prompts[wid] == expected_system
         assert spec.instruction_text in prompt
-        assert f"`{wid}`" in prompt
         for term in forbidden_terms:
             assert term not in prompt, f"Legacy claim-board term {term!r} leaked into {wid} prompt"
+            assert term not in first_system_prompts[wid], f"Legacy term {term!r} leaked into {wid} system prompt"
 
     # Zero Channel A off-board reminders despite edit_file + 4 bash calls with no tickets!
     assert not any("offboard_work_reminder" in n or "no claimed task" in n for n in seen_board_notices)
@@ -928,7 +936,8 @@ def test_t08_all_waiting_single_member_wakeup_self_heal_3w_and_2w1r(
 
             if wid == "w1":
                 if step == 2:
-                    assert "single member to wake" in last_user
+                    assert "No member is currently working" in last_user
+                    assert "mutual-wait check" in last_user
                     w1_nudged_3w.set()
                     # Publish progress -> resets all_waiting_nudges to 0 and wakes w2 & w3!
                     rt.simulate_publish("w1", "pub:1", summary="w1 broke 3W wait")
@@ -944,7 +953,8 @@ def test_t08_all_waiting_single_member_wakeup_self_heal_3w_and_2w1r(
                     return _tool_call_msg("w2-w2", "bash", {"command": 'board wait -m "w2 waiting phase 2"'})
                 if step == 3:
                     # Woken by 2W+1R all_waiting_break -> publish & declare READY!
-                    assert "single member to wake" in last_user
+                    assert "No member is currently working" in last_user
+                    assert "mutual-wait check" in last_user
                     w2_nudged_2w1r.set()
                     rt.simulate_publish("w2", "pub:2", summary="w2 broke 2W+1R wait")
                     return _tool_call_msg("w2-r", "bash", {"command": 'board ready -m "w2 ready"'})
@@ -1022,7 +1032,7 @@ def test_t09_all_waiting_deadlock_bounded_hold_never_finalized(
                     time.sleep(0.04)
                 elif wid == "w3":
                     time.sleep(0.08)
-            elif "single member to wake" in last_user:
+            elif "No member is currently working" in last_user:
                 with nudge_lock:
                     nudge_order.append(wid)
             # Always call `board wait` again with ZERO progress!
@@ -1238,7 +1248,7 @@ def test_free_collab_010_empty_replies_and_timeout_never_exit_or_imply_ready(
             w3_turns += 1
             msgs = json.loads(body)["messages"]
             last_user = next((str(m["content"]) for m in reversed(msgs) if m.get("role") == "user"), "")
-            if "remains `WORKING`" in last_user:
+            if "is still `working`" in last_user:
                 w3_saw_neutral_continuation = True
 
             if w3_turns == 1:
