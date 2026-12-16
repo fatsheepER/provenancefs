@@ -515,8 +515,8 @@ class RunState:
             raise ValueError(f"workers_count must be >= 1: {self.workers_count}")
         if self.wall_timeout_sec <= 0:
             raise ValueError(f"wall_timeout_sec must be > 0: {self.wall_timeout_sec}")
-        if self.max_total_tokens <= 0:
-            raise ValueError(f"max_total_tokens must be > 0: {self.max_total_tokens}")
+        if self.max_total_tokens < 0:
+            raise ValueError(f"max_total_tokens must be >= 0: {self.max_total_tokens}")
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -598,6 +598,7 @@ class RunState:
         raw_step = data.get("step_index")
         raw_order_slot = data.get("order_slot")
         raw_repeat_idx = data.get("repeat_idx")
+        raw_max_tokens = data.get("max_total_tokens")
         return cls(
             schema_version=str(data.get("schema_version", RUN_STATE_SCHEMA_VERSION)),
             run_id=str(data["run_id"]),
@@ -611,7 +612,7 @@ class RunState:
             provider=str(data["provider"]),
             git_commit_short=str(data["git_commit_short"]),
             wall_timeout_sec=int(data.get("wall_timeout_sec", DEFAULT_WALL_TIMEOUT_SEC)),
-            max_total_tokens=int(data.get("max_total_tokens", DEFAULT_MAX_TOTAL_TOKENS)),
+            max_total_tokens=DEFAULT_MAX_TOTAL_TOKENS if raw_max_tokens is None else int(raw_max_tokens),
             started_at=str(data.get("started_at") or utc_now_iso()),
             updated_at=str(data.get("updated_at") or utc_now_iso()),
             ended_at=data.get("ended_at"),

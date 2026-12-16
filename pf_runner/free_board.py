@@ -4207,7 +4207,8 @@ def format_free_help_text(
     if subcmd == str(FreeBoardAction.WAIT):
         return (
             'usage: board wait [-m "<reason>"] [--since <seq>] [--json]\n'
-            "description: Pause polling until a peer note, trunk publish, wake, or phase change arrives.\n"
+            f"description: Pause polling until a peer note, trunk publish, wake, or phase change arrives "
+            f"(optional -m reason, max {max_note_chars} chars).\n"
             "  Returns immediately without sleeping if unread relevant events already exist.\n"
             "examples:\n"
             '  board wait -m "waiting for peer trunk publish"\n'
@@ -4216,7 +4217,8 @@ def format_free_help_text(
     if subcmd == str(FreeBoardAction.READY):
         return (
             'usage: board ready [-m "<summary>"] [--json]\n'
-            "description: Declare your deliverables are published to trunk (or dropped).\n"
+            f"description: Declare your deliverables are published to trunk (or dropped); "
+            f"optional -m summary (max {max_note_chars} chars).\n"
             "  When all available members are ready and no trunk writes are in flight, the last ready member\n"
             "  receives unique acceptance authority to review and run `board finalize --epoch <N>`.\n"
             "examples:\n"
@@ -4226,7 +4228,8 @@ def format_free_help_text(
     if subcmd == str(FreeBoardAction.WAKE):
         return (
             'usage: board wake <worker_id|all> -m "<reason>" [--json]\n'
-            "description: Wake one peer or all available peers from WAITING/READY back to WORKING.\n"
+            f"description: Wake one peer or all available peers from WAITING/READY back to WORKING "
+            f"(-m reason, max {max_note_chars} chars).\n"
             "  Immediately revokes any active acceptance epoch.\n"
             "examples:\n"
             '  board wake w2 -m "Need edge-case check on parser output"\n'
@@ -4235,7 +4238,8 @@ def format_free_help_text(
     if subcmd == str(FreeBoardAction.FINALIZE):
         return (
             'usage: board finalize --epoch <N> [-m "<summary>"] [--json]\n'
-            "description: Confirm the bound trunk snapshot for acceptance epoch <N> and finalize the run.\n"
+            f"description: Confirm the bound trunk snapshot for acceptance epoch <N> and finalize the run "
+            f"(optional -m summary, max {max_note_chars} chars).\n"
             "  Only the active verifier for epoch <N> may finalize when zero trunk writes are in flight.\n"
             "examples:\n"
             '  board finalize --epoch 1 -m "Verified trunk snapshot end-to-end"\n'
@@ -4383,7 +4387,7 @@ def _format_status_text(state: dict[str, Any]) -> str:
 
     lines = [
         f"phase: {phase} (step {step}, seq {seq})",
-        f"trunk: {trunk} (in_flight: {inflight_cnt})",
+        f"trunk: {trunk} (in_flight_writes: {inflight_cnt})",
         f"verifier: {verifier} (epoch {epoch})",
     ]
     if state.get("bound_trunk_version"):

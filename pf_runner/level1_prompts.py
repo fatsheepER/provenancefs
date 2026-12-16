@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from pf_runner.contracts import Arm
+from pf_runner.contracts import DEFAULT_BOARD_NOTE_MAX_CHARS, Arm
 from pf_runner.host_loop import SYSTEM
 
 LEVEL1_PROMPT_VERSION = "tb4-r3-level1.v1"
@@ -96,7 +96,8 @@ def build_shared_collaboration_boundary(
         "Deliver one shared trunk. You may divide work, overlap, review, or wait. "
         "Keep deliverables in the workspace. Team messages carry text only.\n\n"
         "- `board status` shows members, recent notes and review status. Use `--full` for full text.\n"
-        '- `board note "<message>"` broadcasts a short message.\n'
+        f'- `board note "<message>"` broadcasts a short text message (<= {DEFAULT_BOARD_NOTE_MAX_CHARS} chars; '
+        "same limit for `-m`).\n"
         '- `board wait [-m "<reason>"]` pauses until a relevant event. Waiting does not declare readiness.\n'
         '- `board ready [-m "<summary>"]` declares your intended changes published or set aside. '
         "Only you can declare yourself ready.\n"

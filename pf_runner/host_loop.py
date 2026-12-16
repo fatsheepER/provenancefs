@@ -2083,12 +2083,13 @@ def run_session(
                     checkpoint(db, state, stop_reason, {"phase": state["phase"], "after": "compaction"})
                     return state
 
-            # Step C: Check token fuse before dispatching request.
-            charged = int(db.execute("SELECT COALESCE(SUM(charge_for_fuse), 0) FROM attempts").fetchone()[0])
-            if charged - int(state.get("fuse_start", 0)) >= provider.token_fuse:
-                state["pause"] = str(PauseReason.TOKEN_FUSE)
-                checkpoint(db, state, "token_fuse", {"tokens_for_fuse": charged, "limit": provider.token_fuse})
-                return state
+            # Step C: Check token fuse before dispatching request (None or <= 0 disables per-worker fuse).
+            if provider.token_fuse is not None and provider.token_fuse > 0:
+                charged = int(db.execute("SELECT COALESCE(SUM(charge_for_fuse), 0) FROM attempts").fetchone()[0])
+                if charged - int(state.get("fuse_start", 0)) >= provider.token_fuse:
+                    state["pause"] = str(PauseReason.TOKEN_FUSE)
+                    checkpoint(db, state, "token_fuse", {"tokens_for_fuse": charged, "limit": provider.token_fuse})
+                    return state
 
             effective_provider = _effective_provider()
             body = encode(effective_provider.body(state["messages"], tools))

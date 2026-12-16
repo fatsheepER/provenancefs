@@ -267,9 +267,9 @@ def _log_resume_drift_warnings(
             args.wall_timeout_sec,
         )
 
-    saved_tokens = _parse_optional_positive_int(saved_cfg.get("max_total_tokens")) or _parse_optional_positive_int(
-        saved_state.get("max_total_tokens")
-    )
+    saved_tokens = _parse_optional_nonneg_int(saved_cfg.get("max_total_tokens"))
+    if saved_tokens is None:
+        saved_tokens = _parse_optional_nonneg_int(saved_state.get("max_total_tokens"))
     if args.max_total_tokens is not None and saved_tokens is not None and args.max_total_tokens != saved_tokens:
         logger.warning(
             "--resume config override: max_total_tokens saved=%s override=%s; continuing under operator sovereignty.",
@@ -484,9 +484,9 @@ def _resolve_common_args(
             else (saved_wall if saved_wall is not None else default_wall_timeout)
         )
 
-        saved_max_tokens = _parse_optional_positive_int(
-            saved_cfg.get("max_total_tokens")
-        ) or _parse_optional_positive_int(saved_state.get("max_total_tokens"))
+        saved_max_tokens = _parse_optional_nonneg_int(saved_cfg.get("max_total_tokens"))
+        if saved_max_tokens is None:
+            saved_max_tokens = _parse_optional_nonneg_int(saved_state.get("max_total_tokens"))
         max_total_tokens = (
             args.max_total_tokens
             if args.max_total_tokens is not None
@@ -670,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-total-tokens",
         type=int,
         default=None,
-        help=f"Team-wide token fuse ceiling (default: {DEFAULT_MAX_TOTAL_TOKENS})",
+        help=f"Team-wide / single-agent token fuse ceiling (0 = unlimited, default: {DEFAULT_MAX_TOTAL_TOKENS})",
     )
     parser.add_argument(
         "--compact-threshold-tokens",
@@ -767,6 +767,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.max_total_tokens is not None and args.max_total_tokens < 0:
+        parser.error("--max-total-tokens must be >= 0 (0 = unlimited)")
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
