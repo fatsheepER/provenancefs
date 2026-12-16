@@ -70,6 +70,7 @@ from pf_core.mount import (
     send_control_request,
 )
 from pf_core.observer import MAX_PF_TRACE_SKIP_PREFIXES
+from pf_core.policy import PolicySource, load_pf_toml_file
 from pf_core.queries import FileQueries
 from pf_core.rpc import PFRpcServer
 from pf_core.snapshot_view import MountedSnapshot
@@ -82,12 +83,15 @@ from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board
 from pf_runner.compaction import build_pf_workspace_snapshot, truncate_head_tail
 from pf_runner.contracts import (
     BOARD_PROTOCOL_ENV,
+    CONTAINER_REVIEW_DIR,
     PF_STATE_DIRNAME,
     WORKERS_DIRNAME,
     Arm,
     BoardProtocol,
+    IntegrityWarning,
     container_prefix_for_run_id,
 )
+from pf_runner.free_board import FinalizeGateResult
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
     _chown_container_paths_best_effort,
@@ -102,6 +106,11 @@ from pf_runner.host_loop import (
 )
 from pf_runner.level1_prompts import build_level1_workspace_reference
 from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME, write_effective_policy
+from pf_runner.trunk_gate import (
+    InFlightWriteTracker,
+    compute_workspace_manifest_digest,
+    ensure_tree_readable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -850,6 +859,10 @@ class _LockedDispatcher:
         freeze_reason_fn: Callable[[], str] | None = None,
         worker_id: str | None = None,
         on_trunk_publish: Callable[[str, str, str], None] | None = None,
+        write_tracker: InFlightWriteTracker | None = None,
+        publish_order_lock: threading.Lock | None = None,
+        on_trunk_writes_drained: Callable[[str], None] | None = None,
+        current_trunk_version_fn: Callable[[], str] | None = None,
     ) -> None:
         self._dispatcher = dispatcher
         self.lock = lock if lock is not None else threading.RLock()
@@ -857,6 +870,10 @@ class _LockedDispatcher:
         self._freeze_reason_fn = freeze_reason_fn
         self._worker_id = worker_id
         self._on_trunk_publish = on_trunk_publish
+        self._write_tracker = write_tracker
+        self._publish_order_lock = publish_order_lock
+        self._on_trunk_writes_drained = on_trunk_writes_drained
+        self._current_trunk_version_fn = current_trunk_version_fn
 
     def _latest_session_pub_id(self) -> int:
         row = self._dispatcher.store.db.execute(
@@ -871,19 +888,19 @@ class _LockedDispatcher:
         *,
         cancel_event: threading.Event | None = None,
     ) -> RpcResponseFrame:
-        with self.lock:
-            subcmd, json_mode, is_help = _detect_pf_subcommand(req.argv)
-            if (
-                self._frozen_event is not None
-                and self._frozen_event.is_set()
-                and subcmd in _PF_WRITE_SUBCOMMANDS
-                and not is_help
-            ):
+        subcmd, json_mode, is_help = _detect_pf_subcommand(req.argv)
+        is_publish = subcmd == "publish" and not is_help
+        actor = self._worker_id or self._dispatcher.session
+
+        write_op_id: str | None = None
+        if is_publish and self._write_tracker is not None:
+            write_op_id, reject_reason = self._write_tracker.begin_write(actor, "publish")
+            if write_op_id is None:
                 reason = (
-                    self._freeze_reason_fn()
-                    if self._freeze_reason_fn is not None
-                    else "trunk_frozen"
-                ) or "trunk_frozen"
+                    reject_reason
+                    or (self._freeze_reason_fn() if self._freeze_reason_fn is not None else "trunk_frozen")
+                    or "trunk_frozen"
+                )
                 msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
                 if json_mode:
                     return RpcResponseFrame(
@@ -894,45 +911,93 @@ class _LockedDispatcher:
                     exit_code=1,
                     stderr=f"{msg}\n",
                 )
-            track_publish = subcmd == "publish" and not is_help and self._on_trunk_publish is not None
-            pub_before = 0
-            if track_publish:
-                try:
-                    pub_before = self._latest_session_pub_id()
-                except Exception:
-                    logger.warning(
-                        "PFRuntime failed to query pre-publish id for session %s",
-                        self._dispatcher.session,
-                        exc_info=True,
+
+        latest_published_ver: str | None = None
+        try:
+            pub_lock_ctx: Any = (
+                self._publish_order_lock
+                if (is_publish and self._publish_order_lock is not None)
+                else contextlib.nullcontext()
+            )
+            with pub_lock_ctx, self.lock:
+                if (
+                    write_op_id is None
+                    and self._frozen_event is not None
+                    and self._frozen_event.is_set()
+                    and subcmd in _PF_WRITE_SUBCOMMANDS
+                    and not is_help
+                ):
+                    reason = (
+                        self._freeze_reason_fn()
+                        if self._freeze_reason_fn is not None
+                        else "trunk_frozen"
+                    ) or "trunk_frozen"
+                    msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
+                    if json_mode:
+                        return RpcResponseFrame(
+                            exit_code=1,
+                            stdout=format_cli_error(msg, json_mode=True),
+                        )
+                    return RpcResponseFrame(
+                        exit_code=1,
+                        stderr=f"{msg}\n",
                     )
-            resp = self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
-            if track_publish and resp.exit_code == 0 and self._on_trunk_publish is not None:
-                pub_row = None
-                try:
-                    pub_row = self._dispatcher.store.db.execute(
-                        "SELECT id, reason FROM publications WHERE session = ? AND id > ? ORDER BY id DESC LIMIT 1",
-                        (self._dispatcher.session, pub_before),
-                    ).fetchone()
-                except Exception:
-                    logger.warning(
-                        "PFRuntime failed to query post-publish id for session %s",
-                        self._dispatcher.session,
-                        exc_info=True,
-                    )
-                if pub_row is not None:
-                    pub_id = int(pub_row[0])
-                    pub_reason = str(pub_row[1] or "")
-                    actor = self._worker_id or self._dispatcher.session
+                track_publish = is_publish and self._on_trunk_publish is not None
+                pub_before = 0
+                if track_publish:
                     try:
-                        self._on_trunk_publish(actor, f"pub:{pub_id}", pub_reason)
+                        pub_before = self._latest_session_pub_id()
                     except Exception:
                         logger.warning(
-                            "PFRuntime on_trunk_publish callback failed for %s (pub:%d)",
-                            actor,
-                            pub_id,
+                            "PFRuntime failed to query pre-publish id for session %s",
+                            self._dispatcher.session,
                             exc_info=True,
                         )
-            return resp
+                resp = self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
+                if track_publish and resp.exit_code == 0 and self._on_trunk_publish is not None:
+                    pub_row = None
+                    try:
+                        pub_row = self._dispatcher.store.db.execute(
+                            "SELECT id, reason FROM publications WHERE session = ? AND id > ? ORDER BY id DESC LIMIT 1",
+                            (self._dispatcher.session, pub_before),
+                        ).fetchone()
+                    except Exception:
+                        logger.warning(
+                            "PFRuntime failed to query post-publish id for session %s",
+                            self._dispatcher.session,
+                            exc_info=True,
+                        )
+                    if pub_row is not None:
+                        pub_id = int(pub_row[0])
+                        pub_reason = str(pub_row[1] or "")
+                        latest_published_ver = f"pub:{pub_id}"
+                        try:
+                            # Recorded BEFORE removing write_op_id from tracker (global lock order).
+                            self._on_trunk_publish(actor, latest_published_ver, pub_reason)
+                        except Exception:
+                            logger.warning(
+                                "PFRuntime on_trunk_publish callback failed for %s (pub:%d)",
+                                actor,
+                                pub_id,
+                                exc_info=True,
+                            )
+                return resp
+        finally:
+            if write_op_id is not None and self._write_tracker is not None:
+                drained = self._write_tracker.end_write(write_op_id)
+                if drained and self._on_trunk_writes_drained is not None:
+                    latest = latest_published_ver
+                    if not latest and self._current_trunk_version_fn is not None:
+                        with contextlib.suppress(Exception):
+                            latest = self._current_trunk_version_fn()
+                    try:
+                        self._on_trunk_writes_drained(latest or "")
+                    except Exception:
+                        logger.warning(
+                            "PFRuntime on_trunk_writes_drained callback failed for %s",
+                            actor,
+                            exc_info=True,
+                        )
 
 
 class PFAnnotatedToolWorkspace:
@@ -1014,14 +1079,39 @@ class PFWorkerHandle:
         return is_container_running(self.container.container_id or self.container_name, docker_bin=self.docker_bin)
 
 
-def materialize_pf_trunk(store_db_path: Path, dest_dir: Path, *, publication: int | None = None) -> Path:
-    """Materialize the authoritative PF trunk publication cleanly to a host directory."""
+def parse_pf_trunk_version(version: str) -> int:
+    """Parse a PF trunk version string (`pub:<id>` or `<id>`) into an integer publication ID."""
+    clean = str(version or "").strip()
+    if clean.startswith("pub:"):
+        clean = clean[4:].strip()
+    if not clean.isdigit():
+        raise ValueError(f"invalid PF trunk version {version!r} (expected 'pub:<int>')")
+    pub_id = int(clean)
+    if pub_id < 0:
+        raise ValueError(f"invalid PF trunk version {version!r}")
+    return pub_id
+
+
+def materialize_pf_trunk(
+    store_db_path: Path,
+    dest_dir: Path,
+    *,
+    publication: int | None = None,
+    include_shared_dir: bool | None = None,
+) -> Path:
+    """Materialize the authoritative PF trunk publication cleanly to a host directory.
+
+    When `publication` is explicitly pinned, `include_shared_dir` defaults to `False`
+    so mutable shared directory entries are never overlaid onto an immutable snapshot.
+    """
     target = Path(dest_dir).resolve()
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True, exist_ok=True)
     if not store_db_path.is_file():
         return target
+
+    effective_include_shared = (publication is None) if include_shared_dir is None else bool(include_shared_dir)
 
     with Store(store_db_path) as store:
         if publication is None:
@@ -1059,7 +1149,7 @@ def materialize_pf_trunk(store_db_path: Path, dest_dir: Path, *, publication: in
             with contextlib.suppress(OSError):
                 os.chmod(dpath, dmode | 0o700)
 
-        if publication is None and store.shared_dir.is_dir():
+        if effective_include_shared and store.shared_dir.is_dir():
             _overlay_shared_dir_to_target(store.shared_dir, target)
 
     return target
@@ -1086,6 +1176,7 @@ class PFRuntime:
         bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
         fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
         agent_image: str | None = None,
+        enable_shared_dir: bool | None = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
@@ -1103,6 +1194,9 @@ class PFRuntime:
         self.native_bin_dir = Path(native_bin_dir).resolve()
         self.bash_timeout_sec = float(bash_timeout_sec)
         self.fsop_timeout_sec = float(fsop_timeout_sec)
+        is_free_board = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
+        self.shared_dir_enabled: bool = (not is_free_board) if enable_shared_dir is None else bool(enable_shared_dir)
+        self.policy_warnings: list[IntegrityWarning] = []
 
         self.pf_state_dir = self.run_dir / PF_STATE_DIRNAME
         self.store_db_path = self.pf_state_dir / STORE_DB_FILENAME
@@ -1114,12 +1208,15 @@ class PFRuntime:
         self.bin_dir = self.runtime_dir / "bin"
         self.pf_rpc_dir = self.runtime_dir / "pf-rpc"
         self.pf_rpc_sock = self.pf_rpc_dir / "pf.sock"
+        self.review_root_dir = self.runtime_dir / "review"
 
         self._agent_image: str | None = agent_image
         self._image_path: str = _DEFAULT_CONTAINER_PATH
         self._seed_info: SeedWorkspaceInfo | None = None
         self._rpc_server: PFRpcServer | None = None
         self._lock = threading.RLock()
+        self._write_tracker = InFlightWriteTracker()
+        self._publish_order_lock = threading.Lock()
         self._freeze_lock = threading.Lock()
         self._trunk_frozen = threading.Event()
         self._freeze_reason: str = ""
@@ -1170,25 +1267,81 @@ class PFRuntime:
         cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
         return dict(cpu_map) if isinstance(cpu_map, dict) else {}
 
-    def freeze_trunk(self, reason: str = "frozen") -> None:
+    def freeze_trunk(self, reason: str = "frozen", *, pinned_version: str = "") -> None:
         """Immediately reject all further PF write RPCs (`publish`, `sync`, `discard`, `note`, `run`)."""
+        tracker = getattr(self, "_write_tracker", None)
+        if tracker is not None:
+            tracker.freeze(reason, pinned_version=pinned_version)
         with self._freeze_lock:
             if not self._trunk_frozen.is_set():
                 self._freeze_reason = str(reason or "frozen")
                 self._trunk_frozen.set()
 
+    def unfreeze_trunk(self) -> None:
+        """Clear trunk freeze (used on B-line Multi-step-SWE step transitions)."""
+        tracker = getattr(self, "_write_tracker", None)
+        if tracker is not None:
+            tracker.unfreeze()
+        with self._freeze_lock:
+            self._freeze_reason = ""
+            self._trunk_frozen.clear()
+
+    def in_flight_trunk_writes(self) -> tuple[dict[str, Any], ...]:
+        """Return currently active trunk-mutating PF publish RPCs."""
+        return self._write_tracker.active_writes()
+
+    def acquire_finalize_gate(self) -> FinalizeGateResult:
+        """Atomically block new PF publishes and read authoritative `pub:<id>` if 0 writes are in flight."""
+        return self._write_tracker.acquire_finalize_gate(self.current_trunk_version)
+
+    def release_finalize_gate(self) -> None:
+        """Release a pending finalize gate if board finalize validation rejected."""
+        self._write_tracker.release_finalize_gate()
+
     @property
     def is_trunk_frozen(self) -> bool:
-        return self._trunk_frozen.is_set()
+        tracker = getattr(self, "_write_tracker", None)
+        return self._trunk_frozen.is_set() or (tracker is not None and tracker.is_frozen)
 
     @property
     def freeze_reason(self) -> str:
+        tracker = getattr(self, "_write_tracker", None)
         with self._freeze_lock:
-            return self._freeze_reason
+            return self._freeze_reason or (tracker.freeze_reason if tracker is not None else "")
 
     def workspace_prompt(self) -> str:
         proto = getattr(self.board, "protocol_mode", BoardProtocol.CLAIM_BOARD)
         return build_pf_workspace_prompt(protocol=proto)
+
+    def _audit_disabled_shared_policy(self) -> None:
+        """Record a clear warning if `[shared]` is explicitly configured while disabled in free-collab mode."""
+        if self.shared_dir_enabled:
+            return
+        configured_sources: list[str] = []
+        candidates: list[tuple[str, Path | None, PolicySource]] = [
+            ("host_task_policy", self.host_task_policy_path, PolicySource.HOST_TASK),
+            ("repo_pf_toml", (self.seed_dir / "pf.toml") if self.seed_dir.is_dir() else None, PolicySource.REPO_PF_TOML),
+        ]
+        for label, path, source in candidates:
+            if path is None or not path.is_file():
+                continue
+            with contextlib.suppress(Exception):
+                layer = load_pf_toml_file(path, source=source)
+                if layer.shared_paths or layer.replace_shared_paths:
+                    configured_sources.append(f"{label}:{list(layer.shared_paths)}")
+        if configured_sources:
+            warn = IntegrityWarning(
+                code="pf_shared_disabled_in_free_collab",
+                message=(
+                    "PF [shared] mount and export overlay are disabled in free-collab mode; "
+                    f"explicit [shared] config ({'; '.join(configured_sources)}) was stripped from effective policy "
+                    "and all deliverables must go through versioned trunk publications."
+                ),
+                expected="shared_disabled",
+                actual="; ".join(configured_sources),
+            )
+            logger.warning("%s", warn.message)
+            self.policy_warnings.append(warn)
 
     def _init_store(self, worker_ids: Sequence[str]) -> None:
         self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1217,11 +1370,13 @@ class PFRuntime:
                     skipped_protected_relpaths=(),
                     anti_cheat_mounts=ac_mounts,
                 )
+            self._audit_disabled_shared_policy()
             self._active_policy_path = write_effective_policy(
                 self.effective_policy_path,
                 spec=self.spec,
                 seed_dir=self.seed_dir,
                 user_policy_path=self.host_task_policy_path,
+                strip_shared=not self.shared_dir_enabled,
             )
             store = Store.initialize(
                 self.store_db_path,
@@ -1246,6 +1401,7 @@ class PFRuntime:
                 skipped_protected_relpaths=(),
                 anti_cheat_mounts=ac_mounts,
             )
+            self._audit_disabled_shared_policy()
             if self.effective_policy_path.is_file():
                 self._active_policy_path = self.effective_policy_path
             elif self.seed_dir.is_dir():
@@ -1254,6 +1410,7 @@ class PFRuntime:
                     spec=self.spec,
                     seed_dir=self.seed_dir,
                     user_policy_path=self.host_task_policy_path,
+                    strip_shared=not self.shared_dir_enabled,
                 )
             else:
                 self._active_policy_path = self.host_task_policy_path
@@ -1264,11 +1421,12 @@ class PFRuntime:
                     if exists is None:
                         store.dispatch(wid, worker_id=wid)
 
-        _ensure_shared_dir(
-            self.shared_dir,
-            allow_other=self.effective_allow_other,
-            recursive_allow_other=True,
-        )
+        if self.shared_dir_enabled:
+            _ensure_shared_dir(
+                self.shared_dir,
+                allow_other=self.effective_allow_other,
+                recursive_allow_other=True,
+            )
 
     def _broadcast_reload_policy(self) -> None:
         """Broadcast `reload_policy` over UDS to every active worker's FUSE control socket."""
@@ -1303,12 +1461,19 @@ class PFRuntime:
         if isinstance(self.board, FreeCollabBoardService):
             self.board.record_trunk_publish(worker_id, trunk_version, summary=summary)
 
+    def _on_trunk_writes_drained(self, latest_trunk_version: str) -> None:
+        if isinstance(self.board, FreeCollabBoardService):
+            self.board.on_trunk_writes_drained(latest_trunk_version or self.current_trunk_version())
+
     def prepare(self, worker_ids: Sequence[str]) -> None:
         """Initialize or reattach PF Store, bin dir, and `PFRpcServer`."""
         with self._lock:
             self._closed = False
             self._init_store(worker_ids)
             _prepare_pf_bin_dir(self.bin_dir, self.native_bin_dir)
+            self.review_root_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(self.review_root_dir, 0o755)
             if self._rpc_server is None:
                 # Allow non-root container UIDs to reach pf.sock when needed.
                 sock_mode = 0o666 if self.effective_allow_other else 0o600
@@ -1424,11 +1589,12 @@ class PFRuntime:
 
             session_id = worker_id
             self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _ensure_shared_dir(
-                self.shared_dir,
-                allow_other=self.effective_allow_other,
-                recursive_allow_other=False,
-            )
+            if self.shared_dir_enabled:
+                _ensure_shared_dir(
+                    self.shared_dir,
+                    allow_other=self.effective_allow_other,
+                    recursive_allow_other=False,
+                )
             mountpoint = self.mounts_dir / worker_id
             ensure_private_mount_parent(mountpoint)
             mountpoint.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -1465,7 +1631,7 @@ class PFRuntime:
                 fallback_to_private=True,
                 host_task_policy_path=self._active_policy_path,
                 control_sock=ctl_sock,
-                shared_target_prefix=PF_SHARED_DIR,
+                shared_target_prefix=(PF_SHARED_DIR if self.shared_dir_enabled else None),
             )
 
             is_free_board = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
@@ -1473,13 +1639,24 @@ class PFRuntime:
             effective_board_rpc_dir = (
                 worker_board_rpc_dir if (is_free_board and worker_board_rpc_dir.is_dir()) else self.board_rpc_dir
             )
-            extra_mounts = (
+            extra_mount_list = [
                 MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                 MountSpec(source=str(self.pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
                 MountSpec(source=str(effective_board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
                 MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
-                MountSpec(source=str(self.shared_dir), target=PF_SHARED_DIR, read_only=False),
-            )
+            ]
+            if self.shared_dir_enabled:
+                extra_mount_list.append(
+                    MountSpec(source=str(self.shared_dir), target=PF_SHARED_DIR, read_only=False)
+                )
+            if is_free_board:
+                self.review_root_dir.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(OSError):
+                    os.chmod(self.review_root_dir, 0o755)
+                extra_mount_list.append(
+                    MountSpec(source=str(self.review_root_dir), target=CONTAINER_REVIEW_DIR, read_only=True)
+                )
+            extra_mounts = tuple(extra_mount_list)
             extra_env: dict[str, str] = {
                 "PATH": f"{CONTAINER_BIN_DIR}:{self._image_path}",
                 "PF_WORKER_ID": worker_id,
@@ -1488,8 +1665,9 @@ class PFRuntime:
                 BOARD_RPC_SOCK_ENV: BOARD_RPC_SOCK,
                 BOARD_PROTOCOL_ENV: "free" if is_free_board else "legacy",
                 PF_WORKSPACE_ROOT_ENV: self.spec.workdir,
-                PF_SHARED_DIR_ENV: PF_SHARED_DIR,
             }
+            if self.shared_dir_enabled:
+                extra_env[PF_SHARED_DIR_ENV] = PF_SHARED_DIR
             if effective_home is not None:
                 extra_env["HOME"] = effective_home
 
@@ -1622,6 +1800,10 @@ class PFRuntime:
                     freeze_reason_fn=lambda: self.freeze_reason,
                     worker_id=worker_id,
                     on_trunk_publish=self._on_trunk_publish,
+                    write_tracker=self._write_tracker,
+                    publish_order_lock=self._publish_order_lock,
+                    on_trunk_writes_drained=self._on_trunk_writes_drained,
+                    current_trunk_version_fn=self.current_trunk_version,
                 )
                 self._rpc_server.register_session(session_id, dispatcher)
 
@@ -1683,13 +1865,17 @@ class PFRuntime:
                     self._rpc_server.unregister_session(session_id)
                 if ctr is not None:
                     no_active_peers = len(self._workers) == 0
-                    cleanup_paths = (PF_TRACE_DIR, PF_SHARED_DIR) if no_active_peers else (PF_TRACE_DIR,)
+                    cleanup_paths = (
+                        (PF_TRACE_DIR, PF_SHARED_DIR)
+                        if (self.shared_dir_enabled and no_active_peers)
+                        else (PF_TRACE_DIR,)
+                    )
                     _chown_container_paths_best_effort(
                         ctr,
                         cleanup_paths,
                         runs_as_root=runs_as_root,
                     )
-                    if no_active_peers:
+                    if self.shared_dir_enabled and no_active_peers:
                         _chmod_shared_dir_best_effort(
                             ctr,
                             allow_other=self.effective_allow_other,
@@ -1738,18 +1924,21 @@ class PFRuntime:
             if handle is None or getattr(handle, "_container_stopped", False):
                 continue
             if handle.is_container_alive():
+                shared_enabled = getattr(self, "shared_dir_enabled", True)
+                stop_cleanup = (PF_TRACE_DIR, PF_SHARED_DIR) if shared_enabled else (PF_TRACE_DIR,)
                 _chown_container_paths_best_effort(
                     handle.container,
-                    (PF_TRACE_DIR, PF_SHARED_DIR),
+                    stop_cleanup,
                     runs_as_root=handle.runs_as_root,
                     timeout_sec=3.0,
                 )
-                _chmod_shared_dir_best_effort(
-                    handle.container,
-                    allow_other=handle.allow_other,
-                    fuse_uid=handle.fuse_uid,
-                    timeout_sec=3.0,
-                )
+                if shared_enabled:
+                    _chmod_shared_dir_best_effort(
+                        handle.container,
+                        allow_other=handle.allow_other,
+                        fuse_uid=handle.fuse_uid,
+                        timeout_sec=3.0,
+                    )
                 if handle.passthrough_targets:
                     _chown_root_owned_best_effort(
                         handle.container,
@@ -1778,14 +1967,19 @@ class PFRuntime:
         if not getattr(handle, "_container_stopped", False):
             # Best-effort reclaim ownership of root-created trace and passthrough cache files before removing container.
             # NEVER touch PF_SHARED_DIR while peer workers are still active (avoids permission race on shared DB/WAL).
-            cleanup_paths = (PF_TRACE_DIR, PF_SHARED_DIR) if is_last_worker else (PF_TRACE_DIR,)
+            shared_enabled = getattr(self, "shared_dir_enabled", True)
+            cleanup_paths = (
+                (PF_TRACE_DIR, PF_SHARED_DIR)
+                if (shared_enabled and is_last_worker)
+                else (PF_TRACE_DIR,)
+            )
             _chown_container_paths_best_effort(
                 handle.container,
                 cleanup_paths,
                 runs_as_root=handle.runs_as_root,
                 timeout_sec=3.0,
             )
-            if is_last_worker:
+            if shared_enabled and is_last_worker:
                 _chmod_shared_dir_best_effort(
                     handle.container,
                     allow_other=handle.allow_other,
@@ -1824,9 +2018,84 @@ class PFRuntime:
         if handle.ctl_sock_tmp_dir is not None:
             shutil.rmtree(handle.ctl_sock_tmp_dir, ignore_errors=True)
 
-    def export_trunk(self, dest_dir: Path) -> Path:
-        """Materialize the latest PF trunk publication into `dest_dir`."""
-        return materialize_pf_trunk(self.store_db_path, dest_dir)
+    def materialize_version(self, version: str, dest_dir: Path) -> Path:
+        """Materialize an exact PF publication (`pub:<id>`) without mutable `[shared]` overlay."""
+        pub_id = parse_pf_trunk_version(version)
+        return materialize_pf_trunk(
+            self.store_db_path,
+            dest_dir,
+            publication=pub_id,
+            include_shared_dir=False,
+        )
+
+    def host_review_dir_for_epoch(self, epoch: int) -> Path:
+        return self.review_root_dir / f"epoch-{int(epoch)}"
+
+    def prepare_review_view(self, epoch: int, trunk_version: str) -> tuple[str, str]:
+        """Atomically materialize read-only PF review snapshot for `(epoch, trunk_version)`."""
+        self.review_root_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(self.review_root_dir, 0o755)
+        staging = self.review_root_dir / f".staging-epoch-{int(epoch)}-{uuid.uuid4().hex[:8]}"
+        final_dir = self.host_review_dir_for_epoch(epoch)
+        try:
+            self.materialize_version(trunk_version, staging)
+            ensure_tree_readable(staging)
+            digest = compute_workspace_manifest_digest(staging) or ""
+            old_dir: Path | None = None
+            if final_dir.exists():
+                old_dir = self.review_root_dir / f".stale-epoch-{int(epoch)}-{uuid.uuid4().hex[:8]}"
+                final_dir.rename(old_dir)
+            staging.rename(final_dir)
+            if old_dir is not None:
+                shutil.rmtree(old_dir, ignore_errors=True)
+            return f"{CONTAINER_REVIEW_DIR}/epoch-{int(epoch)}", digest
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+    def verify_review_view(self, epoch: int, expected_digest: str) -> tuple[bool, str]:
+        """Verify that host review snapshot for `epoch` exists and matches `expected_digest`."""
+        host_dir = self.host_review_dir_for_epoch(epoch)
+        if not host_dir.is_dir():
+            return False, f"review directory missing for epoch {epoch}"
+        actual = compute_workspace_manifest_digest(host_dir)
+        if not actual:
+            return False, f"failed to compute manifest digest for epoch {epoch}"
+        if expected_digest and actual != expected_digest:
+            return False, f"review directory digest mismatch (expected {expected_digest}, actual {actual})"
+        return True, "ok"
+
+    def discard_review_view(self, epoch: int) -> None:
+        """Remove a stale review snapshot directory if its epoch was revoked during preparation."""
+        shutil.rmtree(self.host_review_dir_for_epoch(epoch), ignore_errors=True)
+
+    def export_trunk(
+        self,
+        dest_dir: Path,
+        *,
+        expected_version: str | None = None,
+        include_shared_dir: bool | None = None,
+    ) -> Path:
+        """Materialize the pinned (or latest) PF trunk publication into `dest_dir`."""
+        pub_id: int | None = None
+        if expected_version is not None and str(expected_version).strip():
+            exp = str(expected_version).strip()
+            pub_id = parse_pf_trunk_version(exp)
+            actual = self.current_trunk_version()
+            if actual and actual != f"pub:{pub_id}":
+                raise RuntimeError(
+                    f"PF trunk publication mismatch during export: expected pub:{pub_id}, actual {actual}"
+                )
+            eff_shared = False
+        else:
+            eff_shared = self.shared_dir_enabled if include_shared_dir is None else bool(include_shared_dir)
+        return materialize_pf_trunk(
+            self.store_db_path,
+            dest_dir,
+            publication=pub_id,
+            include_shared_dir=eff_shared,
+        )
 
     def checkpoint_state(self) -> None:
         """Flush WAL frames on `store.sqlite3` cleanly for durable freeze / `--resume`."""
@@ -1886,20 +2155,23 @@ class PFRuntime:
                 ab_ctr.remove(force=True)
 
         # Phase 2: Short-timeout chown + unconditional docker rm -f for all worker containers.
+        shared_enabled_close = getattr(self, "shared_dir_enabled", True)
         for handle in handles:
             if not getattr(handle, "_container_stopped", False):
+                close_cleanup = (PF_TRACE_DIR, PF_SHARED_DIR) if shared_enabled_close else (PF_TRACE_DIR,)
                 _chown_container_paths_best_effort(
                     handle.container,
-                    (PF_TRACE_DIR, PF_SHARED_DIR),
+                    close_cleanup,
                     runs_as_root=handle.runs_as_root,
                     timeout_sec=3.0,
                 )
-                _chmod_shared_dir_best_effort(
-                    handle.container,
-                    allow_other=handle.allow_other,
-                    fuse_uid=handle.fuse_uid,
-                    timeout_sec=3.0,
-                )
+                if shared_enabled_close:
+                    _chmod_shared_dir_best_effort(
+                        handle.container,
+                        allow_other=handle.allow_other,
+                        fuse_uid=handle.fuse_uid,
+                        timeout_sec=3.0,
+                    )
                 if handle.passthrough_targets:
                     _chown_root_owned_best_effort(
                         handle.container,

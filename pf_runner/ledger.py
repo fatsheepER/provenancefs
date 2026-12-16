@@ -20,7 +20,6 @@ import posixpath
 import resource
 import shlex
 import sqlite3
-import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -42,6 +41,7 @@ from pf_runner.contracts import (
     utc_now_iso,
 )
 from pf_runner.git_runtime import GIT_STATE_DIRNAME
+from pf_runner.trunk_gate import compute_workspace_manifest_digest
 
 _CLI_FAMILIES = frozenset({"git", "board", "pf"})
 _SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")"})
@@ -807,57 +807,6 @@ def _git_rev_parse(git_dir: Path, ref: str = "HEAD") -> str | None:
         if val:
             return val
     return None
-
-
-def compute_workspace_manifest_digest(export_root: Path) -> str | None:
-    """Compute a deterministic SHA-256 manifest digest over an exported workspace directory."""
-    if not export_root.is_dir():
-        return None
-    manifest = hashlib.sha256()
-    try:
-        entries: list[tuple[str, Path]] = []
-        for dirpath, dirnames, filenames in os.walk(export_root, followlinks=False):
-            dirnames.sort()
-            filenames.sort()
-            cur = Path(dirpath)
-            rel_dir = cur.relative_to(export_root).as_posix()
-            if rel_dir != ".":
-                entries.append((rel_dir + "/", cur))
-            for dname in list(dirnames):
-                dp = cur / dname
-                if dp.is_symlink():
-                    dirnames.remove(dname)
-                    rel = dp.relative_to(export_root).as_posix()
-                    entries.append((rel, dp))
-            for fname in filenames:
-                fp = cur / fname
-                rel = fp.relative_to(export_root).as_posix()
-                entries.append((rel, fp))
-        entries.sort(key=lambda item: item[0])
-        for rel, path in entries:
-            st = os.lstat(path)
-            if stat.S_ISLNK(st.st_mode):
-                target = os.readlink(path)
-                manifest.update(f"L\t{rel}\t{target}\n".encode("utf-8", errors="surrogateescape"))
-            elif stat.S_ISDIR(st.st_mode):
-                manifest.update(f"D\t{rel}\n".encode("utf-8", errors="surrogateescape"))
-            elif stat.S_ISREG(st.st_mode):
-                file_h = hashlib.sha256()
-                with path.open("rb") as fh:
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        file_h.update(chunk)
-                mode = stat.S_IMODE(st.st_mode) & 0o111
-                manifest.update(
-                    f"F\t{rel}\t{mode:o}\t{st.st_size}\t{file_h.hexdigest()}\n".encode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                )
-    except OSError:
-        return None
-    return f"sha256:{manifest.hexdigest()}"
 
 
 def collect_trunk_provenance(

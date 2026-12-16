@@ -49,6 +49,7 @@ WORKERS_DIRNAME = "workers"
 SESSION_DB_FILENAME = "session.sqlite3"
 VERIFIER_DIRNAME = "verifier"
 CHECKPOINTS_DIRNAME = "checkpoints"
+CONTAINER_REVIEW_DIR = "/e2e_workspace/review"
 
 RUN_CONFIG_WP6_FIELDS: tuple[str, ...] = (
     "mode",

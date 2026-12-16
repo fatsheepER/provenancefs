@@ -655,6 +655,10 @@ class FreeCollabBoardService:
         acquire_finalize_gate_fn: Callable[[], FinalizeGateResult] | None = None,
         release_finalize_gate_fn: Callable[[], None] | None = None,
         freeze_trunk_fn: Callable[[str, str], None] | None = None,
+        unfreeze_trunk_fn: Callable[[], None] | None = None,
+        prepare_review_view_fn: Callable[[int, str], tuple[str, str] | None] | None = None,
+        discard_review_view_fn: Callable[[int], None] | None = None,
+        verify_review_view_fn: Callable[[int, str], tuple[bool, str]] | None = None,
         require_review_ready: bool = False,
     ) -> None:
         if max_note_chars <= 0:
@@ -677,6 +681,10 @@ class FreeCollabBoardService:
         self._acquire_finalize_gate_fn = acquire_finalize_gate_fn
         self._release_finalize_gate_fn = release_finalize_gate_fn
         self._freeze_trunk_fn = freeze_trunk_fn
+        self._unfreeze_trunk_fn = unfreeze_trunk_fn
+        self._prepare_review_view_fn = prepare_review_view_fn
+        self._discard_review_view_fn = discard_review_view_fn
+        self._verify_review_view_fn = verify_review_view_fn
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -1244,6 +1252,43 @@ class FreeCollabBoardService:
     # Public registration, queries, and delivery acknowledgement
     # ------------------------------------------------------------------
 
+    def configure_runtime_hooks(
+        self,
+        *,
+        get_trunk_version_fn: Callable[[], str] | None = None,
+        get_in_flight_writes_fn: Callable[[], Sequence[dict[str, Any]]] | None = None,
+        acquire_finalize_gate_fn: Callable[[], FinalizeGateResult] | None = None,
+        release_finalize_gate_fn: Callable[[], None] | None = None,
+        freeze_trunk_fn: Callable[[str, str], None] | None = None,
+        unfreeze_trunk_fn: Callable[[], None] | None = None,
+        prepare_review_view_fn: Callable[[int, str], tuple[str, str] | None] | None = None,
+        discard_review_view_fn: Callable[[int], None] | None = None,
+        verify_review_view_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+        require_review_ready: bool | None = None,
+    ) -> None:
+        """Bind or update runtime write-gate and review-snapshot callbacks after runtime init."""
+        with self._lock:
+            if get_trunk_version_fn is not None:
+                self._get_trunk_version_fn = get_trunk_version_fn
+            if get_in_flight_writes_fn is not None:
+                self._get_in_flight_writes_fn = get_in_flight_writes_fn
+            if acquire_finalize_gate_fn is not None:
+                self._acquire_finalize_gate_fn = acquire_finalize_gate_fn
+            if release_finalize_gate_fn is not None:
+                self._release_finalize_gate_fn = release_finalize_gate_fn
+            if freeze_trunk_fn is not None:
+                self._freeze_trunk_fn = freeze_trunk_fn
+            if unfreeze_trunk_fn is not None:
+                self._unfreeze_trunk_fn = unfreeze_trunk_fn
+            if prepare_review_view_fn is not None:
+                self._prepare_review_view_fn = prepare_review_view_fn
+            if discard_review_view_fn is not None:
+                self._discard_review_view_fn = discard_review_view_fn
+            if verify_review_view_fn is not None:
+                self._verify_review_view_fn = verify_review_view_fn
+            if require_review_ready is not None:
+                self.require_review_ready = bool(require_review_ready)
+
     def register_shutdown_listener(self, callback: Callable[[FreeShutdownSignal], None]) -> None:
         with self._lock:
             self._shutdown_listeners.append(callback)
@@ -1527,6 +1572,7 @@ class FreeCollabBoardService:
         *,
         review_dir: str,
         manifest_digest: str,
+        expected_trunk_version: str | None = None,
     ) -> AcceptanceEpochRecord:
         """Mark an active acceptance epoch's materialized read-only review directory as ready."""
         with self._cond:
@@ -1543,9 +1589,22 @@ class FreeCollabBoardService:
                         code="unknown_acceptance_epoch",
                         exit_code=1,
                     )
-                if str(row["status"]) != "active":
+                if (
+                    str(row["status"]) != "active"
+                    or self._get_meta("global_phase") != str(BoardGlobalPhase.VERIFYING)
+                    or int(self._get_meta("acceptance_epoch") or "0") != epoch
+                ):
                     raise FreeBoardError(
                         f"acceptance epoch {epoch} is no longer active (status={row['status']})",
+                        code="stale_acceptance_epoch",
+                        exit_code=1,
+                    )
+                if (
+                    expected_trunk_version is not None
+                    and str(row["bound_trunk_version"] or "") != str(expected_trunk_version)
+                ):
+                    raise FreeBoardError(
+                        f"acceptance epoch {epoch} bound trunk changed during review view preparation",
                         code="stale_acceptance_epoch",
                         exit_code=1,
                     )
@@ -1570,6 +1629,45 @@ class FreeCollabBoardService:
             except Exception:
                 self._rollback_quietly()
                 raise
+
+    def _prepare_review_view_for_epoch(self, ep: AcceptanceEpochRecord) -> AcceptanceEpochRecord | None:
+        """Materialize read-only review view OUTSIDE board/SQLite locks, then re-verify epoch & trunk."""
+        prep_fn = self._prepare_review_view_fn
+        if prep_fn is None:
+            return self.get_acceptance_epoch(ep.epoch)
+        if not ep.bound_trunk_version:
+            return self.get_acceptance_epoch(ep.epoch)
+        prepared = prep_fn(ep.epoch, ep.bound_trunk_version)
+        if prepared is None:
+            return self.get_acceptance_epoch(ep.epoch)
+        review_dir, manifest_digest = prepared
+        try:
+            return self.set_review_view_ready(
+                ep.epoch,
+                review_dir=review_dir,
+                manifest_digest=manifest_digest,
+                expected_trunk_version=ep.bound_trunk_version,
+            )
+        except FreeBoardError as err:
+            if err.code == "stale_acceptance_epoch":
+                if self._discard_review_view_fn is not None:
+                    with contextlib.suppress(Exception):
+                        self._discard_review_view_fn(ep.epoch)
+                return None
+            raise
+
+    def ensure_review_view_ready(self, epoch: int) -> AcceptanceEpochRecord | None:
+        """Idempotently ensure the active acceptance epoch has a materialized read-only review view."""
+        ep = self.get_acceptance_epoch(epoch)
+        if ep is None or ep.status != "active":
+            return None
+        if ep.review_ready and ep.review_dir:
+            if self._verify_review_view_fn is None:
+                return ep
+            ok, _ = self._verify_review_view_fn(ep.epoch, ep.review_manifest_digest)
+            if ok:
+                return ep
+        return self._prepare_review_view_for_epoch(ep)
 
     def mark_review_prompt_persisted(self, epoch: int) -> AcceptanceEpochRecord:
         """Record that the verifier's review prompt referencing `review_dir` & `epoch` is durable."""
@@ -2145,13 +2243,18 @@ class FreeCollabBoardService:
                     cur_epoch = int(self._get_meta("acceptance_epoch") or "0")
                     bound_trunk = self._get_meta("bound_trunk_version") or cur_trunk
                     review_dir = self._get_meta("review_dir") or None
+                    ep_row = self._conn.execute(
+                        "SELECT * FROM acceptance_epochs WHERE epoch = ?",
+                        (cur_epoch,),
+                    ).fetchone()
+                    existing_ep = _row_to_epoch(ep_row) if ep_row is not None else None
                     if clean_summary:
                         self._conn.execute(
                             "UPDATE members SET ready_note = ?, updated_at = ? WHERE worker_id = ?",
                             (clean_summary, now, clean_worker),
                         )
                     self._conn.execute("COMMIT")
-                    return {
+                    res_existing: dict[str, Any] = {
                         "worker_id": clean_worker,
                         "state": str(MemberLogicalState.VERIFYING),
                         "role": "verifier",
@@ -2160,14 +2263,22 @@ class FreeCollabBoardService:
                         "acceptance_epoch": cur_epoch,
                         "bound_trunk_version": bound_trunk,
                         "review_dir": review_dir,
+                        "review_ready": bool(existing_ep.review_ready) if existing_ep is not None else False,
                         "ready_count": len(avail_all),
                         "available_count": len(avail_all),
                         "degraded": degraded,
                         "parked": False,
                     }
+                    # Release lock before ensuring review view if not yet materialized.
+                    need_prep_existing = existing_ep if (existing_ep is not None and not existing_ep.review_ready) else None
+                else:
+                    res_existing = {}
+                    need_prep_existing = None
 
+                if res_existing:
+                    pass
                 # Already READY (non-verifier): idempotent update of ready_note (exit 0).
-                if member.state == MemberLogicalState.READY:
+                elif member.state == MemberLogicalState.READY:
                     new_note = clean_summary if clean_summary else member.ready_note
                     if new_note != member.ready_note:
                         self._conn.execute(
@@ -2192,100 +2303,124 @@ class FreeCollabBoardService:
                         "parked": True,
                     }
 
-                cur_step = int(self._get_meta("step_index") or "1")
-                ev_seq = self._record_event(
-                    ts=now,
-                    step_index=cur_step,
-                    worker_id=clean_worker,
-                    action=FreeBoardEventAction.MEMBER_READY,
-                    trunk_version=cur_trunk,
-                    detail={"summary": clean_summary},
-                )
-                self._conn.execute(
-                    """
-                    UPDATE members
-                    SET state = ?, wait_reason = '', ready_trunk_version = ?,
-                        ready_note = ?, ready_seq = ?, updated_at = ?
-                    WHERE worker_id = ?
-                    """,
-                    (
-                        str(MemberLogicalState.READY),
-                        cur_trunk,
-                        clean_summary,
-                        ev_seq,
-                        now,
-                        clean_worker,
-                    ),
-                )
-                self._set_meta("last_ready_worker", clean_worker)
-                self._set_meta("all_waiting_nudges", "0")
-
-                updated_members = self._list_members_in_tx()
-                avail = [m for m in updated_members if m.state != MemberLogicalState.ISOLATED]
-                all_ready = bool(avail) and all(m.state == MemberLogicalState.READY for m in avail)
-
-                if all_ready and len(inflight) == 0:
-                    ep = self._assign_verifier_in_tx(
-                        verifier_id=clean_worker,
-                        available_members=avail,
-                        trunk_version=cur_trunk,
-                        now=now,
-                        trigger="last_ready",
-                    )
-                    self._conn.execute("COMMIT")
-                    result = {
-                        "worker_id": clean_worker,
-                        "state": str(MemberLogicalState.VERIFYING),
-                        "role": "verifier",
-                        "already_ready": False,
-                        "already_verifying": False,
-                        "acceptance_epoch": ep.epoch,
-                        "bound_trunk_version": ep.bound_trunk_version,
-                        "review_dir": ep.review_dir or None,
-                        "ready_count": len(avail),
-                        "available_count": len(avail),
-                        "degraded": degraded,
-                        "parked": False,
-                    }
-                elif all_ready and len(inflight) > 0:
-                    self._set_meta("pending_verification", "1")
-                    self._conn.execute("COMMIT")
-                    result = {
-                        "worker_id": clean_worker,
-                        "state": str(MemberLogicalState.READY),
-                        "role": "parked",
-                        "already_ready": False,
-                        "already_verifying": False,
-                        "waiting_inflight_writes": True,
-                        "active_writers": [str(w.get("worker_id") or "") for w in inflight],
-                        "ready_count": len(avail),
-                        "available_count": len(avail),
-                        "degraded": degraded,
-                        "parked": True,
-                    }
+                assigned_ep: AcceptanceEpochRecord | None = None
+                if res_existing:
+                    result = res_existing
+                    assigned_ep = need_prep_existing
                 else:
-                    ready_cnt = sum(
-                        1 for m in avail if m.state in (MemberLogicalState.READY, MemberLogicalState.VERIFYING)
+                    cur_step = int(self._get_meta("step_index") or "1")
+                    ev_seq = self._record_event(
+                        ts=now,
+                        step_index=cur_step,
+                        worker_id=clean_worker,
+                        action=FreeBoardEventAction.MEMBER_READY,
+                        trunk_version=cur_trunk,
+                        detail={"summary": clean_summary},
                     )
-                    self._conn.execute("COMMIT")
-                    result = {
-                        "worker_id": clean_worker,
-                        "state": str(MemberLogicalState.READY),
-                        "role": "parked",
-                        "already_ready": False,
-                        "already_verifying": False,
-                        "waiting_inflight_writes": False,
-                        "ready_trunk_version": cur_trunk,
-                        "ready_count": ready_cnt,
-                        "available_count": len(avail),
-                        "degraded": degraded,
-                        "parked": True,
-                    }
+                    self._conn.execute(
+                        """
+                        UPDATE members
+                        SET state = ?, wait_reason = '', ready_trunk_version = ?,
+                            ready_note = ?, ready_seq = ?, updated_at = ?
+                        WHERE worker_id = ?
+                        """,
+                        (
+                            str(MemberLogicalState.READY),
+                            cur_trunk,
+                            clean_summary,
+                            ev_seq,
+                            now,
+                            clean_worker,
+                        ),
+                    )
+                    self._set_meta("last_ready_worker", clean_worker)
+                    self._set_meta("all_waiting_nudges", "0")
+
+                    updated_members = self._list_members_in_tx()
+                    avail = [m for m in updated_members if m.state != MemberLogicalState.ISOLATED]
+                    all_ready = bool(avail) and all(m.state == MemberLogicalState.READY for m in avail)
+
+                    if all_ready and len(inflight) == 0:
+                        ep = self._assign_verifier_in_tx(
+                            verifier_id=clean_worker,
+                            available_members=avail,
+                            trunk_version=cur_trunk,
+                            now=now,
+                            trigger="last_ready",
+                        )
+                        self._conn.execute("COMMIT")
+                        assigned_ep = ep
+                        result = {
+                            "worker_id": clean_worker,
+                            "state": str(MemberLogicalState.VERIFYING),
+                            "role": "verifier",
+                            "already_ready": False,
+                            "already_verifying": False,
+                            "acceptance_epoch": ep.epoch,
+                            "bound_trunk_version": ep.bound_trunk_version,
+                            "review_dir": ep.review_dir or None,
+                            "review_ready": ep.review_ready,
+                            "ready_count": len(avail),
+                            "available_count": len(avail),
+                            "degraded": degraded,
+                            "parked": False,
+                        }
+                    elif all_ready and len(inflight) > 0:
+                        self._set_meta("pending_verification", "1")
+                        self._conn.execute("COMMIT")
+                        result = {
+                            "worker_id": clean_worker,
+                            "state": str(MemberLogicalState.READY),
+                            "role": "parked",
+                            "already_ready": False,
+                            "already_verifying": False,
+                            "waiting_inflight_writes": True,
+                            "active_writers": [str(w.get("worker_id") or "") for w in inflight],
+                            "ready_count": len(avail),
+                            "available_count": len(avail),
+                            "degraded": degraded,
+                            "parked": True,
+                        }
+                    else:
+                        ready_cnt = sum(
+                            1 for m in avail if m.state in (MemberLogicalState.READY, MemberLogicalState.VERIFYING)
+                        )
+                        self._conn.execute("COMMIT")
+                        result = {
+                            "worker_id": clean_worker,
+                            "state": str(MemberLogicalState.READY),
+                            "role": "parked",
+                            "already_ready": False,
+                            "already_verifying": False,
+                            "waiting_inflight_writes": False,
+                            "ready_trunk_version": cur_trunk,
+                            "ready_count": ready_cnt,
+                            "available_count": len(avail),
+                            "degraded": degraded,
+                            "parked": True,
+                        }
             except Exception:
                 self._rollback_quietly()
                 raise
+
+        # Prepare read-only review snapshot OUTSIDE board lock & SQLite transaction.
+        if assigned_ep is not None and self._prepare_review_view_fn is not None:
+            ready_ep = self._prepare_review_view_for_epoch(assigned_ep)
+            if ready_ep is not None:
+                result["review_dir"] = ready_ep.review_dir or None
+                result["review_ready"] = ready_ep.review_ready
+                result["review_manifest_digest"] = ready_ep.review_manifest_digest or None
+            else:
+                cur_m = self.get_member(clean_worker)
+                result["role"] = "revoked"
+                result["state"] = str(cur_m.state) if cur_m is not None else str(MemberLogicalState.WORKING)
+                result["revoked_during_review_prep"] = True
+                result["review_dir"] = None
+                result["review_ready"] = False
+
+        with self._cond:
             self._cond.notify_all()
-            return result
+        return result
 
     def on_trunk_writes_drained(self, latest_trunk_version: str) -> AcceptanceEpochRecord | None:
         """Assign deferred verifier authority once in-flight writes drain to 0 while all members stay READY."""
@@ -2327,8 +2462,19 @@ class FreeCollabBoardService:
             except Exception:
                 self._rollback_quietly()
                 raise
+
+        if self._prepare_review_view_fn is not None:
+            prepared_ep = self._prepare_review_view_for_epoch(ep)
+            if prepared_ep is not None:
+                ep = prepared_ep
+            else:
+                with self._cond:
+                    self._cond.notify_all()
+                return None
+
+        with self._cond:
             self._cond.notify_all()
-            return ep
+        return ep
 
     def wake_members(self, worker_id: str, target: str, *, reason: str) -> dict[str, Any]:
         """Explicitly wake one peer or `all` peers to `WORKING`, immediately revoking any active epoch."""
@@ -2504,10 +2650,27 @@ class FreeCollabBoardService:
         with self._cond:
             self._begin_immediate()
             try:
+                if self._get_meta("finalized") == "1":
+                    self._conn.execute("COMMIT")
+                    return {
+                        "event_seq": 0,
+                        "worker_id": clean_worker,
+                        "trunk_version": clean_trunk,
+                        "revoked_epoch": None,
+                        "old_verifier": None,
+                        "ignored_finalized": True,
+                    }
                 now = utc_now_iso()
                 member = self._ensure_member_in_tx(clean_worker, now=now)
                 cur_step = int(self._get_meta("step_index") or "1")
-                self._set_meta("current_trunk_version", clean_trunk)
+                prev_trunk = self._get_meta("current_trunk_version") or ""
+                should_update_trunk = True
+                if prev_trunk.startswith("pub:") and clean_trunk.startswith("pub:"):
+                    with contextlib.suppress(ValueError):
+                        if int(clean_trunk[4:]) < int(prev_trunk[4:]):
+                            should_update_trunk = False
+                if should_update_trunk:
+                    self._set_meta("current_trunk_version", clean_trunk)
                 self._set_meta("all_waiting_nudges", "0")
 
                 if member.state != MemberLogicalState.ISOLATED:
@@ -2682,17 +2845,24 @@ class FreeCollabBoardService:
             except Exception:
                 self._rollback_quietly()
                 raise
+
+        if new_epoch_rec is not None and self._prepare_review_view_fn is not None:
+            prepared_rec = self._prepare_review_view_for_epoch(new_epoch_rec)
+            new_epoch_rec = prepared_rec
+
+        with self._cond:
             self._cond.notify_all()
-            return {
-                "isolated_worker": clean_worker,
-                "reason": clean_reason,
-                "event_seq": ev_seq,
-                "revoked_epoch": revoked_epoch,
-                "all_isolated": all_isolated,
-                "available_workers": [m.worker_id for m in survivors],
-                "reassigned_verifier": new_epoch_rec.verifier_id if new_epoch_rec is not None else None,
-                "new_acceptance_epoch": new_epoch_rec.epoch if new_epoch_rec is not None else None,
-            }
+        return {
+            "isolated_worker": clean_worker,
+            "reason": clean_reason,
+            "event_seq": ev_seq,
+            "revoked_epoch": revoked_epoch,
+            "all_isolated": all_isolated,
+            "available_workers": [m.worker_id for m in survivors],
+            "reassigned_verifier": new_epoch_rec.verifier_id if new_epoch_rec is not None else None,
+            "new_acceptance_epoch": new_epoch_rec.epoch if new_epoch_rec is not None else None,
+            "review_dir": (new_epoch_rec.review_dir or None) if new_epoch_rec is not None else None,
+        }
 
     def finalize(
         self,
@@ -2844,7 +3014,55 @@ class FreeCollabBoardService:
         finalized_trunk = ""
         signal: FreeShutdownSignal | None = None
         payload: dict[str, Any] = {}
+        rebuild_missing_review_ep: AcceptanceEpochRecord | None = None
         try:
+            # Verify materialized host review snapshot OUTSIDE SQLite tx while finalize gate holds trunk steady.
+            if self.require_review_ready and self._verify_review_view_fn is not None:
+                ep_check = self.get_acceptance_epoch(expected_epoch)
+                if (
+                    ep_check is not None
+                    and ep_check.status == "active"
+                    and ep_check.verifier_id == clean_worker
+                    and ep_check.review_ready
+                    and ep_check.prompt_persisted
+                    and (actual_trunk_probed is None or actual_trunk_probed == ep_check.bound_trunk_version)
+                ):
+                    ok_view, view_reason = self._verify_review_view_fn(
+                        ep_check.epoch, ep_check.review_manifest_digest
+                    )
+                    if not ok_view:
+                        with self._cond:
+                            self._begin_immediate()
+                            try:
+                                now_reset = utc_now_iso()
+                                self._conn.execute(
+                                    """
+                                    UPDATE acceptance_epochs
+                                    SET review_ready = 0, prompt_persisted = 0,
+                                        review_dir = '', review_manifest_digest = '', updated_at = ?
+                                    WHERE epoch = ? AND status = 'active'
+                                    """,
+                                    (now_reset, expected_epoch),
+                                )
+                                if int(self._get_meta("acceptance_epoch") or "0") == expected_epoch:
+                                    self._set_meta("review_dir", "")
+                                    self._set_meta("review_manifest_digest", "")
+                                self._conn.execute("COMMIT")
+                            except Exception:
+                                self._rollback_quietly()
+                                raise
+                        rebuild_missing_review_ep = ep_check
+                        raise FreeBoardError(
+                            f"review view for epoch {expected_epoch} is missing or changed ({view_reason}); "
+                            "rebuilding snapshot — inspect via `board status` before finalizing",
+                            help_text=(
+                                f"Run `board status` to inspect the rebuilt snapshot, "
+                                f"then run `board finalize --epoch {expected_epoch}`"
+                            ),
+                            code="review_view_not_ready",
+                            exit_code=1,
+                        )
+
             with self._cond:
                 self._begin_immediate()
                 try:
@@ -3075,6 +3293,9 @@ class FreeCollabBoardService:
             if gate_acquired and not committed and self._release_finalize_gate_fn is not None:
                 with contextlib.suppress(Exception):
                     self._release_finalize_gate_fn()
+            if rebuild_missing_review_ep is not None and self._prepare_review_view_fn is not None:
+                with contextlib.suppress(Exception):
+                    self._prepare_review_view_for_epoch(rebuild_missing_review_ep)
 
         assert signal is not None
         if self._freeze_trunk_fn is not None:
@@ -3134,6 +3355,8 @@ class FreeCollabBoardService:
                 self._set_meta("finalized", "0")
                 self._set_meta("finalized_at", "")
                 self._set_meta("finalized_by", "")
+                self._set_meta("finalized_epoch", "0")
+                self._set_meta("finalized_trunk_version", "")
                 self._set_meta("finalize_summary", "")
                 self._set_meta("review_dir", "")
                 self._set_meta("review_manifest_digest", "")
@@ -3168,6 +3391,9 @@ class FreeCollabBoardService:
                 raise
             self._shutdown_signal = None
             self._shutdown_event.clear()
+            if self._unfreeze_trunk_fn is not None:
+                with contextlib.suppress(Exception):
+                    self._unfreeze_trunk_fn()
             self._cond.notify_all()
             return {
                 "step_index": step_index,
@@ -4072,7 +4298,21 @@ def dispatch_free_collab_cli(
                 full="full" in opts,
                 record_call=True,
             )
-            if auth_worker and (state.get("delivered_event_seqs") or state.get("truncated_seqs")):
+            status_review_epoch = (
+                int(state.get("acceptance_epoch") or 0)
+                if (
+                    auth_worker
+                    and state.get("verifier_id") == auth_worker
+                    and state.get("global_phase") == str(BoardGlobalPhase.VERIFYING)
+                    and state.get("review_dir")
+                )
+                else 0
+            )
+            if auth_worker and (
+                state.get("delivered_event_seqs")
+                or state.get("truncated_seqs")
+                or status_review_epoch > 0
+            ):
                 board._stage_cli_delivery(
                     auth_worker,
                     {
@@ -4080,6 +4320,7 @@ def dispatch_free_collab_cli(
                         "delivered_event_seqs": list(state.get("delivered_event_seqs") or ()),
                         "truncated_seqs": list(state.get("truncated_seqs") or ()),
                         "stdout_notice_ids": [],
+                        "verifier_review_epoch": status_review_epoch,
                     },
                 )
             resp = _format_ok_json(state) if json_mode else RpcResponseFrame(exit_code=0, stdout=_format_status_text(state))
@@ -4197,10 +4438,35 @@ def dispatch_free_collab_cli(
                 )
             actor = _require_auth_worker("ready")
             res = board.declare_ready(actor, summary=opts.get("summary", ""))
+            if (
+                res.get("role") == "verifier"
+                and res.get("review_ready")
+                and int(res.get("acceptance_epoch") or 0) > 0
+            ):
+                board._stage_cli_delivery(
+                    actor,
+                    {
+                        "subcmd": "ready",
+                        "delivered_event_seqs": [],
+                        "truncated_seqs": [],
+                        "stdout_notice_ids": [],
+                        "verifier_review_epoch": int(res["acceptance_epoch"]),
+                    },
+                )
             if json_mode:
                 resp = _format_ok_json(res)
             elif res.get("already_finalized"):
                 resp = RpcResponseFrame(exit_code=0, stdout="ready: board already finalized (no-op)\n")
+            elif res.get("revoked_during_review_prep"):
+                resp = RpcResponseFrame(
+                    exit_code=0,
+                    stdout=(
+                        f"ready: {actor} (acceptance epoch revoked while preparing review snapshot; "
+                        f"state={res.get('state', 'working')})\n"
+                        "help[1]:\n"
+                        "  Run `board status` to inspect the latest trunk and peer state\n"
+                    ),
+                )
             elif res.get("already_ready"):
                 resp = RpcResponseFrame(exit_code=0, stdout=f"ready: {actor} already ready (no-op)\n")
             elif res.get("role") == "verifier":
