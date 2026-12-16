@@ -333,10 +333,10 @@ def test_single_agent_git_arm_direct_export_and_wp6_metadata(tmp_path: Path) -> 
         parsed_body = json.loads(body)
         # Verify strictly symmetric single-agent system prompt (zero board / [INTEGRATION] / forced commit).
         sys_content = parsed_body["messages"][0]["content"]
-        assert "Workspace tools (Git):" in sys_content
+        assert "Workspace Tool Reference (Git)" in sys_content
         assert "board finalize" not in sys_content
         assert "[INTEGRATION]" not in sys_content
-        assert "commits are NOT required" in sys_content
+        assert "committing or pushing is optional" in sys_content
 
         call_idx += 1
         if call_idx == 1:
@@ -545,10 +545,10 @@ def test_single_agent_pf_arm_docker_wiring_wp3_wp4_and_direct_export(
         _ = provider, session_id, observed
         parsed = json.loads(body)
         sys_msg = parsed["messages"][0]["content"]
-        assert "Workspace tools (PF):" in sys_msg
+        assert "Workspace Tool Reference (PF)" in sys_msg
         assert "board finalize" not in sys_msg
         assert "[INTEGRATION]" not in sys_msg
-        assert "publishing is NOT required" in sys_msg
+        assert "publishing is optional" in sys_msg
 
         turn += 1
         if turn == 1:

@@ -10,7 +10,7 @@ Tier 2 (provider-driven structured handoff):
   (default 70% of model context window, lowerable e.g. to 64,000).
 - Calls the SAME `Provider` (fully accounted in `session.sqlite3` `attempts` with
   `purpose='compaction'`) to produce a fixed 5-section structured handoff summary:
-    1. 当前目标与子单
+    1. 当前目标与进展
     2. 已完成改动与产物
     3. 已验证通过与失败项
     4. 已排除的死胡同与约束
@@ -47,12 +47,22 @@ from pf_runner.host_provider import (
 )
 
 COMPACTION_SECTION_TITLES: tuple[str, ...] = (
+    "当前目标与进展",
+    "已完成改动与产物",
+    "已验证通过与失败项",
+    "已排除的死胡同与约束",
+    "未决问题与下一步",
+)
+LEGACY_COMPACTION_SECTION_TITLES: tuple[str, ...] = (
     "当前目标与子单",
     "已完成改动与产物",
     "已验证通过与失败项",
     "已排除的死胡同与约束",
     "未决问题与下一步",
 )
+_COMPACTION_SECTION_TITLE_ALIASES: dict[str, str] = {
+    "当前目标与子单": "当前目标与进展",
+}
 
 DEFAULT_TIER1_MAX_TOOL_CHARS = 12_000
 DEFAULT_TIER1_FOLD_MIN_CHARS = 800
@@ -81,7 +91,7 @@ _COMPACTION_SYSTEM_PROMPT = (
     "You are performing a lossless session context compaction handoff for an autonomous coding agent. "
     "Summarize the conversation transcript objectively and concisely using EXACTLY the following 5 Markdown "
     "level-2 section headings in order (do not add, rename, or omit any section):\n"
-    "## 当前目标与子单\n"
+    "## 当前目标与进展\n"
     "## 已完成改动与产物\n"
     "## 已验证通过与失败项\n"
     "## 已排除的死胡同与约束\n"
@@ -504,8 +514,10 @@ def build_git_workspace_snapshot(
     git_status_fn: Callable[[], str],
     *,
     board_list_fn: Callable[[], str] | None = None,
+    board_section_title: str = "board list",
+    board_empty_text: str = "(no board tasks)",
 ) -> str:
-    """Build host-side objective workspace snapshot for the Git arm (`git status -s` + `board list`)."""
+    """Build host-side objective workspace snapshot for the Git arm (`git status -s` + optional board)."""
     sections: list[str] = ["[Arm: git]"]
     try:
         git_out = (git_status_fn() or "").strip()
@@ -516,8 +528,8 @@ def build_git_workspace_snapshot(
         try:
             board_out = (board_list_fn() or "").strip()
         except Exception as exc:
-            board_out = f"(error collecting board list: {exc})"
-        sections.append("### board list\n" + (board_out if board_out else "(no board tasks)"))
+            board_out = f"(error collecting {board_section_title}: {exc})"
+        sections.append(f"### {board_section_title}\n" + (board_out if board_out else board_empty_text))
     return "\n\n".join(sections)
 
 
@@ -525,8 +537,10 @@ def build_pf_workspace_snapshot(
     pf_status_fn: Callable[[], str],
     *,
     board_list_fn: Callable[[], str] | None = None,
+    board_section_title: str = "board list",
+    board_empty_text: str = "(no board tasks)",
 ) -> str:
-    """Build host-side objective workspace snapshot for the PF arm (`pf status` panel + `board list`)."""
+    """Build host-side objective workspace snapshot for the PF arm (`pf status` panel + optional board)."""
     sections: list[str] = ["[Arm: pf]"]
     try:
         pf_out = (pf_status_fn() or "").strip()
@@ -537,8 +551,8 @@ def build_pf_workspace_snapshot(
         try:
             board_out = (board_list_fn() or "").strip()
         except Exception as exc:
-            board_out = f"(error collecting board list: {exc})"
-        sections.append("### board list\n" + (board_out if board_out else "(no board tasks)"))
+            board_out = f"(error collecting {board_section_title}: {exc})"
+        sections.append(f"### {board_section_title}\n" + (board_out if board_out else board_empty_text))
     return "\n\n".join(sections)
 
 
@@ -548,18 +562,25 @@ def build_pf_workspace_snapshot(
 
 
 def parse_five_section_summary(raw_text: str) -> dict[str, str]:
-    """Parse LLM output into the 5 canonical handoff sections (preserving all content)."""
+    """Parse LLM output into the 5 canonical handoff sections (accepting legacy aliases)."""
     sections: dict[str, list[str]] = {title: [] for title in COMPACTION_SECTION_TITLES}
     current: str | None = None
     preamble: list[str] = []
 
+    match_titles: list[tuple[str, str]] = [(title, title) for title in COMPACTION_SECTION_TITLES]
+    for alias, canonical in _COMPACTION_SECTION_TITLE_ALIASES.items():
+        match_titles.append((canonical, alias))
+
     heading_patterns = [
-        (title, re.compile(rf"^\s*#{{1,4}}\s*(?:\d+[\.\)]\s*)?{re.escape(title)}\s*[:：]?\s*$"))
-        for title in COMPACTION_SECTION_TITLES
+        (canonical, re.compile(rf"^\s*#{{1,4}}\s*(?:\d+[\.\)]\s*)?{re.escape(label)}\s*[:：]?\s*$"))
+        for canonical, label in match_titles
     ]
     inline_patterns = [
-        (title, re.compile(rf"^\s*(?:#{{1,4}}\s*)?(?:\*\*)?(?:\d+[\.\)]\s*)?{re.escape(title)}(?:\*\*)?\s*[:：]\s*(.+)$"))
-        for title in COMPACTION_SECTION_TITLES
+        (
+            canonical,
+            re.compile(rf"^\s*(?:#{{1,4}}\s*)?(?:\*\*)?(?:\d+[\.\)]\s*)?{re.escape(label)}(?:\*\*)?\s*[:：]\s*(.+)$"),
+        )
+        for canonical, label in match_titles
     ]
 
     for line in (raw_text or "").splitlines():
@@ -648,7 +669,7 @@ def _extract_prior_compaction_sections(messages: Sequence[dict[str, Any]]) -> di
                 cont_body = cont_body[:snap_idx]
             heading_positions = [
                 pos
-                for title in COMPACTION_SECTION_TITLES
+                for title in (*COMPACTION_SECTION_TITLES, *LEGACY_COMPACTION_SECTION_TITLES)
                 if (pos := cont_body.find(f"## {title}")) != -1
             ]
             if not heading_positions:

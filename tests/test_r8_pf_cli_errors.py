@@ -50,7 +50,8 @@ def test_pf_board_misuse_text_is_concise_and_tail4_visible(argv: list[str]) -> N
     assert "standalone CLI" in lines[0]
     assert lines[1].startswith("hint: ")
     assert "board <subcmd>" in lines[1]
-    assert "board list" in lines[1]
+    assert "board status" in lines[1]
+    assert "board list" not in lines[1]
     assert "pf --help" in lines[1]
     # Must never dump full _TOP_HELP (which caused `| tail -4` to hide the error).
     assert "examples:" not in resp.stdout

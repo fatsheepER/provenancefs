@@ -532,7 +532,7 @@ def test_run_session_tier2_compaction_resets_frontier_to_zero(tmp_path: Path) ->
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             saw_tier2 = True
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 500, "completion_tokens": 100}
