@@ -49,7 +49,7 @@ _SHELL_WRAPPER_CMDS = frozenset({"command", "nohup", "sudo", "exec"})
 _GIT_GLOBAL_OPTS_WITH_ARG = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 )
-_PF_GLOBAL_OPTS_WITH_ARG = frozenset({"--session", "--sock", "--format"})
+_PF_GLOBAL_OPTS_WITH_ARG = frozenset({"--cwd", "--session", "--sock", "--format"})
 _BOARD_GLOBAL_OPTS_WITH_ARG = frozenset({"--worker", "--sock", "--format"})
 _TIMEOUT_OPTS_WITH_ARG = frozenset({"-k", "-s", "--kill-after", "--signal"})
 
@@ -877,23 +877,30 @@ def collect_trunk_provenance(
 
     final_ep = board_trace.get("final_acceptance_epoch")
     latest_ep = board_trace.get("latest_acceptance_epoch")
-    active_ep = final_ep if isinstance(final_ep, dict) else (latest_ep if isinstance(latest_ep, dict) else None)
+    latest_is_revoked = isinstance(latest_ep, dict) and latest_ep.get("status") == "revoked"
+    active_ep = (
+        final_ep
+        if isinstance(final_ep, dict)
+        else (latest_ep if isinstance(latest_ep, dict) and not latest_is_revoked else None)
+    )
 
-    verifier_id = (
-        (active_ep.get("verifier_id") if isinstance(active_ep, dict) else None)
-        or run_state.verifier_id
-    )
-    acceptance_epoch = (
-        (active_ep.get("epoch") if isinstance(active_ep, dict) else None)
-        or run_state.acceptance_epoch
-    )
-    bound_trunk_version = (
-        (active_ep.get("bound_trunk_version") if isinstance(active_ep, dict) else None)
-        or run_state.bound_trunk_version
-    )
-    export_manifest_digest = (
-        active_ep.get("export_manifest_digest") if isinstance(active_ep, dict) else None
-    )
+    if isinstance(active_ep, dict):
+        verifier_id = active_ep.get("verifier_id")
+        acceptance_epoch = active_ep.get("epoch")
+        bound_trunk_version = active_ep.get("bound_trunk_version")
+        export_manifest_digest = active_ep.get("export_manifest_digest")
+    elif latest_is_revoked:
+        # Authoritative board revoked the latest epoch and no finalized epoch exists:
+        # never expose stale pre-revocation bindings from `run_state.json`.
+        verifier_id = None
+        acceptance_epoch = None
+        bound_trunk_version = None
+        export_manifest_digest = None
+    else:
+        verifier_id = run_state.verifier_id
+        acceptance_epoch = run_state.acceptance_epoch
+        bound_trunk_version = run_state.bound_trunk_version
+        export_manifest_digest = None
 
     if is_single:
         finalized = run_state.status == RunStatus.COMPLETED
@@ -912,15 +919,14 @@ def collect_trunk_provenance(
     if arm == Arm.GIT:
         bare_git = root / GIT_STATE_DIRNAME / "bare.git"
         main_sha = _git_rev_parse(bare_git, "refs/heads/main") or _git_rev_parse(bare_git, "HEAD")
-        final_trunk_ref = bound_trunk_version or main_sha
+        final_trunk_ref = (bound_trunk_version or main_sha) if (is_single or finalized) else main_sha
     else:
         if store_conn is not None and _has_table(store_conn, "publications"):
             row = store_conn.execute("SELECT MAX(id) FROM publications").fetchone()
             if row is not None and row[0] is not None:
                 latest_publication_id = int(row[0])
-        final_trunk_ref = bound_trunk_version or (
-            f"pub:{latest_publication_id}" if latest_publication_id is not None else None
-        )
+        actual_pf_ref = f"pub:{latest_publication_id}" if latest_publication_id is not None else None
+        final_trunk_ref = (bound_trunk_version or actual_pf_ref) if (is_single or finalized) else actual_pf_ref
 
     ver_json = root / VERIFIER_DIRNAME / "verification.json"
     step_index = (

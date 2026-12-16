@@ -602,6 +602,7 @@ def make_container_at_base_runner(
     docker_image: str | None = None,
     docker_bin: str = "docker",
     on_container_created: Callable[[AgentContainer, bool, tuple[str, ...]], None] | None = None,
+    on_container_before_remove: Callable[[AgentContainer], None] | None = None,
     on_container_removed: Callable[[AgentContainer], None] | None = None,
 ) -> Callable[..., _AtBaseExecResult]:
     """Create a standalone container-side `at_base_runner` for `ValidationRunner.run_at_base()`.
@@ -800,6 +801,9 @@ def make_container_at_base_runner(
                         runs_as_root=runs_as_root,
                         timeout_sec=3.0,
                     )
+                if on_container_before_remove is not None:
+                    with contextlib.suppress(Exception):
+                        on_container_before_remove(ctr)
                 with contextlib.suppress(Exception):
                     ctr.remove(force=True)
                 if on_container_removed is not None:
@@ -1123,16 +1127,18 @@ class PFRuntime:
         self._workers: dict[str, PFWorkerHandle] = {}
         self._at_base_containers: set[AgentContainer] = set()
         self._at_base_container_chown: dict[AgentContainer, tuple[bool, tuple[str, ...]]] = {}
+        self._at_base_container_workers: dict[AgentContainer, str] = {}
         self._container_cpu_ms_by_worker: dict[str, int] = {}
 
     def _record_container_cpu(self, worker_id: str, container: AgentContainer, *, docker_bin: str) -> None:
-        if getattr(container, "_cpu_collected", False):
-            return
+        with self._lock:
+            if getattr(container, "_cpu_collected", False):
+                return
+            container._cpu_collected = True  # type: ignore[attr-defined]
         from pf_runner.ledger import collect_container_cpu_ms
 
         cid = getattr(container, "container_id", None) or getattr(container, "name", None)
         ms = collect_container_cpu_ms(cid, docker_bin=docker_bin)
-        container._cpu_collected = True  # type: ignore[attr-defined]
         if ms is not None:
             with self._lock:
                 self._container_cpu_ms_by_worker[worker_id] = (
@@ -1343,14 +1349,27 @@ class PFRuntime:
         ) -> None:
             with self._lock:
                 self._at_base_containers.add(ctr)
+                ab_worker_map = getattr(self, "_at_base_container_workers", None)
+                if isinstance(ab_worker_map, dict):
+                    ab_worker_map[ctr] = worker_id
                 if passthrough_targets:
                     ab_chown_map = getattr(self, "_at_base_container_chown", None)
                     if isinstance(ab_chown_map, dict):
                         ab_chown_map[ctr] = (runs_as_root, passthrough_targets)
 
+        def _on_before_remove(ctr: AgentContainer) -> None:
+            self._record_container_cpu(
+                worker_id,
+                ctr,
+                docker_bin=getattr(self.adapter, "docker_bin", "docker"),
+            )
+
         def _on_removed(ctr: AgentContainer) -> None:
             with self._lock:
                 self._at_base_containers.discard(ctr)
+                ab_worker_map = getattr(self, "_at_base_container_workers", None)
+                if isinstance(ab_worker_map, dict):
+                    ab_worker_map.pop(ctr, None)
                 ab_chown_map = getattr(self, "_at_base_container_chown", None)
                 if isinstance(ab_chown_map, dict):
                     ab_chown_map.pop(ctr, None)
@@ -1371,6 +1390,7 @@ class PFRuntime:
             allow_internet=self.allow_internet,
             ac_mounts=ac_mounts,
             on_container_created=_on_created,
+            on_container_before_remove=_on_before_remove,
             on_container_removed=_on_removed,
         )
 
@@ -1823,6 +1843,13 @@ class PFRuntime:
                 if isinstance(ab_chown_map, dict)
                 else {}
             )
+            ab_worker_map = getattr(self, "_at_base_container_workers", None)
+            ab_worker_info = (
+                {c: ab_worker_map.pop(c, "") for c in at_base_ctrs}
+                if isinstance(ab_worker_map, dict)
+                else {}
+            )
+        docker_bin_close = getattr(self.adapter, "docker_bin", "docker")
         for ab_ctr in at_base_ctrs:
             ab_root, ab_targets = ab_chown_info.get(ab_ctr, (False, ()))
             if ab_targets:
@@ -1832,6 +1859,9 @@ class PFRuntime:
                     runs_as_root=ab_root,
                     timeout_sec=3.0,
                 )
+            ab_wid = ab_worker_info.get(ab_ctr) or ""
+            if ab_wid:
+                self._record_container_cpu(ab_wid, ab_ctr, docker_bin=docker_bin_close)
             with contextlib.suppress(Exception):
                 ab_ctr.remove(force=True)
 

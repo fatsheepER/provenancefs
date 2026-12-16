@@ -1281,13 +1281,14 @@ class GitRuntime:
         self._container_cpu_ms_by_worker: dict[str, int] = {}
 
     def _record_container_cpu(self, worker_id: str, container: AgentContainer, *, docker_bin: str) -> None:
-        if getattr(container, "_cpu_collected", False):
-            return
+        with self._lock:
+            if getattr(container, "_cpu_collected", False):
+                return
+            container._cpu_collected = True  # type: ignore[attr-defined]
         from pf_runner.ledger import collect_container_cpu_ms
 
         cid = getattr(container, "container_id", None) or getattr(container, "name", None)
         ms = collect_container_cpu_ms(cid, docker_bin=docker_bin)
-        container._cpu_collected = True  # type: ignore[attr-defined]
         if ms is not None:
             with self._lock:
                 self._container_cpu_ms_by_worker[worker_id] = (

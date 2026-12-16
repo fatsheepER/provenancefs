@@ -1424,3 +1424,497 @@ def test_real_historical_run_copy_matches_tb4_r3_1_1_spec(tmp_path: Path) -> Non
     assert summary.pf_evidence is not None
     assert summary.traceability["all_attempts_have_body"] is True
     assert _BANNED_HEURISTIC_KEYS.isdisjoint(_walk_keys(summary.to_dict()))
+
+
+# ---------------------------------------------------------------------------
+# 8. Verifier Regression Suite (Findings #1-#5 from #16)
+# ---------------------------------------------------------------------------
+
+
+def test_verifier_f1_at_base_container_cpu_collected_before_remove_no_double_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: `--at-base` container CPU is captured BEFORE `remove(force=True)` without double-counting."""
+    import pf_runner.ledger as ledger_mod
+    import pf_runner.pf_runtime as pf_rt_mod
+    from pf_plugins.harbor.adapter import HarborAdapter
+    from pf_runner.pf_runtime import PFRuntime, make_container_at_base_runner
+
+    events: list[str] = []
+    created_ctrs: list[Any] = []
+
+    class _FakeContainer:
+        def __init__(self, cfg: Any = None, *, docker_bin: str = "docker", cid: str | None = None, name: str | None = None) -> None:
+            self.cfg = cfg
+            self.docker_bin = docker_bin
+            self.container_id = cid or f"cid-atbase-{len(created_ctrs) + 1}"
+            self.name = name or (getattr(cfg, "container_name", None) or "tb4-r3-pf-atbase")
+            self.removed = False
+            created_ctrs.append(self)
+
+        def start(self) -> _FakeContainer:
+            return self
+
+        def remove(self, force: bool = False) -> None:
+            assert force is True
+            events.append(f"remove:{self.container_id}")
+            self.removed = True
+
+    class _FakeSnap:
+        def __init__(self, _store_path: Path, _pub: int, mountpoint: Path, **_kwargs: Any) -> None:
+            self.mountpoint = mountpoint
+
+        def start(self) -> _FakeSnap:
+            self.mountpoint.mkdir(parents=True, exist_ok=True)
+            return self
+
+        def stop(self) -> None:
+            pass
+
+    def _fake_exec(*_args: Any, **_kwargs: Any) -> Any:
+        return pf_rt_mod._AtBaseExecResult(0, b"ok\n", b"", 12, timed_out=False, cancelled=False)
+
+    def _fake_collect_cpu(cid_or_name: str | None, *, docker_bin: str = "docker") -> int | None:
+        assert docker_bin == "docker"
+        for c in created_ctrs:
+            if cid_or_name in (c.container_id, c.name):
+                assert not c.removed, "collect_container_cpu_ms called AFTER container.remove()!"
+                events.append(f"cpu:{c.container_id}")
+                return 420 if c.container_id == "cid-atbase-close" else 750
+        return None
+
+    monkeypatch.setattr(pf_rt_mod, "MountedSnapshot", _FakeSnap)
+    monkeypatch.setattr(pf_rt_mod, "AgentContainer", _FakeContainer)
+    monkeypatch.setattr(pf_rt_mod, "_exec_in_ephemeral_container", _fake_exec)
+    monkeypatch.setattr(ledger_mod, "collect_container_cpu_ms", _fake_collect_cpu)
+
+    seed = tmp_path / "seed_ab"
+    seed.mkdir()
+    (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    pf_state_dir = tmp_path / "pf-state"
+    store = Store.initialize(pf_state_dir / STORE_DB_FILENAME, seed)
+    try:
+        # 1. Direct `make_container_at_base_runner` callback order check
+        runner = make_container_at_base_runner(
+            pf_state_dir=pf_state_dir,
+            run_id="TB4-R3-2.6-atbase-n1-PF-001",
+            worker_id="w1",
+            session_id="w1",
+            fuse_uid=1000,
+            fuse_gid=1000,
+            workdir="/workspace",
+            docker_image="busybox:latest",
+            on_container_created=lambda ctr, _r, _t: events.append(f"created:{ctr.container_id}"),
+            on_container_before_remove=lambda ctr: events.append(
+                f"before_remove:{ctr.container_id}:removed={ctr.removed}"
+            ),
+            on_container_removed=lambda ctr: events.append(f"removed:{ctr.container_id}:removed={ctr.removed}"),
+        )
+        res = runner(
+            store=store,
+            publication=1,
+            argv=["echo", "hi"],
+            command="echo hi",
+            cwd=".",
+            extra_env=None,
+            timeout=5.0,
+            stdin_bytes=None,
+            cancel_event=None,
+        )
+        assert res.returncode == 0
+        assert events == [
+            "created:cid-atbase-1",
+            "before_remove:cid-atbase-1:removed=False",
+            "remove:cid-atbase-1",
+            "removed:cid-atbase-1:removed=True",
+        ]
+
+        # 2. PFRuntime `_make_at_base_runner` + `close()` accumulate CPU with zero double-counting
+        events.clear()
+        task_dir = tmp_path / "task"
+        (task_dir / "environment").mkdir(parents=True)
+        (task_dir / "environment" / "Dockerfile").write_text("FROM busybox\nWORKDIR /workspace\n", encoding="utf-8")
+        (task_dir / "task.toml").write_text('version = "1.0"\nartifacts = []\n', encoding="utf-8")
+        (task_dir / "instruction.md").write_text("demo\n", encoding="utf-8")
+        adapter = HarborAdapter(docker_bin="docker")
+        spec = adapter.load_task(task_dir)
+        board = FreeCollabBoardService(
+            tmp_path / BOARD_DB_FILENAME,
+            run_id="TB4-R3-2.6-atbase-n3-PF-001",
+            worker_ids=["w1"],
+        )
+        try:
+            rt = PFRuntime(
+                run_dir=tmp_path / "run",
+                run_id="TB4-R3-2.6-atbase-n3-PF-001",
+                spec=spec,
+                adapter=adapter,
+                board=board,
+                board_rpc_dir=tmp_path / "run" / "board-rpc",
+                agent_image="busybox:latest",
+            )
+            rt_runner = rt._make_at_base_runner(
+                worker_id="w1",
+                session_id="w1",
+                fuse_uid=1000,
+                fuse_gid=1000,
+                effective_user=None,
+                effective_home=None,
+                ac_mounts=(),
+            )
+            res2 = rt_runner(
+                store=store,
+                publication=1,
+                argv=["echo", "ok"],
+                command="echo ok",
+                cwd=".",
+                extra_env=None,
+                timeout=5.0,
+                stdin_bytes=None,
+                cancel_event=None,
+            )
+            assert res2.returncode == 0
+            assert rt.collected_container_cpu_ms() == {"w1": 750}
+            assert events == ["cpu:cid-atbase-2", "remove:cid-atbase-2"]
+
+            # Simulate a lingering `--at-base` container swept up by `PFRuntime.close()`,
+            # plus the already-collected container (must NOT double-count!).
+            already_collected_ctr = created_ctrs[-1]
+            lingering = _FakeContainer(cid="cid-atbase-close", name="tb4-r3-pf-demo-w2-atbase-2")
+            rt._at_base_containers.add(already_collected_ctr)
+            rt._at_base_container_workers[already_collected_ctr] = "w1"
+            rt._at_base_containers.add(lingering)
+            rt._at_base_container_workers[lingering] = "w2"
+            rt.close()
+            assert lingering.removed is True
+            assert rt.collected_container_cpu_ms() == {"w1": 750, "w2": 420}
+        finally:
+            board.close()
+    finally:
+        store.close()
+
+
+def test_verifier_f2_revoked_acceptance_epoch_resolves_actual_trunk_ref(tmp_path: Path) -> None:
+    """F2: Revoked acceptance epochs never leak stale bindings/verifier_id into `trunk_provenance`."""
+    # PF arm: epoch 1 bound to pub:2 -> w1 publishes pub:3 revoking epoch 1 -> CAP_REACHED unfinalized.
+    pf_dir = tmp_path / "TB4-R3-2.6-revoked-n3-PF-001"
+    pf_dir.mkdir()
+    seed = tmp_path / "seed_rev"
+    seed.mkdir()
+    (seed / "a.py").write_text("X = 1\n", encoding="utf-8")
+    store = Store.initialize(pf_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME, seed)
+    for w in ("w1", "w2", "w3"):
+        store.dispatch(w, worker_id=w)
+    v1 = View(store, "w1")
+    fh = v1.open("a.py", os.O_WRONLY | os.O_TRUNC, os.getpid())
+    v1.write(fh, b"X = 2\n", 0, os.getpid())
+    v1.release(fh, os.getpid())
+    pub2 = publish(store, "w1", "pub 2", ["a.py"])
+    assert pub2.publication == 2
+
+    board = FreeCollabBoardService(
+        pf_dir / BOARD_DB_FILENAME,
+        run_id="TB4-R3-2.6-revoked-n3-PF-001",
+        worker_ids=["w1", "w2", "w3"],
+        get_trunk_version_fn=lambda: "pub:2",
+    )
+    board.declare_ready("w1")
+    board.declare_ready("w2")
+    board.declare_ready("w3")
+    # w1 publishes pub:3 -> revokes epoch 1!
+    fh2 = v1.open("a.py", os.O_WRONLY | os.O_TRUNC, os.getpid())
+    v1.write(fh2, b"X = 3\n", 0, os.getpid())
+    v1.release(fh2, os.getpid())
+    pub3 = publish(store, "w1", "pub 3", ["a.py"])
+    assert pub3.publication == 3
+    board.record_trunk_publish("w1", "pub:3", summary="new pub revokes epoch 1")
+    board.close()
+    store.close()
+
+    for w in ("w1", "w2", "w3"):
+        _record_basic_session(pf_dir, w, usage_payloads=[{"input_tokens": 1000, "output_tokens": 100, "cost": 0.01}])
+
+    # Even if RunState carried stale pre-revocation fields, board's revoked epoch takes precedence!
+    st_pf = RunState(
+        run_id="TB4-R3-2.6-revoked-n3-PF-001",
+        task_slug="revoked",
+        arm=Arm.PF,
+        mode=RunMode.FREE_COLLAB,
+        status=RunStatus.CAP_REACHED,
+        pause_reason=PauseReason.WALL_TIMEOUT,
+        workers_count=3,
+        model="gpt-6.2-sol",
+        provider="openai",
+        git_commit_short="8242364",
+        started_at="2026-12-16T04:00:00Z",
+        ended_at="2026-12-16T04:10:00Z",
+        board_protocol=str(BoardProtocol.FREE_COLLAB),
+        verifier_id="w3",
+        acceptance_epoch=1,
+        bound_trunk_version="pub:2",
+        workers=tuple(WorkerStateSnapshot(worker_id=w, session_id=w, status=WorkerStatus.WAITING, turns=1) for w in ("w1", "w2", "w3")),
+    )
+    (pf_dir / RUN_STATE_FILENAME).write_text(st_pf.to_json(), encoding="utf-8")
+    summary_pf = collect_summary_metrics(pf_dir)
+    tp = summary_pf.trunk_provenance
+    assert tp["finalized"] is False
+    assert tp["verifier_id"] is None
+    assert tp["acceptance_epoch"] is None
+    assert tp["bound_trunk_version"] is None
+    assert tp["final_trunk_ref"] == "pub:3"
+    assert tp["latest_publication_id"] == 3
+
+    # Git arm: revoked epoch resolves to actual bare.git HEAD SHA rather than stale bound SHA.
+    git_dir = tmp_path / "TB4-R3-2.6-revoked-n3-Git-001"
+    git_dir.mkdir()
+    actual_sha = _init_bare_git_trunk(git_dir)
+    stale_sha = "0" * 40
+    board_g = FreeCollabBoardService(
+        git_dir / BOARD_DB_FILENAME,
+        run_id="TB4-R3-2.6-revoked-n3-Git-001",
+        worker_ids=["w1", "w2", "w3"],
+        get_trunk_version_fn=lambda: stale_sha,
+    )
+    board_g.declare_ready("w1")
+    board_g.declare_ready("w2")
+    board_g.declare_ready("w3")
+    board_g.record_trunk_publish("w1", actual_sha, summary="updated main")
+    board_g.close()
+    for w in ("w1", "w2", "w3"):
+        _record_basic_session(git_dir, w, usage_payloads=[{"input_tokens": 1000, "output_tokens": 100, "cost": 0.01}])
+    st_g = RunState(
+        run_id="TB4-R3-2.6-revoked-n3-Git-001",
+        task_slug="revoked",
+        arm=Arm.GIT,
+        mode=RunMode.FREE_COLLAB,
+        status=RunStatus.CAP_REACHED,
+        pause_reason=PauseReason.WALL_TIMEOUT,
+        workers_count=3,
+        model="gpt-6.2-sol",
+        provider="openai",
+        git_commit_short="8242364",
+        started_at="2026-12-16T04:00:00Z",
+        ended_at="2026-12-16T04:10:00Z",
+        board_protocol=str(BoardProtocol.FREE_COLLAB),
+        workers=tuple(WorkerStateSnapshot(worker_id=w, session_id=w, status=WorkerStatus.WAITING, turns=1) for w in ("w1", "w2", "w3")),
+    )
+    (git_dir / RUN_STATE_FILENAME).write_text(st_g.to_json(), encoding="utf-8")
+    tp_g = collect_summary_metrics(git_dir).trunk_provenance
+    assert tp_g["finalized"] is False
+    assert tp_g["verifier_id"] is None
+    assert tp_g["bound_trunk_version"] is None
+    assert tp_g["final_trunk_ref"] == actual_sha
+
+
+def test_verifier_f3_shutdown_interrupted_worker_preserves_team_retry_wait_ms(tmp_path: Path) -> None:
+    """F3: Peer shutdown `interrupted` cancellation (`confirmed_zero`) does not wipe out team `retry_wait_ms`."""
+    run_dir = tmp_path / "TB4-R3-2.6-retry-n3-Git-001"
+    run_dir.mkdir()
+
+    # w1: 1 retry with recorded retry_wait_done=2000ms + 1 ok turn.
+    with archive(run_dir / WORKERS_DIRNAME / "w1") as db1, db1:
+        a1, _ = start_attempt(db1, "lid_1", encode({"messages": [{"role": "user", "content": "hi"}]}), {"provider": "openai", "model": "gpt-6.2-sol"})
+        finish_attempt(db1, a1, 0.3, "error", {"http_status": 429}, error="429")
+        event(db1, "retry_wait", {"physical_attempt": a1, "retry": 1, "seconds": 2.0})
+        event(db1, "retry_wait_done", {"physical_attempt": a1, "retry": 1, "planned_seconds": 2.0, "actual_wait_ms": 2000})
+        a2, _ = start_attempt(db1, "lid_1", encode({"messages": [{"role": "user", "content": "hi"}]}), {"provider": "openai", "model": "gpt-6.2-sol"})
+        finish_attempt(db1, a2, 1.0, "ok", {"http_status": 200, "model": "gpt-6.2-sol", "usage": {"input_tokens": 1000, "output_tokens": 100, "cost": 0.01}}, response={"role": "assistant", "content": "ok"})
+        save(db1, {"phase": "complete", "turns": 1, "total_tokens": 1100})
+
+    # w2: 1 ok turn + 1 shutdown `interrupted` cancellation (confirmed zero usage, 0 retries).
+    with archive(run_dir / WORKERS_DIRNAME / "w2") as db2, db2:
+        b1, _ = start_attempt(db2, "lid_2a", encode({"messages": [{"role": "user", "content": "hi"}]}), {"provider": "openai", "model": "gpt-6.2-sol"})
+        finish_attempt(db2, b1, 1.0, "ok", {"http_status": 200, "model": "gpt-6.2-sol", "usage": {"input_tokens": 900, "output_tokens": 90, "cost": 0.009}}, response={"role": "assistant", "content": "ok"})
+        b2, _ = start_attempt(db2, "lid_2b", encode({"messages": [{"role": "user", "content": "next"}]}), {"provider": "openai", "model": "gpt-6.2-sol"})
+        finish_attempt(
+            db2,
+            b2,
+            0.05,
+            "interrupted",
+            {"http_status": None, "confirmed_zero_usage": True, "zero_usage_reason": "cancelled_before_dispatch"},
+            error="shutdown",
+        )
+        save(db2, {"phase": "paused", "turns": 1, "total_tokens": 990})
+        w2_sum = summarize_session_usage(db2)
+        assert w2_sum.retry_wait_ms == 0
+
+    _record_basic_session(run_dir, "w3", usage_payloads=[{"input_tokens": 800, "output_tokens": 80, "cost": 0.008}])
+
+    st = RunState(
+        run_id="TB4-R3-2.6-retry-n3-Git-001",
+        task_slug="retry",
+        arm=Arm.GIT,
+        mode=RunMode.FREE_COLLAB,
+        status=RunStatus.COMPLETED,
+        workers_count=3,
+        model="gpt-6.2-sol",
+        provider="openai",
+        git_commit_short="8242364",
+        started_at="2026-12-16T05:00:00Z",
+        ended_at="2026-12-16T05:02:00Z",
+        board_protocol=str(BoardProtocol.FREE_COLLAB),
+        workers=tuple(WorkerStateSnapshot(worker_id=w, session_id=w, status=WorkerStatus.DONE, turns=1) for w in ("w1", "w2", "w3")),
+    )
+    (run_dir / RUN_STATE_FILENAME).write_text(st.to_json(), encoding="utf-8")
+    summary = collect_summary_metrics(run_dir)
+    assert summary.cost_timing.retry_wait_ms == 2000
+    assert summary.cost_timing.confirmed_zero_attempts == 1
+
+
+def test_verifier_f4_verifier_runtime_excluded_from_accumulated_wall_ms_and_offline_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F4: Harbor verifier runtime does not inflate `accumulated_wall_ms`; live and offline wall clock match."""
+    import time as time_mod
+    from types import SimpleNamespace
+
+    import pf_runner.orchestrator as orch_mod
+    from pf_plugins.harbor.adapter import VerificationResult
+    from pf_runner.contracts import load_run_config
+    from pf_runner.orchestrator import MultiWorkerOrchestrator, RunConfig
+    from pf_runner.single_agent import run_single_agent
+
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    (task_dir / "task.toml").write_text('version = "1.0"\n', encoding="utf-8")
+    (task_dir / "instruction.md").write_text("Solve task\n", encoding="utf-8")
+    spec = SimpleNamespace(
+        slug="wall-parity",
+        task_dir=task_dir,
+        instruction_text="Solve task",
+        workdir="/workspace",
+        artifacts=(),
+    )
+
+    class _SlowAdapter:
+        docker_bin = "docker"
+
+        def load_task(self, _path: Path) -> Any:
+            return spec
+
+        def verify_workspace(self, *_args: Any, **_kwargs: Any) -> VerificationResult:
+            time_mod.sleep(0.30)
+            return VerificationResult(reward=1.0, verified=True, exit_code=0)
+
+    # 1. Single-agent runner (`use_local_workspace=True`) with slow verifier (300ms sleep).
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    def _fast_transport(_p: Provider, _sid: str, _body: str, observed: dict[str, Any]) -> dict[str, Any]:
+        observed["http_status"] = 200
+        observed["done"] = True
+        observed["model"] = "gpt-6.2-sol"
+        observed["finish"] = "stop"
+        observed["usage"] = {"input_tokens": 500, "output_tokens": 50, "cost": 0.005}
+        return {"role": "assistant", "content": "done"}
+
+    def _slow_single_verifier(_ws: Path) -> VerificationResult:
+        time_mod.sleep(0.30)
+        return VerificationResult(reward=1.0, verified=True, exit_code=0)
+
+    single_run_dir = tmp_path / "single-run"
+    single_res = run_single_agent(
+        task_dir=task_dir,
+        arm=Arm.GIT,
+        run_dir=single_run_dir,
+        run_id="TB4-R3-2.6-wall-n1-Git-001",
+        provider=Provider.opencode_deepseek_v41_flash(max_retries=0),
+        use_local_workspace=True,
+        seed_dir_override=seed_dir,
+        transport=_fast_transport,
+        wait=lambda _: None,
+        adapter=_SlowAdapter(),  # type: ignore[arg-type]
+        verifier_fn=_slow_single_verifier,
+    )
+    single_cfg = load_run_config(single_run_dir)
+    assert single_cfg is not None
+    single_offline = collect_summary_metrics(single_run_dir)
+    assert single_cfg["accumulated_wall_ms"] == single_res.summary.cost_timing.wall_clock_ms
+    assert single_offline.cost_timing.wall_clock_ms == single_res.summary.cost_timing.wall_clock_ms
+    assert single_offline.cost_timing.active_wall_clock_ms == single_res.summary.cost_timing.active_wall_clock_ms
+    # Active wall clock was frozen BEFORE the 300ms verifier sleep.
+    assert single_res.summary.cost_timing.wall_clock_ms < 250
+
+    # 2. MultiWorkerOrchestrator with slow verifier (300ms sleep).
+    class _FakeRuntime:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def prepare(self, _worker_ids: Any) -> None:
+            pass
+
+        def start_worker(self, wid: str) -> Any:
+            return type(
+                "_H",
+                (),
+                {
+                    "worker_id": wid,
+                    "session_id": wid,
+                    "container_name": f"ctr-{wid}",
+                    "workspace": type("_W", (), {"identity": {"kind": "fake"}, "compaction_status": lambda self: "", "call": lambda self, n, a: {"exit_code": 0}})(),
+                    "compaction_snapshot": lambda self: "",
+                    "is_container_alive": lambda self: True,
+                },
+            )()
+
+        def workspace_prompt(self) -> str:
+            return "ws"
+
+        def freeze_trunk(self, _reason: str = "") -> None:
+            pass
+
+        def stop_worker_containers(self, _wids: Any) -> None:
+            pass
+
+        def checkpoint_state(self) -> None:
+            pass
+
+        def export_trunk(self, dest: Path) -> Path:
+            dest.mkdir(parents=True, exist_ok=True)
+            return dest
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(orch_mod, "GitRuntime", _FakeRuntime)
+
+    def _fake_run_session(_dir: Any, _prov: Any, _ws: Any, **_kw: Any) -> dict[str, Any]:
+        return {"turns": 1, "total_tokens": 500, "phase": "complete", "pause": None, "warnings": []}
+
+    monkeypatch.setattr(orch_mod, "run_session", _fake_run_session)
+
+    orch_run_dir = tmp_path / "orch-run"
+    orch = MultiWorkerOrchestrator(
+        RunConfig(
+            task_dir=task_dir,
+            arm=Arm.GIT,
+            run_dir=orch_run_dir,
+            run_id="TB4-R3-2.6-wall-n1-Git-002",
+            provider=Provider.opencode_deepseek_v41_flash(max_retries=0),
+            workers_count=1,
+            wall_timeout_sec=1,
+            skip_verifier=False,
+            watchdog_interval_sec=0.05,
+        ),
+        adapter=_SlowAdapter(),  # type: ignore[arg-type]
+    )
+    orch_res = orch.run()
+    orch_cfg = load_run_config(orch_run_dir)
+    assert orch_cfg is not None
+    orch_offline = collect_summary_metrics(orch_run_dir)
+    assert orch_cfg["accumulated_wall_ms"] == orch_res.summary.cost_timing.wall_clock_ms
+    assert orch_offline.cost_timing.wall_clock_ms == orch_res.summary.cost_timing.wall_clock_ms
+    assert orch_offline.cost_timing.active_wall_clock_ms == orch_res.summary.cost_timing.active_wall_clock_ms
+
+
+def test_verifier_f5_pf_cwd_global_flag_cli_tokenizer() -> None:
+    """F5: `pf --cwd DIR <subcmd>` and `pf --cwd=DIR <subcmd>` parse the real subcommand."""
+    cmd = "pf --cwd sub status && pf --cwd=other diff && pf --json --cwd sub/dir publish -m 'ok'"
+    assert extract_shell_cli_invocations(cmd) == [
+        ("pf", "status"),
+        ("pf", "diff"),
+        ("pf", "publish"),
+    ]

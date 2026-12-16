@@ -1470,12 +1470,18 @@ class MultiWorkerOrchestrator:
             **extra_kwargs,
         )
 
-    def _persist_run_config(self, *, state_checksum: str | None = None) -> None:
+    def _persist_run_config(
+        self,
+        *,
+        state_checksum: str | None = None,
+        accumulated_wall_ms: int | None = None,
+    ) -> None:
         if state_checksum is None:
             state_path = self.run_dir / RUN_STATE_FILENAME
             if state_path.is_file():
                 state_checksum = _sha256_bytes(state_path.read_bytes())
         persisted_wall_timeout = self._persisted_wall_timeout_sec()
+        eff_wall_ms = accumulated_wall_ms if accumulated_wall_ms is not None else self._current_wall_ms()
         ctr_cpu_map = self._merged_container_cpu_ms_by_worker()
         cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
@@ -1528,7 +1534,7 @@ class MultiWorkerOrchestrator:
             "max_total_tokens": self.config.max_total_tokens,
             "compact_threshold_tokens": self.config.compact_threshold_tokens,
             "compact_tail_tokens": self.config.compact_tail_tokens,
-            "accumulated_wall_ms": self._current_wall_ms(),
+            "accumulated_wall_ms": eff_wall_ms,
             "state_checksum": state_checksum,
             "updated_at": utc_now_iso(),
         }
@@ -1543,10 +1549,18 @@ class MultiWorkerOrchestrator:
             )
         write_run_config(self.run_dir, cfg_payload)
 
-    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
+    def _persist_run_state_snapshot(
+        self,
+        state: RunState,
+        *,
+        accumulated_wall_ms: int | None = None,
+    ) -> RunState:
         raw_state = state.to_json()
         _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
-        self._persist_run_config(state_checksum=_sha256_bytes(raw_state.encode("utf-8")))
+        self._persist_run_config(
+            state_checksum=_sha256_bytes(raw_state.encode("utf-8")),
+            accumulated_wall_ms=accumulated_wall_ms,
+        )
         return state
 
     def _persist_state(
@@ -4082,14 +4096,17 @@ class MultiWorkerOrchestrator:
                     json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
                 )
 
-            self._persist_run_config()
+            self._persist_run_config(accumulated_wall_ms=wall_clock_ms)
             summary, summary_path = write_summary_metrics(
                 self.run_dir,
                 run_state=pending_final_state,
                 verification=verification,
                 wall_clock_ms=wall_clock_ms,
             )
-            final_state = self._persist_run_state_snapshot(pending_final_state)
+            final_state = self._persist_run_state_snapshot(
+                pending_final_state,
+                accumulated_wall_ms=wall_clock_ms,
+            )
         except BaseException:
             fatal_error = True
             raise

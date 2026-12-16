@@ -805,12 +805,18 @@ class _SingleAgentRunner:
     def _current_host_runner_cpu_ms(self) -> int:
         return self._prev_host_runner_cpu_ms + max(0, host_process_cpu_ms() - self._segment_host_cpu_baseline_ms)
 
-    def _persist_run_config(self, *, state_checksum: str | None = None) -> None:
+    def _persist_run_config(
+        self,
+        *,
+        state_checksum: str | None = None,
+        accumulated_wall_ms: int | None = None,
+    ) -> None:
         if state_checksum is None:
             state_path = self.run_dir / RUN_STATE_FILENAME
             if state_path.is_file():
                 state_checksum = _sha256_bytes(state_path.read_bytes())
         persisted_wall_timeout = self._persisted_wall_timeout_sec()
+        eff_wall_ms = accumulated_wall_ms if accumulated_wall_ms is not None else self._current_wall_ms()
         cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
             "mode": RunMode.SINGLE.value,
@@ -864,7 +870,7 @@ class _SingleAgentRunner:
                 sum(self._container_cpu_ms_by_worker.values()) if self._container_cpu_ms_by_worker else None
             ),
             "host_runner_cpu_ms": self._current_host_runner_cpu_ms(),
-            "accumulated_wall_ms": self._current_wall_ms(),
+            "accumulated_wall_ms": eff_wall_ms,
             "state_checksum": state_checksum,
             "updated_at": utc_now_iso(),
         }
@@ -876,10 +882,18 @@ class _SingleAgentRunner:
             )
         write_run_config(self.run_dir, cfg_payload)
 
-    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
+    def _persist_run_state_snapshot(
+        self,
+        state: RunState,
+        *,
+        accumulated_wall_ms: int | None = None,
+    ) -> RunState:
         raw_state = state.to_json()
         _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
-        self._persist_run_config(state_checksum=_sha256_bytes(raw_state.encode("utf-8")))
+        self._persist_run_config(
+            state_checksum=_sha256_bytes(raw_state.encode("utf-8")),
+            accumulated_wall_ms=accumulated_wall_ms,
+        )
         return state
 
     def _persist_state(
@@ -1359,6 +1373,21 @@ class _SingleAgentRunner:
         pf_trunk_frozen = threading.Event()
         pf_freeze_reason = ""
 
+        def _record_container_cpu(ctr: AgentContainer) -> None:
+            with at_base_lock:
+                if getattr(ctr, "_cpu_collected", False):
+                    return
+                ctr._cpu_collected = True  # type: ignore[attr-defined]
+            ctr_cpu_ms = collect_container_cpu_ms(
+                getattr(ctr, "container_id", None) or getattr(ctr, "name", None),
+                docker_bin=getattr(self.adapter, "docker_bin", "docker"),
+            )
+            if ctr_cpu_ms is not None:
+                with at_base_lock:
+                    self._container_cpu_ms_by_worker[self.worker_id] = (
+                        self._container_cpu_ms_by_worker.get(self.worker_id, 0) + ctr_cpu_ms
+                    )
+
         def _cleanup_at_base_containers() -> None:
             with at_base_lock:
                 ctrs = list(at_base_containers)
@@ -1373,6 +1402,7 @@ class _SingleAgentRunner:
                         runs_as_root=ab_root,
                         timeout_sec=3.0,
                     )
+                _record_container_cpu(ab_ctr)
                 with contextlib.suppress(Exception):
                     ab_ctr.remove(force=True)
 
@@ -1418,14 +1448,7 @@ class _SingleAgentRunner:
                                 host_gid=host_gid,
                                 timeout_sec=3.0,
                             )
-            ctr_cpu_ms = collect_container_cpu_ms(
-                getattr(container, "container_id", None) or getattr(container, "name", None),
-                docker_bin=getattr(self.adapter, "docker_bin", "docker"),
-            )
-            if ctr_cpu_ms is not None:
-                self._container_cpu_ms_by_worker[self.worker_id] = (
-                    self._container_cpu_ms_by_worker.get(self.worker_id, 0) + ctr_cpu_ms
-                )
+            _record_container_cpu(container)
             with contextlib.suppress(Exception):
                 container.remove(force=True)
             container_removed = True
@@ -1718,6 +1741,7 @@ class _SingleAgentRunner:
                         allow_internet=self.config.allow_internet,
                         ac_mounts=ac_mounts,
                         on_container_created=_on_at_base_created,
+                        on_container_before_remove=_record_container_cpu,
                         on_container_removed=_on_at_base_removed,
                     )
 
@@ -2155,6 +2179,10 @@ class _SingleAgentRunner:
                 _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
             _checkpoint_sqlite_wal(self.session_db)
 
+            # Freeze active wall clock BEFORE separate Harbor verification so live summary.json,
+            # run_config.json["accumulated_wall_ms"], and offline recomputation match identically.
+            wall_clock_ms = self._current_wall_ms()
+
             # Run clean separate Harbor verifier (or injected verifier_fn) on live exported workspace.
             if final_ws_exported and not self.config.skip_verifier:
                 verifier_root = self.run_dir / VERIFIER_DIRNAME
@@ -2191,7 +2219,6 @@ class _SingleAgentRunner:
                     )
 
             ended_at = utc_now_iso()
-            wall_clock_ms = self._current_wall_ms()
             if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
                 self._hold_count += 1
                 self._hold_counted_this_segment = True
@@ -2214,14 +2241,17 @@ class _SingleAgentRunner:
                 pause_reason=pause_reason,
                 ended_at=ended_at,
             )
-            self._persist_run_config()
+            self._persist_run_config(accumulated_wall_ms=wall_clock_ms)
             summary, summary_path = write_summary_metrics(
                 self.run_dir,
                 run_state=pending_final_state,
                 verification=verification,
                 wall_clock_ms=wall_clock_ms,
             )
-            final_state = self._persist_run_state_snapshot(pending_final_state)
+            final_state = self._persist_run_state_snapshot(
+                pending_final_state,
+                accumulated_wall_ms=wall_clock_ms,
+            )
         except BaseException:
             fatal_error = True
             raise

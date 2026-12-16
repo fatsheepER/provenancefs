@@ -945,6 +945,7 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     cancelled_request_ms = 0
     ok_turns = 0
     failed = 0
+    retryable_failed = 0
     attempts_total = 0
     exact_usage_attempts = 0
     failed_exact_attempts = 0
@@ -1146,6 +1147,8 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
                 unknown_usage_attempts += 1
         else:
             failed += 1
+            if status not in ("interrupted", "cancelled") and not is_confirmed_zero:
+                retryable_failed += 1
             if has_exact_usage:
                 exact_usage_attempts += 1
                 failed_exact_attempts += 1
@@ -1232,7 +1235,7 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     elif cost_complete:
         pricing_source = "provider_reported_usage_cost"
 
-    retry_wait_ms = _summarize_retry_wait_ms(db, failed_attempts=failed)
+    retry_wait_ms = _summarize_retry_wait_ms(db, failed_attempts=retryable_failed)
 
     return SessionUsageSummary(
         retained_input_tokens=retained_in,
