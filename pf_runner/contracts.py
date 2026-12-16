@@ -35,6 +35,8 @@ RUN_STATE_SCHEMA_VERSION = "pf.run_state.v1"
 RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 SUMMARY_SCHEMA_VERSION = "pf.summary.v1"
 BOARD_SCHEMA_VERSION = "pf.board.v1"
+BOARD_SCHEMA_VERSION_V2 = "pf.board.v2"
+BOARD_PROTOCOL_ENV = "PF_BOARD_PROTOCOL"
 RECOVERY_TAX_SCHEMA_VERSION = "pf.recovery_tax.v1"
 
 RUN_STATE_FILENAME = "run_state.json"
@@ -86,6 +88,7 @@ DEFAULT_WALL_TIMEOUT_SEC = 3600
 DEFAULT_MAX_TOTAL_TOKENS = 300_000_000
 DEFAULT_COMPACT_TAIL_TOKENS = 16_000
 DEFAULT_BOARD_NOTE_MAX_CHARS = 1200
+DEFAULT_MAX_ALL_WAITING_NUDGES = 3
 INTEGRATION_TASK_TAG = "[INTEGRATION]"
 
 STANDARD_RUN_ID_RE = re.compile(
@@ -97,6 +100,12 @@ RUNNER_REQUIRED_TABLES: dict[str, dict[str, frozenset[str]]] = {
     "board": {
         "tasks": frozenset({"id", "title", "status", "claimed_by", "created_at", "updated_at"}),
         "events": frozenset({"id", "ts", "worker_id", "action", "task_id"}),
+    },
+    "board_v2": {
+        "meta": frozenset({"key", "value"}),
+        "members": frozenset({"worker_id", "state", "wait_since_seq", "last_acked_seq", "updated_at"}),
+        "notes": frozenset({"id", "event_seq", "ts", "worker_id", "step_index", "body"}),
+        "events": frozenset({"id", "ts", "step_index", "worker_id", "action"}),
     },
     "session": {
         "attempts": frozenset({"id", "logical_id", "started", "status", "charge_for_fuse"}),
@@ -120,12 +129,20 @@ class Arm(StrEnum):
 
 
 class RunMode(StrEnum):
-    """Execution mode covering Track A multi-agent, single-agent, and Track B fork interfaces."""
+    """Execution mode covering free-collab, legacy Track A, single-agent, and Track B fork interfaces."""
 
+    FREE_COLLAB = "free-collab"
     TRACK_A = "track-a"
     SINGLE = "single"
     SILENT_PREFIX = "silent-prefix"
     RESUME_FORK = "resume-fork"
+
+
+class BoardProtocol(StrEnum):
+    """Coordination board protocol version persisted in `board.sqlite3` and run metadata."""
+
+    FREE_COLLAB = "free-collab"
+    CLAIM_BOARD = "claim-board"
 
 
 class RunStatus(StrEnum):
@@ -145,10 +162,31 @@ class WorkerStatus(StrEnum):
 
     WAITING = "waiting"
     RUNNING = "running"
+    READY = "ready"
+    VERIFYING = "verifying"
+    PAUSED = "paused"
     HOLD = "hold"
     ISOLATED = "isolated"
     DONE = "done"
     FAILED = "failed"
+
+
+class MemberLogicalState(StrEnum):
+    """Explicit collaborative member state persisted in `board.sqlite3:members.state` (`pf.board.v2`)."""
+
+    WORKING = "working"
+    WAITING = "waiting"
+    READY = "ready"
+    VERIFYING = "verifying"
+    ISOLATED = "isolated"
+
+
+class BoardGlobalPhase(StrEnum):
+    """Global coordination phase persisted in `board.sqlite3:meta.global_phase` (`pf.board.v2`)."""
+
+    RUNNING = "running"
+    VERIFYING = "verifying"
+    FINALIZED = "finalized"
 
 
 class PauseReason(StrEnum):
@@ -161,12 +199,13 @@ class PauseReason(StrEnum):
     CONTEXT_LENGTH = "context_length"
     WORKSPACE_ERROR = "workspace_error"
     WORKER_ISOLATED = "worker_isolated"
+    ALL_WAITING_DEADLOCK = "all_waiting_deadlock"
     OPERATOR_STOP = "operator_stop"
     CONFIGURATION = "configuration"
 
 
 class BoardAction(StrEnum):
-    """Deterministic attachment-free task board actions."""
+    """Legacy deterministic attachment-free claim-board actions (`pf.board.v1`)."""
 
     LIST = "list"
     POST = "post"
@@ -175,6 +214,17 @@ class BoardAction(StrEnum):
     CANCEL = "cancel"
     NOTE = "note"
     RELEASE = "release"
+    FINALIZE = "finalize"
+
+
+class FreeBoardAction(StrEnum):
+    """Free-collaboration attachment-free communication board actions (`pf.board.v2`)."""
+
+    STATUS = "status"
+    NOTE = "note"
+    WAIT = "wait"
+    READY = "ready"
+    WAKE = "wake"
     FINALIZE = "finalize"
 
 
@@ -348,6 +398,8 @@ class WorkerStateSnapshot:
     container_name: str | None = None
     pause_reason: PauseReason | None = None
     active_task_id: str | None = None
+    logical_state: str | None = None
+    ready_trunk_version: str | None = None
     turns: int = 0
     total_tokens: int = 0
     updated_at: str = field(default_factory=utc_now_iso)
@@ -357,7 +409,7 @@ class WorkerStateSnapshot:
         validate_identifier(self.session_id, field_name="session_id")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "worker_id": self.worker_id,
             "session_id": self.session_id,
             "status": str(self.status),
@@ -368,6 +420,11 @@ class WorkerStateSnapshot:
             "total_tokens": self.total_tokens,
             "updated_at": self.updated_at,
         }
+        if self.logical_state is not None:
+            payload["logical_state"] = self.logical_state
+        if self.ready_trunk_version is not None:
+            payload["ready_trunk_version"] = self.ready_trunk_version
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkerStateSnapshot:
@@ -379,6 +436,8 @@ class WorkerStateSnapshot:
             container_name=data.get("container_name"),
             pause_reason=PauseReason(raw_pause) if raw_pause else None,
             active_task_id=data.get("active_task_id"),
+            logical_state=data.get("logical_state"),
+            ready_trunk_version=data.get("ready_trunk_version"),
             turns=int(data.get("turns", 0)),
             total_tokens=int(data.get("total_tokens", 0)),
             updated_at=str(data.get("updated_at") or utc_now_iso()),
@@ -406,6 +465,15 @@ class RunState:
     ended_at: str | None = None
     workers: tuple[WorkerStateSnapshot, ...] = ()
     warnings: tuple[IntegrityWarning, ...] = ()
+    board_protocol: str | None = None
+    board_phase: str | None = None
+    verifier_id: str | None = None
+    acceptance_epoch: int | None = None
+    bound_trunk_version: str | None = None
+    degraded: bool = False
+    available_workers_count: int | None = None
+    isolated_workers: tuple[str, ...] = ()
+    step_index: int | None = None
     schema_version: str = RUN_STATE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -419,7 +487,7 @@ class RunState:
             raise ValueError(f"max_total_tokens must be > 0: {self.max_total_tokens}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "run_id": self.run_id,
             "task_slug": self.task_slug,
@@ -439,6 +507,25 @@ class RunState:
             "workers": [w.to_dict() for w in self.workers],
             "warnings": [w.to_dict() for w in self.warnings],
         }
+        if self.board_protocol is not None:
+            payload["board_protocol"] = self.board_protocol
+        if self.board_phase is not None:
+            payload["board_phase"] = self.board_phase
+        if self.verifier_id is not None:
+            payload["verifier_id"] = self.verifier_id
+        if self.acceptance_epoch is not None:
+            payload["acceptance_epoch"] = self.acceptance_epoch
+        if self.bound_trunk_version is not None:
+            payload["bound_trunk_version"] = self.bound_trunk_version
+        if self.degraded:
+            payload["degraded"] = True
+        if self.available_workers_count is not None:
+            payload["available_workers_count"] = self.available_workers_count
+        if self.isolated_workers:
+            payload["isolated_workers"] = list(self.isolated_workers)
+        if self.step_index is not None:
+            payload["step_index"] = self.step_index
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
@@ -446,6 +533,9 @@ class RunState:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RunState:
         raw_pause = data.get("pause_reason")
+        raw_epoch = data.get("acceptance_epoch")
+        raw_avail = data.get("available_workers_count")
+        raw_step = data.get("step_index")
         return cls(
             schema_version=str(data.get("schema_version", RUN_STATE_SCHEMA_VERSION)),
             run_id=str(data["run_id"]),
@@ -465,6 +555,15 @@ class RunState:
             ended_at=data.get("ended_at"),
             workers=tuple(WorkerStateSnapshot.from_dict(w) for w in data.get("workers", ())),
             warnings=tuple(IntegrityWarning.from_dict(w) for w in data.get("warnings", ())),
+            board_protocol=data.get("board_protocol"),
+            board_phase=data.get("board_phase"),
+            verifier_id=data.get("verifier_id"),
+            acceptance_epoch=int(raw_epoch) if raw_epoch is not None else None,
+            bound_trunk_version=data.get("bound_trunk_version"),
+            degraded=bool(data.get("degraded", False)),
+            available_workers_count=int(raw_avail) if raw_avail is not None else None,
+            isolated_workers=tuple(str(w) for w in data.get("isolated_workers", ())),
+            step_index=int(raw_step) if raw_step is not None else None,
         )
 
     @classmethod
@@ -565,13 +664,22 @@ class CostTimingMetrics:
 
 @dataclass(frozen=True, slots=True)
 class CollaborationMetrics:
-    """Group 3: Board actions, trunk sync/publish counts, and merge conflicts."""
+    """Group 3: Board actions (legacy & free-collab), trunk sync/publish counts, and merge conflicts."""
 
     board_posts: int = 0
     board_claims: int = 0
     board_dones: int = 0
     board_releases: int = 0
     board_notes: int = 0
+    board_status_calls: int = 0
+    board_waits: int = 0
+    board_readies: int = 0
+    board_wakes: int = 0
+    board_finalize_attempts: int = 0
+    board_finalize_success: int = 0
+    verifier_assignments: int = 0
+    verifier_revocations: int = 0
+    all_waiting_breaks: int = 0
     trunk_syncs: int = 0
     trunk_publishes: int = 0
     merge_conflicts: int = 0
@@ -583,6 +691,15 @@ class CollaborationMetrics:
             "board_dones": self.board_dones,
             "board_releases": self.board_releases,
             "board_notes": self.board_notes,
+            "board_status_calls": self.board_status_calls,
+            "board_waits": self.board_waits,
+            "board_readies": self.board_readies,
+            "board_wakes": self.board_wakes,
+            "board_finalize_attempts": self.board_finalize_attempts,
+            "board_finalize_success": self.board_finalize_success,
+            "verifier_assignments": self.verifier_assignments,
+            "verifier_revocations": self.verifier_revocations,
+            "all_waiting_breaks": self.all_waiting_breaks,
             "trunk_syncs": self.trunk_syncs,
             "trunk_publishes": self.trunk_publishes,
             "merge_conflicts": self.merge_conflicts,
@@ -596,6 +713,15 @@ class CollaborationMetrics:
             board_dones=int(data.get("board_dones", 0)),
             board_releases=int(data.get("board_releases", 0)),
             board_notes=int(data.get("board_notes", 0)),
+            board_status_calls=int(data.get("board_status_calls", 0)),
+            board_waits=int(data.get("board_waits", 0)),
+            board_readies=int(data.get("board_readies", 0)),
+            board_wakes=int(data.get("board_wakes", 0)),
+            board_finalize_attempts=int(data.get("board_finalize_attempts", 0)),
+            board_finalize_success=int(data.get("board_finalize_success", 0)),
+            verifier_assignments=int(data.get("verifier_assignments", 0)),
+            verifier_revocations=int(data.get("verifier_revocations", 0)),
+            all_waiting_breaks=int(data.get("all_waiting_breaks", 0)),
             trunk_syncs=int(data.get("trunk_syncs", 0)),
             trunk_publishes=int(data.get("trunk_publishes", 0)),
             merge_conflicts=int(data.get("merge_conflicts", 0)),

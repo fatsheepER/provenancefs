@@ -463,19 +463,21 @@ def test_c11_board_binary_static_help_cancel_and_global_note_over_uds(tmp_path: 
     assert ldd_proc.returncode != 0 or "not a dynamic executable" in combined_ldd or "statically linked" in combined_ldd
     assert ".so" not in combined_ldd
 
-    # Local help (zero socket needed) surfaces `cancel` and taskless global `board note`.
-    top_help = subprocess.run([str(BOARD_BIN), "--help"], capture_output=True, text=True, check=True).stdout
+    # Legacy offline help (zero socket needed) surfaces `cancel` and taskless global `board note`.
+    legacy_env = {**os.environ, "PF_BOARD_PROTOCOL": "legacy"}
+    legacy_env.pop("PF_BOARD_SOCK", None)
+    top_help = subprocess.run([str(BOARD_BIN), "--help"], env=legacy_env, capture_output=True, text=True, check=True).stdout
     assert "cancel" in top_help
     assert 'board note "<msg>"' in top_help
 
-    note_help = subprocess.run([str(BOARD_BIN), "note", "--help"], capture_output=True, text=True, check=True).stdout
+    note_help = subprocess.run([str(BOARD_BIN), "note", "--help"], env=legacy_env, capture_output=True, text=True, check=True).stdout
     assert 'board note "<short broadcast>"' in note_help
     assert 'board note <task_id> "<message>"' in note_help
 
-    post_help = subprocess.run([str(BOARD_BIN), "post", "--help"], capture_output=True, text=True, check=True).stdout
+    post_help = subprocess.run([str(BOARD_BIN), "post", "--help"], env=legacy_env, capture_output=True, text=True, check=True).stdout
     assert 'board note "<short broadcast>"' in post_help
 
-    cancel_help = subprocess.run([str(BOARD_BIN), "cancel", "--help"], capture_output=True, text=True, check=True).stdout
+    cancel_help = subprocess.run([str(BOARD_BIN), "cancel", "--help"], env=legacy_env, capture_output=True, text=True, check=True).stdout
     assert "board cancel <task_id>" in cancel_help
     assert "--reason" in cancel_help
 

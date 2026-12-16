@@ -54,9 +54,9 @@ from pf_core.mount import is_user_allow_other_enabled
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
 from pf_plugins.harbor.spec import HarborTaskSpec
-from pf_runner.board import BoardService, dispatch_board_cli
+from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board_cli
 from pf_runner.compaction import build_git_workspace_snapshot, truncate_head_tail
-from pf_runner.contracts import Arm, utc_now_iso
+from pf_runner.contracts import BOARD_PROTOCOL_ENV, Arm, BoardProtocol, utc_now_iso
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -1131,7 +1131,7 @@ class GitRuntime:
         run_id: str,
         spec: HarborTaskSpec,
         adapter: HarborAdapter,
-        board: BoardService,
+        board: BoardService | FreeCollabBoardService,
         board_rpc_dir: Path,
         allow_internet: bool = False,
         host_user_fallback: bool | None = None,
@@ -1338,7 +1338,9 @@ class GitRuntime:
             return bounded
 
         def _board_list() -> str:
-            board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
+            is_free = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
+            argv = ["status"] if is_free else ["list"]
+            board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
             raw = board_resp.stdout.strip()
             bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
             return bounded
@@ -1386,16 +1388,22 @@ class GitRuntime:
                         info.workdir_mode, wd_uid, wd_gid, container_uid, container_gid
                     )
 
+            is_free_board = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
+            worker_board_rpc_dir = self.board_rpc_dir / worker_id
+            effective_board_rpc_dir = (
+                worker_board_rpc_dir if (is_free_board and worker_board_rpc_dir.is_dir()) else self.board_rpc_dir
+            )
             extra_mounts = (
                 MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                 MountSpec(source=str(self.git_rpc_dir), target=GIT_RPC_DIR, read_only=False),
-                MountSpec(source=str(self.board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
+                MountSpec(source=str(effective_board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
             )
             extra_env: dict[str, str] = {
                 "PATH": f"{CONTAINER_BIN_DIR}:{self._image_path}",
                 "PF_WORKER_ID": worker_id,
                 PF_SESSION_ENV: session_id,
                 BOARD_RPC_SOCK_ENV: BOARD_RPC_SOCK,
+                BOARD_PROTOCOL_ENV: "free" if is_free_board else "legacy",
             }
             if effective_home is not None:
                 extra_env["HOME"] = effective_home

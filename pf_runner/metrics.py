@@ -26,6 +26,7 @@ from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind
 from pf_plugins.harbor.results import VerificationResult, parse_verifier_logs
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
+    BOARD_SCHEMA_VERSION_V2,
     PF_STATE_DIRNAME,
     RUN_STATE_FILENAME,
     SESSION_DB_FILENAME,
@@ -34,6 +35,7 @@ from pf_runner.contracts import (
     WORKERS_DIRNAME,
     Arm,
     ArtifactFreshnessMetrics,
+    BoardProtocol,
     CollaborationMetrics,
     CostTimingMetrics,
     IntegrityWarning,
@@ -557,18 +559,30 @@ def collect_summary_metrics(
     cap_reached = state.status == RunStatus.CAP_REACHED
     outcome = _compute_outcome_metrics(root, verification=verification, cap_reached=cap_reached)
 
-    # Read board.sqlite3 (read-only).
+    # Read board.sqlite3 (read-only), branching by schema_version (`pf.board.v1` vs `pf.board.v2`).
     board_conn = _open_ro_sqlite(root / BOARD_DB_FILENAME)
     board_counts: dict[str, int] = {}
+    board_status_calls = 0
+    is_free_board = False
     effective_board_dones = 0
     avg_task_duration_ms: float | None = None
     if board_conn is not None:
         try:
+            if _has_table(board_conn, "meta"):
+                sv_row = board_conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+                pm_row = board_conn.execute("SELECT value FROM meta WHERE key = 'protocol_mode'").fetchone()
+                sv = str(sv_row["value"]).strip() if sv_row is not None else ""
+                pm = str(pm_row["value"]).strip() if pm_row is not None else ""
+                is_free_board = sv == BOARD_SCHEMA_VERSION_V2 or pm == str(BoardProtocol.FREE_COLLAB)
+                sc_row = board_conn.execute("SELECT value FROM meta WHERE key = 'status_calls_count'").fetchone()
+                if sc_row is not None and str(sc_row["value"]).strip().isdigit():
+                    board_status_calls = int(str(sc_row["value"]).strip())
             if _has_table(board_conn, "events"):
                 for row in board_conn.execute("SELECT action, COUNT(*) AS cnt FROM events GROUP BY action"):
                     board_counts[str(row["action"])] = int(row["cnt"])
-            effective_board_dones = _count_effective_board_dones(board_conn)
-            avg_task_duration_ms = _compute_avg_task_duration_ms(board_conn)
+            if not is_free_board and _has_table(board_conn, "tasks"):
+                effective_board_dones = _count_effective_board_dones(board_conn)
+                avg_task_duration_ms = _compute_avg_task_duration_ms(board_conn)
         finally:
             board_conn.close()
 
@@ -715,11 +729,20 @@ def collect_summary_metrics(
     )
 
     collaboration = CollaborationMetrics(
-        board_posts=board_counts.get("post", 0),
-        board_claims=board_counts.get("claim", 0),
-        board_dones=effective_board_dones,
-        board_releases=board_counts.get("release", 0),
+        board_posts=0 if is_free_board else board_counts.get("post", 0),
+        board_claims=0 if is_free_board else board_counts.get("claim", 0),
+        board_dones=0 if is_free_board else effective_board_dones,
+        board_releases=0 if is_free_board else board_counts.get("release", 0),
         board_notes=board_counts.get("note", 0),
+        board_status_calls=board_status_calls if is_free_board else 0,
+        board_waits=board_counts.get("member_wait", 0) if is_free_board else 0,
+        board_readies=board_counts.get("member_ready", 0) if is_free_board else 0,
+        board_wakes=board_counts.get("wake", 0) if is_free_board else 0,
+        board_finalize_attempts=board_counts.get("finalize_attempt", 0) if is_free_board else 0,
+        board_finalize_success=board_counts.get("finalized", 0) if is_free_board else 0,
+        verifier_assignments=board_counts.get("verifier_assigned", 0) if is_free_board else 0,
+        verifier_revocations=board_counts.get("verifier_revoked", 0) if is_free_board else 0,
+        all_waiting_breaks=board_counts.get("all_waiting_break", 0) if is_free_board else 0,
         trunk_syncs=trunk_syncs,
         trunk_publishes=trunk_publishes,
         merge_conflicts=merge_conflicts,

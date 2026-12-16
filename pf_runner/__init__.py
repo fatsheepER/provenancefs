@@ -3,7 +3,11 @@
 from .contracts import (
     Arm,
     BoardAction,
+    BoardGlobalPhase,
+    BoardProtocol,
     BoardTaskStatus,
+    FreeBoardAction,
+    MemberLogicalState,
     PauseReason,
     RunMode,
     RunStatus,
@@ -14,7 +18,11 @@ from .contracts import (
 __all__ = [
     "Arm",
     "BoardAction",
+    "BoardGlobalPhase",
+    "BoardProtocol",
     "BoardTaskStatus",
+    "FreeBoardAction",
+    "MemberLogicalState",
     "PauseReason",
     "RunMode",
     "RunStatus",

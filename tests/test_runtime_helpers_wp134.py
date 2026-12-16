@@ -118,7 +118,7 @@ def _init_store_with_seed_scratch(run_dir: Path) -> Store:
 def test_run_mode_single_and_schema_versions_unchanged() -> None:
     assert RunMode.SINGLE == "single"
     assert RunMode("single") is RunMode.SINGLE
-    assert {str(m) for m in RunMode} == {"track-a", "single", "silent-prefix", "resume-fork"}
+    assert {str(m) for m in RunMode} == {"free-collab", "track-a", "single", "silent-prefix", "resume-fork"}
     assert RUN_STATE_SCHEMA_VERSION == "pf.run_state.v1"
     assert SUMMARY_SCHEMA_VERSION == "pf.summary.v1"
 

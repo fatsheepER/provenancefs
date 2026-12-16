@@ -287,7 +287,10 @@ static int read_response_line(int sock_fd, int sig_pipe_rd, pf_buf_t *resp_buf) 
     return 0;
 }
 
-int pf_rpc_execute(const pf_rpc_opts_t *opts) {
+int pf_rpc_execute_ex(const pf_rpc_opts_t *opts, bool *connect_failed_out) {
+    if (connect_failed_out != NULL) {
+        *connect_failed_out = false;
+    }
     pf_buf_t req_buf;
     pf_buf_init(&req_buf);
     if (build_request_frame(opts, &req_buf) != 0) {
@@ -337,6 +340,13 @@ int pf_rpc_execute(const pf_rpc_opts_t *opts) {
         if (sig_pipe[0] >= 0) close(sig_pipe[0]);
         if (sig_pipe[1] >= 0) close(sig_pipe[1]);
         pf_buf_free(&req_buf);
+
+        if (connect_failed_out != NULL) {
+            *connect_failed_out = true;
+        }
+        if (opts->suppress_connect_error) {
+            return -1;
+        }
 
         char errmsg[512];
         snprintf(errmsg, sizeof(errmsg), "host RPC unavailable at %s (%s)",
@@ -487,4 +497,8 @@ int pf_rpc_execute(const pf_rpc_opts_t *opts) {
     pf_json_free(root);
     sigaction(SIGPIPE, &prev_pipe, NULL);
     return (int)exit_code;
+}
+
+int pf_rpc_execute(const pf_rpc_opts_t *opts) {
+    return pf_rpc_execute_ex(opts, NULL);
 }
