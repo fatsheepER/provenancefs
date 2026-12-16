@@ -63,6 +63,7 @@ from pf_runner.host_loop import (
     DEFAULT_HOST_NATIVE_BIN_DIR,
     ContainerToolWorkspace,
 )
+from pf_runner.level1_prompts import build_level1_workspace_reference
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ _MUTATING_GIT_SUBCOMMANDS = frozenset(
         "switch",
         "branch",
         "reset",
+        "stash",
         "worktree",
         "tag",
         "send-pack",
@@ -225,8 +227,19 @@ def is_container_running(container_ref: str | None, *, docker_bin: str = "docker
     return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
-def build_git_workspace_prompt() -> str:
-    """Concise workspace synchronization reference for the Git arm (symmetric with PF)."""
+def build_git_workspace_prompt(
+    *,
+    protocol: BoardProtocol | str = BoardProtocol.CLAIM_BOARD,
+    workers_count: int = 3,
+) -> str:
+    """Workspace reference for the Git arm (`free-collab` Level 1 or legacy `claim-board`)."""
+    resolved_proto = (
+        protocol
+        if isinstance(protocol, BoardProtocol)
+        else BoardProtocol(str(protocol).strip().lower())
+    )
+    if resolved_proto == BoardProtocol.FREE_COLLAB:
+        return build_level1_workspace_reference(Arm.GIT, workers_count=workers_count)
     return (
         "Workspace synchronization (Git):\n"
         "- Share all source edits and generated artifacts through Git on trunk `main`; "
@@ -472,6 +485,59 @@ def _detect_git_subcommand(git_argv: Sequence[str]) -> str:
     return _find_git_subcommand(git_argv)[1]
 
 
+def _rewrite_container_dash_c(
+    git_argv: Sequence[str],
+    *,
+    container_workdir: str,
+    worktree_dir: Path,
+) -> list[str]:
+    """Translate leading `-C <container_workdir[/sub]>` global options to host `worktree_dir` paths.
+
+    Paths outside `container_workdir` (such as `/tmp/...`) or relative paths are left untouched
+    so host filesystem paths outside the worker worktree are never silently aliased.
+    """
+    out = list(git_argv)
+    root_p = PurePosixPath(posixpath.normpath(container_workdir))
+    resolved_wt = worktree_dir.resolve()
+
+    def _map_path(raw_path: str) -> str:
+        if not raw_path or not raw_path.startswith("/"):
+            return raw_path
+        norm = posixpath.normpath(raw_path)
+        target_p = PurePosixPath(norm)
+        if target_p == root_p:
+            return str(resolved_wt)
+        if target_p.is_relative_to(root_p):
+            rel = target_p.relative_to(root_p).as_posix()
+            candidate = (resolved_wt / rel).resolve()
+            if candidate.is_relative_to(resolved_wt):
+                return str(candidate)
+        return raw_path
+
+    i = 0
+    n = len(out)
+    while i < n:
+        tok = out[i]
+        if tok == "--":
+            break
+        if tok == "-C" and i + 1 < n:
+            out[i + 1] = _map_path(out[i + 1])
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            out[i] = "-C" + _map_path(tok[2:])
+            i += 1
+            continue
+        if tok in _GIT_GLOBAL_OPTS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    return out
+
+
 class GitRpcServer:
     """Host AF_UNIX RPC server executing real host `git` inside each worker's worktree."""
 
@@ -674,7 +740,12 @@ class GitRpcServer:
         raw_argv = list(frame.argv)
         if raw_argv and raw_argv[0] == GIT_SHIM_MARKER:
             raw_argv = raw_argv[1:]
-        git_argv = _rewrite_push_main_refspec(raw_argv, worker_id=worker_id)
+        mapped_argv = _rewrite_container_dash_c(
+            raw_argv,
+            container_workdir=self.container_workdir,
+            worktree_dir=worktree_dir,
+        )
+        git_argv = _rewrite_push_main_refspec(mapped_argv, worker_id=worker_id)
         subcmd = _detect_git_subcommand(git_argv)
         host_cwd = self._resolve_host_cwd(worktree_dir, frame.cwd)
 
@@ -1198,7 +1269,8 @@ class GitRuntime:
             return self._freeze_reason
 
     def workspace_prompt(self) -> str:
-        return build_git_workspace_prompt()
+        proto = getattr(self.board, "protocol_mode", BoardProtocol.CLAIM_BOARD)
+        return build_git_workspace_prompt(protocol=proto)
 
     def _init_bare_and_worktrees_repo(self) -> None:
         """Idempotently initialize `bare.git` (trunk `main`) and `worktrees.git` from seed workspace."""
@@ -1326,8 +1398,9 @@ class GitRuntime:
                 self._rpc_server.register_worker(wid, wt)
 
     def compaction_snapshot(self, worker_id: str) -> str:
-        """Return symmetric Git arm compaction snapshot (`git status -s` + `board list`)."""
+        """Return symmetric Git arm compaction snapshot (`git status -s` + board status/list)."""
         wt = self.worktrees_root / worker_id
+        is_free = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
 
         def _git_status() -> str:
             if not wt.is_dir():
@@ -1338,14 +1411,18 @@ class GitRuntime:
             return bounded
 
         def _board_list() -> str:
-            is_free = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
             argv = ["status"] if is_free else ["list"]
             board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
             raw = board_resp.stdout.strip()
             bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
             return bounded
 
-        return build_git_workspace_snapshot(_git_status, board_list_fn=_board_list)
+        return build_git_workspace_snapshot(
+            _git_status,
+            board_list_fn=_board_list,
+            board_section_title="board status" if is_free else "board list",
+            board_empty_text="(empty board status)" if is_free else "(no board tasks)",
+        )
 
     def start_worker(self, worker_id: str) -> GitWorkerHandle:
         """Start an isolated Docker container mounted onto `worker_id`'s private `git worktree`."""

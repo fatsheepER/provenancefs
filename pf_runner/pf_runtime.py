@@ -99,6 +99,7 @@ from pf_runner.host_loop import (
     DEFAULT_HOST_NATIVE_BIN_DIR,
     ContainerToolWorkspace,
 )
+from pf_runner.level1_prompts import build_level1_workspace_reference
 from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME, write_effective_policy
 
 logger = logging.getLogger(__name__)
@@ -386,8 +387,19 @@ def _detect_pf_subcommand(argv: Sequence[str]) -> tuple[str, bool, bool]:
     return subcmd, json_mode, is_help
 
 
-def build_pf_workspace_prompt() -> str:
-    """Concise workspace synchronization reference for the PF arm (symmetric with Git)."""
+def build_pf_workspace_prompt(
+    *,
+    protocol: BoardProtocol | str = BoardProtocol.CLAIM_BOARD,
+    workers_count: int = 3,
+) -> str:
+    """Workspace reference for the PF arm (`free-collab` Level 1 or legacy `claim-board`)."""
+    resolved_proto = (
+        protocol
+        if isinstance(protocol, BoardProtocol)
+        else BoardProtocol(str(protocol).strip().lower())
+    )
+    if resolved_proto == BoardProtocol.FREE_COLLAB:
+        return build_level1_workspace_reference(Arm.PF, workers_count=workers_count)
     return (
         "Workspace synchronization (PF):\n"
         "- Use `pf` before `[INTEGRATION]`; "
@@ -1067,7 +1079,8 @@ class PFRuntime:
             return self._freeze_reason
 
     def workspace_prompt(self) -> str:
-        return build_pf_workspace_prompt()
+        proto = getattr(self.board, "protocol_mode", BoardProtocol.CLAIM_BOARD)
+        return build_pf_workspace_prompt(protocol=proto)
 
     def _init_store(self, worker_ids: Sequence[str]) -> None:
         self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1182,9 +1195,10 @@ class PFRuntime:
                 ).start()
 
     def compaction_snapshot(self, worker_id: str) -> str:
-        """Return symmetric PF arm compaction snapshot (`pf status` recovery panel + `board list`)."""
+        """Return symmetric PF arm compaction snapshot (`pf status` recovery panel + board status/list)."""
         with self._lock:
             handle = self._workers.get(worker_id)
+        is_free = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
 
         def _pf_status() -> str:
             if handle is None:
@@ -1195,14 +1209,18 @@ class PFRuntime:
             return bounded
 
         def _board_list() -> str:
-            is_free = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
             argv = ["status"] if is_free else ["list"]
             board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
             raw = board_resp.stdout.strip()
             bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
             return bounded
 
-        return build_pf_workspace_snapshot(_pf_status, board_list_fn=_board_list)
+        return build_pf_workspace_snapshot(
+            _pf_status,
+            board_list_fn=_board_list,
+            board_section_title="board status" if is_free else "board list",
+            board_empty_text="(empty board status)" if is_free else "(no board tasks)",
+        )
 
     def _make_at_base_runner(
         self,
