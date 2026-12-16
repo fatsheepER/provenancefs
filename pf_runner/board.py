@@ -2639,11 +2639,12 @@ def open_board_service(
         )
 
     if effective == BoardProtocol.FREE_COLLAB:
+        free_kwargs = {k: v for k, v in kwargs.items() if k != "active_offboard_peers_fn"}
         return FreeCollabBoardService(
             path,
             worker_ids=worker_ids,
             max_note_chars=max_note_chars,
-            **kwargs,
+            **free_kwargs,
         )
     return BoardService(
         path,

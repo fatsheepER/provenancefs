@@ -831,11 +831,22 @@ class _LockedDispatcher:
         lock: threading.RLock | None = None,
         frozen_event: threading.Event | None = None,
         freeze_reason_fn: Callable[[], str] | None = None,
+        worker_id: str | None = None,
+        on_trunk_publish: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._dispatcher = dispatcher
         self.lock = lock if lock is not None else threading.RLock()
         self._frozen_event = frozen_event
         self._freeze_reason_fn = freeze_reason_fn
+        self._worker_id = worker_id
+        self._on_trunk_publish = on_trunk_publish
+
+    def _latest_session_pub_id(self) -> int:
+        row = self._dispatcher.store.db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM publications WHERE session = ?",
+            (self._dispatcher.session,),
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
 
     def dispatch_request(
         self,
@@ -844,25 +855,67 @@ class _LockedDispatcher:
         cancel_event: threading.Event | None = None,
     ) -> RpcResponseFrame:
         with self.lock:
-            if self._frozen_event is not None and self._frozen_event.is_set():
-                subcmd, json_mode, is_help = _detect_pf_subcommand(req.argv)
-                if subcmd in _PF_WRITE_SUBCOMMANDS and not is_help:
-                    reason = (
-                        self._freeze_reason_fn()
-                        if self._freeze_reason_fn is not None
-                        else "trunk_frozen"
-                    ) or "trunk_frozen"
-                    msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
-                    if json_mode:
-                        return RpcResponseFrame(
-                            exit_code=1,
-                            stdout=format_cli_error(msg, json_mode=True),
-                        )
+            subcmd, json_mode, is_help = _detect_pf_subcommand(req.argv)
+            if (
+                self._frozen_event is not None
+                and self._frozen_event.is_set()
+                and subcmd in _PF_WRITE_SUBCOMMANDS
+                and not is_help
+            ):
+                reason = (
+                    self._freeze_reason_fn()
+                    if self._freeze_reason_fn is not None
+                    else "trunk_frozen"
+                ) or "trunk_frozen"
+                msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
+                if json_mode:
                     return RpcResponseFrame(
                         exit_code=1,
-                        stderr=f"{msg}\n",
+                        stdout=format_cli_error(msg, json_mode=True),
                     )
-            return self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
+                return RpcResponseFrame(
+                    exit_code=1,
+                    stderr=f"{msg}\n",
+                )
+            track_publish = subcmd == "publish" and not is_help and self._on_trunk_publish is not None
+            pub_before = 0
+            if track_publish:
+                try:
+                    pub_before = self._latest_session_pub_id()
+                except Exception:
+                    logger.warning(
+                        "PFRuntime failed to query pre-publish id for session %s",
+                        self._dispatcher.session,
+                        exc_info=True,
+                    )
+            resp = self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
+            if track_publish and resp.exit_code == 0 and self._on_trunk_publish is not None:
+                pub_row = None
+                try:
+                    pub_row = self._dispatcher.store.db.execute(
+                        "SELECT id, reason FROM publications WHERE session = ? AND id > ? ORDER BY id DESC LIMIT 1",
+                        (self._dispatcher.session, pub_before),
+                    ).fetchone()
+                except Exception:
+                    logger.warning(
+                        "PFRuntime failed to query post-publish id for session %s",
+                        self._dispatcher.session,
+                        exc_info=True,
+                    )
+                if pub_row is not None:
+                    pub_id = int(pub_row[0])
+                    pub_reason = str(pub_row[1] or "")
+                    actor = self._worker_id or self._dispatcher.session
+                    try:
+                        self._on_trunk_publish(actor, f"pub:{pub_id}", pub_reason)
+                    except Exception:
+                        logger.warning(
+                            "PFRuntime on_trunk_publish callback failed for %s (pub:%d)",
+                            actor,
+                            pub_id,
+                            exc_info=True,
+                        )
+            return resp
 
 
 class PFAnnotatedToolWorkspace:
@@ -1164,6 +1217,24 @@ class PFRuntime:
             except (OSError, ValueError, RuntimeError):
                 logger.debug("Ignored reload_policy broadcast error for %s", sock_path, exc_info=True)
 
+    def current_trunk_version(self) -> str:
+        """Return authoritative latest PF publication version (`pub:<id>`, or empty string if absent)."""
+        if not self.store_db_path.is_file():
+            return ""
+        with contextlib.suppress(sqlite3.Error):
+            conn = sqlite3.connect(f"file:{self.store_db_path.resolve()}?mode=ro", uri=True, timeout=2.0)
+            try:
+                row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM publications").fetchone()
+                if row is not None:
+                    return f"pub:{int(row[0] or 0)}"
+            finally:
+                conn.close()
+        return ""
+
+    def _on_trunk_publish(self, worker_id: str, trunk_version: str, summary: str) -> None:
+        if isinstance(self.board, FreeCollabBoardService):
+            self.board.record_trunk_publish(worker_id, trunk_version, summary=summary)
+
     def prepare(self, worker_ids: Sequence[str]) -> None:
         """Initialize or reattach PF Store, bin dir, and `PFRpcServer`."""
         with self._lock:
@@ -1462,6 +1533,8 @@ class PFRuntime:
                     PFCliDispatcher(rpc_runner, on_policy_published=self._broadcast_reload_policy),
                     frozen_event=self._trunk_frozen,
                     freeze_reason_fn=lambda: self.freeze_reason,
+                    worker_id=worker_id,
+                    on_trunk_publish=self._on_trunk_publish,
                 )
                 self._rpc_server.register_session(session_id, dispatcher)
 

@@ -683,6 +683,7 @@ class FreeCollabBoardService:
         self._shutdown_event = threading.Event()
         self._shutdown_signal: FreeShutdownSignal | None = None
         self._shutdown_listeners: list[Callable[[FreeShutdownSignal], None]] = []
+        self._staged_cli_deliveries: dict[str, list[dict[str, Any]]] = {}
         self._closed = False
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1353,6 +1354,32 @@ class FreeCollabBoardService:
                 raise
             self._cond.notify_all()
             return nid
+
+    def clear_staged_cli_deliveries(self, worker_id: str) -> None:
+        """Discard any in-memory staged CLI delivery metadata for `worker_id`."""
+        clean_worker = self._validate_worker(worker_id)
+        with self._lock:
+            self._staged_cli_deliveries.pop(clean_worker, None)
+
+    def drain_staged_cli_deliveries(self, worker_id: str) -> list[dict[str, Any]]:
+        """Atomically pop staged CLI delivery metadata recorded during the last tool call."""
+        clean_worker = self._validate_worker(worker_id)
+        with self._lock:
+            items = self._staged_cli_deliveries.pop(clean_worker, [])
+            return [dict(item) for item in items]
+
+    def _stage_cli_delivery(self, worker_id: str, item: dict[str, Any]) -> None:
+        with self._lock:
+            bucket = self._staged_cli_deliveries.setdefault(worker_id, [])
+            bucket.append(dict(item))
+            if len(bucket) > 64:
+                del bucket[:-64]
+
+    def peek_worker_notices(self, worker_id: str) -> list[dict[str, Any]]:
+        """Return undelivered `worker_notices` without marking them delivered yet."""
+        clean_worker = self._validate_worker(worker_id)
+        with self._lock:
+            return self._undelivered_notices_in_tx(clean_worker)
 
     def consume_worker_notices(self, worker_id: str) -> list[dict[str, Any]]:
         clean_worker = self._validate_worker(worker_id)
@@ -3276,9 +3303,23 @@ class FreeCollabBoardService:
                     return FreeWakeupResult(woken=False, reason="isolated", waited_ms=(time.monotonic() - start) * 1000.0)
 
                 if member.state == MemberLogicalState.VERIFYING:
+                    unacked = self._relevant_events_in_tx(
+                        clean_worker,
+                        after_seq=member.last_acked_seq,
+                        only_unacked=True,
+                    )
+                    batch = unacked[:batch_limit]
+                    has_more = len(unacked) > len(batch)
+                    next_seq = unacked[len(batch)].id if has_more else None
+                    notices = self._undelivered_notices_in_tx(clean_worker)
                     return FreeWakeupResult(
                         woken=True,
                         reason="verifier_assigned",
+                        events=tuple(_format_event_summary_dict(e) for e in batch),
+                        notices=tuple(notices),
+                        delivered_event_seqs=tuple(e.id for e in batch),
+                        has_more=has_more,
+                        next_unread_seq=next_seq,
                         acceptance_epoch=int(self._get_meta("acceptance_epoch") or "0"),
                         bound_trunk_version=self._get_meta("bound_trunk_version") or None,
                         review_dir=self._get_meta("review_dir") or None,
@@ -3295,9 +3336,26 @@ class FreeCollabBoardService:
                     has_more = len(unacked) > len(batch)
                     next_seq = unacked[len(batch)].id if has_more else None
                     notices = self._undelivered_notices_in_tx(clean_worker)
+                    wake_reason = "working"
+                    if batch:
+                        last_break_idx = max(
+                            (
+                                idx
+                                for idx, e in enumerate(batch)
+                                if e.action == str(FreeBoardEventAction.ALL_WAITING_BREAK)
+                                and e.target_worker_id == clean_worker
+                            ),
+                            default=-1,
+                        )
+                        last_wake_idx = max(
+                            (idx for idx, e in enumerate(batch) if e.action == str(FreeBoardEventAction.WAKE)),
+                            default=-1,
+                        )
+                        if last_break_idx >= 0 and last_break_idx >= last_wake_idx:
+                            wake_reason = "all_waiting_break"
                     return FreeWakeupResult(
                         woken=True,
-                        reason="working",
+                        reason=wake_reason,
                         events=tuple(_format_event_summary_dict(e) for e in batch),
                         notices=tuple(notices),
                         delivered_event_seqs=tuple(e.id for e in batch),
@@ -3383,9 +3441,40 @@ class FreeCollabBoardService:
                         waited_ms=(time.monotonic() - start) * 1000.0,
                     )
                 if brk.get("woken_worker") == clean_worker:
+                    ev_seq = int(brk.get("event_seq") or 0)
+                    brk_events: tuple[dict[str, Any], ...] = ()
+                    brk_notices: tuple[dict[str, Any], ...] = ()
+                    delivered_seqs: tuple[int, ...] = ()
+                    has_more = False
+                    next_seq: int | None = None
+                    with self._lock:
+                        member_now = self.get_member(clean_worker)
+                        after_seq = member_now.last_acked_seq if member_now is not None else 0
+                        unacked = self._relevant_events_in_tx(
+                            clean_worker,
+                            after_seq=after_seq,
+                            only_unacked=True,
+                        )
+                        if unacked:
+                            batch = unacked[:batch_limit]
+                            has_more = len(unacked) > len(batch)
+                            next_seq = unacked[len(batch)].id if has_more else None
+                            brk_events = tuple(_format_event_summary_dict(e) for e in batch)
+                            delivered_seqs = tuple(e.id for e in batch)
+                        elif ev_seq > 0:
+                            ev_row = self._conn.execute("SELECT * FROM events WHERE id = ?", (ev_seq,)).fetchone()
+                            if ev_row is not None:
+                                brk_events = (_format_event_summary_dict(_row_to_event(ev_row)),)
+                                delivered_seqs = (ev_seq,)
+                        brk_notices = tuple(self._undelivered_notices_in_tx(clean_worker))
                     return FreeWakeupResult(
                         woken=True,
                         reason="all_waiting_break",
+                        events=brk_events,
+                        notices=brk_notices,
+                        delivered_event_seqs=delivered_seqs,
+                        has_more=has_more,
+                        next_unread_seq=next_seq,
                         all_waiting_nudges=int(brk.get("all_waiting_nudges") or 0),
                         waited_ms=(time.monotonic() - start) * 1000.0,
                     )
@@ -3976,6 +4065,16 @@ def dispatch_free_collab_cli(
                 full="full" in opts,
                 record_call=True,
             )
+            if auth_worker and (state.get("delivered_event_seqs") or state.get("truncated_seqs")):
+                board._stage_cli_delivery(
+                    auth_worker,
+                    {
+                        "subcmd": "status",
+                        "delivered_event_seqs": list(state.get("delivered_event_seqs") or ()),
+                        "truncated_seqs": list(state.get("truncated_seqs") or ()),
+                        "stdout_notice_ids": [],
+                    },
+                )
             resp = _format_ok_json(state) if json_mode else RpcResponseFrame(exit_code=0, stdout=_format_status_text(state))
 
         elif subcmd == str(FreeBoardAction.NOTE):
@@ -4038,6 +4137,18 @@ def dispatch_free_collab_cli(
                     ) from exc
             actor = _require_auth_worker("wait")
             res = board.register_wait(actor, reason=opts.get("reason", ""), since_seq=since_val)
+            if res.get("immediate_wakeup"):
+                board._stage_cli_delivery(
+                    actor,
+                    {
+                        "subcmd": "wait",
+                        "delivered_event_seqs": list(res.get("delivered_event_seqs") or ()),
+                        "truncated_seqs": [],
+                        "stdout_notice_ids": [
+                            int(n["id"]) for n in res.get("notices", ()) if isinstance(n, dict) and n.get("id")
+                        ],
+                    },
+                )
             if json_mode:
                 resp = _format_ok_json(res)
             elif res.get("already_finalized"):
