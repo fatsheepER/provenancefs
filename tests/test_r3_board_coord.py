@@ -66,6 +66,7 @@ def _run_c11_board(
     argv: list[str],
     *,
     worker_id: str | None = None,
+    protocol: str | None = "legacy",
 ) -> subprocess.CompletedProcess[str]:
     board_bin = _ensure_c11_board_binary()
     env = dict(os.environ)
@@ -77,6 +78,10 @@ def _run_c11_board(
         env["PF_WORKER_ID"] = worker_id
     else:
         env.pop("PF_WORKER_ID", None)
+    if protocol is not None:
+        env["PF_BOARD_PROTOCOL"] = protocol
+    else:
+        env.pop("PF_BOARD_PROTOCOL", None)
     return subprocess.run(
         [str(board_bin), *argv],
         env=env,

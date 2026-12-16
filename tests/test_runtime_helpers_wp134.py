@@ -118,7 +118,7 @@ def _init_store_with_seed_scratch(run_dir: Path) -> Store:
 def test_run_mode_single_and_schema_versions_unchanged() -> None:
     assert RunMode.SINGLE == "single"
     assert RunMode("single") is RunMode.SINGLE
-    assert {str(m) for m in RunMode} == {"track-a", "single", "silent-prefix", "resume-fork"}
+    assert {str(m) for m in RunMode} == {"free-collab", "track-a", "single", "silent-prefix", "resume-fork"}
     assert RUN_STATE_SCHEMA_VERSION == "pf.run_state.v1"
     assert SUMMARY_SCHEMA_VERSION == "pf.summary.v1"
 
@@ -633,41 +633,55 @@ def test_single_agent_system_prompts_symmetry_and_content() -> None:
     assert build_single_agent_system_prompt(Arm.GIT) == git_prompt
     assert build_single_agent_system_prompt(Arm.PF) == pf_prompt
 
-    # Strict length symmetry requirement (< 80 chars).
-    assert abs(len(git_prompt) - len(pf_prompt)) < 80
+    # Structural parity (equal bullet count) and bounded length difference (TB4-R3 Level 1).
+    assert git_prompt.count("\n- ") == pf_prompt.count("\n- ")
+    assert abs(len(git_prompt) - len(pf_prompt)) < 250
 
-    # Git arm required commands and non-forced checkpoint semantics.
+    # Git arm required Level 1 commands and non-forced checkpoint semantics (DEF-12-6).
     for token in (
-        "HEAD",
-        "git status -s",
+        "Workspace Tool Reference (Git)",
+        "git status -sb",
         "git diff",
-        "git log",
+        "git diff --cached",
+        "git log --oneline",
         "git show <ref>:<path>",
+        "git ls-files",
         "git restore <paths>",
-        "git add",
-        'git commit -m "<msg>"',
-        "NOT required",
-        "no remote push/pull",
+        "git restore --source=HEAD <paths>",
+        "git stash",
+        "git stash pop",
+        "git archive <ref>",
+        "git add <paths>",
+        'git commit -m "<message>"',
+        "committing or pushing is optional",
+        "Delivery uses your active workspace directly",
     ):
         assert token in git_prompt, f"Missing {token!r} in Git single-agent system prompt"
+    assert "no remote push/pull" not in git_prompt
 
-    # PF arm required commands and non-forced publish semantics.
+    # PF arm required Level 1 commands and non-forced publish semantics.
     for token in (
+        "Workspace Tool Reference (PF)",
         "ProvenanceFS",
-        "pf status",
-        "--all",
-        "pf diff",
-        "pf log [path[@vN]]",
+        "pf status [--all]",
+        "pf diff [paths...]",
+        "pf diff path@vA path@vB",
+        "pf log [path] [--dead-ends]",
         "pf show <path@vN|dN|aN>",
-        "pf check",
-        "pf impact",
-        'pf discard [paths...] [-m "<lesson>"]',
+        "pf cat <path@vN>",
+        "pf check [paths...]",
+        "pf impact [paths...]",
+        "pf discard [paths...]",
         "rm",
         "pf run --check -- <cmd>",
         "pf run --at-base -- <cmd>",
-        'pf publish [paths...] -m "<msg>"',
-        "NOT required",
-        "editing workspace files directly delivers results",
+        'pf publish [paths...] -m "<message>"',
+        "publishing is optional",
+        "Delivery uses your active workspace directly",
+        "does not imply failure or block publication",
+        "[scratch] ignore",
+        "[derived] include",
+        "[tests] include",
     ):
         assert token in pf_prompt, f"Missing {token!r} in PF single-agent system prompt"
 
@@ -692,12 +706,12 @@ def test_post_fork_system_prompts_reuse_and_symmetry() -> None:
 
     assert git_ws in git_fork
     assert pf_ws in pf_fork
-    assert abs(len(git_fork) - len(pf_fork)) < 80
+    assert abs(len(git_fork) - len(pf_fork)) < 250
 
     # Arm-specific neutral factual fork sentences.
     for token in ("recorded in the background", "pf status", "pf log", "pf show", "pf check", "pf impact"):
         assert token in pf_fork
-    for token in ("HEAD", "initial seed", "git status -s", "git diff", "git log", "git show"):
+    for token in ("HEAD", "initial seed", "git status -sb", "git diff", "git log", "git show"):
         assert token in git_fork
 
     for label, text in (("git_fork", git_fork), ("pf_fork", pf_fork)):

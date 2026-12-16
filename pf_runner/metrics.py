@@ -26,6 +26,7 @@ from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind
 from pf_plugins.harbor.results import VerificationResult, parse_verifier_logs
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
+    BOARD_SCHEMA_VERSION_V2,
     PF_STATE_DIRNAME,
     RUN_STATE_FILENAME,
     SESSION_DB_FILENAME,
@@ -34,18 +35,30 @@ from pf_runner.contracts import (
     WORKERS_DIRNAME,
     Arm,
     ArtifactFreshnessMetrics,
+    BoardProtocol,
     CollaborationMetrics,
     CostTimingMetrics,
     IntegrityWarning,
     NegativeExpCompactionMetrics,
     OutcomeMetrics,
+    RunKind,
     RunMode,
     RunState,
     RunStatus,
     SummaryMetrics,
+    WorkerStatus,
+    load_run_config,
 )
 from pf_runner.git_runtime import GIT_EVENTS_FILENAME, GIT_STATE_DIRNAME
-from pf_runner.host_archive import summarize_session_usage
+from pf_runner.host_archive import SessionUsageSummary, summarize_session_usage
+from pf_runner.ledger import (
+    collect_board_traceability,
+    collect_pf_side_channel_evidence,
+    collect_session_traceability,
+    collect_storage_bytes,
+    collect_trunk_provenance,
+    normalize_run_kind,
+)
 
 _PF_CMD_RE = re.compile(
     r"(?:^|[;&|(\n]\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+|env\s+(?:\S+=\S+\s+)*))*(?:/\S*/)?pf(?=$|\s|[;&|)])"
@@ -428,6 +441,7 @@ def _analyze_worker_session(
     worker_id: str = "",
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {
+        "usage": SessionUsageSummary(),
         "retained_input_tokens": 0,
         "retained_output_tokens": 0,
         "retained_cached_tokens": 0,
@@ -443,7 +457,9 @@ def _analyze_worker_session(
         "stale_tests_notices": 0,
         "compaction_tier1_count": 0,
         "compaction_tier2_count": 0,
+        "checkpoint_turns": 0,
         "integrity_warnings": [],
+        "traceability": {},
     }
     conn = _open_ro_sqlite(db_path)
     if conn is None:
@@ -452,6 +468,7 @@ def _analyze_worker_session(
     try:
         if _has_table(conn, "attempts"):
             usage = summarize_session_usage(conn)
+            stats["usage"] = usage
             stats["retained_input_tokens"] = usage.retained_input_tokens
             stats["retained_output_tokens"] = usage.retained_output_tokens
             stats["retained_cached_tokens"] = usage.retained_cached_tokens
@@ -462,7 +479,7 @@ def _analyze_worker_session(
             stats["logical_llm_ms"] = usage.logical_llm_ms
             stats["compaction_tier2_count"] = usage.compaction_attempts
 
-        # Read checkpoint counters for Tier 1 / Tier 2 compaction.
+        # Read checkpoint counters for Tier 1 / Tier 2 compaction and turns.
         ckpt_t1: int | None = None
         if _has_table(conn, "checkpoint"):
             row = conn.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
@@ -470,6 +487,8 @@ def _analyze_worker_session(
                 with contextlib.suppress(ValueError):
                     ckpt = json.loads(str(row["state"]))
                     if isinstance(ckpt, dict):
+                        if isinstance(ckpt.get("turns"), int) and not isinstance(ckpt.get("turns"), bool):
+                            stats["checkpoint_turns"] = max(0, int(ckpt["turns"]))
                         if "compaction_tier1_count" in ckpt and ckpt["compaction_tier1_count"] is not None:
                             ckpt_t1 = int(ckpt["compaction_tier1_count"])
                             stats["compaction_tier1_count"] = max(stats["compaction_tier1_count"], ckpt_t1)
@@ -528,7 +547,26 @@ def _analyze_worker_session(
     finally:
         conn.close()
 
+    stats["traceability"] = collect_session_traceability(db_path, worker_id=worker_id or db_path.parent.name)
     return stats
+
+
+def _opt_str_field(cfg: dict[str, Any] | None, key: str) -> str | None:
+    if not isinstance(cfg, dict):
+        return None
+    val = cfg.get(key)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def _opt_int_field(cfg: dict[str, Any] | None, key: str) -> int | None:
+    if not isinstance(cfg, dict):
+        return None
+    val = cfg.get(key)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return int(val)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +582,7 @@ def collect_summary_metrics(
     wall_clock_ms: int | None = None,
     extra_warnings: Sequence[IntegrityWarning] = (),
 ) -> SummaryMetrics:
-    """Compute and return the complete 5-group `SummaryMetrics` ledger for `run_dir`."""
+    """Compute and return the complete 4-group `SummaryMetrics` ledger for `run_dir`."""
     root = Path(run_dir).resolve()
     state = run_state
     if state is None:
@@ -553,22 +591,37 @@ def collect_summary_metrics(
             raise FileNotFoundError(f"Missing {RUN_STATE_FILENAME} under {root}")
         state = RunState.from_json(state_path.read_text(encoding="utf-8"))
 
+    run_cfg = load_run_config(root)
+
     # Group 1: Outcome
     cap_reached = state.status == RunStatus.CAP_REACHED
     outcome = _compute_outcome_metrics(root, verification=verification, cap_reached=cap_reached)
 
-    # Read board.sqlite3 (read-only).
+    # Read board.sqlite3 (read-only), branching by schema_version (`pf.board.v1` vs `pf.board.v2`).
     board_conn = _open_ro_sqlite(root / BOARD_DB_FILENAME)
     board_counts: dict[str, int] = {}
+    board_status_calls = 0
+    is_free_board = False
     effective_board_dones = 0
     avg_task_duration_ms: float | None = None
+    board_trace: dict[str, Any] = collect_board_traceability(board_conn)
     if board_conn is not None:
         try:
+            if _has_table(board_conn, "meta"):
+                sv_row = board_conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+                pm_row = board_conn.execute("SELECT value FROM meta WHERE key = 'protocol_mode'").fetchone()
+                sv = str(sv_row["value"]).strip() if sv_row is not None else ""
+                pm = str(pm_row["value"]).strip() if pm_row is not None else ""
+                is_free_board = sv == BOARD_SCHEMA_VERSION_V2 or pm == str(BoardProtocol.FREE_COLLAB)
+                sc_row = board_conn.execute("SELECT value FROM meta WHERE key = 'status_calls_count'").fetchone()
+                if sc_row is not None and str(sc_row["value"]).strip().isdigit():
+                    board_status_calls = int(str(sc_row["value"]).strip())
             if _has_table(board_conn, "events"):
                 for row in board_conn.execute("SELECT action, COUNT(*) AS cnt FROM events GROUP BY action"):
                     board_counts[str(row["action"])] = int(row["cnt"])
-            effective_board_dones = _count_effective_board_dones(board_conn)
-            avg_task_duration_ms = _compute_avg_task_duration_ms(board_conn)
+            if not is_free_board and _has_table(board_conn, "tasks"):
+                effective_board_dones = _count_effective_board_dones(board_conn)
+                avg_task_duration_ms = _compute_avg_task_duration_ms(board_conn)
         finally:
             board_conn.close()
 
@@ -576,11 +629,55 @@ def collect_summary_metrics(
     retained_in = 0
     retained_out = 0
     retained_cached = 0
+    retained_cw = 0
+    retained_cw_30m = 0
+    retained_cw_12h = 0
+    retained_uncached_in = 0
+    retained_reg_uncached_in = 0
     retained_reasoning = 0
+    retained_visible_out = 0
+    comp_in = 0
+    comp_out = 0
+    comp_cached = 0
+    comp_cw = 0
+    comp_reasoning = 0
     comp_tokens = 0
+    failed_exact_in = 0
+    failed_exact_out = 0
+    failed_exact_cached = 0
+    failed_exact_reasoning = 0
+    failed_est_in = 0
+    failed_est_out = 0
     waste_tokens = 0
     total_tokens = 0
+    total_fuse_charge = 0
+    turn_attempts_ok = 0
+    compaction_attempts_ok = 0
+    failed_attempts = 0
+    attempts_total = 0
+    exact_usage_attempts = 0
+    failed_exact_attempts = 0
+    usage_estimated_attempts = 0
+    failed_no_usage_attempts = 0
+    unknown_usage_attempts = 0
+    confirmed_zero_attempts = 0
+    missing_ok_usage_attempts = 0
+    direct_cost_sum = 0.0
+    direct_cost_attempts = 0
+    missing_cost_attempts = 0
+    subscription_attempts = 0
+    oc_list_cost_sum = 0.0
+    oc_list_cost_present = False
+    oc_allowance_sum = 0.0
+    oc_allowance_present = False
+    turn_llm_ms = 0
+    compaction_llm_ms = 0
     logical_llm_ms = 0
+    failed_request_ms = 0
+    cancelled_request_ms = 0
+    retry_wait_sum = 0
+    retry_wait_unknown = False
+
     pf_syncs = 0
     pf_conflicts_from_receipts = 0
     git_conflicts_from_receipts = 0
@@ -590,16 +687,94 @@ def collect_summary_metrics(
     comp_t2 = 0
     worker_warnings: list[IntegrityWarning] = []
 
-    for wid, db_path in _collect_worker_session_dirs(root):
+    observed_models_set: set[str] = set()
+    observed_fps_set: set[str] = set()
+    observed_tiers_set: set[str] = set()
+    retry_counts_by_code: dict[str, int] = {}
+    rate_limit_429_count = 0
+
+    tool_calls_by_name: dict[str, int] = {}
+    tool_exec_ms_by_name: dict[str, int] = {}
+    cli_calls_by_family: dict[str, int] = {}
+    cli_exec_ms_by_family: dict[str, int] = {}
+    all_cli_invocations: list[dict[str, Any]] = []
+    receipt_pf_context_index: dict[tuple[str, str, str], str] = {}
+    session_archives_meta: list[dict[str, Any]] = []
+
+    worker_sessions = _collect_worker_session_dirs(root)
+    worker_stats_by_id: dict[str, dict[str, Any]] = {}
+    for wid, db_path in worker_sessions:
         ws = _analyze_worker_session(db_path, arm=state.arm, worker_id=wid)
-        retained_in += ws["retained_input_tokens"]
-        retained_out += ws["retained_output_tokens"]
-        retained_cached += ws["retained_cached_tokens"]
-        retained_reasoning += ws["retained_reasoning_tokens"]
-        comp_tokens += ws["compaction_tokens"]
-        waste_tokens += ws["waste_tokens"]
-        total_tokens += ws["total_tokens"]
-        logical_llm_ms += ws["logical_llm_ms"]
+        worker_stats_by_id[wid] = ws
+        u: SessionUsageSummary = ws["usage"]
+        tr: dict[str, Any] = ws["traceability"]
+
+        retained_in += u.retained_input_tokens
+        retained_out += u.retained_output_tokens
+        retained_cached += u.retained_cached_tokens
+        retained_cw += u.retained_cache_write_tokens
+        retained_cw_30m += u.retained_cache_write_ttl_30m_tokens
+        retained_cw_12h += u.retained_cache_write_ttl_12h_tokens
+        retained_uncached_in += u.retained_uncached_input_tokens
+        retained_reg_uncached_in += u.retained_regular_uncached_input_tokens
+        retained_reasoning += u.retained_reasoning_tokens
+        retained_visible_out += u.retained_visible_output_tokens
+        comp_in += u.compaction_input_tokens
+        comp_out += u.compaction_output_tokens
+        comp_cached += u.compaction_cached_tokens
+        comp_cw += u.compaction_cache_write_tokens
+        comp_reasoning += u.compaction_reasoning_tokens
+        comp_tokens += u.compaction_tokens
+        failed_exact_in += u.failed_exact_input_tokens
+        failed_exact_out += u.failed_exact_output_tokens
+        failed_exact_cached += u.failed_exact_cached_tokens
+        failed_exact_reasoning += u.failed_exact_reasoning_tokens
+        failed_est_in += u.failed_estimated_input_tokens
+        failed_est_out += u.failed_estimated_output_tokens
+        waste_tokens += u.waste_tokens
+        total_tokens += u.total_tokens
+        total_fuse_charge += u.total_fuse_charge
+        turn_attempts_ok += u.turn_attempts_ok
+        compaction_attempts_ok += u.compaction_attempts
+        failed_attempts += u.failed_attempts
+        attempts_total += u.attempts_total
+        exact_usage_attempts += u.exact_usage_attempts
+        failed_exact_attempts += u.failed_exact_attempts
+        usage_estimated_attempts += u.usage_estimated_attempts
+        failed_no_usage_attempts += u.failed_no_usage_attempts
+        unknown_usage_attempts += u.unknown_usage_attempts
+        confirmed_zero_attempts += u.confirmed_zero_attempts
+        missing_ok_usage_attempts += u.missing_ok_usage_attempts
+
+        if u.billed_cost_usd is not None and u.direct_cost_attempts > 0:
+            direct_cost_sum += u.billed_cost_usd
+        direct_cost_attempts += u.direct_cost_attempts
+        missing_cost_attempts += u.missing_cost_attempts
+        subscription_attempts += u.subscription_attempts
+        if u.opencode_list_cost_usd is not None:
+            oc_list_cost_sum += u.opencode_list_cost_usd
+            oc_list_cost_present = True
+        if u.opencode_allowance_usd is not None:
+            oc_allowance_sum += u.opencode_allowance_usd
+            oc_allowance_present = True
+
+        turn_llm_ms += u.turn_llm_ms
+        compaction_llm_ms += u.compaction_llm_ms
+        logical_llm_ms += u.logical_llm_ms
+        failed_request_ms += u.failed_request_ms
+        cancelled_request_ms += u.cancelled_request_ms
+        if u.retry_wait_ms is None:
+            retry_wait_unknown = True
+        else:
+            retry_wait_sum += u.retry_wait_ms
+
+        observed_models_set.update(u.observed_models)
+        observed_fps_set.update(u.observed_system_fingerprints)
+        observed_tiers_set.update(u.observed_service_tiers)
+        for code_k, cnt in u.retry_counts_by_code:
+            retry_counts_by_code[code_k] = retry_counts_by_code.get(code_k, 0) + cnt
+        rate_limit_429_count += u.rate_limit_429_count
+
         pf_syncs += ws["pf_syncs"]
         pf_conflicts_from_receipts += ws["pf_conflicts"]
         git_conflicts_from_receipts += ws["git_conflicts"]
@@ -609,13 +784,93 @@ def collect_summary_metrics(
         comp_t2 += ws["compaction_tier2_count"]
         worker_warnings.extend(ws["integrity_warnings"])
 
-    # Arm-specific collaboration and negative-experience facts.
+        for k, v in (tr.get("tool_calls_by_name") or {}).items():
+            tool_calls_by_name[k] = tool_calls_by_name.get(k, 0) + int(v)
+        for k, v in (tr.get("tool_exec_ms_by_name") or {}).items():
+            tool_exec_ms_by_name[k] = tool_exec_ms_by_name.get(k, 0) + int(v)
+        for k, v in (tr.get("cli_calls_by_family") or {}).items():
+            cli_calls_by_family[k] = cli_calls_by_family.get(k, 0) + int(v)
+        for k, v in (tr.get("cli_exec_ms_by_family") or {}).items():
+            cli_exec_ms_by_family[k] = cli_exec_ms_by_family.get(k, 0) + int(v)
+        all_cli_invocations.extend(tr.get("cli_invocations") or ())
+        receipt_pf_context_index.update(tr.get("pf_context_index") or {})
+        session_archives_meta.append(
+            {
+                "worker_id": wid,
+                "db_path": tr.get("db_path"),
+                "present": bool(tr.get("present")),
+                "attempts_count": int(tr.get("attempts_count", 0)),
+                "distinct_body_hashes": int(tr.get("distinct_body_hashes", 0)),
+                "resolved_body_attempts": int(tr.get("resolved_body_attempts", 0)),
+                "unresolved_body_attempts": int(tr.get("unresolved_body_attempts", 0)),
+                "all_attempts_have_body": bool(tr.get("all_attempts_have_body")),
+                "body_entries_count": int(tr.get("body_entries_count", 0)),
+                "body_messages_count": int(tr.get("body_messages_count", 0)),
+                "receipts_count": int(tr.get("receipts_count", 0)),
+                "distinct_logical_ids": int(tr.get("distinct_logical_ids", 0)),
+                "error_receipts": int(tr.get("error_receipts", 0)),
+                "events_count": int(tr.get("events_count", 0)),
+            }
+        )
+
+    # Verify all expected workers have readable session archives (blank-when-missing invariant).
+    expected_worker_ids: list[str] = (
+        [w.worker_id for w in state.workers]
+        if state.workers
+        else [f"w{i}" for i in range(1, state.workers_count + 1)]
+    )
+    present_worker_ids = set(worker_stats_by_id.keys())
+    all_expected_sessions_present = (
+        len(present_worker_ids) >= state.workers_count
+        and all(wid in present_worker_ids for wid in expected_worker_ids)
+    )
+
+    # Team-level deduplicated token & billing completeness (TB4-R3-1.1 §2.2–2.3)
+    exact_sum = retained_in + retained_out + comp_tokens + failed_exact_in + failed_exact_out
+    est_sum = failed_est_in + failed_est_out
+    total_tokens_exact = exact_sum if exact_usage_attempts > 0 else None
+    total_tokens_with_estimated = (
+        (exact_sum + est_sum) if (exact_usage_attempts > 0 or usage_estimated_attempts > 0) else None
+    )
+    usage_complete = (
+        attempts_total > 0
+        and all_expected_sessions_present
+        and unknown_usage_attempts == 0
+        and usage_estimated_attempts == 0
+        and missing_ok_usage_attempts == 0
+    )
+    total_tokens_complete = total_tokens_exact if usage_complete else None
+    cost_complete = (
+        usage_complete
+        and subscription_attempts == 0
+        and missing_cost_attempts == 0
+        and direct_cost_attempts > 0
+        and all(
+            worker_stats_by_id[wid]["usage"].cost_complete
+            or worker_stats_by_id[wid]["usage"].attempts_total == worker_stats_by_id[wid]["usage"].confirmed_zero_attempts
+            for wid in worker_stats_by_id
+        )
+    )
+    billed_cost_usd = round(direct_cost_sum, 6) if cost_complete else None
+    opencode_list_cost_usd = round(oc_list_cost_sum, 6) if oc_list_cost_present else None
+    opencode_allowance_usd = round(oc_allowance_sum, 6) if oc_allowance_present else None
+    pricing_source: str | None = None
+    if subscription_attempts > 0:
+        pricing_source = "opencode_go_subscription"
+    elif cost_complete:
+        pricing_source = "provider_reported_usage_cost"
+    retry_wait_ms: int | None = None if retry_wait_unknown else retry_wait_sum
+
+    # Arm-specific collaboration, negative-experience facts, trunk provenance, and PF side-channel evidence.
     trunk_syncs = 0
     trunk_publishes = 0
     merge_conflicts = 0
     discard_total = 0
     discard_with_note = 0
     passive_notices_by_kind: dict[str, int] = {str(k): 0 for k in PassiveNoticeKind}
+    pf_evidence: dict[str, Any] | None = None
+    pf_trace_overhead_ms: int | None = None
+    trunk_provenance: dict[str, Any] = {}
 
     if state.arm == Arm.GIT:
         git_events_syncs, git_events_publishes, git_events_conflicts = _load_git_events(root)
@@ -624,6 +879,15 @@ def collect_summary_metrics(
         merge_conflicts = max(git_events_conflicts, git_conflicts_from_receipts)
         stale_artifacts_notices = 0
         stale_tests_notices = 0
+        trunk_provenance = collect_trunk_provenance(
+            root,
+            arm=state.arm,
+            mode=state.mode,
+            run_state=state,
+            run_config=run_cfg,
+            board_trace=board_trace,
+            store_conn=None,
+        )
     else:
         store_conn = _open_ro_sqlite(root / PF_STATE_DIRNAME / STORE_DB_FILENAME)
         has_sync_events_table = False
@@ -631,8 +895,8 @@ def collect_summary_metrics(
         conflict_events_cnt = 0
         sync_conflict_cnt = 0
         live_pf_conflicts = 0
-        if store_conn is not None:
-            try:
+        try:
+            if store_conn is not None:
                 if _has_table(store_conn, "pf_stale_notice_events"):
                     row = store_conn.execute(
                         """
@@ -685,7 +949,23 @@ def collect_summary_metrics(
                             passive_notices_by_kind[k] = int(row["cnt"])
                 if _has_table(store_conn, "pf_conflicts"):
                     live_pf_conflicts = int(store_conn.execute("SELECT COUNT(*) FROM pf_conflicts").fetchone()[0])
-            finally:
+
+            pf_evidence = collect_pf_side_channel_evidence(
+                store_conn,
+                receipt_pf_context_index=receipt_pf_context_index,
+            )
+            pf_trace_overhead_ms = pf_evidence.get("pf_trace_overhead_ms")
+            trunk_provenance = collect_trunk_provenance(
+                root,
+                arm=state.arm,
+                mode=state.mode,
+                run_state=state,
+                run_config=run_cfg,
+                board_trace=board_trace,
+                store_conn=store_conn,
+            )
+        finally:
+            if store_conn is not None:
                 store_conn.close()
         if not has_sync_events_table:
             trunk_syncs = pf_syncs
@@ -694,12 +974,161 @@ def collect_summary_metrics(
         else:
             merge_conflicts = max(pf_conflicts_from_receipts, 1 if live_pf_conflicts > 0 else 0)
 
-    # Wall clock ms fallback from run_state timestamps if not passed explicitly.
-    effective_wall_ms = wall_clock_ms
-    if effective_wall_ms is None:
-        s_ts = _parse_iso_ts(state.started_at)
-        e_ts = _parse_iso_ts(state.ended_at or state.updated_at)
-        effective_wall_ms = max(0, round((e_ts - s_ts) * 1000.0)) if (s_ts is not None and e_ts is not None) else 0
+    # DEF-1.1-01: Prefer accumulated active wall clock over calendar span when recomputed offline.
+    s_ts = _parse_iso_ts(state.started_at)
+    e_ts = _parse_iso_ts(state.ended_at or state.updated_at)
+    calendar_span_ms: int | None = (
+        max(0, round((e_ts - s_ts) * 1000.0)) if (s_ts is not None and e_ts is not None) else None
+    )
+    if wall_clock_ms is not None:
+        active_wall_clock_ms = max(0, int(wall_clock_ms))
+    elif (
+        isinstance(run_cfg, dict)
+        and isinstance(run_cfg.get("accumulated_wall_ms"), (int, float))
+        and not isinstance(run_cfg.get("accumulated_wall_ms"), bool)
+    ):
+        active_wall_clock_ms = max(0, round(float(run_cfg["accumulated_wall_ms"])))
+    elif calendar_span_ms is not None:
+        active_wall_clock_ms = calendar_span_ms
+    else:
+        active_wall_clock_ms = 0
+
+    # Degraded / isolated member reconciliation across RunState and board.sqlite3
+    state_workers_by_id = {w.worker_id: w for w in state.workers}
+    board_members = board_trace.get("member_states") or {}
+    isolation_reasons: dict[str, str] = dict(board_trace.get("isolation_reasons") or {})
+    isolated_set: set[str] = set(state.isolated_workers) | set(board_trace.get("isolated_workers") or ())
+    if state.workers_count > 1:
+        for w in state.workers:
+            if w.status == WorkerStatus.ISOLATED or (
+                w.status == WorkerStatus.FAILED and state.status == RunStatus.COMPLETED
+            ):
+                isolated_set.add(w.worker_id)
+                if w.worker_id not in isolation_reasons and w.pause_reason is not None:
+                    isolation_reasons[w.worker_id] = str(w.pause_reason)
+    isolated_workers = tuple(sorted(isolated_set))
+    if state.workers_count == 1:
+        degraded = False
+        available_workers_count = 0 if state.status == RunStatus.FAILED else 1
+    else:
+        degraded = bool(state.degraded or len(isolated_workers) > 0)
+        available_workers_count = (
+            state.available_workers_count
+            if (state.available_workers_count is not None and not isolated_workers)
+            else max(0, state.workers_count - len(isolated_workers))
+        )
+
+    # Container / host CPU telemetry from run_config.json (never fabricated when absent)
+    raw_ctr_cpu_map = (
+        run_cfg.get("container_cpu_ms_by_worker")
+        if isinstance(run_cfg, dict) and isinstance(run_cfg.get("container_cpu_ms_by_worker"), dict)
+        else {}
+    )
+    ctr_cpu_by_worker: dict[str, int] = {}
+    for k, v in raw_ctr_cpu_map.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            ctr_cpu_by_worker[str(k)] = max(0, round(float(v)))
+
+    container_cpu_ms_total: int | None = None
+    if (
+        isinstance(run_cfg, dict)
+        and isinstance(run_cfg.get("container_cpu_ms_total"), (int, float))
+        and not isinstance(run_cfg.get("container_cpu_ms_total"), bool)
+    ):
+        container_cpu_ms_total = max(0, round(float(run_cfg["container_cpu_ms_total"])))
+    elif ctr_cpu_by_worker:
+        container_cpu_ms_total = sum(ctr_cpu_by_worker.values())
+
+    host_runner_cpu_ms: int | None = None
+    if (
+        isinstance(run_cfg, dict)
+        and isinstance(run_cfg.get("host_runner_cpu_ms"), (int, float))
+        and not isinstance(run_cfg.get("host_runner_cpu_ms"), bool)
+    ):
+        host_runner_cpu_ms = max(0, round(float(run_cfg["host_runner_cpu_ms"])))
+
+    total_cpu_ms: int | None = (
+        (container_cpu_ms_total + host_runner_cpu_ms)
+        if (container_cpu_ms_total is not None and host_runner_cpu_ms is not None)
+        else None
+    )
+
+    # Per-worker objective breakdown
+    all_worker_ids = sorted(set(expected_worker_ids) | set(worker_stats_by_id.keys()) | set(board_members.keys()))
+    per_worker_rows: list[dict[str, Any]] = []
+    total_worker_active_ms = 0
+    for wid in all_worker_ids:
+        ws = worker_stats_by_id.get(wid)
+        u = ws["usage"] if ws is not None else SessionUsageSummary()
+        tr = ws["traceability"] if ws is not None else {}
+        w_snap = state_workers_by_id.get(wid)
+        b_mem = board_members.get(wid) if isinstance(board_members, dict) else None
+        tool_exec_ms = int(tr.get("tool_exec_ms_total", 0))
+        active_ms = u.logical_llm_ms + u.failed_request_ms + u.cancelled_request_ms + tool_exec_ms
+        total_worker_active_ms += active_ms
+        per_worker_rows.append(
+            {
+                "worker_id": wid,
+                "session_id": w_snap.session_id if w_snap is not None else wid,
+                "status": str(w_snap.status) if w_snap is not None else None,
+                "logical_state": (
+                    (b_mem.get("state") if isinstance(b_mem, dict) else None)
+                    or (w_snap.logical_state if w_snap is not None else None)
+                ),
+                "isolated": wid in isolated_set,
+                "isolated_reason": isolation_reasons.get(wid),
+                "session_present": wid in worker_stats_by_id,
+                "turns": max(w_snap.turns if w_snap is not None else 0, ws["checkpoint_turns"] if ws else 0),
+                "turn_attempts_ok": u.turn_attempts_ok,
+                "compaction_attempts_ok": u.compaction_attempts,
+                "failed_attempts": u.failed_attempts,
+                "retained_input_tokens": u.retained_input_tokens,
+                "retained_cached_tokens": u.retained_cached_tokens,
+                "retained_cache_write_tokens": u.retained_cache_write_tokens,
+                "retained_output_tokens": u.retained_output_tokens,
+                "retained_reasoning_tokens": u.retained_reasoning_tokens,
+                "compaction_tokens": u.compaction_tokens,
+                "failed_exact_tokens": u.failed_exact_input_tokens + u.failed_exact_output_tokens,
+                "failed_estimated_tokens": u.failed_estimated_input_tokens + u.failed_estimated_output_tokens,
+                "total_tokens": u.total_tokens,
+                "total_tokens_exact": u.total_tokens_exact,
+                "total_tokens_with_estimated": u.total_tokens_with_estimated,
+                "total_tokens_complete": u.total_tokens_complete,
+                "usage_complete": u.usage_complete,
+                "cost_complete": u.cost_complete,
+                "billed_cost_usd": u.billed_cost_usd,
+                "opencode_list_cost_usd": u.opencode_list_cost_usd,
+                "opencode_allowance_usd": u.opencode_allowance_usd,
+                "unknown_usage_attempts": u.unknown_usage_attempts,
+                "usage_estimated_attempts": u.usage_estimated_attempts,
+                "missing_ok_usage_attempts": u.missing_ok_usage_attempts,
+                "logical_llm_ms": u.logical_llm_ms,
+                "failed_request_ms": u.failed_request_ms,
+                "cancelled_request_ms": u.cancelled_request_ms,
+                "retry_wait_ms": u.retry_wait_ms,
+                "tool_calls_total": int(tr.get("tool_calls_total", 0)),
+                "tool_exec_ms_total": tool_exec_ms,
+                "active_ms": active_ms,
+                "container_cpu_ms": ctr_cpu_by_worker.get(wid),
+                "observed_models": list(u.observed_models),
+                "retry_counts_by_code": dict(u.retry_counts_by_code),
+                "compaction_tier1_count": ws["compaction_tier1_count"] if ws else 0,
+                "compaction_tier2_count": ws["compaction_tier2_count"] if ws else 0,
+                "ready_trunk_version": (
+                    (b_mem.get("ready_trunk_version") if isinstance(b_mem, dict) else None)
+                    or (w_snap.ready_trunk_version if w_snap is not None else None)
+                ),
+            }
+        )
+
+    llm_concurrency: float | None = (
+        round(logical_llm_ms / active_wall_clock_ms, 4) if active_wall_clock_ms > 0 else None
+    )
+    effective_worker_concurrency: float | None = (
+        round(total_worker_active_ms / active_wall_clock_ms, 4) if active_wall_clock_ms > 0 else None
+    )
+
+    storage_bytes = collect_storage_bytes(root, arm=state.arm)
 
     cost_timing = CostTimingMetrics(
         retained_input_tokens=retained_in,
@@ -710,16 +1139,85 @@ def collect_summary_metrics(
         waste_tokens=waste_tokens,
         total_tokens=total_tokens,
         logical_llm_ms=logical_llm_ms,
-        wall_clock_ms=int(effective_wall_ms),
+        wall_clock_ms=active_wall_clock_ms,
         avg_task_duration_ms=avg_task_duration_ms,
+        retained_cache_write_tokens=retained_cw,
+        retained_cache_write_ttl_30m_tokens=retained_cw_30m,
+        retained_cache_write_ttl_12h_tokens=retained_cw_12h,
+        retained_uncached_input_tokens=retained_uncached_in,
+        retained_regular_uncached_input_tokens=retained_reg_uncached_in,
+        retained_visible_output_tokens=retained_visible_out,
+        compaction_input_tokens=comp_in,
+        compaction_output_tokens=comp_out,
+        compaction_cached_tokens=comp_cached,
+        compaction_cache_write_tokens=comp_cw,
+        compaction_reasoning_tokens=comp_reasoning,
+        failed_exact_input_tokens=failed_exact_in,
+        failed_exact_output_tokens=failed_exact_out,
+        failed_exact_cached_tokens=failed_exact_cached,
+        failed_exact_reasoning_tokens=failed_exact_reasoning,
+        failed_estimated_input_tokens=failed_est_in,
+        failed_estimated_output_tokens=failed_est_out,
+        total_tokens_exact=total_tokens_exact,
+        total_tokens_with_estimated=total_tokens_with_estimated,
+        total_tokens_complete=total_tokens_complete,
+        total_fuse_charge=total_fuse_charge,
+        turn_attempts_ok=turn_attempts_ok,
+        compaction_attempts_ok=compaction_attempts_ok,
+        failed_attempts=failed_attempts,
+        failed_exact_attempts=failed_exact_attempts,
+        usage_estimated_attempts=usage_estimated_attempts,
+        failed_no_usage_attempts=failed_no_usage_attempts,
+        unknown_usage_attempts=unknown_usage_attempts,
+        confirmed_zero_attempts=confirmed_zero_attempts,
+        missing_ok_usage_attempts=missing_ok_usage_attempts,
+        usage_complete=usage_complete,
+        cost_complete=cost_complete,
+        billed_cost_usd=billed_cost_usd,
+        estimated_cost_usd=None,
+        subscription_billed_usd=None,
+        pricing_source=pricing_source,
+        opencode_list_cost_usd=opencode_list_cost_usd,
+        opencode_allowance_usd=opencode_allowance_usd,
+        active_wall_clock_ms=active_wall_clock_ms,
+        calendar_span_ms=calendar_span_ms,
+        turn_llm_ms=turn_llm_ms,
+        compaction_llm_ms=compaction_llm_ms,
+        failed_request_ms=failed_request_ms,
+        cancelled_request_ms=cancelled_request_ms,
+        retry_wait_ms=retry_wait_ms,
+        llm_concurrency=llm_concurrency,
+        effective_worker_concurrency=effective_worker_concurrency,
+        container_cpu_ms_total=container_cpu_ms_total,
+        host_runner_cpu_ms=host_runner_cpu_ms,
+        total_cpu_ms=total_cpu_ms,
+        tool_calls_total=sum(tool_calls_by_name.values()),
+        tool_exec_ms_total=sum(tool_exec_ms_by_name.values()),
+        tool_calls_by_name=dict(sorted(tool_calls_by_name.items())),
+        tool_exec_ms_by_name=dict(sorted(tool_exec_ms_by_name.items())),
+        cli_calls_by_family=dict(sorted(cli_calls_by_family.items())),
+        cli_exec_ms_by_family=dict(sorted(cli_exec_ms_by_family.items())),
+        pf_trace_overhead_ms=pf_trace_overhead_ms if state.arm == Arm.PF else None,
+        retry_counts_by_code=dict(sorted(retry_counts_by_code.items())),
+        rate_limit_429_count=rate_limit_429_count,
+        storage_bytes=storage_bytes,
     )
 
     collaboration = CollaborationMetrics(
-        board_posts=board_counts.get("post", 0),
-        board_claims=board_counts.get("claim", 0),
-        board_dones=effective_board_dones,
-        board_releases=board_counts.get("release", 0),
+        board_posts=0 if is_free_board else board_counts.get("post", 0),
+        board_claims=0 if is_free_board else board_counts.get("claim", 0),
+        board_dones=0 if is_free_board else effective_board_dones,
+        board_releases=0 if is_free_board else board_counts.get("release", 0),
         board_notes=board_counts.get("note", 0),
+        board_status_calls=board_status_calls if is_free_board else 0,
+        board_waits=board_counts.get("member_wait", 0) if is_free_board else 0,
+        board_readies=board_counts.get("member_ready", 0) if is_free_board else 0,
+        board_wakes=board_counts.get("wake", 0) if is_free_board else 0,
+        board_finalize_attempts=board_counts.get("finalize_attempt", 0) if is_free_board else 0,
+        board_finalize_success=board_counts.get("finalized", 0) if is_free_board else 0,
+        verifier_assignments=board_counts.get("verifier_assigned", 0) if is_free_board else 0,
+        verifier_revocations=board_counts.get("verifier_revoked", 0) if is_free_board else 0,
+        all_waiting_breaks=board_counts.get("all_waiting_break", 0) if is_free_board else 0,
         trunk_syncs=trunk_syncs,
         trunk_publishes=trunk_publishes,
         merge_conflicts=merge_conflicts,
@@ -746,6 +1244,82 @@ def collect_summary_metrics(
             merged_warnings.append(w)
             seen_warning_keys.add(k)
 
+    # Pairing, batch, version-drift, resume, and host-load metadata
+    git_dirty = bool(
+        state.git_dirty
+        or (isinstance(run_cfg, dict) and bool(run_cfg.get("git_dirty")))
+        or any(w.code == "git_dirty" for w in merged_warnings)
+    )
+    seg_commits_raw: list[str] = []
+    if isinstance(run_cfg, dict) and isinstance(run_cfg.get("segment_commits"), list):
+        seg_commits_raw = [str(c) for c in run_cfg["segment_commits"] if isinstance(c, str) and c]
+    elif state.segment_commits:
+        seg_commits_raw = list(state.segment_commits)
+    elif state.git_commit_short:
+        seg_commits_raw = [state.git_commit_short]
+    if state.git_commit_short and (not seg_commits_raw or seg_commits_raw[-1] != state.git_commit_short):
+        seg_commits_raw.append(state.git_commit_short)
+    distinct_commits = {c for c in seg_commits_raw if c and c != "unknown"}
+    version_drift = bool(
+        state.version_drift
+        or (isinstance(run_cfg, dict) and bool(run_cfg.get("version_drift")))
+        or git_dirty
+        or len(distinct_commits) > 1
+        or any(w.code in ("git_commit_drift", "git_dirty") for w in merged_warnings)
+    )
+
+    resume_count = max(
+        int(state.resume_count),
+        int(run_cfg.get("resume_count", 0))
+        if isinstance(run_cfg, dict) and isinstance(run_cfg.get("resume_count"), int)
+        else 0,
+    )
+    resumed = bool(state.resumed or (isinstance(run_cfg, dict) and bool(run_cfg.get("resumed"))) or resume_count > 0)
+    hold_count = max(
+        int(state.hold_count),
+        int(run_cfg.get("hold_count", 0))
+        if isinstance(run_cfg, dict) and isinstance(run_cfg.get("hold_count"), int)
+        else 0,
+    )
+
+    is_single = state.mode == RunMode.SINGLE or state.workers_count == 1
+    board_protocol = None if is_single else (board_trace.get("protocol") or state.board_protocol)
+
+    host_load_start = (
+        dict(run_cfg["host_load_start"])
+        if isinstance(run_cfg, dict) and isinstance(run_cfg.get("host_load_start"), dict)
+        else None
+    )
+    host_load_end = (
+        dict(run_cfg["host_load_end"])
+        if isinstance(run_cfg, dict) and isinstance(run_cfg.get("host_load_end"), dict)
+        else None
+    )
+
+    traceability: dict[str, Any] = {
+        "session_archives": session_archives_meta,
+        "all_expected_sessions_present": all_expected_sessions_present,
+        "all_attempts_have_body": bool(
+            session_archives_meta
+            and all_expected_sessions_present
+            and all(
+                bool(sa["all_attempts_have_body"]) or int(sa["attempts_count"]) == 0
+                for sa in session_archives_meta
+            )
+            and attempts_total > 0
+        ),
+        "cli_invocations": all_cli_invocations,
+        "board_anchors": {
+            "present": bool(board_trace.get("present")),
+            "protocol": board_trace.get("protocol"),
+            "notes_count": int(board_trace.get("notes_count", 0)),
+            "events_count": int(board_trace.get("events_count", 0)),
+            "finalized": bool(board_trace.get("finalized")),
+            "final_acceptance_epoch": board_trace.get("final_acceptance_epoch"),
+            "notes": list(board_trace.get("notes") or ()),
+        },
+    }
+
     return SummaryMetrics(
         run_id=state.run_id,
         task_slug=state.task_slug,
@@ -764,6 +1338,43 @@ def collect_summary_metrics(
         artifact_freshness=artifact_freshness,
         negative_exp_compaction=negative_exp_compaction,
         integrity_warnings=tuple(merged_warnings),
+        comparison_unit_id=state.comparison_unit_id or _opt_str_field(run_cfg, "comparison_unit_id"),
+        model_batch_id=state.model_batch_id or _opt_str_field(run_cfg, "model_batch_id"),
+        order_seed=state.order_seed or _opt_str_field(run_cfg, "order_seed"),
+        order_slot=state.order_slot if state.order_slot is not None else _opt_int_field(run_cfg, "order_slot"),
+        run_kind=normalize_run_kind(state.run_kind or _opt_str_field(run_cfg, "run_kind") or str(RunKind.PRIMARY)),
+        repeat_idx=(
+            state.repeat_idx
+            if state.repeat_idx is not None
+            else (_opt_int_field(run_cfg, "repeat_idx") or 1)
+        ),
+        parent_unit_id=state.parent_unit_id or _opt_str_field(run_cfg, "parent_unit_id"),
+        board_protocol=board_protocol,
+        step_index=trunk_provenance.get("step_index"),
+        step_name=trunk_provenance.get("step_name"),
+        git_dirty=git_dirty,
+        segment_commits=tuple(seg_commits_raw),
+        version_drift=version_drift,
+        resumed=resumed,
+        resume_count=resume_count,
+        hold_count=hold_count,
+        degraded=degraded,
+        available_workers_count=available_workers_count,
+        isolated_workers=isolated_workers,
+        isolation_reasons=isolation_reasons,
+        endpoint=_opt_str_field(run_cfg, "endpoint"),
+        protocol=_opt_str_field(run_cfg, "protocol"),
+        reasoning_effort=_opt_str_field(run_cfg, "reasoning_effort"),
+        reasoning_summary=_opt_str_field(run_cfg, "reasoning_summary"),
+        observed_models=tuple(sorted(observed_models_set)),
+        observed_system_fingerprints=tuple(sorted(observed_fps_set)),
+        observed_service_tiers=tuple(sorted(observed_tiers_set)),
+        host_load_start=host_load_start,
+        host_load_end=host_load_end,
+        per_worker=tuple(per_worker_rows),
+        trunk_provenance=trunk_provenance,
+        traceability=traceability,
+        pf_evidence=pf_evidence if state.arm == Arm.PF else None,
     )
 
 

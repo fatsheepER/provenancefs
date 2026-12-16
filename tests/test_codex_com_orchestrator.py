@@ -229,7 +229,7 @@ def test_configuration_pause_stops_team_cleanly_without_spin_or_prompt_spam(
     w2 = workers["w2"]
     assert w1.status == WorkerStatus.FAILED
     assert w1.pause_reason == PauseReason.CONFIGURATION
-    assert w2.status in (WorkerStatus.WAITING, WorkerStatus.FAILED)
+    assert w2.status in (WorkerStatus.PAUSED, WorkerStatus.FAILED)
     assert w2.status != WorkerStatus.RUNNING
     assert w2.pause_reason == PauseReason.CONFIGURATION
 
@@ -344,7 +344,7 @@ def test_configuration_pause_cancels_running_peer_as_waiting_not_failed(
     workers = _workers_by_id(res.run_state)
     assert workers["w1"].status == WorkerStatus.FAILED
     assert workers["w1"].pause_reason == PauseReason.CONFIGURATION
-    assert workers["w2"].status == WorkerStatus.WAITING
+    assert workers["w2"].status == WorkerStatus.PAUSED
     assert workers["w2"].pause_reason == PauseReason.CONFIGURATION
 
 
@@ -404,7 +404,7 @@ def test_single_worker_token_fuse_stops_team_cleanly_without_spin(
 
     workers = _workers_by_id(res.run_state)
     for wid in ("w1", "w2"):
-        assert workers[wid].status == WorkerStatus.WAITING
+        assert workers[wid].status == WorkerStatus.PAUSED
         assert workers[wid].pause_reason == PauseReason.TOKEN_FUSE
 
 
@@ -459,7 +459,7 @@ def test_real_run_session_provider_token_fuse_does_not_spin_or_spam(
     assert res.run_state.status == RunStatus.PAUSED
     assert res.run_state.pause_reason == PauseReason.TOKEN_FUSE
     workers = _workers_by_id(res.run_state)
-    assert workers["w1"].status == WorkerStatus.WAITING
+    assert workers["w1"].status == WorkerStatus.PAUSED
     assert workers["w1"].pause_reason == PauseReason.TOKEN_FUSE
     assert _read_checkpoint_user_message_count(run_dir, "w1") == 1
 

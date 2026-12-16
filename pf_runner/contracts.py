@@ -35,6 +35,8 @@ RUN_STATE_SCHEMA_VERSION = "pf.run_state.v1"
 RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 SUMMARY_SCHEMA_VERSION = "pf.summary.v1"
 BOARD_SCHEMA_VERSION = "pf.board.v1"
+BOARD_SCHEMA_VERSION_V2 = "pf.board.v2"
+BOARD_PROTOCOL_ENV = "PF_BOARD_PROTOCOL"
 RECOVERY_TAX_SCHEMA_VERSION = "pf.recovery_tax.v1"
 
 RUN_STATE_FILENAME = "run_state.json"
@@ -47,6 +49,7 @@ WORKERS_DIRNAME = "workers"
 SESSION_DB_FILENAME = "session.sqlite3"
 VERIFIER_DIRNAME = "verifier"
 CHECKPOINTS_DIRNAME = "checkpoints"
+CONTAINER_REVIEW_DIR = "/e2e_workspace/review"
 
 RUN_CONFIG_WP6_FIELDS: tuple[str, ...] = (
     "mode",
@@ -75,7 +78,7 @@ RUN_CONFIG_WP6_FIELDS: tuple[str, ...] = (
 
 # Runtime process / container / systemd conventions (monitored by swe-watch)
 SYSTEMD_UNIT_PREFIX = "tb4-r1-"
-SYSTEMD_UNIT_PREFIXES: tuple[str, ...] = ("tb4-r1-", "tb4-r2-")
+SYSTEMD_UNIT_PREFIXES: tuple[str, ...] = ("tb4-r1-", "tb4-r2-", "tb4-r3-")
 DOCKER_LABEL_RUN_ID = "org.provenancefs.run-id"
 DOCKER_LABEL_ARM = "org.provenancefs.arm"
 DOCKER_LABEL_WORKER_ID = "org.provenancefs.worker-id"
@@ -86,15 +89,25 @@ DEFAULT_WALL_TIMEOUT_SEC = 3600
 DEFAULT_MAX_TOTAL_TOKENS = 300_000_000
 DEFAULT_COMPACT_TAIL_TOKENS = 16_000
 DEFAULT_BOARD_NOTE_MAX_CHARS = 1200
+DEFAULT_MAX_ALL_WAITING_NUDGES = 3
 INTEGRATION_TASK_TAG = "[INTEGRATION]"
 
-STANDARD_RUN_ID_RE = re.compile(r"^TB4-R[12]-[0-9]+\.[0-9]+[a-z]?-(?:(?:Git|PF)-)?[0-9]{3}$")
+STANDARD_RUN_ID_RE = re.compile(
+    r"^TB4-R[1-9][0-9]*-[0-9]+\.[0-9]+[a-z]?-(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?(?:(?:Git|PF|Prefix)-)?[0-9]{3}$"
+)
+_RUN_ROUND_PREFIX_RE = re.compile(r"^tb4-r([1-9][0-9]*)-", re.IGNORECASE)
 
 # Required SQLite tables for read-only monitor schema_drift verification.
 RUNNER_REQUIRED_TABLES: dict[str, dict[str, frozenset[str]]] = {
     "board": {
         "tasks": frozenset({"id", "title", "status", "claimed_by", "created_at", "updated_at"}),
         "events": frozenset({"id", "ts", "worker_id", "action", "task_id"}),
+    },
+    "board_v2": {
+        "meta": frozenset({"key", "value"}),
+        "members": frozenset({"worker_id", "state", "wait_since_seq", "last_acked_seq", "updated_at"}),
+        "notes": frozenset({"id", "event_seq", "ts", "worker_id", "step_index", "body"}),
+        "events": frozenset({"id", "ts", "step_index", "worker_id", "action"}),
     },
     "session": {
         "attempts": frozenset({"id", "logical_id", "started", "status", "charge_for_fuse"}),
@@ -118,12 +131,20 @@ class Arm(StrEnum):
 
 
 class RunMode(StrEnum):
-    """Execution mode covering Track A multi-agent, single-agent, and Track B fork interfaces."""
+    """Execution mode covering free-collab, legacy Track A, single-agent, and Track B fork interfaces."""
 
+    FREE_COLLAB = "free-collab"
     TRACK_A = "track-a"
     SINGLE = "single"
     SILENT_PREFIX = "silent-prefix"
     RESUME_FORK = "resume-fork"
+
+
+class BoardProtocol(StrEnum):
+    """Coordination board protocol version persisted in `board.sqlite3` and run metadata."""
+
+    FREE_COLLAB = "free-collab"
+    CLAIM_BOARD = "claim-board"
 
 
 class RunStatus(StrEnum):
@@ -143,10 +164,31 @@ class WorkerStatus(StrEnum):
 
     WAITING = "waiting"
     RUNNING = "running"
+    READY = "ready"
+    VERIFYING = "verifying"
+    PAUSED = "paused"
     HOLD = "hold"
     ISOLATED = "isolated"
     DONE = "done"
     FAILED = "failed"
+
+
+class MemberLogicalState(StrEnum):
+    """Explicit collaborative member state persisted in `board.sqlite3:members.state` (`pf.board.v2`)."""
+
+    WORKING = "working"
+    WAITING = "waiting"
+    READY = "ready"
+    VERIFYING = "verifying"
+    ISOLATED = "isolated"
+
+
+class BoardGlobalPhase(StrEnum):
+    """Global coordination phase persisted in `board.sqlite3:meta.global_phase` (`pf.board.v2`)."""
+
+    RUNNING = "running"
+    VERIFYING = "verifying"
+    FINALIZED = "finalized"
 
 
 class PauseReason(StrEnum):
@@ -159,12 +201,13 @@ class PauseReason(StrEnum):
     CONTEXT_LENGTH = "context_length"
     WORKSPACE_ERROR = "workspace_error"
     WORKER_ISOLATED = "worker_isolated"
+    ALL_WAITING_DEADLOCK = "all_waiting_deadlock"
     OPERATOR_STOP = "operator_stop"
     CONFIGURATION = "configuration"
 
 
 class BoardAction(StrEnum):
-    """Deterministic attachment-free task board actions."""
+    """Legacy deterministic attachment-free claim-board actions (`pf.board.v1`)."""
 
     LIST = "list"
     POST = "post"
@@ -176,6 +219,17 @@ class BoardAction(StrEnum):
     FINALIZE = "finalize"
 
 
+class FreeBoardAction(StrEnum):
+    """Free-collaboration attachment-free communication board actions (`pf.board.v2`)."""
+
+    STATUS = "status"
+    NOTE = "note"
+    WAIT = "wait"
+    READY = "ready"
+    WAKE = "wake"
+    FINALIZE = "finalize"
+
+
 class BoardTaskStatus(StrEnum):
     """Task lifecycle on `board.sqlite3`."""
 
@@ -183,6 +237,14 @@ class BoardTaskStatus(StrEnum):
     IN_PROGRESS = "in_progress"
     DONE = "done"
     CANCELLED = "cancelled"
+
+
+class RunKind(StrEnum):
+    """Experimental provenance classification for a run inside a comparison unit."""
+
+    PRIMARY = "primary"
+    RERUN_AFTER_FIX = "rerun_after_fix"
+    INDEPENDENT_REPEAT = "independent_repeat"
 
 
 # ---------------------------------------------------------------------------
@@ -196,8 +258,16 @@ def utc_now_iso() -> str:
 
 
 def is_standard_run_id(run_id: str) -> bool:
-    """Check whether `run_id` matches the TB4-R1 naming convention (advisory only)."""
+    """Check whether `run_id` matches the TB4-R<N> naming convention (advisory only)."""
     return bool(STANDARD_RUN_ID_RE.match(run_id))
+
+
+def container_prefix_for_run_id(run_id: str, *, default: str = SYSTEMD_UNIT_PREFIX) -> str:
+    """Derive the round-scoped container/systemd prefix (`tb4-r<N>-`) from `run_id`."""
+    match = _RUN_ROUND_PREFIX_RE.match((run_id or "").strip())
+    if match is not None:
+        return f"tb4-r{match.group(1)}-"
+    return default
 
 
 def collect_repo_git_metadata(repo_root: Path = _DEFAULT_REPO_ROOT) -> tuple[str, bool]:
@@ -346,6 +416,8 @@ class WorkerStateSnapshot:
     container_name: str | None = None
     pause_reason: PauseReason | None = None
     active_task_id: str | None = None
+    logical_state: str | None = None
+    ready_trunk_version: str | None = None
     turns: int = 0
     total_tokens: int = 0
     updated_at: str = field(default_factory=utc_now_iso)
@@ -355,7 +427,7 @@ class WorkerStateSnapshot:
         validate_identifier(self.session_id, field_name="session_id")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "worker_id": self.worker_id,
             "session_id": self.session_id,
             "status": str(self.status),
@@ -366,6 +438,11 @@ class WorkerStateSnapshot:
             "total_tokens": self.total_tokens,
             "updated_at": self.updated_at,
         }
+        if self.logical_state is not None:
+            payload["logical_state"] = self.logical_state
+        if self.ready_trunk_version is not None:
+            payload["ready_trunk_version"] = self.ready_trunk_version
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkerStateSnapshot:
@@ -377,6 +454,8 @@ class WorkerStateSnapshot:
             container_name=data.get("container_name"),
             pause_reason=PauseReason(raw_pause) if raw_pause else None,
             active_task_id=data.get("active_task_id"),
+            logical_state=data.get("logical_state"),
+            ready_trunk_version=data.get("ready_trunk_version"),
             turns=int(data.get("turns", 0)),
             total_tokens=int(data.get("total_tokens", 0)),
             updated_at=str(data.get("updated_at") or utc_now_iso()),
@@ -404,6 +483,29 @@ class RunState:
     ended_at: str | None = None
     workers: tuple[WorkerStateSnapshot, ...] = ()
     warnings: tuple[IntegrityWarning, ...] = ()
+    board_protocol: str | None = None
+    board_phase: str | None = None
+    verifier_id: str | None = None
+    acceptance_epoch: int | None = None
+    bound_trunk_version: str | None = None
+    degraded: bool = False
+    available_workers_count: int | None = None
+    isolated_workers: tuple[str, ...] = ()
+    step_index: int | None = None
+    step_name: str | None = None
+    comparison_unit_id: str | None = None
+    model_batch_id: str | None = None
+    order_seed: str | None = None
+    order_slot: int | None = None
+    run_kind: str | None = None
+    repeat_idx: int | None = None
+    parent_unit_id: str | None = None
+    git_dirty: bool = False
+    segment_commits: tuple[str, ...] = ()
+    version_drift: bool = False
+    resumed: bool = False
+    resume_count: int = 0
+    hold_count: int = 0
     schema_version: str = RUN_STATE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -417,7 +519,7 @@ class RunState:
             raise ValueError(f"max_total_tokens must be > 0: {self.max_total_tokens}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "run_id": self.run_id,
             "task_slug": self.task_slug,
@@ -437,6 +539,53 @@ class RunState:
             "workers": [w.to_dict() for w in self.workers],
             "warnings": [w.to_dict() for w in self.warnings],
         }
+        if self.board_protocol is not None:
+            payload["board_protocol"] = self.board_protocol
+        if self.board_phase is not None:
+            payload["board_phase"] = self.board_phase
+        if self.verifier_id is not None:
+            payload["verifier_id"] = self.verifier_id
+        if self.acceptance_epoch is not None:
+            payload["acceptance_epoch"] = self.acceptance_epoch
+        if self.bound_trunk_version is not None:
+            payload["bound_trunk_version"] = self.bound_trunk_version
+        if self.degraded:
+            payload["degraded"] = True
+        if self.available_workers_count is not None:
+            payload["available_workers_count"] = self.available_workers_count
+        if self.isolated_workers:
+            payload["isolated_workers"] = list(self.isolated_workers)
+        if self.step_index is not None:
+            payload["step_index"] = self.step_index
+        if self.step_name is not None:
+            payload["step_name"] = self.step_name
+        if self.comparison_unit_id is not None:
+            payload["comparison_unit_id"] = self.comparison_unit_id
+        if self.model_batch_id is not None:
+            payload["model_batch_id"] = self.model_batch_id
+        if self.order_seed is not None:
+            payload["order_seed"] = self.order_seed
+        if self.order_slot is not None:
+            payload["order_slot"] = self.order_slot
+        if self.run_kind is not None:
+            payload["run_kind"] = self.run_kind
+        if self.repeat_idx is not None:
+            payload["repeat_idx"] = self.repeat_idx
+        if self.parent_unit_id is not None:
+            payload["parent_unit_id"] = self.parent_unit_id
+        if self.git_dirty:
+            payload["git_dirty"] = True
+        if self.segment_commits:
+            payload["segment_commits"] = list(self.segment_commits)
+        if self.version_drift:
+            payload["version_drift"] = True
+        if self.resumed:
+            payload["resumed"] = True
+        if self.resume_count > 0:
+            payload["resume_count"] = self.resume_count
+        if self.hold_count > 0:
+            payload["hold_count"] = self.hold_count
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
@@ -444,6 +593,11 @@ class RunState:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RunState:
         raw_pause = data.get("pause_reason")
+        raw_epoch = data.get("acceptance_epoch")
+        raw_avail = data.get("available_workers_count")
+        raw_step = data.get("step_index")
+        raw_order_slot = data.get("order_slot")
+        raw_repeat_idx = data.get("repeat_idx")
         return cls(
             schema_version=str(data.get("schema_version", RUN_STATE_SCHEMA_VERSION)),
             run_id=str(data["run_id"]),
@@ -463,6 +617,29 @@ class RunState:
             ended_at=data.get("ended_at"),
             workers=tuple(WorkerStateSnapshot.from_dict(w) for w in data.get("workers", ())),
             warnings=tuple(IntegrityWarning.from_dict(w) for w in data.get("warnings", ())),
+            board_protocol=data.get("board_protocol"),
+            board_phase=data.get("board_phase"),
+            verifier_id=data.get("verifier_id"),
+            acceptance_epoch=int(raw_epoch) if raw_epoch is not None else None,
+            bound_trunk_version=data.get("bound_trunk_version"),
+            degraded=bool(data.get("degraded", False)),
+            available_workers_count=int(raw_avail) if raw_avail is not None else None,
+            isolated_workers=tuple(str(w) for w in data.get("isolated_workers", ())),
+            step_index=int(raw_step) if raw_step is not None else None,
+            step_name=data.get("step_name"),
+            comparison_unit_id=data.get("comparison_unit_id"),
+            model_batch_id=data.get("model_batch_id"),
+            order_seed=data.get("order_seed"),
+            order_slot=int(raw_order_slot) if raw_order_slot is not None else None,
+            run_kind=data.get("run_kind"),
+            repeat_idx=int(raw_repeat_idx) if raw_repeat_idx is not None else None,
+            parent_unit_id=data.get("parent_unit_id"),
+            git_dirty=bool(data.get("git_dirty", False)),
+            segment_commits=tuple(str(c) for c in data.get("segment_commits", ())),
+            version_drift=bool(data.get("version_drift", False)),
+            resumed=bool(data.get("resumed", False)),
+            resume_count=int(data.get("resume_count", 0)),
+            hold_count=int(data.get("hold_count", 0)),
         )
 
     @classmethod
@@ -515,9 +692,21 @@ class OutcomeMetrics:
         )
 
 
+def _opt_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    return int(value)
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    return float(value)
+
+
 @dataclass(frozen=True, slots=True)
 class CostTimingMetrics:
-    """Group 2: Retained/waste tokens (including compaction), logical LLM time, and wall time."""
+    """Group 2: Deduplicated token/cost accounting, timing, concurrency, CPU, tool, and storage metrics."""
 
     retained_input_tokens: int = 0
     retained_output_tokens: int = 0
@@ -529,6 +718,69 @@ class CostTimingMetrics:
     logical_llm_ms: int = 0
     wall_clock_ms: int = 0
     avg_task_duration_ms: float | None = None
+    # Deduplicated input/output & cache-write sub-breakdowns (TB4-R3-1.1 §2.2)
+    retained_cache_write_tokens: int = 0
+    retained_cache_write_ttl_30m_tokens: int = 0
+    retained_cache_write_ttl_12h_tokens: int = 0
+    retained_uncached_input_tokens: int = 0
+    retained_regular_uncached_input_tokens: int = 0
+    retained_visible_output_tokens: int = 0
+    compaction_input_tokens: int = 0
+    compaction_output_tokens: int = 0
+    compaction_cached_tokens: int = 0
+    compaction_cache_write_tokens: int = 0
+    compaction_reasoning_tokens: int = 0
+    failed_exact_input_tokens: int = 0
+    failed_exact_output_tokens: int = 0
+    failed_exact_cached_tokens: int = 0
+    failed_exact_reasoning_tokens: int = 0
+    failed_estimated_input_tokens: int = 0
+    failed_estimated_output_tokens: int = 0
+    total_tokens_exact: int | None = None
+    total_tokens_with_estimated: int | None = None
+    total_tokens_complete: int | None = None
+    total_fuse_charge: int = 0
+    # Attempt classification & completeness flags (TB4-R3-1.1 §2.2–2.3)
+    turn_attempts_ok: int = 0
+    compaction_attempts_ok: int = 0
+    failed_attempts: int = 0
+    failed_exact_attempts: int = 0
+    usage_estimated_attempts: int = 0
+    failed_no_usage_attempts: int = 0
+    unknown_usage_attempts: int = 0
+    confirmed_zero_attempts: int = 0
+    missing_ok_usage_attempts: int = 0
+    usage_complete: bool = False
+    cost_complete: bool = False
+    billed_cost_usd: float | None = None
+    estimated_cost_usd: float | None = None
+    subscription_billed_usd: float | None = None
+    pricing_source: str | None = None
+    opencode_list_cost_usd: float | None = None
+    opencode_allowance_usd: float | None = None
+    # Timing, concurrency, CPU, tool, retry, and storage overhead (TB4-R3-1.1 §2.4)
+    active_wall_clock_ms: int = 0
+    calendar_span_ms: int | None = None
+    turn_llm_ms: int = 0
+    compaction_llm_ms: int = 0
+    failed_request_ms: int = 0
+    cancelled_request_ms: int = 0
+    retry_wait_ms: int | None = None
+    llm_concurrency: float | None = None
+    effective_worker_concurrency: float | None = None
+    container_cpu_ms_total: int | None = None
+    host_runner_cpu_ms: int | None = None
+    total_cpu_ms: int | None = None
+    tool_calls_total: int = 0
+    tool_exec_ms_total: int = 0
+    tool_calls_by_name: dict[str, int] = field(default_factory=dict)
+    tool_exec_ms_by_name: dict[str, int] = field(default_factory=dict)
+    cli_calls_by_family: dict[str, int] = field(default_factory=dict)
+    cli_exec_ms_by_family: dict[str, int] = field(default_factory=dict)
+    pf_trace_overhead_ms: int | None = None
+    retry_counts_by_code: dict[str, int] = field(default_factory=dict)
+    rate_limit_429_count: int = 0
+    storage_bytes: dict[str, int | None] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -542,11 +794,70 @@ class CostTimingMetrics:
             "logical_llm_ms": self.logical_llm_ms,
             "wall_clock_ms": self.wall_clock_ms,
             "avg_task_duration_ms": self.avg_task_duration_ms,
+            "retained_cache_write_tokens": self.retained_cache_write_tokens,
+            "retained_cache_write_ttl_30m_tokens": self.retained_cache_write_ttl_30m_tokens,
+            "retained_cache_write_ttl_12h_tokens": self.retained_cache_write_ttl_12h_tokens,
+            "retained_uncached_input_tokens": self.retained_uncached_input_tokens,
+            "retained_regular_uncached_input_tokens": self.retained_regular_uncached_input_tokens,
+            "retained_visible_output_tokens": self.retained_visible_output_tokens,
+            "compaction_input_tokens": self.compaction_input_tokens,
+            "compaction_output_tokens": self.compaction_output_tokens,
+            "compaction_cached_tokens": self.compaction_cached_tokens,
+            "compaction_cache_write_tokens": self.compaction_cache_write_tokens,
+            "compaction_reasoning_tokens": self.compaction_reasoning_tokens,
+            "failed_exact_input_tokens": self.failed_exact_input_tokens,
+            "failed_exact_output_tokens": self.failed_exact_output_tokens,
+            "failed_exact_cached_tokens": self.failed_exact_cached_tokens,
+            "failed_exact_reasoning_tokens": self.failed_exact_reasoning_tokens,
+            "failed_estimated_input_tokens": self.failed_estimated_input_tokens,
+            "failed_estimated_output_tokens": self.failed_estimated_output_tokens,
+            "total_tokens_exact": self.total_tokens_exact,
+            "total_tokens_with_estimated": self.total_tokens_with_estimated,
+            "total_tokens_complete": self.total_tokens_complete,
+            "total_fuse_charge": self.total_fuse_charge,
+            "turn_attempts_ok": self.turn_attempts_ok,
+            "compaction_attempts_ok": self.compaction_attempts_ok,
+            "failed_attempts": self.failed_attempts,
+            "failed_exact_attempts": self.failed_exact_attempts,
+            "usage_estimated_attempts": self.usage_estimated_attempts,
+            "failed_no_usage_attempts": self.failed_no_usage_attempts,
+            "unknown_usage_attempts": self.unknown_usage_attempts,
+            "confirmed_zero_attempts": self.confirmed_zero_attempts,
+            "missing_ok_usage_attempts": self.missing_ok_usage_attempts,
+            "usage_complete": self.usage_complete,
+            "cost_complete": self.cost_complete,
+            "billed_cost_usd": self.billed_cost_usd,
+            "estimated_cost_usd": self.estimated_cost_usd,
+            "subscription_billed_usd": self.subscription_billed_usd,
+            "pricing_source": self.pricing_source,
+            "opencode_list_cost_usd": self.opencode_list_cost_usd,
+            "opencode_allowance_usd": self.opencode_allowance_usd,
+            "active_wall_clock_ms": self.active_wall_clock_ms,
+            "calendar_span_ms": self.calendar_span_ms,
+            "turn_llm_ms": self.turn_llm_ms,
+            "compaction_llm_ms": self.compaction_llm_ms,
+            "failed_request_ms": self.failed_request_ms,
+            "cancelled_request_ms": self.cancelled_request_ms,
+            "retry_wait_ms": self.retry_wait_ms,
+            "llm_concurrency": self.llm_concurrency,
+            "effective_worker_concurrency": self.effective_worker_concurrency,
+            "container_cpu_ms_total": self.container_cpu_ms_total,
+            "host_runner_cpu_ms": self.host_runner_cpu_ms,
+            "total_cpu_ms": self.total_cpu_ms,
+            "tool_calls_total": self.tool_calls_total,
+            "tool_exec_ms_total": self.tool_exec_ms_total,
+            "tool_calls_by_name": dict(self.tool_calls_by_name),
+            "tool_exec_ms_by_name": dict(self.tool_exec_ms_by_name),
+            "cli_calls_by_family": dict(self.cli_calls_by_family),
+            "cli_exec_ms_by_family": dict(self.cli_exec_ms_by_family),
+            "pf_trace_overhead_ms": self.pf_trace_overhead_ms,
+            "retry_counts_by_code": dict(self.retry_counts_by_code),
+            "rate_limit_429_count": self.rate_limit_429_count,
+            "storage_bytes": dict(self.storage_bytes),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CostTimingMetrics:
-        avg_ms = data.get("avg_task_duration_ms")
         return cls(
             retained_input_tokens=int(data.get("retained_input_tokens", 0)),
             retained_output_tokens=int(data.get("retained_output_tokens", 0)),
@@ -557,19 +868,90 @@ class CostTimingMetrics:
             total_tokens=int(data.get("total_tokens", 0)),
             logical_llm_ms=int(data.get("logical_llm_ms", 0)),
             wall_clock_ms=int(data.get("wall_clock_ms", 0)),
-            avg_task_duration_ms=float(avg_ms) if avg_ms is not None else None,
+            avg_task_duration_ms=_opt_float(data.get("avg_task_duration_ms")),
+            retained_cache_write_tokens=int(data.get("retained_cache_write_tokens", 0)),
+            retained_cache_write_ttl_30m_tokens=int(data.get("retained_cache_write_ttl_30m_tokens", 0)),
+            retained_cache_write_ttl_12h_tokens=int(data.get("retained_cache_write_ttl_12h_tokens", 0)),
+            retained_uncached_input_tokens=int(data.get("retained_uncached_input_tokens", 0)),
+            retained_regular_uncached_input_tokens=int(data.get("retained_regular_uncached_input_tokens", 0)),
+            retained_visible_output_tokens=int(data.get("retained_visible_output_tokens", 0)),
+            compaction_input_tokens=int(data.get("compaction_input_tokens", 0)),
+            compaction_output_tokens=int(data.get("compaction_output_tokens", 0)),
+            compaction_cached_tokens=int(data.get("compaction_cached_tokens", 0)),
+            compaction_cache_write_tokens=int(data.get("compaction_cache_write_tokens", 0)),
+            compaction_reasoning_tokens=int(data.get("compaction_reasoning_tokens", 0)),
+            failed_exact_input_tokens=int(data.get("failed_exact_input_tokens", 0)),
+            failed_exact_output_tokens=int(data.get("failed_exact_output_tokens", 0)),
+            failed_exact_cached_tokens=int(data.get("failed_exact_cached_tokens", 0)),
+            failed_exact_reasoning_tokens=int(data.get("failed_exact_reasoning_tokens", 0)),
+            failed_estimated_input_tokens=int(data.get("failed_estimated_input_tokens", 0)),
+            failed_estimated_output_tokens=int(data.get("failed_estimated_output_tokens", 0)),
+            total_tokens_exact=_opt_int(data.get("total_tokens_exact")),
+            total_tokens_with_estimated=_opt_int(data.get("total_tokens_with_estimated")),
+            total_tokens_complete=_opt_int(data.get("total_tokens_complete")),
+            total_fuse_charge=int(data.get("total_fuse_charge", 0)),
+            turn_attempts_ok=int(data.get("turn_attempts_ok", 0)),
+            compaction_attempts_ok=int(data.get("compaction_attempts_ok", 0)),
+            failed_attempts=int(data.get("failed_attempts", 0)),
+            failed_exact_attempts=int(data.get("failed_exact_attempts", 0)),
+            usage_estimated_attempts=int(data.get("usage_estimated_attempts", 0)),
+            failed_no_usage_attempts=int(data.get("failed_no_usage_attempts", 0)),
+            unknown_usage_attempts=int(data.get("unknown_usage_attempts", 0)),
+            confirmed_zero_attempts=int(data.get("confirmed_zero_attempts", 0)),
+            missing_ok_usage_attempts=int(data.get("missing_ok_usage_attempts", 0)),
+            usage_complete=bool(data.get("usage_complete", False)),
+            cost_complete=bool(data.get("cost_complete", False)),
+            billed_cost_usd=_opt_float(data.get("billed_cost_usd")),
+            estimated_cost_usd=_opt_float(data.get("estimated_cost_usd")),
+            subscription_billed_usd=_opt_float(data.get("subscription_billed_usd")),
+            pricing_source=data.get("pricing_source"),
+            opencode_list_cost_usd=_opt_float(data.get("opencode_list_cost_usd")),
+            opencode_allowance_usd=_opt_float(data.get("opencode_allowance_usd")),
+            active_wall_clock_ms=int(data.get("active_wall_clock_ms", 0)),
+            calendar_span_ms=_opt_int(data.get("calendar_span_ms")),
+            turn_llm_ms=int(data.get("turn_llm_ms", 0)),
+            compaction_llm_ms=int(data.get("compaction_llm_ms", 0)),
+            failed_request_ms=int(data.get("failed_request_ms", 0)),
+            cancelled_request_ms=int(data.get("cancelled_request_ms", 0)),
+            retry_wait_ms=_opt_int(data.get("retry_wait_ms")),
+            llm_concurrency=_opt_float(data.get("llm_concurrency")),
+            effective_worker_concurrency=_opt_float(data.get("effective_worker_concurrency")),
+            container_cpu_ms_total=_opt_int(data.get("container_cpu_ms_total")),
+            host_runner_cpu_ms=_opt_int(data.get("host_runner_cpu_ms")),
+            total_cpu_ms=_opt_int(data.get("total_cpu_ms")),
+            tool_calls_total=int(data.get("tool_calls_total", 0)),
+            tool_exec_ms_total=int(data.get("tool_exec_ms_total", 0)),
+            tool_calls_by_name={str(k): int(v) for k, v in (data.get("tool_calls_by_name") or {}).items()},
+            tool_exec_ms_by_name={str(k): int(v) for k, v in (data.get("tool_exec_ms_by_name") or {}).items()},
+            cli_calls_by_family={str(k): int(v) for k, v in (data.get("cli_calls_by_family") or {}).items()},
+            cli_exec_ms_by_family={str(k): int(v) for k, v in (data.get("cli_exec_ms_by_family") or {}).items()},
+            pf_trace_overhead_ms=_opt_int(data.get("pf_trace_overhead_ms")),
+            retry_counts_by_code={str(k): int(v) for k, v in (data.get("retry_counts_by_code") or {}).items()},
+            rate_limit_429_count=int(data.get("rate_limit_429_count", 0)),
+            storage_bytes={
+                str(k): _opt_int(v) for k, v in (data.get("storage_bytes") or {}).items()
+            },
         )
 
 
 @dataclass(frozen=True, slots=True)
 class CollaborationMetrics:
-    """Group 3: Board actions, trunk sync/publish counts, and merge conflicts."""
+    """Group 3: Board actions (legacy & free-collab), trunk sync/publish counts, and merge conflicts."""
 
     board_posts: int = 0
     board_claims: int = 0
     board_dones: int = 0
     board_releases: int = 0
     board_notes: int = 0
+    board_status_calls: int = 0
+    board_waits: int = 0
+    board_readies: int = 0
+    board_wakes: int = 0
+    board_finalize_attempts: int = 0
+    board_finalize_success: int = 0
+    verifier_assignments: int = 0
+    verifier_revocations: int = 0
+    all_waiting_breaks: int = 0
     trunk_syncs: int = 0
     trunk_publishes: int = 0
     merge_conflicts: int = 0
@@ -581,6 +963,15 @@ class CollaborationMetrics:
             "board_dones": self.board_dones,
             "board_releases": self.board_releases,
             "board_notes": self.board_notes,
+            "board_status_calls": self.board_status_calls,
+            "board_waits": self.board_waits,
+            "board_readies": self.board_readies,
+            "board_wakes": self.board_wakes,
+            "board_finalize_attempts": self.board_finalize_attempts,
+            "board_finalize_success": self.board_finalize_success,
+            "verifier_assignments": self.verifier_assignments,
+            "verifier_revocations": self.verifier_revocations,
+            "all_waiting_breaks": self.all_waiting_breaks,
             "trunk_syncs": self.trunk_syncs,
             "trunk_publishes": self.trunk_publishes,
             "merge_conflicts": self.merge_conflicts,
@@ -594,6 +985,15 @@ class CollaborationMetrics:
             board_dones=int(data.get("board_dones", 0)),
             board_releases=int(data.get("board_releases", 0)),
             board_notes=int(data.get("board_notes", 0)),
+            board_status_calls=int(data.get("board_status_calls", 0)),
+            board_waits=int(data.get("board_waits", 0)),
+            board_readies=int(data.get("board_readies", 0)),
+            board_wakes=int(data.get("board_wakes", 0)),
+            board_finalize_attempts=int(data.get("board_finalize_attempts", 0)),
+            board_finalize_success=int(data.get("board_finalize_success", 0)),
+            verifier_assignments=int(data.get("verifier_assignments", 0)),
+            verifier_revocations=int(data.get("verifier_revocations", 0)),
+            all_waiting_breaks=int(data.get("all_waiting_breaks", 0)),
             trunk_syncs=int(data.get("trunk_syncs", 0)),
             trunk_publishes=int(data.get("trunk_publishes", 0)),
             merge_conflicts=int(data.get("merge_conflicts", 0)),
@@ -660,7 +1060,7 @@ class NegativeExpCompactionMetrics:
 
 @dataclass(frozen=True, slots=True)
 class SummaryMetrics:
-    """Canonical `summary.json` ledger uniting run identity with all 5 symmetric metric groups."""
+    """Canonical `summary.json` ledger uniting 4-group shared objective facts and PF-only side-channel evidence."""
 
     run_id: str
     task_slug: str
@@ -679,6 +1079,41 @@ class SummaryMetrics:
     artifact_freshness: ArtifactFreshnessMetrics = field(default_factory=ArtifactFreshnessMetrics)
     negative_exp_compaction: NegativeExpCompactionMetrics = field(default_factory=NegativeExpCompactionMetrics)
     integrity_warnings: tuple[IntegrityWarning, ...] = ()
+    # Shared cross-arm pairing, protocol, batch, lifecycle, and traceability metadata (TB4-R3-1.1 §6.2 A)
+    comparison_unit_id: str | None = None
+    model_batch_id: str | None = None
+    order_seed: str | None = None
+    order_slot: int | None = None
+    run_kind: str = str(RunKind.PRIMARY)
+    repeat_idx: int = 1
+    parent_unit_id: str | None = None
+    board_protocol: str | None = None
+    step_index: int | None = None
+    step_name: str | None = None
+    git_dirty: bool = False
+    segment_commits: tuple[str, ...] = ()
+    version_drift: bool = False
+    resumed: bool = False
+    resume_count: int = 0
+    hold_count: int = 0
+    degraded: bool = False
+    available_workers_count: int | None = None
+    isolated_workers: tuple[str, ...] = ()
+    isolation_reasons: dict[str, str] = field(default_factory=dict)
+    endpoint: str | None = None
+    protocol: str | None = None
+    reasoning_effort: str | None = None
+    reasoning_summary: str | None = None
+    observed_models: tuple[str, ...] = ()
+    observed_system_fingerprints: tuple[str, ...] = ()
+    observed_service_tiers: tuple[str, ...] = ()
+    host_load_start: dict[str, Any] | None = None
+    host_load_end: dict[str, Any] | None = None
+    per_worker: tuple[dict[str, Any], ...] = ()
+    trunk_provenance: dict[str, Any] = field(default_factory=dict)
+    traceability: dict[str, Any] = field(default_factory=dict)
+    # PF-only objective side-channel evidence (strictly None for Git arm)
+    pf_evidence: dict[str, Any] | None = None
     schema_version: str = SUMMARY_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -699,11 +1134,44 @@ class SummaryMetrics:
             "git_commit_short": self.git_commit_short,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
+            "comparison_unit_id": self.comparison_unit_id,
+            "model_batch_id": self.model_batch_id,
+            "order_seed": self.order_seed,
+            "order_slot": self.order_slot,
+            "run_kind": self.run_kind,
+            "repeat_idx": self.repeat_idx,
+            "parent_unit_id": self.parent_unit_id,
+            "board_protocol": self.board_protocol,
+            "step_index": self.step_index,
+            "step_name": self.step_name,
+            "git_dirty": self.git_dirty,
+            "segment_commits": list(self.segment_commits),
+            "version_drift": self.version_drift,
+            "resumed": self.resumed,
+            "resume_count": self.resume_count,
+            "hold_count": self.hold_count,
+            "degraded": self.degraded,
+            "available_workers_count": self.available_workers_count,
+            "isolated_workers": list(self.isolated_workers),
+            "isolation_reasons": dict(self.isolation_reasons),
+            "endpoint": self.endpoint,
+            "protocol": self.protocol,
+            "reasoning_effort": self.reasoning_effort,
+            "reasoning_summary": self.reasoning_summary,
+            "observed_models": list(self.observed_models),
+            "observed_system_fingerprints": list(self.observed_system_fingerprints),
+            "observed_service_tiers": list(self.observed_service_tiers),
+            "host_load_start": dict(self.host_load_start) if isinstance(self.host_load_start, dict) else None,
+            "host_load_end": dict(self.host_load_end) if isinstance(self.host_load_end, dict) else None,
             "outcome": self.outcome.to_dict(),
             "cost_timing": self.cost_timing.to_dict(),
             "collaboration": self.collaboration.to_dict(),
             "artifact_freshness": self.artifact_freshness.to_dict(),
             "negative_exp_compaction": self.negative_exp_compaction.to_dict(),
+            "per_worker": [dict(w) for w in self.per_worker],
+            "trunk_provenance": dict(self.trunk_provenance),
+            "traceability": dict(self.traceability),
+            "pf_evidence": dict(self.pf_evidence) if isinstance(self.pf_evidence, dict) else None,
             "integrity_warnings": [w.to_dict() for w in self.integrity_warnings],
         }
 
@@ -712,6 +1180,9 @@ class SummaryMetrics:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SummaryMetrics:
+        raw_pf_ev = data.get("pf_evidence")
+        raw_host_start = data.get("host_load_start")
+        raw_host_end = data.get("host_load_end")
         return cls(
             schema_version=str(data.get("schema_version", SUMMARY_SCHEMA_VERSION)),
             run_id=str(data["run_id"]),
@@ -733,6 +1204,39 @@ class SummaryMetrics:
                 data.get("negative_exp_compaction") or {}
             ),
             integrity_warnings=tuple(IntegrityWarning.from_dict(w) for w in data.get("integrity_warnings", ())),
+            comparison_unit_id=data.get("comparison_unit_id"),
+            model_batch_id=data.get("model_batch_id"),
+            order_seed=data.get("order_seed"),
+            order_slot=_opt_int(data.get("order_slot")),
+            run_kind=str(data.get("run_kind") or RunKind.PRIMARY),
+            repeat_idx=int(data.get("repeat_idx", 1)),
+            parent_unit_id=data.get("parent_unit_id"),
+            board_protocol=data.get("board_protocol"),
+            step_index=_opt_int(data.get("step_index")),
+            step_name=data.get("step_name"),
+            git_dirty=bool(data.get("git_dirty", False)),
+            segment_commits=tuple(str(c) for c in data.get("segment_commits", ())),
+            version_drift=bool(data.get("version_drift", False)),
+            resumed=bool(data.get("resumed", False)),
+            resume_count=int(data.get("resume_count", 0)),
+            hold_count=int(data.get("hold_count", 0)),
+            degraded=bool(data.get("degraded", False)),
+            available_workers_count=_opt_int(data.get("available_workers_count")),
+            isolated_workers=tuple(str(w) for w in data.get("isolated_workers", ())),
+            isolation_reasons={str(k): str(v) for k, v in (data.get("isolation_reasons") or {}).items()},
+            endpoint=data.get("endpoint"),
+            protocol=data.get("protocol"),
+            reasoning_effort=data.get("reasoning_effort"),
+            reasoning_summary=data.get("reasoning_summary"),
+            observed_models=tuple(str(m) for m in data.get("observed_models", ())),
+            observed_system_fingerprints=tuple(str(f) for f in data.get("observed_system_fingerprints", ())),
+            observed_service_tiers=tuple(str(t) for t in data.get("observed_service_tiers", ())),
+            host_load_start=dict(raw_host_start) if isinstance(raw_host_start, dict) else None,
+            host_load_end=dict(raw_host_end) if isinstance(raw_host_end, dict) else None,
+            per_worker=tuple(dict(w) for w in data.get("per_worker", ()) if isinstance(w, dict)),
+            trunk_provenance=dict(data.get("trunk_provenance") or {}),
+            traceability=dict(data.get("traceability") or {}),
+            pf_evidence=dict(raw_pf_ev) if isinstance(raw_pf_ev, dict) else None,
         )
 
     @classmethod

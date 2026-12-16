@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,7 +45,7 @@ from pf_core.contracts import (
     STORE_REQUIRED_TABLES,
 )
 from pf_plugins.harbor.adapter import HarborAdapter
-from pf_plugins.harbor.results import VerificationResult
+from pf_plugins.harbor.results import CtrfTestCase, VerificationResult
 from pf_plugins.harbor.spec import HarborTaskSpec
 from pf_runner.board import (
     INTEGRATION_TOPOLOGY_HINT,
@@ -54,15 +54,22 @@ from pf_runner.board import (
     BoardService,
     BoardTask,
     BoardTaskStatus,
+    FreeCollabBoardService,
+    FreeShutdownSignal,
+    FreeWakeupResult,
     IntegrationState,
+    PerWorkerBoardRpcPool,
     ShutdownSignal,
     build_worker1_kickoff_prompt,
     dispatch_board_cli,
+    open_board_service,
+    resolve_board_protocol_for_resume,
 )
 from pf_runner.compaction import truncate_head_tail
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
     DEFAULT_COMPACT_TAIL_TOKENS,
+    DEFAULT_MAX_ALL_WAITING_NUDGES,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_WALL_TIMEOUT_SEC,
     INTEGRATION_TASK_TAG,
@@ -75,7 +82,9 @@ from pf_runner.contracts import (
     VERIFIER_DIRNAME,
     WORKERS_DIRNAME,
     Arm,
+    BoardProtocol,
     IntegrityWarning,
+    MemberLogicalState,
     PauseReason,
     RunMode,
     RunState,
@@ -86,6 +95,11 @@ from pf_runner.contracts import (
     is_standard_run_id,
     utc_now_iso,
     write_run_config,
+)
+from pf_runner.free_board import (
+    FreeBoardSummary,
+    _format_event_oneliner,
+    _format_status_text,
 )
 from pf_runner.git_runtime import GitRuntime
 from pf_runner.host_archive import summarize_session_usage
@@ -98,8 +112,27 @@ from pf_runner.host_loop import (
     run_session,
 )
 from pf_runner.host_provider import Provider, send
+from pf_runner.ledger import (
+    collect_host_load_snapshot,
+    compute_workspace_manifest_digest,
+    host_process_cpu_ms,
+    init_segment_tracking,
+    normalize_run_kind,
+)
+from pf_runner.level1_prompts import (
+    build_free_collab_all_waiting_nudge_prompt,
+    build_free_collab_empty_reply_prompt,
+    build_free_collab_review_prompt,
+    build_free_collab_task_prompt,
+    build_free_collab_wakeup_prompt,
+    build_level1_system_prompt,
+    build_pinned_task_context,
+)
 from pf_runner.metrics import write_summary_metrics
 from pf_runner.pf_runtime import PFRuntime
+from pf_runner.trunk_gate import diff_workspace_manifests
+
+_HOST_LOOP_RUN_SESSION = run_session
 
 logger = logging.getLogger(__name__)
 
@@ -281,6 +314,76 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
+
+
+def _load_saved_verification(
+    path: Path,
+    *,
+    expected_epoch: int | None = None,
+    expected_step_index: int | None = None,
+    expected_trunk_version: str | None = None,
+    expected_export_digest: str | None = None,
+    require_meta: bool = False,
+) -> VerificationResult | None:
+    """Reconstruct a persisted `VerificationResult` from `verifier/verification.json` if intact and matching."""
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        meta = raw.get("finalized_meta")
+        if require_meta and not isinstance(meta, dict):
+            return None
+        if isinstance(meta, dict):
+            if expected_epoch is not None and int(meta.get("epoch") or 0) != int(expected_epoch):
+                return None
+            if expected_step_index is not None and int(meta.get("step_index") or 0) != int(expected_step_index):
+                return None
+            if (
+                expected_trunk_version
+                and str(meta.get("bound_trunk_version") or "") != str(expected_trunk_version)
+            ):
+                return None
+            if (
+                expected_export_digest
+                and str(meta.get("export_manifest_digest") or "") != str(expected_export_digest)
+            ):
+                return None
+        v = raw.get("verification")
+        if not isinstance(v, dict):
+            return None
+        ctrf_tests_raw = v.get("ctrf_tests") or ()
+        ctrf_tests = tuple(
+            CtrfTestCase(
+                name=str(tc.get("name") or ""),
+                status=str(tc.get("status") or ""),
+                duration_ms=float(tc["duration_ms"]) if tc.get("duration_ms") is not None else None,
+                message=str(tc.get("message") or ""),
+            )
+            for tc in ctrf_tests_raw
+            if isinstance(tc, dict)
+        )
+        return VerificationResult(
+            reward=float(v["reward"]) if v.get("reward") is not None else None,
+            verified=bool(v.get("verified")),
+            exit_code=int(v.get("exit_code") or 0),
+            timed_out=bool(v.get("timed_out")),
+            ctrf_passed=int(v.get("ctrf_passed") or 0),
+            ctrf_failed=int(v.get("ctrf_failed") or 0),
+            ctrf_skipped=int(v.get("ctrf_skipped") or 0),
+            ctrf_pending=int(v.get("ctrf_pending") or 0),
+            ctrf_other=int(v.get("ctrf_other") or 0),
+            ctrf_total=int(v.get("ctrf_total") or 0),
+            ctrf_tests=ctrf_tests,
+            reward_details=dict(v.get("reward_details") or {}),
+            reward_source=str(v["reward_source"]) if v.get("reward_source") is not None else None,
+            duration_ms=int(v.get("duration_ms") or 0),
+            artifacts_extracted=tuple(v.get("artifacts_extracted") or ()),
+            log_dir=Path(str(v["log_dir"])) if v.get("log_dir") else None,
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 def _checkpoint_sqlite_wal(db_path: Path) -> None:
@@ -532,6 +635,132 @@ def _build_midrun_idle_wake_prompt(board_snapshot: str = "") -> str:
     )
 
 
+def _build_free_collab_initial_prompt(
+    spec: HarborTaskSpec,
+    *,
+    workers_count: int,
+) -> str:
+    """Build peer-equal free-collaboration kickoff prompt via Level 1 single source of truth."""
+    return build_free_collab_task_prompt(spec, workers_count=workers_count)
+
+
+def _format_wakeup_events_block(wake: FreeWakeupResult) -> str:
+    """Format every event in `wake.events` in full plus unread backlog hint when `has_more`."""
+    parts: list[str] = []
+    if wake.events:
+        ev_lines = [f"- {_format_event_oneliner(ev)}" for ev in wake.events]
+        parts.append("New board events:\n" + "\n".join(ev_lines))
+    if wake.has_more and wake.next_unread_seq is not None:
+        parts.append(
+            f"Additional unread events remain starting at seq #{wake.next_unread_seq} "
+            "(inspect with `board status --since <seq> --full` or `board wait`)."
+        )
+    return "\n\n".join(parts)
+
+
+def _rendered_wakeup_ack_seqs(wake: FreeWakeupResult) -> tuple[int, ...]:
+    """Return strictly the `delivered_event_seqs` whose full event payload was rendered in `wake.events`."""
+    rendered_seqs = {
+        int(ev.get("seq") or ev.get("id") or 0)
+        for ev in wake.events
+        if isinstance(ev, dict)
+    }
+    return tuple(int(s) for s in wake.delivered_event_seqs if int(s) > 0 and int(s) in rendered_seqs)
+
+
+def _build_free_collab_wakeup_prompt(
+    wake: FreeWakeupResult,
+    *,
+    worker_id: str,
+    board_snapshot: str,
+    max_all_waiting_nudges: int,
+) -> str:
+    """Build neutral event-driven wakeup prompt for a `free-collab` member."""
+    del worker_id
+    notice_texts = [
+        str(item.get("message") or "").strip()
+        for item in wake.notices
+        if isinstance(item, dict) and str(item.get("message") or "").strip()
+    ]
+    notice_block = ("\n".join(f"[BOARD NOTICE] {line}" for line in notice_texts) + "\n\n") if notice_texts else ""
+    events_block = _format_wakeup_events_block(wake)
+    events_prefix = f"{events_block}\n\n" if events_block else ""
+
+    if wake.reason == "all_waiting_break":
+        return (
+            notice_block
+            + events_prefix
+            + build_free_collab_all_waiting_nudge_prompt(
+                nudge_count=wake.all_waiting_nudges,
+                max_nudges=max_all_waiting_nudges,
+                board_snapshot=board_snapshot,
+            )
+        )
+
+    if wake.reason == "verifier_assigned":
+        return (
+            notice_block
+            + events_prefix
+            + build_free_collab_review_prompt(
+                epoch=wake.acceptance_epoch or 0,
+                bound_trunk=wake.bound_trunk_version,
+                review_dir=wake.review_dir,
+                board_snapshot=board_snapshot,
+            )
+        )
+
+    base = build_free_collab_wakeup_prompt(
+        reason=wake.reason,
+        events=wake.events,
+        notices=notice_texts,
+        board_snapshot=board_snapshot,
+    )
+    if wake.has_more and wake.next_unread_seq is not None:
+        more_hint = (
+            f"\n\nAdditional unread events remain starting at seq #{wake.next_unread_seq} "
+            "(inspect with `board status --since <seq> --full` or `board wait`)."
+        )
+        return base + more_hint
+    return base
+
+
+def _build_free_collab_empty_reply_prompt(
+    *,
+    worker_id: str,
+    member_state: MemberLogicalState,
+    summary: FreeBoardSummary,
+    notices: Sequence[dict[str, Any]],
+    board_snapshot: str,
+    review_dir: str | None = None,
+) -> str:
+    """Build neutral continuation prompt after a plain-text / empty reply (anti-implicit-ready)."""
+    notice_lines = [
+        f"[BOARD NOTICE] {str(item.get('message') or '').strip()}"
+        for item in notices
+        if isinstance(item, dict) and str(item.get("message") or "").strip()
+    ]
+    notice_block = ("\n".join(notice_lines) + "\n\n") if notice_lines else ""
+
+    if member_state == MemberLogicalState.VERIFYING:
+        review_prompt = build_free_collab_review_prompt(
+            epoch=summary.acceptance_epoch,
+            bound_trunk=summary.bound_trunk_version,
+            review_dir=review_dir,
+            board_snapshot=board_snapshot,
+        )
+        return (
+            f"{notice_block}"
+            f"Member `{worker_id}` still holds acceptance authority (`verifying`, epoch `{summary.acceptance_epoch}`). "
+            "Ending a turn without calling `board finalize` or `board wake` does not finalize or clear readiness.\n\n"
+            f"{review_prompt}"
+        )
+
+    return notice_block + build_free_collab_empty_reply_prompt(
+        worker_id=worker_id,
+        board_snapshot=board_snapshot,
+    )
+
+
 class _SignalSafeEvent(threading.Event):
     """`threading.Event` backed by an `RLock` so `.set()` is reentrant from main-thread signal handlers."""
 
@@ -549,7 +778,7 @@ class _LivenessGuardedWorkspace:
         is_alive: Callable[[], bool],
         *,
         is_stopping: Callable[[], bool] | None = None,
-        board: BoardService | None = None,
+        board: BoardService | FreeCollabBoardService | None = None,
         worker_id: str | None = None,
         offboard_bash_threshold: int = DEFAULT_OFFBOARD_BASH_THRESHOLD,
         offboard_reminder_cooldown_sec: float = DEFAULT_OFFBOARD_REMINDER_COOLDOWN_SEC,
@@ -559,6 +788,7 @@ class _LivenessGuardedWorkspace:
         self._is_alive = is_alive
         self._is_stopping = is_stopping
         self._board = board
+        self._is_free_board = isinstance(board, FreeCollabBoardService)
         self._worker_id = worker_id
         self._offboard_bash_threshold = int(offboard_bash_threshold)
         self._offboard_reminder_cooldown_sec = max(0.0, float(offboard_reminder_cooldown_sec))
@@ -568,6 +798,7 @@ class _LivenessGuardedWorkspace:
         self.in_flight_tool_started_mono: float | None = None
         self.last_tool_finished_mono: float | None = None
         self._last_observed_board_event_id: int = 0
+        self._pending_free_acks: dict[str, Any] | None = None
         self._offboard_bash_streak = 0
         self._last_offboard_reminder_mono: float | None = None
         self.identity = getattr(inner, "identity", {"kind": type(inner).__name__})
@@ -576,11 +807,22 @@ class _LivenessGuardedWorkspace:
         with self._state_lock:
             return self._last_observed_board_event_id
 
+    def pop_pending_free_board_acks(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            bundle = self._pending_free_acks
+            self._pending_free_acks = None
+            return bundle
+
     def _stopping(self) -> bool:
         return bool(self._is_stopping is not None and self._is_stopping())
 
     def compaction_status(self) -> str:
         return str(self._inner.compaction_status())
+
+    def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
+        setter = getattr(self._inner, "set_call_context", None)
+        if callable(setter):
+            setter(logical_id=logical_id, call_id=call_id)
 
     def activity_snapshot(self) -> dict[str, Any]:
         """Return thread-safe read-only snapshot of current in-flight / last tool timestamps."""
@@ -598,8 +840,9 @@ class _LivenessGuardedWorkspace:
 
     def _maybe_enqueue_offboard_work_reminder(self, tool_name: str, before_event_id: int) -> None:
         """Channel A: zero-heuristic off-board work reminder based strictly on board event_id & tool name."""
-        if self._board is None or not self._worker_id:
+        if self._board is None or self._is_free_board or not self._worker_id:
             return
+        assert isinstance(self._board, BoardService)
         after_event_id = self._board.max_event_id(self._worker_id)
         bstatus = self._board.worker_board_status(self._worker_id)
 
@@ -659,10 +902,18 @@ class _LivenessGuardedWorkspace:
         before_event_id = 0
         before_global_event_id = 0
         if self._board is not None and self._worker_id:
-            with contextlib.suppress(Exception):
-                before_event_id = self._board.max_event_id(self._worker_id)
-                if name == "bash":
-                    before_global_event_id = self._board.max_event_id()
+            if self._is_free_board:
+                assert isinstance(self._board, FreeCollabBoardService)
+                with contextlib.suppress(Exception):
+                    self._board.clear_staged_cli_deliveries(self._worker_id)
+                with self._state_lock:
+                    self._pending_free_acks = None
+            else:
+                assert isinstance(self._board, BoardService)
+                with contextlib.suppress(Exception):
+                    before_event_id = self._board.max_event_id(self._worker_id)
+                    if name == "bash":
+                        before_global_event_id = self._board.max_event_id()
         with self._state_lock:
             self.in_flight_tool_name = name
             self.in_flight_tool_started_mono = self._monotonic()
@@ -689,28 +940,89 @@ class _LivenessGuardedWorkspace:
             raise _WorkerContainerDeadError(f"Worker container died during {name}")
         out = dict(res)
         if self._board is not None and self._worker_id:
-            with contextlib.suppress(Exception):
-                worker_after_event_id = self._board.max_event_id(self._worker_id)
-                obs_ev = 0
-                if name == "bash":
-                    obs_ev = max(before_global_event_id, worker_after_event_id)
-                elif worker_after_event_id > before_event_id:
-                    obs_ev = worker_after_event_id
-                if obs_ev > 0:
+            if self._is_free_board:
+                assert isinstance(self._board, FreeCollabBoardService)
+                staged: list[dict[str, Any]] = []
+                with contextlib.suppress(Exception):
+                    staged = self._board.drain_staged_cli_deliveries(self._worker_id)
+                delivered_seqs: list[int] = []
+                truncated_seqs: list[int] = []
+                stdout_notice_ids: list[int] = []
+                verifier_review_epochs: list[int] = []
+                bash_output = out.get("output")
+                if bash_output is None:
+                    bash_output = out.get("stdout")
+                bash_timed_out = bool(out.get("timeout")) or bool(out.get("timed_out"))
+                bash_stdout_ok = (
+                    name == "bash"
+                    and int(out.get("exit_code", -1)) == 0
+                    and not bash_timed_out
+                    and bool(str(bash_output or "").strip())
+                )
+                if bash_stdout_ok and staged:
+                    for item in staged:
+                        delivered_seqs.extend(int(s) for s in item.get("delivered_event_seqs") or () if int(s) > 0)
+                        truncated_seqs.extend(int(s) for s in item.get("truncated_seqs") or () if int(s) > 0)
+                        stdout_notice_ids.extend(int(n) for n in item.get("stdout_notice_ids") or () if int(n) > 0)
+                        rev_ep = int(item.get("verifier_review_epoch") or 0)
+                        if rev_ep > 0:
+                            verifier_review_epochs.append(rev_ep)
+                stdout_notice_set = set(stdout_notice_ids)
+                attached_notice_ids: list[int] = []
+                with contextlib.suppress(Exception):
+                    pending_notices = self._board.peek_worker_notices(self._worker_id)
+                    extra_notices = [
+                        n for n in pending_notices if int(n.get("id") or 0) not in stdout_notice_set
+                    ]
+                    notice_lines = [
+                        str(item.get("message") or "").strip()
+                        for item in extra_notices
+                        if str(item.get("message") or "").strip()
+                    ]
+                    if notice_lines:
+                        out["board_notice"] = "\n".join(notice_lines)
+                        attached_notice_ids = [
+                            int(item["id"]) for item in extra_notices if int(item.get("id") or 0) > 0
+                        ]
+                if (
+                    delivered_seqs
+                    or truncated_seqs
+                    or stdout_notice_ids
+                    or attached_notice_ids
+                    or verifier_review_epochs
+                ):
                     with self._state_lock:
-                        if obs_ev > self._last_observed_board_event_id:
-                            self._last_observed_board_event_id = obs_ev
-            with contextlib.suppress(Exception):
-                self._maybe_enqueue_offboard_work_reminder(name, before_event_id)
-            with contextlib.suppress(Exception):
-                notices = self._board.consume_worker_notices(self._worker_id)
-                notice_lines = [
-                    str(item.get("message") or "").strip()
-                    for item in notices
-                    if str(item.get("message") or "").strip()
-                ]
-                if notice_lines:
-                    out["board_notice"] = "\n".join(notice_lines)
+                        self._pending_free_acks = {
+                            "delivered_event_seqs": tuple(sorted(set(delivered_seqs))),
+                            "truncated_seqs": tuple(sorted(set(truncated_seqs))),
+                            "stdout_notice_ids": tuple(sorted(stdout_notice_set)),
+                            "attached_notice_ids": tuple(sorted(set(attached_notice_ids))),
+                            "verifier_review_epochs": tuple(sorted(set(verifier_review_epochs))),
+                        }
+            else:
+                assert isinstance(self._board, BoardService)
+                with contextlib.suppress(Exception):
+                    worker_after_event_id = self._board.max_event_id(self._worker_id)
+                    obs_ev = 0
+                    if name == "bash":
+                        obs_ev = max(before_global_event_id, worker_after_event_id)
+                    elif worker_after_event_id > before_event_id:
+                        obs_ev = worker_after_event_id
+                    if obs_ev > 0:
+                        with self._state_lock:
+                            if obs_ev > self._last_observed_board_event_id:
+                                self._last_observed_board_event_id = obs_ev
+                with contextlib.suppress(Exception):
+                    self._maybe_enqueue_offboard_work_reminder(name, before_event_id)
+                with contextlib.suppress(Exception):
+                    notices = self._board.consume_worker_notices(self._worker_id)
+                    notice_lines = [
+                        str(item.get("message") or "").strip()
+                        for item in notices
+                        if str(item.get("message") or "").strip()
+                    ]
+                    if notice_lines:
+                        out["board_notice"] = "\n".join(notice_lines)
         return out
 
 
@@ -723,6 +1035,7 @@ class RunConfig:
     run_dir: Path
     run_id: str
     provider: Provider
+    mode: RunMode = RunMode.TRACK_A
     workers_count: int = 3
     wall_timeout_sec: int = DEFAULT_WALL_TIMEOUT_SEC
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
@@ -737,6 +1050,8 @@ class RunConfig:
     resume: bool = False
     skip_verifier: bool = False
     max_idle_completions: int = 4
+    max_all_waiting_nudges: int = DEFAULT_MAX_ALL_WAITING_NUDGES
+    empty_reply_backoff_sec: float = 0.05
     watchdog_interval_sec: float = 0.25
     cold_start_barrier_timeout_sec: float = DEFAULT_COLD_START_BARRIER_TIMEOUT_SEC
     cold_start_stall_timeout_sec: float = DEFAULT_COLD_START_STALL_TIMEOUT_SEC
@@ -752,6 +1067,15 @@ class RunConfig:
     repo_root: str | Path | None = None
     git_commit_short: str | None = None
     git_dirty: bool | None = None
+    comparison_unit_id: str | None = None
+    model_batch_id: str | None = None
+    order_seed: str | None = None
+    order_slot: int | None = None
+    run_kind: str = "primary"
+    repeat_idx: int = 1
+    parent_unit_id: str | None = None
+    step_index: int | None = None
+    step_name: str | None = None
     # Injectable hooks for deterministic unit & Mock Provider E2E testing.
     transport: Callable[..., dict[str, Any]] = send
     transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
@@ -821,6 +1145,7 @@ class MultiWorkerOrchestrator:
         self._idle_parked_workers: set[str] = set()
         self._idle_parked_since: dict[str, float] = {}
         self._hold_waiting_workers: set[str] = set()
+        self._parked_in_wakeup: set[str] = set()
         self._exited_workers: set[str] = set()
         self._midrun_probe_count: dict[str, int] = {wid: 0 for wid in self.worker_ids}
         self._last_hold_reminder_mono: dict[str, float] = {}
@@ -829,14 +1154,37 @@ class MultiWorkerOrchestrator:
         self._handles: dict[str, Any] = {}
         self._guarded_workspaces: dict[str, _LivenessGuardedWorkspace] = {}
         self._runtime: GitRuntime | PFRuntime | None = None
-        self._board: BoardService | None = None
-        self._board_rpc: BoardRpcServer | None = None
+        self._effective_protocol: BoardProtocol = (
+            BoardProtocol.FREE_COLLAB
+            if config.mode == RunMode.FREE_COLLAB
+            else BoardProtocol.CLAIM_BOARD
+        )
+        self._effective_mode: RunMode = (
+            RunMode.FREE_COLLAB
+            if self._effective_protocol == BoardProtocol.FREE_COLLAB
+            else RunMode.TRACK_A
+        )
+        self._board: BoardService | FreeCollabBoardService | None = None
+        self._board_rpc: BoardRpcServer | PerWorkerBoardRpcPool | None = None
+        self._cached_free_board_meta: dict[str, Any] | None = None
+        self._resume_saved_state: RunState | None = None
         self._started_at: str = utc_now_iso()
         self._accumulated_wall_ms: int = 0
         self._segment_start_mono: float = time.monotonic()
         self._run_start_mono: float | None = None
         self._original_wall_timeout_sec: int | None = None
         self._last_resume_wall_timeout_sec: int | None = None
+        self._segment_commits: list[str] = [self.git_commit_short] if self.git_commit_short else []
+        self._resume_count: int = 0
+        self._hold_count: int = 0
+        self._version_drift: bool = bool(self.git_dirty)
+        self._host_load_start: dict[str, Any] | None = None
+        self._host_load_end: dict[str, Any] | None = None
+        self._prev_container_cpu_ms_by_worker: dict[str, int] = {}
+        self._prev_host_runner_cpu_ms: int = 0
+        self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
+        self._resume_segments: list[dict[str, Any]] = []
+        self._hold_counted_this_segment: bool = False
 
     def _merge_warnings(self, raw_warnings: Iterable[IntegrityWarning | dict[str, Any]]) -> None:
         parsed: list[IntegrityWarning] = []
@@ -867,8 +1215,11 @@ class MultiWorkerOrchestrator:
             warnings.append(
                 IntegrityWarning(
                     code="non_standard_run_id",
-                    message=f"run_id {self.config.run_id!r} does not match TB4-R1-x.y-{{Git,PF}}-NNN convention; proceeding.",
-                    expected="TB4-R1-x.y-{Git,PF}-NNN",
+                    message=(
+                        f"run_id {self.config.run_id!r} does not match "
+                        "TB4-R<N>-x.y-[<task>-]{Git,PF,Prefix}-NNN convention; proceeding."
+                    ),
+                    expected="TB4-R<N>-x.y-[<task>-]{Git,PF,Prefix}-NNN",
                     actual=self.config.run_id,
                 )
             )
@@ -885,12 +1236,12 @@ class MultiWorkerOrchestrator:
                 )
             )
 
+        saved_state: RunState | None = None
+        saved_cfg: dict[str, Any] | None = None
         if self.config.resume:
             state_path = self.run_dir / RUN_STATE_FILENAME
             cfg_path = self.run_dir / RUN_CONFIG_FILENAME
             saved_state_raw: bytes | None = None
-            saved_state: RunState | None = None
-            saved_cfg: dict[str, Any] | None = None
 
             if state_path.is_file():
                 saved_state_raw = state_path.read_bytes()
@@ -1018,11 +1369,30 @@ class MultiWorkerOrchestrator:
                         )
                     )
 
+            # Resolve board protocol for `--resume` (strictly warn-only, never blocks!).
+            resolved_proto, proto_warnings = resolve_board_protocol_for_resume(
+                self.run_dir / BOARD_DB_FILENAME,
+                explicit_mode=self.config.mode,
+                run_config=saved_cfg,
+                run_state=saved_state.to_dict() if saved_state is not None else None,
+                default_protocol=self._effective_protocol,
+            )
+            warnings.extend(proto_warnings)
+            self._effective_protocol = resolved_proto
+            self._effective_mode = (
+                RunMode.FREE_COLLAB
+                if resolved_proto == BoardProtocol.FREE_COLLAB
+                else RunMode.TRACK_A
+            )
+
             # Audit SQLite schemas (board, store, worker sessions) — strictly warn-only!
+            board_tables_key = (
+                "board_v2" if self._effective_protocol == BoardProtocol.FREE_COLLAB else "board"
+            )
             warnings.extend(
                 _check_sqlite_required_tables(
                     self.run_dir / BOARD_DB_FILENAME,
-                    RUNNER_REQUIRED_TABLES["board"],
+                    RUNNER_REQUIRED_TABLES[board_tables_key],
                     label="board.sqlite3",
                 )
             )
@@ -1043,6 +1413,24 @@ class MultiWorkerOrchestrator:
                     )
                 )
 
+        self._resume_saved_state = saved_state
+        seg_info = init_segment_tracking(
+            resume=self.config.resume,
+            saved_cfg=saved_cfg,
+            saved_state=saved_state,
+            git_commit_short=self.git_commit_short,
+            git_dirty=self.git_dirty,
+        )
+        self._segment_commits = list(seg_info["segment_commits"])
+        self._resume_count = int(seg_info["resume_count"])
+        self._hold_count = int(seg_info["hold_count"])
+        self._version_drift = bool(seg_info["version_drift"])
+        self._host_load_start = seg_info["host_load_start"]
+        self._prev_container_cpu_ms_by_worker = dict(seg_info["prev_container_cpu_ms_by_worker"])
+        self._prev_host_runner_cpu_ms = int(seg_info["prev_host_runner_cpu_ms"])
+        self._segment_host_cpu_baseline_ms = int(seg_info["segment_host_cpu_baseline_ms"])
+        self._resume_segments = list(seg_info["resume_segments"])
+
         if warnings:
             _emit_warnings(warnings)
             self._merge_warnings(warnings)
@@ -1059,6 +1447,42 @@ class MultiWorkerOrchestrator:
             return self._original_wall_timeout_sec
         return self.config.wall_timeout_sec
 
+    def _merged_container_cpu_ms_by_worker(self) -> dict[str, int]:
+        merged = dict(self._prev_container_cpu_ms_by_worker)
+        if self._runtime is not None and callable(getattr(self._runtime, "collected_container_cpu_ms", None)):
+            for wid, ms in self._runtime.collected_container_cpu_ms().items():
+                merged[wid] = merged.get(wid, 0) + int(ms)
+        return merged
+
+    def _current_host_runner_cpu_ms(self) -> int:
+        return self._prev_host_runner_cpu_ms + max(0, host_process_cpu_ms() - self._segment_host_cpu_baseline_ms)
+
+    def _capture_free_board_meta(self) -> dict[str, Any] | None:
+        if isinstance(self._board, FreeCollabBoardService):
+            with contextlib.suppress(Exception):
+                bs = self._board.summary()
+                iso = tuple(
+                    m.worker_id
+                    for m in self._board.list_members()
+                    if m.state == MemberLogicalState.ISOLATED
+                )
+                meta = {
+                    "board_protocol": str(BoardProtocol.FREE_COLLAB),
+                    "board_phase": str(bs.global_phase),
+                    "verifier_id": bs.verifier_id,
+                    "acceptance_epoch": bs.acceptance_epoch,
+                    "bound_trunk_version": bs.bound_trunk_version,
+                    "degraded": bs.degraded,
+                    "available_workers_count": bs.members_available,
+                    "isolated_workers": iso,
+                    "step_index": bs.step_index,
+                }
+                with self._lock:
+                    self._cached_free_board_meta = meta
+                return meta
+        with self._lock:
+            return dict(self._cached_free_board_meta) if self._cached_free_board_meta is not None else None
+
     def _snapshot_run_state(
         self,
         *,
@@ -1066,14 +1490,41 @@ class MultiWorkerOrchestrator:
         pause_reason: PauseReason | None = None,
         ended_at: str | None = None,
     ) -> RunState:
+        free_meta = (
+            self._capture_free_board_meta()
+            if self._effective_protocol == BoardProtocol.FREE_COLLAB
+            else None
+        )
         with self._lock:
             workers = tuple(self._worker_snapshots[wid] for wid in self.worker_ids if wid in self._worker_snapshots)
             warnings = tuple(self._warnings)
+        isolated_from_workers = tuple(sorted(w.worker_id for w in workers if w.status == WorkerStatus.ISOLATED))
+        extra_kwargs: dict[str, Any] = {
+            "degraded": bool(isolated_from_workers),
+            "available_workers_count": max(0, self.config.workers_count - len(isolated_from_workers)),
+            "isolated_workers": isolated_from_workers,
+            "step_index": self.config.step_index,
+        }
+        if self._effective_protocol == BoardProtocol.FREE_COLLAB:
+            extra_kwargs["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
+            if free_meta is not None:
+                merged_iso = tuple(
+                    sorted(set(isolated_from_workers) | set(free_meta.get("isolated_workers") or ()))
+                )
+                extra_kwargs.update(free_meta)
+                extra_kwargs["isolated_workers"] = merged_iso
+                extra_kwargs["degraded"] = bool(free_meta.get("degraded")) or bool(merged_iso)
+                extra_kwargs["available_workers_count"] = min(
+                    int(free_meta.get("available_workers_count", self.config.workers_count)),
+                    max(0, self.config.workers_count - len(merged_iso)),
+                )
+                if extra_kwargs.get("step_index") is None and self.config.step_index is not None:
+                    extra_kwargs["step_index"] = self.config.step_index
         return RunState(
             run_id=self.config.run_id,
             task_slug=self.spec.slug,
             arm=self.config.arm,
-            mode=RunMode.TRACK_A,
+            mode=self._effective_mode,
             status=status,
             workers_count=self.config.workers_count,
             model=self.config.provider.model,
@@ -1087,20 +1538,53 @@ class MultiWorkerOrchestrator:
             ended_at=ended_at,
             workers=workers,
             warnings=warnings,
+            step_name=self.config.step_name,
+            comparison_unit_id=self.config.comparison_unit_id,
+            model_batch_id=self.config.model_batch_id,
+            order_seed=self.config.order_seed,
+            order_slot=self.config.order_slot,
+            run_kind=normalize_run_kind(self.config.run_kind),
+            repeat_idx=self.config.repeat_idx,
+            parent_unit_id=self.config.parent_unit_id,
+            git_dirty=self.git_dirty,
+            segment_commits=tuple(self._segment_commits),
+            version_drift=self._version_drift,
+            resumed=self._resume_count > 0,
+            resume_count=self._resume_count,
+            hold_count=self._hold_count,
+            **extra_kwargs,
         )
 
-    def _persist_run_state_snapshot(self, state: RunState) -> RunState:
-        raw_state = state.to_json()
-        _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
+    def _persist_run_config(
+        self,
+        *,
+        state_checksum: str | None = None,
+        accumulated_wall_ms: int | None = None,
+    ) -> None:
+        if state_checksum is None:
+            state_path = self.run_dir / RUN_STATE_FILENAME
+            if state_path.is_file():
+                state_checksum = _sha256_bytes(state_path.read_bytes())
         persisted_wall_timeout = self._persisted_wall_timeout_sec()
+        eff_wall_ms = accumulated_wall_ms if accumulated_wall_ms is not None else self._current_wall_ms()
+        ctr_cpu_map = self._merged_container_cpu_ms_by_worker()
         cfg_payload: dict[str, Any] = {
             "schema_version": RUN_CONFIG_SCHEMA_VERSION,
-            "mode": RunMode.TRACK_A.value,
+            "mode": self._effective_mode.value,
             "run_id": self.config.run_id,
             "task_dir": str(self.config.task_dir.resolve()),
             "task_slug": self.spec.slug,
             "arm": str(self.config.arm),
             "workers_count": self.config.workers_count,
+            "comparison_unit_id": self.config.comparison_unit_id,
+            "model_batch_id": self.config.model_batch_id,
+            "order_seed": self.config.order_seed,
+            "order_slot": self.config.order_slot,
+            "run_kind": normalize_run_kind(self.config.run_kind),
+            "repeat_idx": self.config.repeat_idx,
+            "parent_unit_id": self.config.parent_unit_id,
+            "step_index": self.config.step_index,
+            "step_name": self.config.step_name,
             "allow_internet": self.config.allow_internet,
             "host_user_fallback": self.config.host_user_fallback,
             "policy_path": str(self.config.host_task_policy_path.resolve())
@@ -1120,14 +1604,28 @@ class MultiWorkerOrchestrator:
             "repo_root": self.repo_root,
             "git_commit_short": self.git_commit_short,
             "git_dirty": self.git_dirty,
+            "segment_commits": list(self._segment_commits),
+            "version_drift": self._version_drift,
+            "resumed": self._resume_count > 0,
+            "resume_count": self._resume_count,
+            "hold_count": self._hold_count,
+            "resume_segments": list(self._resume_segments),
+            "host_load_start": self._host_load_start,
+            "host_load_end": self._host_load_end,
+            "container_cpu_ms_by_worker": ctr_cpu_map,
+            "container_cpu_ms_total": sum(ctr_cpu_map.values()) if ctr_cpu_map else None,
+            "host_runner_cpu_ms": self._current_host_runner_cpu_ms(),
             "wall_timeout_sec": persisted_wall_timeout,
             "max_total_tokens": self.config.max_total_tokens,
             "compact_threshold_tokens": self.config.compact_threshold_tokens,
             "compact_tail_tokens": self.config.compact_tail_tokens,
-            "accumulated_wall_ms": self._current_wall_ms(),
-            "state_checksum": _sha256_bytes(raw_state.encode("utf-8")),
+            "accumulated_wall_ms": eff_wall_ms,
+            "state_checksum": state_checksum,
             "updated_at": utc_now_iso(),
         }
+        if self._effective_protocol == BoardProtocol.FREE_COLLAB:
+            cfg_payload["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
+            cfg_payload["max_all_waiting_nudges"] = int(self.config.max_all_waiting_nudges)
         if self.config.resume:
             cfg_payload["last_resume_wall_timeout_sec"] = (
                 self._last_resume_wall_timeout_sec
@@ -1135,6 +1633,19 @@ class MultiWorkerOrchestrator:
                 else self.config.wall_timeout_sec
             )
         write_run_config(self.run_dir, cfg_payload)
+
+    def _persist_run_state_snapshot(
+        self,
+        state: RunState,
+        *,
+        accumulated_wall_ms: int | None = None,
+    ) -> RunState:
+        raw_state = state.to_json()
+        _atomic_write_text(self.run_dir / RUN_STATE_FILENAME, raw_state)
+        self._persist_run_config(
+            state_checksum=_sha256_bytes(raw_state.encode("utf-8")),
+            accumulated_wall_ms=accumulated_wall_ms,
+        )
         return state
 
     def _persist_state(
@@ -1392,7 +1903,15 @@ class MultiWorkerOrchestrator:
         total_tokens: int | None = None,
     ) -> None:
         active_task_id: str | None = None
-        if self._board is not None:
+        logical_state: str | None = None
+        ready_trunk_version: str | None = None
+        if isinstance(self._board, FreeCollabBoardService):
+            with contextlib.suppress(Exception):
+                member = self._board.get_member(worker_id)
+                if member is not None:
+                    logical_state = str(member.state)
+                    ready_trunk_version = member.ready_trunk_version or None
+        elif isinstance(self._board, BoardService):
             with contextlib.suppress(Exception):
                 for t in self._board.list_tasks(status=BoardTaskStatus.IN_PROGRESS):
                     if t.claimed_by == worker_id:
@@ -1409,6 +1928,10 @@ class MultiWorkerOrchestrator:
                 container_name=container_name if container_name is not None else prev.container_name,
                 pause_reason=new_pause,
                 active_task_id=active_task_id,
+                logical_state=logical_state if logical_state is not None else prev.logical_state,
+                ready_trunk_version=(
+                    ready_trunk_version if ready_trunk_version is not None else prev.ready_trunk_version
+                ),
                 turns=turns if turns is not None else prev.turns,
                 total_tokens=total_tokens if total_tokens is not None else prev.total_tokens,
                 updated_at=utc_now_iso(),
@@ -1432,12 +1955,25 @@ class MultiWorkerOrchestrator:
                 continue
             ev.set()
 
-    def _render_compact_board_snapshot(self, *, max_chars: int = _AMBIENT_BOARD_SNAPSHOT_MAX_CHARS) -> str:
+    def _render_compact_board_snapshot(
+        self,
+        *,
+        max_chars: int = _AMBIENT_BOARD_SNAPSHOT_MAX_CHARS,
+        notes_limit: int = 10,
+    ) -> str:
         if self._board is None:
             return ""
         with contextlib.suppress(Exception):
-            resp = dispatch_board_cli(self._board, ["list"])
-            raw = resp.stdout.strip()
+            if isinstance(self._board, FreeCollabBoardService):
+                snap = self._board.status_snapshot(
+                    worker_id=None,
+                    notes_limit=notes_limit,
+                    record_call=False,
+                )
+                raw = _format_status_text(snap).strip()
+            else:
+                resp = dispatch_board_cli(self._board, ["list"])
+                raw = resp.stdout.strip()
             if not raw:
                 return ""
             bounded, _ = truncate_head_tail(raw, max_chars=max_chars)
@@ -1743,18 +2279,135 @@ class MultiWorkerOrchestrator:
             with contextlib.suppress(Exception):
                 self._board.request_shutdown(reason=str(reason), triggered_by="host", summary=summary)
 
+    def _collect_worker_unpublished_drafts(self, worker_id: str) -> tuple[int, tuple[str, ...]]:
+        """Read-only metadata collection of unpublished draft paths before isolating `worker_id`."""
+        with self._lock:
+            handle = self._handles.get(worker_id)
+        if handle is None:
+            return 0, ()
+        rpc_store = getattr(handle, "rpc_store", None)
+        rpc_lock = getattr(handle, "rpc_lock", None)
+        if rpc_store is not None and callable(getattr(rpc_store, "drafts", None)):
+            with contextlib.suppress(Exception):
+                lock_ctx: Any = rpc_lock if rpc_lock is not None else contextlib.nullcontext()
+                with lock_ctx:
+                    drafts = rpc_store.drafts(worker_id)
+                paths = tuple(
+                    str(d["path"]) if isinstance(d, Mapping) else str(getattr(d, "path", d))
+                    for d in drafts
+                    if (isinstance(d, Mapping) and d.get("path")) or (not isinstance(d, Mapping) and getattr(d, "path", d))
+                )
+                return len(paths), paths[:10]
+        tool_store = getattr(handle, "tool_store", None)
+        if tool_store is not None and callable(getattr(tool_store, "drafts", None)):
+            with contextlib.suppress(Exception):
+                drafts = tool_store.drafts(worker_id)
+                paths = tuple(
+                    str(d["path"]) if isinstance(d, Mapping) else str(getattr(d, "path", d))
+                    for d in drafts
+                    if (isinstance(d, Mapping) and d.get("path")) or (not isinstance(d, Mapping) and getattr(d, "path", d))
+                )
+                return len(paths), paths[:10]
+        wt_dir = getattr(handle, "worktree_dir", None)
+        if isinstance(wt_dir, Path) and wt_dir.is_dir():
+            unpublished: set[str] = set()
+            with contextlib.suppress(Exception):
+                proc = subprocess.run(
+                    ["git", "status", "--porcelain"],
+                    cwd=str(wt_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    for ln in proc.stdout.splitlines():
+                        if len(ln) > 3:
+                            unpublished.add(ln[3:].strip())
+            with contextlib.suppress(Exception):
+                diff_proc = subprocess.run(
+                    ["git", "diff", "--name-only", "origin/main..HEAD"],
+                    cwd=str(wt_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if diff_proc.returncode == 0:
+                    for ln in diff_proc.stdout.splitlines():
+                        p = ln.strip()
+                        if p:
+                            unpublished.add(p)
+            if unpublished:
+                ordered = tuple(sorted(unpublished))
+                return len(ordered), ordered[:10]
+        return 0, ()
+
     def _isolate_worker(self, worker_id: str, *, reason_detail: str) -> None:
-        """Isolate a single failed/killed worker and release its tasks back to `open`."""
+        """Isolate a single failed/killed worker cleanly in either free-collab or legacy mode."""
         with self._lock:
             snap = self._worker_snapshots.get(worker_id)
-            if snap is not None and snap.status == WorkerStatus.ISOLATED:
+            if (
+                self._worker_isolated_events[worker_id].is_set()
+                or (snap is not None and snap.status == WorkerStatus.ISOLATED)
+            ):
                 return
             self._worker_isolated_events[worker_id].set()
             self._worker_cancel_events[worker_id].set()
             self._idle_parked_workers.discard(worker_id)
             self._idle_parked_since.pop(worker_id, None)
             self._hold_waiting_workers.discard(worker_id)
+            self._parked_in_wakeup.discard(worker_id)
             self._exited_workers.add(worker_id)
+
+        if isinstance(self._board, FreeCollabBoardService):
+            draft_count, draft_preview = self._collect_worker_unpublished_drafts(worker_id)
+            iso_res: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                iso_res = self._board.isolate_member(
+                    worker_id,
+                    reason_detail,
+                    unpublished_draft_count=draft_count,
+                    unpublished_draft_preview=draft_preview,
+                )
+            warn_msg = (
+                f"Worker '{worker_id}' isolated ({reason_detail}); "
+                f"unpublished drafts={draft_count}; "
+                f"revoked_epoch={iso_res.get('revoked_epoch')}; "
+                f"reassigned_verifier={iso_res.get('reassigned_verifier')}."
+            )
+            warn = IntegrityWarning(
+                code="worker_isolated",
+                message=warn_msg,
+                expected="working",
+                actual=f"isolated:{worker_id}",
+            )
+            _emit_warnings([warn])
+            with self._lock:
+                self._warnings.append(warn)
+                self._handles.pop(worker_id, None)
+
+            self._update_worker_snapshot(
+                worker_id,
+                status=WorkerStatus.ISOLATED,
+                pause_reason=PauseReason.WORKER_ISOLATED,
+            )
+
+            if self._runtime is not None:
+                with contextlib.suppress(Exception):
+                    self._runtime.stop_worker(worker_id, isolated=True)
+
+            with self._lock:
+                all_isolated = bool(iso_res.get("all_isolated")) or all(
+                    self._worker_snapshots[w].status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED)
+                    for w in self.worker_ids
+                )
+            if all_isolated:
+                if self._runtime is not None and callable(getattr(self._runtime, "freeze_trunk", None)):
+                    with contextlib.suppress(Exception):
+                        self._runtime.freeze_trunk("worker_isolated")
+                self._trigger_team_stop(PauseReason.WORKER_ISOLATED, summary="All workers isolated")
+            return
 
         released: list[str] = []
         if self._board is not None:
@@ -1805,22 +2458,22 @@ class MultiWorkerOrchestrator:
             return
         if self._board is not None and self._board.is_finalized():
             self._update_worker_snapshot(worker_id, status=WorkerStatus.DONE, clear_pause=True)
-        elif self._stop_reason == PauseReason.USAGE_LIMIT:
+        elif self._stop_reason in (PauseReason.USAGE_LIMIT, PauseReason.ALL_WAITING_DEADLOCK):
             self._update_worker_snapshot(
                 worker_id,
                 status=WorkerStatus.HOLD,
-                pause_reason=PauseReason.USAGE_LIMIT,
+                pause_reason=self._stop_reason,
             )
         elif self._stop_reason is not None:
             self._update_worker_snapshot(
                 worker_id,
-                status=WorkerStatus.WAITING,
+                status=WorkerStatus.PAUSED,
                 pause_reason=self._stop_reason,
             )
         elif self._signal_stop_requested:
             self._update_worker_snapshot(
                 worker_id,
-                status=WorkerStatus.WAITING,
+                status=WorkerStatus.PAUSED,
                 pause_reason=PauseReason.OPERATOR_STOP,
             )
 
@@ -1839,10 +2492,649 @@ class MultiWorkerOrchestrator:
     # Per-worker execution thread
     # ------------------------------------------------------------------
 
+    def _trigger_all_waiting_deadlock_hold(self, *, nudges: int) -> None:
+        warn = IntegrityWarning(
+            code="all_waiting_deadlock",
+            message=(
+                f"All available members repeatedly returned to mutual wait with no progress after "
+                f"{nudges} single-member wakeup(s) (limit={self.config.max_all_waiting_nudges}); "
+                "entering HOLD without marking finalized."
+            ),
+            expected="member_progress",
+            actual=f"all_waiting_nudges={nudges}",
+        )
+        _emit_warnings([warn])
+        self._merge_warnings([warn])
+        self._trigger_team_stop(
+            PauseReason.ALL_WAITING_DEADLOCK,
+            summary=f"All-waiting deadlock persisted after {nudges} single-member wakeup(s)",
+        )
+
+    def _run_worker_free_collab(self, worker_index: int, worker_id: str, wall_deadline: float) -> None:
+        """Free-collaboration worker loop: simultaneous start, zero-poll event parking, and anti-implicit-ready."""
+        assert isinstance(self._board, FreeCollabBoardService)
+        assert self._runtime is not None
+        board = self._board
+        iso_event = self._worker_isolated_events[worker_id]
+        if iso_event.is_set():
+            with self._lock:
+                self._exited_workers.add(worker_id)
+            self._update_worker_snapshot(
+                worker_id,
+                status=WorkerStatus.ISOLATED,
+                pause_reason=PauseReason.WORKER_ISOLATED,
+            )
+            return
+        session_dir = self.run_dir / WORKERS_DIRNAME / worker_id
+        session_dir.mkdir(parents=True, exist_ok=True)
+        session_db = session_dir / SESSION_DB_FILENAME
+
+        member_init = board.ensure_member(worker_id)
+        if member_init.state == MemberLogicalState.ISOLATED or iso_event.is_set():
+            iso_event.set()
+            with self._lock:
+                self._exited_workers.add(worker_id)
+            self._update_worker_snapshot(
+                worker_id,
+                status=WorkerStatus.ISOLATED,
+                pause_reason=PauseReason.WORKER_ISOLATED,
+            )
+            return
+
+        try:
+            handle = self._handles[worker_id]
+        except KeyError:
+            self._isolate_worker(worker_id, reason_detail="startup_missing_handle")
+            return
+
+        if callable(getattr(handle.workspace, "configure_cancellation", None)):
+            handle.workspace.configure_cancellation(
+                cancel_event=self._worker_cancel_events[worker_id],
+                wall_deadline=wall_deadline,
+            )
+
+        raw_transport = (
+            self.config.transport_factory(worker_id)
+            if self.config.transport_factory is not None
+            else self.config.transport
+        )
+        guarded_ws = _LivenessGuardedWorkspace(
+            handle.workspace,
+            handle.is_container_alive,
+            is_stopping=self._is_stopping,
+            board=board,
+            worker_id=worker_id,
+        )
+        with self._lock:
+            self._guarded_workspaces[worker_id] = guarded_ws
+
+        has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
+        saved_session_phase = _read_saved_session_phase(session_db) if has_saved_session else None
+        has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
+        prompt_sent = has_saved_session
+        pending_wakeup: FreeWakeupResult | None = None
+        consecutive_empty_replies = 0
+
+        def _should_pause() -> bool:
+            return (
+                self._signal_stop_requested
+                or self._stop_event.is_set()
+                or board.is_finalized()
+                or iso_event.is_set()
+                or time.monotonic() >= wall_deadline
+            )
+
+        def _pause_reason() -> str | None:
+            with self._lock:
+                if self._stop_reason is not None:
+                    return str(self._stop_reason)
+            if time.monotonic() >= wall_deadline:
+                return str(PauseReason.WALL_TIMEOUT)
+            if self._signal_stop_requested:
+                return str(PauseReason.OPERATOR_STOP)
+            if iso_event.is_set():
+                return str(PauseReason.WORKER_ISOLATED)
+            return None
+
+        worker_transport = _bind_cancellable_transport(raw_transport, _should_pause)
+
+        def _finish_after_tool(_result: dict[str, Any]) -> bool:
+            if board.is_finalized():
+                return True
+            cur_member = board.get_member(worker_id)
+            if cur_member is None:
+                return False
+            return cur_member.state in (
+                MemberLogicalState.WAITING,
+                MemberLogicalState.READY,
+                MemberLogicalState.ISOLATED,
+            )
+
+        def _finish_after_tool_cancel_message(_result: dict[str, Any]) -> str:
+            if board.is_finalized():
+                return "Tool call skipped because the board was finalized."
+            cur_member = board.get_member(worker_id)
+            if cur_member is not None and cur_member.state == MemberLogicalState.WAITING:
+                return "Tool call skipped because worker entered WAITING state via board wait."
+            if cur_member is not None and cur_member.state == MemberLogicalState.READY:
+                return "Tool call skipped because worker entered READY state via board ready."
+            return "Tool call skipped because worker entered waiting/ready state."
+
+        def _on_progress(turns_now: int, tokens_now: int) -> None:
+            self._record_worker_progress(worker_id)
+            self._update_worker_snapshot(worker_id, turns=int(turns_now), total_tokens=int(tokens_now))
+            if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+                self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
+
+        try:
+            while (
+                not self._signal_stop_requested
+                and not self._stop_event.is_set()
+                and not board.is_finalized()
+                and not iso_event.is_set()
+            ):
+                if time.monotonic() >= wall_deadline:
+                    self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    break
+
+                if not handle.is_container_alive():
+                    if self._is_stopping():
+                        break
+                    self._isolate_worker(worker_id, reason_detail="container_not_running")
+                    return
+
+                member = board.get_member(worker_id) or board.ensure_member(worker_id)
+                if member.state == MemberLogicalState.ISOLATED:
+                    iso_event.set()
+                    self._update_worker_snapshot(
+                        worker_id,
+                        status=WorkerStatus.ISOLATED,
+                        pause_reason=PauseReason.WORKER_ISOLATED,
+                    )
+                    return
+
+                # 1. Explicit WAITING or READY event-driven parking (0 LLM polling, 0 busy-spin).
+                # Authoritative board logical state wins on `--resume` even if the prior process died
+                # before writing `checkpoint.phase="complete"` after `board wait`/`board ready`.
+                if (
+                    (prompt_sent or self.config.resume)
+                    and member.state in (MemberLogicalState.WAITING, MemberLogicalState.READY)
+                ):
+                    has_unfinished_saved_session = False
+                    park_status = (
+                        WorkerStatus.READY
+                        if member.state == MemberLogicalState.READY
+                        else WorkerStatus.WAITING
+                    )
+                    self._update_worker_snapshot(worker_id, status=park_status, clear_pause=True)
+                    self._enter_idle_parked(worker_id, time.monotonic())
+                    with self._lock:
+                        self._parked_in_wakeup.add(worker_id)
+                    try:
+                        while (
+                            not self._is_stopping()
+                            and not iso_event.is_set()
+                        ):
+                            now_mono = time.monotonic()
+                            if now_mono >= wall_deadline:
+                                self._trigger_team_stop(
+                                    PauseReason.WALL_TIMEOUT,
+                                    summary="Wall-clock timeout reached",
+                                )
+                                break
+                            if not handle.is_container_alive():
+                                if self._is_stopping():
+                                    break
+                                self._isolate_worker(worker_id, reason_detail="container_not_running")
+                                return
+                            slice_rem = max(0.01, min(0.25, wall_deadline - now_mono))
+                            wake = board.wait_for_member_wakeup(
+                                worker_id,
+                                timeout=slice_rem,
+                                stop_event=self._stop_event,
+                                poll_interval=min(0.05, slice_rem),
+                            )
+                            if wake.reason in ("finalized", "shutdown", "stopped", "closed"):
+                                break
+                            if wake.reason == "isolated":
+                                iso_event.set()
+                                return
+                            if wake.reason == "all_waiting_deadlock":
+                                self._trigger_all_waiting_deadlock_hold(nudges=wake.all_waiting_nudges)
+                                break
+                            if wake.woken:
+                                pending_wakeup = wake
+                                consecutive_empty_replies = 0
+                                break
+                    finally:
+                        with self._lock:
+                            self._parked_in_wakeup.discard(worker_id)
+                        self._clear_idle_parked(worker_id)
+
+                    if self._is_stopping() or iso_event.is_set():
+                        break
+                    member = board.get_member(worker_id) or member
+                    if member.state == MemberLogicalState.ISOLATED:
+                        return
+                    if pending_wakeup is None and member.state in (
+                        MemberLogicalState.WAITING,
+                        MemberLogicalState.READY,
+                    ):
+                        continue
+
+                # 2. Construct prompt (simultaneous kickoff, unfinished resume, event wakeup, or neutral continuation).
+                if (
+                    (prompt_sent or self.config.resume)
+                    and not has_unfinished_saved_session
+                    and pending_wakeup is None
+                    and member.state in (MemberLogicalState.WORKING, MemberLogicalState.VERIFYING)
+                ):
+                    probe_wake = board.wait_for_member_wakeup(
+                        worker_id,
+                        timeout=0.0,
+                        stop_event=self._stop_event,
+                    )
+                    if probe_wake.reason in ("finalized", "shutdown", "stopped", "closed"):
+                        break
+                    if probe_wake.reason == "isolated":
+                        iso_event.set()
+                        return
+                    if probe_wake.woken and (
+                        probe_wake.delivered_event_seqs
+                        or probe_wake.notices
+                        or probe_wake.reason == "all_waiting_break"
+                        or (
+                            probe_wake.reason == "verifier_assigned"
+                            and consecutive_empty_replies == 0
+                        )
+                    ):
+                        pending_wakeup = probe_wake
+                        if probe_wake.delivered_event_seqs or probe_wake.notices:
+                            consecutive_empty_replies = 0
+
+                ack_event_seqs: tuple[int, ...] = ()
+                ack_notice_ids: tuple[int, ...] = ()
+                review_prompt_epoch: int | None = None
+                task_prompt: str | None
+                pinned_ctx: str | None = None
+                if not prompt_sent:
+                    base_initial = _build_free_collab_initial_prompt(
+                        self.spec,
+                        workers_count=self.config.workers_count,
+                    )
+                    pinned_ctx = build_pinned_task_context(base_initial)
+                    if pending_wakeup is not None:
+                        wake_obj = pending_wakeup
+                        pending_wakeup = None
+                        if wake_obj.reason == "verifier_assigned" and int(wake_obj.acceptance_epoch or 0) > 0:
+                            ensured_ep = board.ensure_review_view_ready(int(wake_obj.acceptance_epoch or 0))
+                            if ensured_ep is not None:
+                                if ensured_ep.review_dir and ensured_ep.review_dir != wake_obj.review_dir:
+                                    wake_obj = replace(wake_obj, review_dir=ensured_ep.review_dir)
+                                if ensured_ep.review_ready or not board.require_review_ready:
+                                    review_prompt_epoch = ensured_ep.epoch
+                        ack_event_seqs = _rendered_wakeup_ack_seqs(wake_obj)
+                        ack_notice_ids = tuple(
+                            int(n["id"])
+                            for n in wake_obj.notices
+                            if isinstance(n, dict) and int(n.get("id") or 0) > 0
+                        )
+                        snap_notes = 3 if wake_obj.reason == "all_waiting_break" else 10
+                        wake_text = _build_free_collab_wakeup_prompt(
+                            wake_obj,
+                            worker_id=worker_id,
+                            board_snapshot=self._render_compact_board_snapshot(notes_limit=snap_notes),
+                            max_all_waiting_nudges=self.config.max_all_waiting_nudges,
+                        )
+                        task_prompt = f"{base_initial.rstrip()}\n\n## Resumed Wakeup Context\n{wake_text}"
+                    else:
+                        task_prompt = base_initial
+                    prompt_sent = True
+                elif has_unfinished_saved_session:
+                    logger.info(
+                        "Resuming unfinished free-collab session for %s (phase=%s, logical_state=%s)",
+                        worker_id,
+                        saved_session_phase or "unknown",
+                        str(member.state),
+                    )
+                    task_prompt = None
+                    has_unfinished_saved_session = False
+                elif pending_wakeup is not None:
+                    wake_obj = pending_wakeup
+                    pending_wakeup = None
+                    if wake_obj.reason == "verifier_assigned" and int(wake_obj.acceptance_epoch or 0) > 0:
+                        ensured_ep = board.ensure_review_view_ready(int(wake_obj.acceptance_epoch or 0))
+                        if ensured_ep is not None:
+                            if ensured_ep.review_dir and ensured_ep.review_dir != wake_obj.review_dir:
+                                wake_obj = replace(wake_obj, review_dir=ensured_ep.review_dir)
+                            if ensured_ep.review_ready or not board.require_review_ready:
+                                review_prompt_epoch = ensured_ep.epoch
+                    ack_event_seqs = _rendered_wakeup_ack_seqs(wake_obj)
+                    ack_notice_ids = tuple(
+                        int(n["id"])
+                        for n in wake_obj.notices
+                        if isinstance(n, dict) and int(n.get("id") or 0) > 0
+                    )
+                    snap_notes = 3 if wake_obj.reason == "all_waiting_break" else 10
+                    task_prompt = _build_free_collab_wakeup_prompt(
+                        wake_obj,
+                        worker_id=worker_id,
+                        board_snapshot=self._render_compact_board_snapshot(notes_limit=snap_notes),
+                        max_all_waiting_nudges=self.config.max_all_waiting_nudges,
+                    )
+                else:
+                    pending_notices = board.peek_worker_notices(worker_id)
+                    ack_notice_ids = tuple(
+                        int(n["id"])
+                        for n in pending_notices
+                        if isinstance(n, dict) and int(n.get("id") or 0) > 0
+                    )
+                    bs_now = board.summary()
+                    active_ep = None
+                    if bs_now.acceptance_epoch > 0:
+                        if member.state == MemberLogicalState.VERIFYING and bs_now.verifier_id == worker_id:
+                            active_ep = board.ensure_review_view_ready(bs_now.acceptance_epoch)
+                        if active_ep is None:
+                            active_ep = board.get_acceptance_epoch(bs_now.acceptance_epoch)
+                    review_dir = (active_ep.review_dir or None) if active_ep is not None else None
+                    if (
+                        member.state == MemberLogicalState.VERIFYING
+                        and active_ep is not None
+                        and (active_ep.review_ready or not board.require_review_ready)
+                    ):
+                        review_prompt_epoch = active_ep.epoch
+                    task_prompt = _build_free_collab_empty_reply_prompt(
+                        worker_id=worker_id,
+                        member_state=member.state,
+                        summary=bs_now,
+                        notices=pending_notices,
+                        board_snapshot=self._render_compact_board_snapshot(),
+                        review_dir=review_dir,
+                    )
+
+                remaining_wall = max(0.0, wall_deadline - time.monotonic())
+                if remaining_wall <= 0.0:
+                    self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    break
+                if self._is_stopping() or iso_event.is_set():
+                    break
+
+                active_status = (
+                    WorkerStatus.VERIFYING
+                    if member.state == MemberLogicalState.VERIFYING
+                    else WorkerStatus.RUNNING
+                )
+                self._record_worker_progress(worker_id)
+                self._update_worker_snapshot(worker_id, status=active_status, clear_pause=True)
+
+                last_tool_before = guarded_ws.activity_snapshot().get("last_tool_finished_mono")
+                board_event_before = board.max_event_id(worker_id)
+                task_persisted_fired = False
+                tools_recorded_in_session = 0
+
+                def _on_task_persisted(
+                    meta: dict[str, Any],
+                    *,
+                    _ev_seqs: tuple[int, ...] = ack_event_seqs,
+                    _notice_ids: tuple[int, ...] = ack_notice_ids,
+                    _review_ep: int | None = review_prompt_epoch,
+                ) -> None:
+                    nonlocal task_persisted_fired
+                    task_persisted_fired = True
+                    msg_id = str(meta.get("message_id") or "")
+                    req_id = str(meta.get("logical_id") or "")
+                    if _ev_seqs:
+                        board.acknowledge_events(
+                            worker_id,
+                            _ev_seqs,
+                            message_id=msg_id,
+                            request_id=req_id,
+                        )
+                    if _notice_ids:
+                        board.acknowledge_notices(worker_id, _notice_ids)
+                    if _review_ep is not None and _review_ep > 0:
+                        with contextlib.suppress(Exception):
+                            board.mark_review_prompt_persisted(_review_ep)
+
+                def _on_tool_recorded(call_meta: dict[str, Any], _result: dict[str, Any]) -> None:
+                    nonlocal tools_recorded_in_session
+                    tools_recorded_in_session += 1
+                    bundle = guarded_ws.pop_pending_free_board_acks()
+                    if not bundle:
+                        return
+                    call_id = str(call_meta.get("call_id") or "")
+                    logical_id = str(call_meta.get("logical_id") or "")
+                    stdout_truncated = bool(call_meta.get("tier1_truncated")) or bool(
+                        isinstance(_result, dict) and _result.get("truncated")
+                    )
+                    ev_seqs = tuple(bundle.get("delivered_event_seqs") or ())
+                    trunc_seqs = tuple(bundle.get("truncated_seqs") or ())
+                    stdout_notice_ids = tuple(bundle.get("stdout_notice_ids") or ())
+                    attached_notice_ids = tuple(bundle.get("attached_notice_ids") or ())
+                    verifier_review_epochs = tuple(bundle.get("verifier_review_epochs") or ())
+                    if stdout_truncated:
+                        all_trunc = tuple(sorted({*ev_seqs, *trunc_seqs}))
+                        if all_trunc:
+                            board.acknowledge_events(
+                                worker_id,
+                                (),
+                                message_id=call_id,
+                                request_id=logical_id,
+                                truncated_seqs=all_trunc,
+                            )
+                    else:
+                        if ev_seqs or trunc_seqs:
+                            board.acknowledge_events(
+                                worker_id,
+                                ev_seqs,
+                                message_id=call_id,
+                                request_id=logical_id,
+                                truncated_seqs=trunc_seqs,
+                            )
+                        if stdout_notice_ids:
+                            board.acknowledge_notices(worker_id, stdout_notice_ids)
+                        for ep_num in verifier_review_epochs:
+                            if int(ep_num) > 0:
+                                with contextlib.suppress(Exception):
+                                    board.mark_review_prompt_persisted(int(ep_num))
+                    if attached_notice_ids:
+                        board.acknowledge_notices(worker_id, attached_notice_ids)
+
+                free_system_prompt = build_level1_system_prompt(
+                    self.config.arm,
+                    workers_count=self.config.workers_count,
+                    base_system=SYSTEM,
+                )
+                session_kwargs: dict[str, Any] = {
+                    "task": task_prompt,
+                    "transport": worker_transport,
+                    "wait": self.config.wait,
+                    "finish_after_tool": _finish_after_tool,
+                    "system": free_system_prompt,
+                    "snapshot_callback": handle.compaction_snapshot,
+                    "compact_threshold_tokens": self.config.compact_threshold_tokens,
+                    "compact_tail_tokens": self.config.compact_tail_tokens,
+                    "wall_timeout_sec": remaining_wall,
+                    "acknowledge_uncertain": self.config.resume,
+                    "pause_requested": _should_pause,
+                    "git_commit_short": self.git_commit_short,
+                }
+                if pinned_ctx is not None and _callable_accepts_kwarg(run_session, "pinned_task_context"):
+                    session_kwargs["pinned_task_context"] = pinned_ctx
+                if _callable_accepts_kwarg(run_session, "on_progress"):
+                    session_kwargs["on_progress"] = _on_progress
+                if _callable_accepts_kwarg(run_session, "pause_reason_fn"):
+                    session_kwargs["pause_reason_fn"] = _pause_reason
+                if _callable_accepts_kwarg(run_session, "finish_after_tool_cancel_message"):
+                    session_kwargs["finish_after_tool_cancel_message"] = _finish_after_tool_cancel_message
+                if _callable_accepts_kwarg(run_session, "on_task_persisted"):
+                    session_kwargs["on_task_persisted"] = _on_task_persisted
+                if _callable_accepts_kwarg(run_session, "on_tool_recorded"):
+                    session_kwargs["on_tool_recorded"] = _on_tool_recorded
+
+                state = run_session(
+                    session_dir,
+                    self.config.provider,
+                    guarded_ws,
+                    **session_kwargs,
+                )
+
+                # Fallback acknowledgement ONLY for monkeypatched unit-test `run_session` fakes
+                # that never invoke `on_task_persisted`; real `run_session` strictly acks inside
+                # `on_task_persisted` right after SQLite commit!
+                if (
+                    run_session is not _HOST_LOOP_RUN_SESSION
+                    and not task_persisted_fired
+                    and state.get("phase") == "complete"
+                    and (ack_event_seqs or ack_notice_ids or review_prompt_epoch)
+                ):
+                    if ack_event_seqs:
+                        board.acknowledge_events(worker_id, ack_event_seqs)
+                    if ack_notice_ids:
+                        board.acknowledge_notices(worker_id, ack_notice_ids)
+                    if review_prompt_epoch is not None and review_prompt_epoch > 0:
+                        with contextlib.suppress(Exception):
+                            board.mark_review_prompt_persisted(review_prompt_epoch)
+
+                self._merge_warnings(state.get("warnings") or ())
+                turns = int(state.get("turns") or 0)
+                tokens = int(state.get("total_tokens") or 0)
+                pause = state.get("pause")
+                self._record_worker_progress(worker_id)
+                self._update_worker_snapshot(worker_id, turns=turns, total_tokens=tokens)
+
+                if self._active_total_tokens() >= self.config.max_total_tokens:
+                    self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
+                    break
+
+                if pause == str(PauseReason.USAGE_LIMIT):
+                    self._update_worker_snapshot(
+                        worker_id,
+                        status=WorkerStatus.HOLD,
+                        pause_reason=PauseReason.USAGE_LIMIT,
+                    )
+                    self._trigger_team_stop(PauseReason.USAGE_LIMIT, summary=f"Usage limit hit on {worker_id}")
+                    break
+
+                if pause == str(PauseReason.WALL_TIMEOUT):
+                    self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    break
+
+                if self._is_stopping():
+                    break
+
+                if pause == str(PauseReason.CONFIGURATION):
+                    self._update_worker_snapshot(
+                        worker_id,
+                        status=WorkerStatus.FAILED,
+                        pause_reason=PauseReason.CONFIGURATION,
+                    )
+                    self._trigger_team_stop(
+                        PauseReason.CONFIGURATION,
+                        summary=f"Configuration error on {worker_id}",
+                    )
+                    break
+
+                if pause == str(PauseReason.TOKEN_FUSE):
+                    self._trigger_team_stop(
+                        PauseReason.TOKEN_FUSE,
+                        summary=f"Worker {worker_id} token fuse reached",
+                    )
+                    break
+
+                if pause == str(PauseReason.WORKSPACE_ERROR) or iso_event.is_set() or (not handle.is_container_alive()):
+                    if self._is_stopping():
+                        break
+                    self._isolate_worker(worker_id, reason_detail=str(pause or "container_dead"))
+                    return
+
+                if state.get("phase") == "complete":
+                    if board.is_finalized():
+                        break
+                    member_after = board.get_member(worker_id)
+                    if member_after is not None and member_after.state == MemberLogicalState.ISOLATED:
+                        return
+                    if member_after is not None and member_after.state in (
+                        MemberLogicalState.WAITING,
+                        MemberLogicalState.READY,
+                    ):
+                        # Explicit park via `board wait` or `board ready` -> loop back to park with 0 LLM polling.
+                        consecutive_empty_replies = 0
+                        continue
+
+                    # Anti-implicit-ready: worker remained WORKING / VERIFYING after a plain-text / empty reply.
+                    # NEVER mark READY and NEVER silently exit the worker thread due to empty-reply count!
+                    made_progress = (
+                        tools_recorded_in_session > 0
+                        or guarded_ws.activity_snapshot().get("last_tool_finished_mono") != last_tool_before
+                        or board.max_event_id(worker_id) > board_event_before
+                    )
+                    if made_progress:
+                        consecutive_empty_replies = 0
+                    else:
+                        consecutive_empty_replies += 1
+                        base_backoff = max(0.0, float(self.config.empty_reply_backoff_sec))
+                        if base_backoff > 0.0:
+                            delay = min(2.0, base_backoff * (2 ** min(consecutive_empty_replies - 1, 5)))
+                            rem_wall = max(0.0, wall_deadline - time.monotonic())
+                            delay = min(delay, rem_wall)
+                            if delay > 0.0:
+                                self._stop_event.wait(timeout=delay)
+                    continue
+
+                if self._is_stopping():
+                    break
+                self._isolate_worker(
+                    worker_id,
+                    reason_detail=f"session_paused:{pause or state.get('phase') or 'unknown'}",
+                )
+                return
+
+            self._finalize_worker_exit_snapshot(worker_id, iso_event)
+        except _WorkerContainerDeadError as exc:
+            if self._is_stopping():
+                self._finalize_worker_exit_snapshot(worker_id, iso_event)
+            else:
+                self._isolate_worker(worker_id, reason_detail=str(exc))
+        except Exception as exc:
+            if self._is_stopping():
+                logger.warning("Ignoring worker %s error during shutdown: %s", worker_id, exc)
+                self._finalize_worker_exit_snapshot(worker_id, iso_event)
+            else:
+                logger.exception("Unhandled exception in free-collab worker %s", worker_id)
+                self._isolate_worker(worker_id, reason_detail=f"exception:{type(exc).__name__}:{exc}")
+        finally:
+            self._clear_idle_parked(worker_id)
+            with self._lock:
+                self._parked_in_wakeup.discard(worker_id)
+                self._exited_workers.add(worker_id)
+            if (
+                not self._is_stopping()
+                and not board.is_finalized()
+                and not iso_event.is_set()
+            ):
+                cur_m = board.get_member(worker_id)
+                if cur_m is not None and cur_m.state != MemberLogicalState.ISOLATED:
+                    self._isolate_worker(worker_id, reason_detail="worker_thread_exited")
+            with contextlib.suppress(Exception):
+                board.notify_waiters()
+
     def _run_worker(self, worker_index: int, worker_id: str, wall_deadline: float) -> None:
         assert self._board is not None
         assert self._runtime is not None
+        if isinstance(self._board, FreeCollabBoardService):
+            self._run_worker_free_collab(worker_index, worker_id, wall_deadline)
+            return
         iso_event = self._worker_isolated_events[worker_id]
+        if iso_event.is_set():
+            with self._lock:
+                self._exited_workers.add(worker_id)
+            self._update_worker_snapshot(
+                worker_id,
+                status=WorkerStatus.ISOLATED,
+                pause_reason=PauseReason.WORKER_ISOLATED,
+            )
+            return
         session_dir = self.run_dir / WORKERS_DIRNAME / worker_id
         session_dir.mkdir(parents=True, exist_ok=True)
         session_db = session_dir / SESSION_DB_FILENAME
@@ -2466,11 +3758,41 @@ class MultiWorkerOrchestrator:
         # 1. Audit launch / resume integrity (strictly warn-only, NEVER hard-blocks!).
         self._audit_launch_and_resume()
 
+        saved_workers_by_id = (
+            {w.worker_id: w for w in self._resume_saved_state.workers}
+            if (self.config.resume and self._resume_saved_state is not None)
+            else {}
+        )
         for wid in self.worker_ids:
+            saved_w = saved_workers_by_id.get(wid)
+            init_status = WorkerStatus.WAITING
+            init_pause: PauseReason | None = None
+            init_logical: str | None = None
+            init_ready_trunk: str | None = None
+            init_turns = 0
+            init_tokens = 0
+            if saved_w is not None:
+                init_logical = saved_w.logical_state
+                init_ready_trunk = saved_w.ready_trunk_version
+                init_turns = int(saved_w.turns or 0)
+                init_tokens = int(saved_w.total_tokens or 0)
+                if saved_w.status == WorkerStatus.ISOLATED or saved_w.logical_state == str(MemberLogicalState.ISOLATED):
+                    init_status = WorkerStatus.ISOLATED
+                    init_pause = saved_w.pause_reason or PauseReason.WORKER_ISOLATED
+                    self._worker_isolated_events[wid].set()
+                elif saved_w.status == WorkerStatus.READY or saved_w.logical_state == str(MemberLogicalState.READY):
+                    init_status = WorkerStatus.READY
+                elif saved_w.status == WorkerStatus.VERIFYING or saved_w.logical_state == str(MemberLogicalState.VERIFYING):
+                    init_status = WorkerStatus.VERIFYING
             self._worker_snapshots[wid] = WorkerStateSnapshot(
                 worker_id=wid,
                 session_id=wid,
-                status=WorkerStatus.WAITING,
+                status=init_status,
+                pause_reason=init_pause,
+                logical_state=init_logical,
+                ready_trunk_version=init_ready_trunk,
+                turns=init_turns,
+                total_tokens=init_tokens,
             )
             # Pre-populate turns/tokens on resume if session.sqlite3 exists.
             sdb = self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME
@@ -2524,41 +3846,98 @@ class MultiWorkerOrchestrator:
         fatal_error = False
 
         try:
-            # 2. Start shared BoardService + BoardRpcServer.
-            self._board = BoardService(
-                board_db_path,
-                active_offboard_peers_fn=self._active_offboard_peers,
-            )
-            self._board.register_integration_unlock_listener(self._on_integration_unlocked)
-            self._board_rpc = BoardRpcServer(self._board, board_rpc_sock, socket_mode=0o666).start()
+            # 2. Start BoardService (`pf.board.v1`) or FreeCollabBoardService (`pf.board.v2`) + RPC server(s).
+            def _get_runtime_trunk_version() -> str:
+                rt = self._runtime
+                if rt is not None and callable(getattr(rt, "current_trunk_version", None)):
+                    with contextlib.suppress(Exception):
+                        return str(rt.current_trunk_version() or "")
+                return ""
 
-            # Recover any orphan `in_progress` tasks (e.g. `--resume` with fewer workers or prior
-            # ungraceful crash) and ensure `[INTEGRATION]` is unlocked if all normal tasks are closed.
-            orphan_released = self._board.release_unowned_in_progress_tasks(
-                valid_workers=self.worker_ids,
-                reason="resume_orphan_owner",
-            )
-            if orphan_released:
-                desc = ", ".join(f"{tid}(was:{owner or 'none'})" for tid, owner in orphan_released)
-                warn = IntegrityWarning(
-                    code="orphan_task_released_on_resume",
-                    message=(
-                        f"Released {len(orphan_released)} orphaned in_progress task(s) [{desc}] "
-                        f"not owned by active worker set {list(self.worker_ids)} back to open."
-                    ),
-                    expected="active_worker_owner",
-                    actual=desc,
+            board_open_kwargs: dict[str, Any] = {}
+            if self._effective_protocol == BoardProtocol.FREE_COLLAB:
+                board_open_kwargs.update(
+                    worker_ids=self.worker_ids,
+                    run_id=self.config.run_id,
+                    max_all_waiting_nudges=self.config.max_all_waiting_nudges,
+                    get_trunk_version_fn=_get_runtime_trunk_version,
                 )
-                _emit_warnings([warn])
-                self._merge_warnings([warn])
-            self._board.ensure_integration_unlocked(triggered_by_worker="host")
+            else:
+                board_open_kwargs["active_offboard_peers_fn"] = self._active_offboard_peers
 
-            def _on_board_shutdown(sig: ShutdownSignal) -> None:
+            self._board = open_board_service(
+                board_db_path,
+                protocol=self._effective_protocol,
+                **board_open_kwargs,
+            )
+
+            if isinstance(self._board, FreeCollabBoardService):
+                self._effective_protocol = BoardProtocol.FREE_COLLAB
+                self._effective_mode = RunMode.FREE_COLLAB
+                self._board_rpc = PerWorkerBoardRpcPool(
+                    self._board,
+                    board_rpc_dir,
+                    self.worker_ids,
+                    socket_mode=0o666,
+                ).start()
+                # Restore persisted member logical states on `--resume` (never blindly overwrite READY/ISOLATED).
+                for wid in self.worker_ids:
+                    member = self._board.ensure_member(wid)
+                    if member.state == MemberLogicalState.ISOLATED:
+                        self._worker_isolated_events[wid].set()
+                        self._update_worker_snapshot(
+                            wid,
+                            status=WorkerStatus.ISOLATED,
+                            pause_reason=PauseReason.WORKER_ISOLATED,
+                        )
+                    elif member.state == MemberLogicalState.READY:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.READY, clear_pause=True)
+                    elif member.state == MemberLogicalState.VERIFYING:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.VERIFYING, clear_pause=True)
+                    elif member.state == MemberLogicalState.WAITING:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.WAITING, clear_pause=True)
+                    else:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.RUNNING, clear_pause=True)
+            else:
+                self._effective_protocol = BoardProtocol.CLAIM_BOARD
+                self._effective_mode = RunMode.TRACK_A
+                self._board.register_integration_unlock_listener(self._on_integration_unlocked)
+                self._board_rpc = BoardRpcServer(self._board, board_rpc_sock, socket_mode=0o666).start()
+
+                # Recover any orphan `in_progress` tasks (e.g. `--resume` with fewer workers or prior
+                # ungraceful crash) and ensure `[INTEGRATION]` is unlocked if all normal tasks are closed.
+                orphan_released = self._board.release_unowned_in_progress_tasks(
+                    valid_workers=self.worker_ids,
+                    reason="resume_orphan_owner",
+                )
+                if orphan_released:
+                    desc = ", ".join(f"{tid}(was:{owner or 'none'})" for tid, owner in orphan_released)
+                    warn = IntegrityWarning(
+                        code="orphan_task_released_on_resume",
+                        message=(
+                            f"Released {len(orphan_released)} orphaned in_progress task(s) [{desc}] "
+                            f"not owned by active worker set {list(self.worker_ids)} back to open."
+                        ),
+                        expected="active_worker_owner",
+                        actual=desc,
+                    )
+                    _emit_warnings([warn])
+                    self._merge_warnings([warn])
+                self._board.ensure_integration_unlocked(triggered_by_worker="host")
+
+            def _freeze_runtime_trunk(reason: str, pinned_version: str = "") -> None:
+                rt = self._runtime
+                if rt is None or not callable(getattr(rt, "freeze_trunk", None)):
+                    return
+                if pinned_version and _callable_accepts_kwarg(rt.freeze_trunk, "pinned_version"):
+                    rt.freeze_trunk(reason, pinned_version=pinned_version)
+                else:
+                    rt.freeze_trunk(reason)
+
+            def _on_board_shutdown(sig: ShutdownSignal | FreeShutdownSignal) -> None:
                 if sig.reason == "finalized":
-                    rt = self._runtime
-                    if rt is not None and callable(getattr(rt, "freeze_trunk", None)):
-                        with contextlib.suppress(Exception):
-                            rt.freeze_trunk("board_finalized")
+                    with contextlib.suppress(Exception):
+                        _freeze_runtime_trunk("board_finalized", str(getattr(sig, "trunk_version", "") or ""))
                     self._stop_event.set()
                     # Cancel peer workers immediately; let the finalizing worker's `board finalize`
                     # command exit cleanly (watchdog cancels all workers shortly if it lingers).
@@ -2597,148 +3976,313 @@ class MultiWorkerOrchestrator:
                     fsop_timeout_sec=self.config.fsop_timeout_sec,
                 )
 
-            self._runtime.prepare(self.worker_ids)
-            for wid in self.worker_ids:
-                handle = self._runtime.start_worker(wid)
-                self._handles[wid] = handle
-                self._update_worker_snapshot(wid, container_name=handle.container_name)
-
-            if self.config.on_workers_ready is not None:
-                self.config.on_workers_ready(dict(self._handles))
-
-            self._run_start_mono = time.monotonic()
-            wall_deadline = self._run_start_mono + float(self.config.wall_timeout_sec)
-            self._persist_state(status=RunStatus.RUNNING)
-
-            # 4. Launch N worker threads + supervise via host watchdog loop.
-            worker_threads: dict[str, threading.Thread] = {}
-            for idx, wid in enumerate(self.worker_ids, start=1):
-                t = threading.Thread(
-                    target=self._run_worker,
-                    args=(idx, wid, wall_deadline),
-                    name=f"pf-worker-{wid}",
-                    daemon=True,
+            if isinstance(self._board, FreeCollabBoardService):
+                rt = self._runtime
+                has_prepare_review = callable(getattr(rt, "prepare_review_view", None))
+                self._board.configure_runtime_hooks(
+                    get_trunk_version_fn=_get_runtime_trunk_version,
+                    get_in_flight_writes_fn=(
+                        rt.in_flight_trunk_writes
+                        if callable(getattr(rt, "in_flight_trunk_writes", None))
+                        else None
+                    ),
+                    acquire_finalize_gate_fn=(
+                        rt.acquire_finalize_gate
+                        if callable(getattr(rt, "acquire_finalize_gate", None))
+                        else None
+                    ),
+                    release_finalize_gate_fn=(
+                        rt.release_finalize_gate
+                        if callable(getattr(rt, "release_finalize_gate", None))
+                        else None
+                    ),
+                    freeze_trunk_fn=_freeze_runtime_trunk,
+                    unfreeze_trunk_fn=(
+                        rt.unfreeze_trunk
+                        if callable(getattr(rt, "unfreeze_trunk", None))
+                        else None
+                    ),
+                    prepare_review_view_fn=(
+                        rt.prepare_review_view if has_prepare_review else None
+                    ),
+                    discard_review_view_fn=(
+                        rt.discard_review_view
+                        if callable(getattr(rt, "discard_review_view", None))
+                        else None
+                    ),
+                    verify_review_view_fn=(
+                        rt.verify_review_view
+                        if callable(getattr(rt, "verify_review_view", None))
+                        else None
+                    ),
+                    require_review_ready=has_prepare_review,
                 )
-                worker_threads[wid] = t
-                t.start()
 
-            supports_on_progress = _callable_accepts_kwarg(run_session, "on_progress")
-            shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
-            coop_grace_sec = min(4.0, max(0.25, shutdown_grace_sec * 0.25))
-            stop_triggered_at: float | None = None
-            signal_stop_propagated = False
-            containers_stopped_for_teardown = False
-            last_state_flush = time.monotonic()
-
-            while any(t.is_alive() for t in worker_threads.values()):
-                now = time.monotonic()
-                if self._signal_stop_requested and not signal_stop_propagated:
-                    signal_stop_propagated = True
-                    self._trigger_team_stop(PauseReason.OPERATOR_STOP, summary="Received termination signal")
-                if now >= wall_deadline and not self._stop_event.is_set():
-                    self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
-                if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
-                    self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
-
-                # Proactively detect externally killed worker containers (skip once stopping!).
-                if not self._is_stopping():
-                    with self._lock:
-                        active_handles = list(self._handles.items())
-                    for wid, handle in active_handles:
-                        if self._is_stopping():
-                            break
-                        if (
-                            not self._worker_isolated_events[wid].is_set()
-                            and not handle.is_container_alive()
-                            and not self._is_stopping()
-                        ):
-                            self._isolate_worker(wid, reason_detail="container_killed_detected_by_watchdog")
-                    self._maybe_enqueue_hold_reminders(now)
-                    # Watchdog deadlock safety net: never allow a dead worker thread to hold an
-                    # `in_progress` task, and ensure `[INTEGRATION]` unlocks if all tasks closed.
-                    if self.config.max_idle_completions > 0 and not self._board.is_finalized():
-                        with contextlib.suppress(Exception):
-                            for in_prog in self._board.list_tasks(status=BoardTaskStatus.IN_PROGRESS):
-                                holder = in_prog.claimed_by
-                                if holder is None:
-                                    self._board.release_unowned_in_progress_tasks(
-                                        valid_workers=self.worker_ids,
-                                        reason="watchdog_unowned_task",
-                                    )
-                                    break
-                                holder_thread = worker_threads.get(holder)
-                                if holder_thread is None or not holder_thread.is_alive():
-                                    released = self._board.release_worker_tasks(
-                                        holder,
-                                        reason="watchdog_dead_holder",
-                                    )
-                                    if released:
-                                        warn = IntegrityWarning(
-                                            code="watchdog_dead_holder_released",
-                                            message=(
-                                                f"Watchdog detected dead worker '{holder}' holding "
-                                                f"{released}; released back to open to prevent deadlock."
-                                            ),
-                                            expected="alive_worker_thread",
-                                            actual=f"dead_holder:{holder}",
-                                        )
-                                        _emit_warnings([warn])
-                                        self._merge_warnings([warn])
-                        with self._lock:
-                            alive_healthy = [
-                                w
-                                for w in self.worker_ids
-                                if self._is_worker_healthy_locked(w)
-                                and w in worker_threads
-                                and worker_threads[w].is_alive()
-                            ]
-                            all_idle_parked = (
-                                bool(alive_healthy)
-                                and all(w in self._idle_parked_workers for w in alive_healthy)
-                                and not self._hold_waiting_workers
-                            )
-                        if all_idle_parked:
-                            with contextlib.suppress(Exception):
-                                unlocked = self._board.ensure_integration_unlocked(triggered_by_worker="host")
-                                if unlocked is not None:
-                                    logger.warning(
-                                        "Watchdog repaired missing [INTEGRATION] unlock (%s) while all workers were parked.",
-                                        unlocked.id,
-                                    )
-
-                if now - last_state_flush >= 1.0:
-                    if not supports_on_progress:
-                        self._refresh_worker_snapshots_from_db()
-                        if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
-                            self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
-                    self._persist_state(status=RunStatus.RUNNING)
-                    last_state_flush = now
-
-                if self._stop_event.is_set():
-                    if stop_triggered_at is None:
-                        stop_triggered_at = now
-                    elapsed_stop = now - stop_triggered_at
-                    if elapsed_stop >= min(1.0, coop_grace_sec):
-                        self._set_all_worker_cancel_events()
-                    if (not containers_stopped_for_teardown) and elapsed_stop >= coop_grace_sec:
-                        alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
-                        if alive_wids:
-                            self._teardown_started.set()
-                            containers_stopped_for_teardown = True
-                            self._set_all_worker_cancel_events()
-                            if callable(getattr(self._runtime, "stop_worker_containers", None)):
-                                with contextlib.suppress(Exception):
-                                    self._runtime.stop_worker_containers(alive_wids)
-                    if elapsed_stop >= shutdown_grace_sec:
-                        alive_names = [t.name for t in worker_threads.values() if t.is_alive()]
-                        logger.warning(
-                            "Graceful shutdown budget (%.1fs) elapsed with worker thread(s) still active: %s; proceeding to checkpoint & teardown.",
-                            shutdown_grace_sec,
-                            alive_names,
+            def _sync_free_member_snapshots() -> None:
+                assert isinstance(self._board, FreeCollabBoardService)
+                for wid in self.worker_ids:
+                    member = self._board.ensure_member(wid)
+                    if member.state == MemberLogicalState.ISOLATED:
+                        self._worker_isolated_events[wid].set()
+                        self._update_worker_snapshot(
+                            wid,
+                            status=WorkerStatus.ISOLATED,
+                            pause_reason=PauseReason.WORKER_ISOLATED,
                         )
-                        break
+                    elif member.state == MemberLogicalState.READY:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.READY, clear_pause=True)
+                    elif member.state == MemberLogicalState.VERIFYING:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.VERIFYING, clear_pause=True)
+                    elif member.state == MemberLogicalState.WAITING:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.WAITING, clear_pause=True)
+                    else:
+                        self._update_worker_snapshot(wid, status=WorkerStatus.RUNNING, clear_pause=True)
 
-                time.sleep(self.config.watchdog_interval_sec)
+            already_finalized_on_resume = (
+                isinstance(self._board, FreeCollabBoardService) and self._board.is_finalized()
+            )
+            all_isolated_on_resume = False
+            if already_finalized_on_resume:
+                assert isinstance(self._board, FreeCollabBoardService)
+                reconcile = self._board.reconcile_on_resume(
+                    self.worker_ids,
+                    actual_trunk_version=_get_runtime_trunk_version(),
+                    expected_step_index=self.config.step_index,
+                )
+                if reconcile.get("warnings"):
+                    rec_warns = [
+                        IntegrityWarning(
+                            code=str(w["code"]),
+                            message=str(w["message"]),
+                            expected=str(w.get("expected", "")),
+                            actual=str(w.get("actual", "")),
+                        )
+                        for w in reconcile["warnings"]
+                    ]
+                    _emit_warnings(rec_warns)
+                    self._merge_warnings(rec_warns)
+                bs_existing = self._board.summary()
+                _freeze_runtime_trunk("board_finalized", bs_existing.finalized_trunk_version or "")
+                self._run_start_mono = time.monotonic()
+                worker_threads: dict[str, threading.Thread] = {}
+                stop_triggered_at: float | None = None
+                containers_stopped_for_teardown = True
+                shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
+            else:
+                self._runtime.prepare(self.worker_ids)
+                self._merge_warnings(getattr(self._runtime, "policy_warnings", ()))
+                if isinstance(self._board, FreeCollabBoardService):
+                    if self.config.resume:
+                        reconcile = self._board.reconcile_on_resume(
+                            self.worker_ids,
+                            actual_trunk_version=_get_runtime_trunk_version(),
+                            expected_step_index=self.config.step_index,
+                        )
+                        if reconcile.get("warnings"):
+                            rec_warns = [
+                                IntegrityWarning(
+                                    code=str(w["code"]),
+                                    message=str(w["message"]),
+                                    expected=str(w.get("expected", "")),
+                                    actual=str(w.get("actual", "")),
+                                )
+                                for w in reconcile["warnings"]
+                            ]
+                            _emit_warnings(rec_warns)
+                            self._merge_warnings(rec_warns)
+                        _sync_free_member_snapshots()
+                        all_isolated_on_resume = bool(reconcile.get("all_isolated"))
+                    with contextlib.suppress(Exception):
+                        # Populate initial trunk version metadata once runtime is prepared.
+                        self._board.status_snapshot(worker_id=None, notes_limit=0, record_call=False)
+                elif self.config.resume and all(self._worker_isolated_events[w].is_set() for w in self.worker_ids):
+                    all_isolated_on_resume = True
+
+            if (not already_finalized_on_resume) and all_isolated_on_resume:
+                _freeze_runtime_trunk("worker_isolated")
+                self._stop_reason = PauseReason.WORKER_ISOLATED
+                self._stop_event.set()
+                self._run_start_mono = time.monotonic()
+                worker_threads = {}
+                stop_triggered_at = None
+                containers_stopped_for_teardown = True
+                shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
+            elif not already_finalized_on_resume:
+                for wid in self.worker_ids:
+                    if self._worker_isolated_events[wid].is_set():
+                        continue
+                    handle = self._runtime.start_worker(wid)
+                    self._handles[wid] = handle
+                    self._update_worker_snapshot(wid, container_name=handle.container_name)
+
+                if self.config.on_workers_ready is not None:
+                    self.config.on_workers_ready(dict(self._handles))
+
+                self._run_start_mono = time.monotonic()
+                wall_deadline = self._run_start_mono + float(self.config.wall_timeout_sec)
+                self._persist_state(status=RunStatus.RUNNING)
+
+                # 4. Launch N worker threads + supervise via host watchdog loop.
+                worker_threads = {}
+                for idx, wid in enumerate(self.worker_ids, start=1):
+                    t = threading.Thread(
+                        target=self._run_worker,
+                        args=(idx, wid, wall_deadline),
+                        name=f"pf-worker-{wid}",
+                        daemon=True,
+                    )
+                    worker_threads[wid] = t
+                    t.start()
+
+                supports_on_progress = _callable_accepts_kwarg(run_session, "on_progress")
+                shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
+                coop_grace_sec = min(4.0, max(0.25, shutdown_grace_sec * 0.25))
+                stop_triggered_at = None
+                signal_stop_propagated = False
+                containers_stopped_for_teardown = False
+                last_state_flush = time.monotonic()
+
+                while any(t.is_alive() for t in worker_threads.values()):
+                    now = time.monotonic()
+                    if self._signal_stop_requested and not signal_stop_propagated:
+                        signal_stop_propagated = True
+                        self._trigger_team_stop(PauseReason.OPERATOR_STOP, summary="Received termination signal")
+                    if now >= wall_deadline and not self._stop_event.is_set():
+                        self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+                        self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
+
+                    # Proactively detect externally killed worker containers (skip once stopping!).
+                    if not self._is_stopping():
+                        with self._lock:
+                            active_handles = list(self._handles.items())
+                        for wid, handle in active_handles:
+                            if self._is_stopping():
+                                break
+                            if (
+                                not self._worker_isolated_events[wid].is_set()
+                                and not handle.is_container_alive()
+                                and not self._is_stopping()
+                            ):
+                                self._isolate_worker(wid, reason_detail="container_killed_detected_by_watchdog")
+                        if isinstance(self._board, FreeCollabBoardService):
+                            if not self._board.is_finalized():
+                                # Dead-thread safety net: never leave a dead thread marked WORKING/VERIFYING.
+                                for wid, wthread in worker_threads.items():
+                                    if (
+                                        not wthread.is_alive()
+                                        and not self._worker_isolated_events[wid].is_set()
+                                        and not self._is_stopping()
+                                    ):
+                                        cur_m = self._board.get_member(wid)
+                                        if cur_m is not None and cur_m.state != MemberLogicalState.ISOLATED:
+                                            self._isolate_worker(wid, reason_detail="watchdog_worker_thread_exited")
+                                # All-waiting deadlock safety net (host watchdog + board condition double-check).
+                                with self._lock:
+                                    alive_avail = [
+                                        w
+                                        for w in self.worker_ids
+                                        if self._is_worker_healthy_locked(w)
+                                        and w in worker_threads
+                                        and worker_threads[w].is_alive()
+                                    ]
+                                    all_avail_parked = bool(alive_avail) and all(
+                                        w in self._parked_in_wakeup for w in alive_avail
+                                    )
+                                if all_avail_parked:
+                                    with contextlib.suppress(Exception):
+                                        brk = self._board.check_and_break_all_waiting()
+                                        if brk.get("deadlock_exceeded"):
+                                            self._trigger_all_waiting_deadlock_hold(
+                                                nudges=int(brk.get("all_waiting_nudges") or 0)
+                                            )
+                        else:
+                            self._maybe_enqueue_hold_reminders(now)
+                            # Watchdog deadlock safety net: never allow a dead worker thread to hold an
+                            # `in_progress` task, and ensure `[INTEGRATION]` unlocks if all tasks closed.
+                            if self.config.max_idle_completions > 0 and not self._board.is_finalized():
+                                with contextlib.suppress(Exception):
+                                    for in_prog in self._board.list_tasks(status=BoardTaskStatus.IN_PROGRESS):
+                                        holder = in_prog.claimed_by
+                                        if holder is None:
+                                            self._board.release_unowned_in_progress_tasks(
+                                                valid_workers=self.worker_ids,
+                                                reason="watchdog_unowned_task",
+                                            )
+                                            break
+                                        holder_thread = worker_threads.get(holder)
+                                        if holder_thread is None or not holder_thread.is_alive():
+                                            released = self._board.release_worker_tasks(
+                                                holder,
+                                                reason="watchdog_dead_holder",
+                                            )
+                                            if released:
+                                                warn = IntegrityWarning(
+                                                    code="watchdog_dead_holder_released",
+                                                    message=(
+                                                        f"Watchdog detected dead worker '{holder}' holding "
+                                                        f"{released}; released back to open to prevent deadlock."
+                                                    ),
+                                                    expected="alive_worker_thread",
+                                                    actual=f"dead_holder:{holder}",
+                                                )
+                                                _emit_warnings([warn])
+                                                self._merge_warnings([warn])
+                                with self._lock:
+                                    alive_healthy = [
+                                        w
+                                        for w in self.worker_ids
+                                        if self._is_worker_healthy_locked(w)
+                                        and w in worker_threads
+                                        and worker_threads[w].is_alive()
+                                    ]
+                                    all_idle_parked = (
+                                        bool(alive_healthy)
+                                        and all(w in self._idle_parked_workers for w in alive_healthy)
+                                        and not self._hold_waiting_workers
+                                    )
+                                if all_idle_parked:
+                                    with contextlib.suppress(Exception):
+                                        unlocked = self._board.ensure_integration_unlocked(triggered_by_worker="host")
+                                        if unlocked is not None:
+                                            logger.warning(
+                                                "Watchdog repaired missing [INTEGRATION] unlock (%s) while all workers were parked.",
+                                                unlocked.id,
+                                            )
+
+                    if now - last_state_flush >= 1.0:
+                        if not supports_on_progress:
+                            self._refresh_worker_snapshots_from_db()
+                            if self._active_total_tokens() >= self.config.max_total_tokens and not self._stop_event.is_set():
+                                self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
+                        self._persist_state(status=RunStatus.RUNNING)
+                        last_state_flush = now
+
+                    if self._stop_event.is_set():
+                        if stop_triggered_at is None:
+                            stop_triggered_at = now
+                        elapsed_stop = now - stop_triggered_at
+                        if elapsed_stop >= min(1.0, coop_grace_sec):
+                            self._set_all_worker_cancel_events()
+                        if (not containers_stopped_for_teardown) and elapsed_stop >= coop_grace_sec:
+                            alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
+                            if alive_wids:
+                                self._teardown_started.set()
+                                containers_stopped_for_teardown = True
+                                self._set_all_worker_cancel_events()
+                                if callable(getattr(self._runtime, "stop_worker_containers", None)):
+                                    with contextlib.suppress(Exception):
+                                        self._runtime.stop_worker_containers(alive_wids)
+                        if elapsed_stop >= shutdown_grace_sec:
+                            alive_names = [t.name for t in worker_threads.values() if t.is_alive()]
+                            logger.warning(
+                                "Graceful shutdown budget (%.1fs) elapsed with worker thread(s) still active: %s; proceeding to checkpoint & teardown.",
+                                shutdown_grace_sec,
+                                alive_names,
+                            )
+                            break
+
+                    time.sleep(self.config.watchdog_interval_sec)
 
             # If any threads are still alive when exiting watchdog, force-stop only their containers
             # (leaving FUSE mounts & Stores intact) so threads finish cleanly before join().
@@ -2787,9 +4331,9 @@ class MultiWorkerOrchestrator:
             elif self._stop_reason == PauseReason.WALL_TIMEOUT:
                 run_status = RunStatus.CAP_REACHED
                 pause_reason = PauseReason.WALL_TIMEOUT
-            elif self._stop_reason == PauseReason.USAGE_LIMIT:
+            elif self._stop_reason in (PauseReason.USAGE_LIMIT, PauseReason.ALL_WAITING_DEADLOCK):
                 run_status = RunStatus.HOLD
-                pause_reason = PauseReason.USAGE_LIMIT
+                pause_reason = self._stop_reason
             elif self._stop_reason == PauseReason.CONFIGURATION:
                 run_status = RunStatus.FAILED
                 pause_reason = PauseReason.CONFIGURATION
@@ -2814,21 +4358,190 @@ class MultiWorkerOrchestrator:
                 if self._board.is_finalized():
                     if snap.status != WorkerStatus.DONE or snap.pause_reason is not None:
                         self._update_worker_snapshot(wid, status=WorkerStatus.DONE, clear_pause=True)
-                elif self._stop_reason == PauseReason.USAGE_LIMIT:
-                    if snap.status != WorkerStatus.HOLD or snap.pause_reason != PauseReason.USAGE_LIMIT:
+                elif self._stop_reason in (PauseReason.USAGE_LIMIT, PauseReason.ALL_WAITING_DEADLOCK):
+                    if snap.status != WorkerStatus.HOLD or snap.pause_reason != self._stop_reason:
                         self._update_worker_snapshot(
                             wid,
                             status=WorkerStatus.HOLD,
-                            pause_reason=PauseReason.USAGE_LIMIT,
+                            pause_reason=self._stop_reason,
                         )
-                elif snap.status == WorkerStatus.RUNNING:
+                elif run_status in (RunStatus.PAUSED, RunStatus.CAP_REACHED) or snap.status in (
+                    WorkerStatus.RUNNING,
+                    WorkerStatus.VERIFYING,
+                ):
                     self._update_worker_snapshot(
                         wid,
-                        status=WorkerStatus.WAITING,
+                        status=WorkerStatus.PAUSED,
                         pause_reason=self._stop_reason or pause_reason,
                     )
                 elif self._stop_reason is not None and snap.pause_reason is None:
                     self._update_worker_snapshot(wid, pause_reason=self._stop_reason)
+
+            # 7. ONLY AFTER hard quiescence barrier: checkpoint DBs -> same-version export &
+            # manifest verification -> verifier -> close board & WAL checkpoint -> summary & run_state.
+            self._runtime.checkpoint_state()
+            if self.config.arm == Arm.PF:
+                _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+            for wid in self.worker_ids:
+                _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
+
+            if (not self.config.skip_verifier) and run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED):
+                verifier_root = self.run_dir / VERIFIER_DIRNAME
+                trunk_export_dir = verifier_root / "trunk-export"
+                verifier_logs_dir = verifier_root / "logs"
+                ver_json_path = verifier_root / "verification.json"
+
+                if isinstance(self._board, FreeCollabBoardService) and run_status == RunStatus.COMPLETED:
+                    bs_fin = self._board.summary()
+                    fin_ep = (
+                        self._board.get_acceptance_epoch(bs_fin.finalized_epoch)
+                        if bs_fin.finalized_epoch > 0
+                        else None
+                    )
+                    reused_verification: VerificationResult | None = None
+                    if fin_ep is not None and fin_ep.export_state == "verified":
+                        reused_verification = _load_saved_verification(
+                            ver_json_path,
+                            expected_epoch=fin_ep.epoch,
+                            expected_step_index=fin_ep.step_index,
+                            expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
+                            require_meta=False,
+                        )
+                    elif fin_ep is not None and fin_ep.export_state == "exported":
+                        reused_verification = _load_saved_verification(
+                            ver_json_path,
+                            expected_epoch=fin_ep.epoch,
+                            expected_step_index=fin_ep.step_index,
+                            expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
+                            expected_export_digest=fin_ep.export_manifest_digest or None,
+                            require_meta=True,
+                        )
+                        if reused_verification is not None:
+                            self._board.record_export_state(
+                                fin_ep.epoch,
+                                export_state="verified",
+                                export_manifest_digest=fin_ep.export_manifest_digest,
+                            )
+                    if reused_verification is not None:
+                        verification = reused_verification
+                    else:
+                        if fin_ep is not None:
+                            self._board.record_export_state(fin_ep.epoch, export_state="exporting")
+                        expected_ver = (
+                            (fin_ep.bound_trunk_version if fin_ep is not None else "")
+                            or bs_fin.finalized_trunk_version
+                            or ""
+                        )
+                        if expected_ver and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version"):
+                            self._runtime.export_trunk(trunk_export_dir, expected_version=expected_ver)
+                        else:
+                            self._runtime.export_trunk(trunk_export_dir)
+
+                        export_digest = compute_workspace_manifest_digest(trunk_export_dir) or ""
+                        review_digest = fin_ep.review_manifest_digest if fin_ep is not None else ""
+                        if fin_ep is not None and review_digest and export_digest != review_digest:
+                            self._board.record_export_state(
+                                fin_ep.epoch,
+                                export_state="manifest_mismatch",
+                                export_manifest_digest=export_digest,
+                            )
+                            diffs: list[dict[str, Any]] = []
+                            host_review_dir: Path | None = None
+                            if callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
+                                cand = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
+                                if isinstance(cand, Path) and cand.is_dir():
+                                    host_review_dir = cand
+                                    diffs = diff_workspace_manifests(host_review_dir, trunk_export_dir)
+                            mismatch_payload = {
+                                "epoch": fin_ep.epoch,
+                                "step_index": fin_ep.step_index,
+                                "bound_trunk_version": fin_ep.bound_trunk_version,
+                                "review_dir": str(host_review_dir) if host_review_dir is not None else fin_ep.review_dir,
+                                "export_dir": str(trunk_export_dir),
+                                "review_manifest_digest": review_digest,
+                                "export_manifest_digest": export_digest,
+                                "diffs": diffs,
+                            }
+                            _atomic_write_text(
+                                verifier_root / "export_manifest_mismatch.json",
+                                json.dumps(mismatch_payload, indent=2, ensure_ascii=False) + "\n",
+                            )
+                            warn = IntegrityWarning(
+                                code="export_manifest_mismatch",
+                                message=(
+                                    f"Exported trunk manifest ({export_digest}) did not match confirmed review "
+                                    f"snapshot manifest ({review_digest}) for epoch {fin_ep.epoch} "
+                                    f"({fin_ep.bound_trunk_version}); preserved evidence and refused grading."
+                                ),
+                                expected=review_digest,
+                                actual=export_digest,
+                            )
+                            _emit_warnings([warn])
+                            self._merge_warnings([warn])
+                            run_status = RunStatus.FAILED
+                            pause_reason = PauseReason.WORKSPACE_ERROR
+                        else:
+                            if fin_ep is not None:
+                                self._board.record_export_state(
+                                    fin_ep.epoch,
+                                    export_state="exported",
+                                    export_manifest_digest=export_digest,
+                                )
+                            verification = self.adapter.verify_workspace(
+                                self.spec,
+                                trunk_export_dir,
+                                log_dir=verifier_logs_dir,
+                                allow_internet=self.config.allow_internet,
+                                run_id=self.config.run_id,
+                                arm=self.config.arm,
+                            )
+                            ver_payload: dict[str, Any] = {
+                                "verification": verification.to_dict(),
+                                "outcome_metrics": verification.to_outcome_metrics(
+                                    cap_reached=False
+                                ).to_dict(),
+                            }
+                            if fin_ep is not None:
+                                ver_payload["finalized_meta"] = {
+                                    "epoch": fin_ep.epoch,
+                                    "step_index": fin_ep.step_index,
+                                    "bound_trunk_version": fin_ep.bound_trunk_version or expected_ver,
+                                    "export_manifest_digest": export_digest,
+                                }
+                            _atomic_write_text(
+                                ver_json_path,
+                                json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                            )
+                            if fin_ep is not None:
+                                self._board.record_export_state(
+                                    fin_ep.epoch,
+                                    export_state="verified",
+                                    export_manifest_digest=export_digest,
+                                )
+                else:
+                    self._runtime.export_trunk(trunk_export_dir)
+                    verification = self.adapter.verify_workspace(
+                        self.spec,
+                        trunk_export_dir,
+                        log_dir=verifier_logs_dir,
+                        allow_internet=self.config.allow_internet,
+                        run_id=self.config.run_id,
+                        arm=self.config.arm,
+                    )
+                    ver_payload = {
+                        "verification": verification.to_dict(),
+                        "outcome_metrics": verification.to_outcome_metrics(
+                            cap_reached=(run_status == RunStatus.CAP_REACHED)
+                        ).to_dict(),
+                    }
+                    _atomic_write_text(
+                        ver_json_path,
+                        json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                    )
+
+            # Capture final free-collab board metadata BEFORE closing `self._board`.
+            if isinstance(self._board, FreeCollabBoardService):
+                self._capture_free_board_meta()
 
             # Close host BoardService before truncating board.sqlite3 WAL so no active handle blocks TRUNCATE.
             if self._board is not None:
@@ -2836,52 +4549,45 @@ class MultiWorkerOrchestrator:
                     self._board.close()
                 self._board = None
 
-            # 7. ONLY AFTER hard quiescence barrier: checkpoint DBs -> build pending_final_state
-            # -> export_trunk() & verifier -> write verification.json, summary.json, run_state.json.
-            self._runtime.checkpoint_state()
-            if self.config.arm == Arm.PF:
-                _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
             _checkpoint_sqlite_wal(board_db_path)
-            for wid in self.worker_ids:
-                _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
 
+            if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
+                self._hold_count += 1
+                self._hold_counted_this_segment = True
+            self._host_load_end = collect_host_load_snapshot(
+                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker")
+            )
+            wall_clock_ms = self._current_wall_ms()
+            self._resume_segments.append(
+                {
+                    "segment_index": self._resume_count + 1,
+                    "ended_at": ended_at,
+                    "git_commit_short": self.git_commit_short,
+                    "git_dirty": self.git_dirty,
+                    "model": self.config.provider.model,
+                    "provider": self.config.provider.provider,
+                    "accumulated_wall_ms": wall_clock_ms,
+                    "end_status": str(run_status),
+                    "pause_reason": str(pause_reason) if pause_reason is not None else None,
+                }
+            )
             pending_final_state = self._snapshot_run_state(
                 status=run_status,
                 pause_reason=pause_reason,
                 ended_at=ended_at,
             )
 
-            if (not self.config.skip_verifier) and run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED):
-                verifier_root = self.run_dir / VERIFIER_DIRNAME
-                trunk_export_dir = verifier_root / "trunk-export"
-                verifier_logs_dir = verifier_root / "logs"
-                self._runtime.export_trunk(trunk_export_dir)
-                verification = self.adapter.verify_workspace(
-                    self.spec,
-                    trunk_export_dir,
-                    log_dir=verifier_logs_dir,
-                    allow_internet=self.config.allow_internet,
-                    run_id=self.config.run_id,
-                    arm=self.config.arm,
-                )
-                ver_payload = {
-                    "verification": verification.to_dict(),
-                    "outcome_metrics": verification.to_outcome_metrics(
-                        cap_reached=(run_status == RunStatus.CAP_REACHED)
-                    ).to_dict(),
-                }
-                _atomic_write_text(
-                    verifier_root / "verification.json",
-                    json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
-                )
-
+            self._persist_run_config(accumulated_wall_ms=wall_clock_ms)
             summary, summary_path = write_summary_metrics(
                 self.run_dir,
                 run_state=pending_final_state,
                 verification=verification,
-                wall_clock_ms=self._current_wall_ms(),
+                wall_clock_ms=wall_clock_ms,
             )
-            final_state = self._persist_run_state_snapshot(pending_final_state)
+            final_state = self._persist_run_state_snapshot(
+                pending_final_state,
+                accumulated_wall_ms=wall_clock_ms,
+            )
         except BaseException:
             fatal_error = True
             raise

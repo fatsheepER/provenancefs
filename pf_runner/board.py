@@ -44,12 +44,32 @@ from pf_core.contracts import (
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
     BOARD_SCHEMA_VERSION,
+    BOARD_SCHEMA_VERSION_V2,
     DEFAULT_BOARD_NOTE_MAX_CHARS,
     INTEGRATION_TASK_TAG,
     BoardAction,
+    BoardProtocol,
     BoardTaskStatus,
     CollaborationMetrics,
+    IntegrityWarning,
+    RunMode,
     utc_now_iso,
+)
+from pf_runner.free_board import (
+    FREE_BOARD_SUBCOMMANDS,
+    AcceptanceEpochRecord,
+    FinalizeGateResult,
+    FreeBoardError,
+    FreeBoardEvent,
+    FreeBoardEventAction,
+    FreeBoardNote,
+    FreeBoardSummary,
+    FreeCollabBoardService,
+    FreeShutdownSignal,
+    FreeWakeupResult,
+    MemberRecord,
+    dispatch_free_collab_cli,
+    format_free_help_text,
 )
 
 # ---------------------------------------------------------------------------
@@ -449,7 +469,10 @@ def _row_to_event(row: sqlite3.Row) -> BoardEvent:
 
 
 class BoardService:
-    """Host-side SQLite WAL task board with atomic transactions & event wakeup."""
+    """Host-side SQLite WAL task board with atomic transactions & event wakeup (`pf.board.v1`)."""
+
+    protocol_mode: BoardProtocol = BoardProtocol.CLAIM_BOARD
+    schema_version: str = BOARD_SCHEMA_VERSION
 
     def __init__(
         self,
@@ -485,10 +508,33 @@ class BoardService:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._init_db()
+        try:
+            self._init_db()
+        except Exception:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.close()
+            raise
 
     def _init_db(self) -> None:
         with self._lock:
+            # Guard: never destructively add `tasks` to an existing `pf.board.v2` database.
+            existing_tables = {
+                str(r["name"])
+                for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if "meta" in existing_tables:
+                sv_row = self._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+                pm_row = self._conn.execute("SELECT value FROM meta WHERE key = 'protocol_mode'").fetchone()
+                sv = str(sv_row["value"]) if sv_row is not None else ""
+                pm = str(pm_row["value"]) if pm_row is not None else ""
+                if sv == BOARD_SCHEMA_VERSION_V2 or pm == str(BoardProtocol.FREE_COLLAB):
+                    raise BoardError(
+                        f"database {self.db_path} uses free-collaboration protocol ({sv or 'pf.board.v2'}); "
+                        "open with FreeCollabBoardService or open_board_service()",
+                        code="board_protocol_mismatch",
+                        exit_code=1,
+                    )
+
             self._conn.execute("PRAGMA journal_mode = WAL;")
             self._conn.execute("PRAGMA synchronous = NORMAL;")
             self._conn.execute("PRAGMA busy_timeout = 10000;")
@@ -2433,6 +2479,180 @@ class BoardService:
         )
 
 
+def _probe_existing_board_db_protocol(db_path: Path) -> tuple[BoardProtocol | None, str]:
+    """Read-only probe of an existing `board.sqlite3` file without creating or mutating it."""
+    if not db_path.is_file():
+        return None, "missing_db"
+
+    conn: sqlite3.Connection | None = None
+    try:
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        except sqlite3.Error:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            str(r["name"])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        sv = ""
+        pm = ""
+        if "meta" in tables:
+            sv_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+            pm_row = conn.execute("SELECT value FROM meta WHERE key = 'protocol_mode'").fetchone()
+            sv = str(sv_row["value"]).strip() if sv_row is not None else ""
+            pm = str(pm_row["value"]).strip() if pm_row is not None else ""
+        if sv == BOARD_SCHEMA_VERSION_V2 or pm == str(BoardProtocol.FREE_COLLAB):
+            return BoardProtocol.FREE_COLLAB, "board_db_v2"
+        if sv == BOARD_SCHEMA_VERSION or pm == str(BoardProtocol.CLAIM_BOARD):
+            return BoardProtocol.CLAIM_BOARD, "board_db_v1"
+        if "tasks" in tables:
+            return BoardProtocol.CLAIM_BOARD, "board_db_v1_tables"
+        if "members" in tables:
+            return BoardProtocol.FREE_COLLAB, "board_db_v2_tables"
+        return None, "board_db_empty"
+    except sqlite3.Error:
+        return None, "board_db_unreadable"
+    finally:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+
+def detect_board_protocol(
+    db_path: Path | str,
+    *,
+    run_config: dict[str, Any] | None = None,
+    run_state: dict[str, Any] | None = None,
+    default_protocol: BoardProtocol = BoardProtocol.FREE_COLLAB,
+) -> tuple[BoardProtocol, str]:
+    """Detect the coordination board protocol following NOTE-531 §1.2 priority order."""
+    path = Path(db_path)
+    if path.is_dir():
+        path = path / BOARD_DB_FILENAME
+
+    # Priority 1: self-describing `board.sqlite3` on disk.
+    db_proto, source = _probe_existing_board_db_protocol(path)
+    if db_proto is not None:
+        return db_proto, source
+
+    # Priority 2: `run_config.json` / `run_state.json` metadata.
+    for meta_src, meta_obj in (("run_config", run_config), ("run_state", run_state)):
+        if not isinstance(meta_obj, dict):
+            continue
+        bp = str(meta_obj.get("board_protocol") or "").strip().lower()
+        mode = str(meta_obj.get("mode") or "").strip().lower()
+        if bp == str(BoardProtocol.FREE_COLLAB) or mode == str(RunMode.FREE_COLLAB):
+            return BoardProtocol.FREE_COLLAB, meta_src
+        if bp == str(BoardProtocol.CLAIM_BOARD) or mode == str(RunMode.TRACK_A):
+            return BoardProtocol.CLAIM_BOARD, meta_src
+
+    return default_protocol, "default"
+
+
+def resolve_board_protocol_for_resume(
+    db_path: Path | str,
+    *,
+    explicit_mode: RunMode | str | None = None,
+    run_config: dict[str, Any] | None = None,
+    run_state: dict[str, Any] | None = None,
+    default_protocol: BoardProtocol = BoardProtocol.FREE_COLLAB,
+) -> tuple[BoardProtocol, list[IntegrityWarning]]:
+    """Resolve protocol for `--resume` under zero-hard-block operator sovereignty.
+
+    When an existing `board.sqlite3` is present on disk, its actual schema is authoritative
+    (never destructively mutating `pf.board.v1` into `pf.board.v2` or vice versa), and any
+    mismatch with an explicit `--mode` produces a structured `IntegrityWarning` instead of
+    blocking resume.
+    """
+    warnings: list[IntegrityWarning] = []
+    detected, source = detect_board_protocol(
+        db_path,
+        run_config=run_config,
+        run_state=run_state,
+        default_protocol=default_protocol,
+    )
+    requested: BoardProtocol | None = None
+    if explicit_mode is not None:
+        mode_str = str(explicit_mode).strip().lower()
+        if mode_str == str(RunMode.FREE_COLLAB):
+            requested = BoardProtocol.FREE_COLLAB
+        elif mode_str == str(RunMode.TRACK_A):
+            requested = BoardProtocol.CLAIM_BOARD
+
+    if requested is not None and requested != detected:
+        if source.startswith("board_db"):
+            warnings.append(
+                IntegrityWarning(
+                    code="board_protocol_drift",
+                    message=(
+                        f"explicit mode requested {requested}, but existing board.sqlite3 uses {detected}; "
+                        f"preserving on-disk {detected} schema without destructive migration"
+                    ),
+                    expected=str(detected),
+                    actual=str(requested),
+                )
+            )
+            return detected, warnings
+        warnings.append(
+            IntegrityWarning(
+                code="board_protocol_drift",
+                message=(
+                    f"explicit mode requested {requested} (saved metadata indicated {detected}); "
+                    f"using {requested} under operator sovereignty"
+                ),
+                expected=str(detected),
+                actual=str(requested),
+            )
+        )
+        return requested, warnings
+    return detected, warnings
+
+
+def open_board_service(
+    db_path: Path | str,
+    *,
+    protocol: BoardProtocol | None = None,
+    run_config: dict[str, Any] | None = None,
+    run_state: dict[str, Any] | None = None,
+    default_protocol: BoardProtocol = BoardProtocol.FREE_COLLAB,
+    worker_ids: Sequence[str] = (),
+    max_note_chars: int = DEFAULT_BOARD_NOTE_MAX_CHARS,
+    **kwargs: Any,
+) -> FreeCollabBoardService | BoardService:
+    """Dual-mode board factory returning `FreeCollabBoardService` (`v2`) or `BoardService` (`v1`)."""
+    path = Path(db_path)
+    if path.is_dir():
+        path = path / BOARD_DB_FILENAME
+
+    disk_proto, _ = _probe_existing_board_db_protocol(path)
+    if disk_proto is not None:
+        effective = disk_proto
+    elif protocol is not None:
+        effective = protocol
+    else:
+        effective, _ = detect_board_protocol(
+            path,
+            run_config=run_config,
+            run_state=run_state,
+            default_protocol=default_protocol,
+        )
+
+    if effective == BoardProtocol.FREE_COLLAB:
+        free_kwargs = {k: v for k, v in kwargs.items() if k != "active_offboard_peers_fn"}
+        return FreeCollabBoardService(
+            path,
+            worker_ids=worker_ids,
+            max_note_chars=max_note_chars,
+            **free_kwargs,
+        )
+    return BoardService(
+        path,
+        max_note_chars=max_note_chars,
+        active_offboard_peers_fn=kwargs.get("active_offboard_peers_fn"),
+    )
+
+
 def load_collaboration_metrics(
     db_path: Path | str,
     *,
@@ -2440,7 +2660,15 @@ def load_collaboration_metrics(
     trunk_publishes: int = 0,
     merge_conflicts: int = 0,
 ) -> CollaborationMetrics:
-    """Offline helper: load `CollaborationMetrics` from an existing `board.sqlite3`."""
+    """Offline helper: load `CollaborationMetrics` from an existing `v1` or `v2` `board.sqlite3`."""
+    proto, _ = detect_board_protocol(db_path, default_protocol=BoardProtocol.CLAIM_BOARD)
+    if proto == BoardProtocol.FREE_COLLAB:
+        with FreeCollabBoardService(db_path) as free_board:
+            return free_board.collaboration_metrics(
+                trunk_syncs=trunk_syncs,
+                trunk_publishes=trunk_publishes,
+                merge_conflicts=merge_conflicts,
+            )
     with BoardService(db_path) as board:
         return board.collaboration_metrics(
             trunk_syncs=trunk_syncs,
@@ -2922,13 +3150,23 @@ def _apply_worker_notices(
 
 
 def dispatch_board_cli(
-    board: BoardService,
+    board: BoardService | FreeCollabBoardService,
     argv: Sequence[str],
     *,
     worker_id: str | None = None,
+    claimed_worker_id: str | None = None,
     session_id: str | None = None,
 ) -> RpcResponseFrame:
-    """Execute a `board` CLI invocation against `board` and return an `RpcResponseFrame`."""
+    """Execute a `board` CLI invocation against a `v1` or `v2` board and return an `RpcResponseFrame`."""
+    if isinstance(board, FreeCollabBoardService):
+        return dispatch_free_collab_cli(
+            board,
+            argv,
+            worker_id=worker_id,
+            claimed_worker_id=claimed_worker_id,
+            session_id=session_id,
+        )
+    _ = claimed_worker_id
     _ = session_id  # Reserved for future trace correlation; worker identity comes from worker_id.
     json_mode = "--json" in argv
     effective_worker: str | None = worker_id
@@ -3572,18 +3810,36 @@ def _read_jsonl_line(conn: socket.socket, *, max_bytes: int = MAX_RPC_REQUEST_BY
 
 
 class BoardRpcServer:
-    """Host AF_UNIX JSONL RPC server backing the static C11 `board` binary."""
+    """Host AF_UNIX JSONL RPC server backing the static C11 `board` binary (`v1` & `v2`).
+
+    For `FreeCollabBoardService` (`pf.board.v2`), `bound_worker_id` is mandatory: every
+    container connects to its own dedicated host-bound socket, and caller identity is
+    derived strictly from the connection while rejecting conflicting `frame.worker_id`
+    or `--worker` override attempts (NOTE-531 §3.2, T-19).
+    """
 
     def __init__(
         self,
-        board: BoardService,
+        board: BoardService | FreeCollabBoardService,
         sock_path: Path | str,
         *,
+        bound_worker_id: str | None = None,
         socket_mode: int = 0o666,
         backlog: int = 64,
     ) -> None:
+        if isinstance(board, FreeCollabBoardService):
+            if not bound_worker_id or not bound_worker_id.strip():
+                raise ValueError(
+                    "bound_worker_id is required for FreeCollabBoardService RPC endpoints "
+                    "(each container must bind an authenticated per-worker socket)"
+                )
+            bound_worker_id = validate_identifier(bound_worker_id.strip(), field_name="bound_worker_id")
+        elif bound_worker_id is not None:
+            bound_worker_id = validate_identifier(bound_worker_id.strip(), field_name="bound_worker_id")
+
         self.board = board
         self.sock_path = Path(sock_path)
+        self.bound_worker_id = bound_worker_id
         self.socket_mode = socket_mode
         self.backlog = backlog
 
@@ -3696,14 +3952,124 @@ class BoardRpcServer:
                     resp = RpcResponseFrame(exit_code=130, cancelled=True)
                 else:
                     assert isinstance(frame, RpcRequestFrame)
-                    resp = dispatch_board_cli(
-                        self.board,
-                        frame.argv,
-                        worker_id=frame.worker_id,
-                        session_id=frame.session_id,
-                    )
+                    if isinstance(self.board, FreeCollabBoardService):
+                        resp = dispatch_free_collab_cli(
+                            self.board,
+                            frame.argv,
+                            worker_id=self.bound_worker_id,
+                            claimed_worker_id=frame.worker_id,
+                            session_id=frame.session_id,
+                        )
+                    else:
+                        resp = dispatch_board_cli(
+                            self.board,
+                            frame.argv,
+                            worker_id=frame.worker_id if self.bound_worker_id is None else self.bound_worker_id,
+                            session_id=frame.session_id,
+                        )
                 with contextlib.suppress(OSError):
                     conn.sendall(resp.to_jsonl())
         finally:
             with self._conn_lock:
                 self._conn_threads.discard(current)
+
+
+class PerWorkerBoardRpcPool:
+    """Manage one isolated, connection-authenticated `BoardRpcServer` per worker (`<base_dir>/<wid>/board.sock`)."""
+
+    def __init__(
+        self,
+        board: FreeCollabBoardService,
+        base_dir: Path | str,
+        worker_ids: Sequence[str],
+        *,
+        socket_mode: int = 0o666,
+        backlog: int = 64,
+    ) -> None:
+        self.board = board
+        self.base_dir = Path(base_dir)
+        self.worker_ids = tuple(validate_identifier(w, field_name="worker_id") for w in worker_ids)
+        self.socket_mode = socket_mode
+        self.backlog = backlog
+        self._servers: dict[str, BoardRpcServer] = {}
+
+    def worker_dir(self, worker_id: str) -> Path:
+        return self.base_dir / worker_id
+
+    def socket_path_for(self, worker_id: str) -> Path:
+        return self.worker_dir(worker_id) / "board.sock"
+
+    def start(self) -> PerWorkerBoardRpcPool:
+        started: list[BoardRpcServer] = []
+        try:
+            for wid in self.worker_ids:
+                if wid in self._servers:
+                    continue
+                wdir = self.worker_dir(wid)
+                wdir.mkdir(parents=True, exist_ok=True)
+                srv = BoardRpcServer(
+                    self.board,
+                    wdir / "board.sock",
+                    bound_worker_id=wid,
+                    socket_mode=self.socket_mode,
+                    backlog=self.backlog,
+                ).start()
+                self._servers[wid] = srv
+                started.append(srv)
+        except Exception:
+            for srv in started:
+                with contextlib.suppress(Exception):
+                    srv.close()
+            raise
+        return self
+
+    def close(self) -> None:
+        servers = list(self._servers.values())
+        self._servers.clear()
+        for srv in servers:
+            with contextlib.suppress(Exception):
+                srv.close()
+
+    def __enter__(self) -> PerWorkerBoardRpcPool:
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+__all__ = [
+    "DEFAULT_HOLD_REMINDER_MIN_AGE_SEC",
+    "FREE_BOARD_SUBCOMMANDS",
+    "INTEGRATION_TOPOLOGY_HINT",
+    "AcceptanceEpochRecord",
+    "BoardError",
+    "BoardEvent",
+    "BoardEventAction",
+    "BoardNote",
+    "BoardRpcServer",
+    "BoardService",
+    "BoardSummary",
+    "BoardTask",
+    "FinalizeGateResult",
+    "FreeBoardError",
+    "FreeBoardEvent",
+    "FreeBoardEventAction",
+    "FreeBoardNote",
+    "FreeBoardSummary",
+    "FreeCollabBoardService",
+    "FreeShutdownSignal",
+    "FreeWakeupResult",
+    "IntegrationState",
+    "MemberRecord",
+    "PerWorkerBoardRpcPool",
+    "ShutdownSignal",
+    "WakeupResult",
+    "build_worker1_kickoff_prompt",
+    "detect_board_protocol",
+    "dispatch_board_cli",
+    "dispatch_free_collab_cli",
+    "format_free_help_text",
+    "load_collaboration_metrics",
+    "open_board_service",
+    "resolve_board_protocol_for_resume",
+]

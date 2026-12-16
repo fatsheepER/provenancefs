@@ -535,8 +535,9 @@ def test_board_rpc_all_actions_and_axi_validation(tmp_path: Path) -> None:
     sock_path = tmp_path / "board.sock"
 
     def handler(req: RpcRequestFrame, _cancel: threading.Event, _cfs: list[RpcCancelFrame], _c: socket.socket) -> RpcResponseFrame:
+        action = req.argv[0] if req.argv else "<bare>"
         if "--json" in req.argv:
-            body = json.dumps({"action": req.argv[0], "argv": list(req.argv), "worker_id": req.worker_id}) + "\n"
+            body = json.dumps({"action": action, "argv": list(req.argv), "worker_id": req.worker_id}) + "\n"
         else:
             body = f"ok: {' '.join(req.argv)}\n"
         return RpcResponseFrame(exit_code=0, stdout=body)
@@ -550,24 +551,28 @@ def test_board_rpc_all_actions_and_axi_validation(tmp_path: Path) -> None:
     }
 
     with StubRpcServer(sock_path, handler) as srv:
-        # Bare `board` defaults to `list` (AXI content-first)
+        # Bare `board` and `board --json` forward verbatim so host decides `status` (v2) vs `list` (v1).
         bare = subprocess.run([str(BOARD_BIN)], env=env, capture_output=True, text=True, check=True)
-        assert bare.stdout == "ok: list\n"
+        assert bare.stdout == "ok: \n"
 
-        # Bare `board --json` defaults to `list --json`
         bare_json = subprocess.run([str(BOARD_BIN), "--json"], env=env, capture_output=True, text=True, check=True)
-        assert json.loads(bare_json.stdout)["action"] == "list"
+        assert json.loads(bare_json.stdout)["argv"] == ["--json"]
+
+        # `--help` is forwarded to host RPC when connected so host returns authoritative protocol help.
+        help_rpc = subprocess.run([str(BOARD_BIN), "--help"], env=env, capture_output=True, text=True, check=True)
+        assert help_rpc.stdout == "ok: --help\n"
 
         action_invocations = [
-            ["list"],
+            ["status"],
+            ["status", "--notes", "20", "--full"],
+            ["note", "Parser API ready", "--json"],
+            ["wait", "-m", "waiting for peer"],
+            ["ready", "-m", "published", "--json"],
+            ["wake", "w1", "-m", "recheck edge case"],
+            ["finalize", "--epoch", "1", "--json"],
             ["list", "--status", "all"],
             ["show", "t1", "--json"],
-            ["post", "Fix parser edge case"],
-            ["claim", "t1", "--json"],
-            ["note", "t1", "Checked failing case"],
-            ["release", "t1"],
-            ["done", "t1", "--json"],
-            ["finalize", "--json"],
+            ["post", "Legacy task"],
         ]
         for argv in action_invocations:
             proc = subprocess.run([str(BOARD_BIN), *argv], env=env, capture_output=True, text=True, check=True)
@@ -578,38 +583,42 @@ def test_board_rpc_all_actions_and_axi_validation(tmp_path: Path) -> None:
             else:
                 assert proc.stdout == f"ok: {' '.join(argv)}\n"
 
-        assert len(srv.requests) == 2 + len(action_invocations)
+        assert len(srv.requests) == 3 + len(action_invocations)
         for req in srv.requests:
             assert req.schema_version == RPC_SCHEMA_VERSION
             assert req.session_id == "sess-board"
             assert req.worker_id == "w-2"
             assert req.attempt_id == "att-9"
 
-    # Local AXI validation must fail loud BEFORE connecting (exit 2)
-    bad_cmd = subprocess.run([str(BOARD_BIN), "bogus"], env=env, capture_output=True, text=True, check=False)
-    assert bad_cmd.returncode == 2
-    assert "error: unknown subcommand 'bogus'" in bad_cmd.stdout
-    assert "help:" in bad_cmd.stdout
-
-    bad_cmd_json = subprocess.run(
-        [str(BOARD_BIN), "--json", "bogus"], env=env, capture_output=True, text=True, check=False
+    # Explicit free protocol rejects `--worker` locally before connecting (exit 2).
+    bad_worker = subprocess.run(
+        [str(BOARD_BIN), "--worker", "w2", "ready", "--json"],
+        env={**env, "PF_BOARD_PROTOCOL": "free"},
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    assert bad_cmd_json.returncode == 2
-    assert "unknown subcommand" in json.loads(bad_cmd_json.stdout)["error"]
+    assert bad_worker.returncode == 2
+    assert json.loads(bad_worker.stdout)["error_code"] == "worker_override_forbidden"
 
-    bad_flag = subprocess.run([str(BOARD_BIN), "--wat"], env=env, capture_output=True, text=True, check=False)
-    assert bad_flag.returncode == 2
-    assert "unknown flag --wat" in bad_flag.stdout
+    # Offline help falls back to free-collab by default (zero claim-board terms) and legacy when requested.
+    offline_env = {**env, "PF_BOARD_SOCK": str(tmp_path / "missing.sock")}
+    offline_env.pop("PF_BOARD_PROTOCOL", None)
+    for help_argv in (["--help"], ["status", "--help"], ["note", "--help"], ["wait", "--help"], ["ready", "--help"], ["wake", "--help"], ["finalize", "--help"]):
+        hproc = subprocess.run([str(BOARD_BIN), *help_argv], env=offline_env, capture_output=True, text=True, check=True)
+        assert "usage:" in hproc.stdout
+        for legacy_word in ("claim", "release", "[INTEGRATION]", "board post"):
+            assert legacy_word not in hproc.stdout
 
-    # Local help works with zero socket
+    legacy_env = {**offline_env, "PF_BOARD_PROTOCOL": "legacy"}
     for help_argv in (["--help"], ["list", "--help"], ["show", "--help"], ["post", "--help"]):
-        hproc = subprocess.run([str(BOARD_BIN), *help_argv], env=env, capture_output=True, text=True, check=True)
+        hproc = subprocess.run([str(BOARD_BIN), *help_argv], env=legacy_env, capture_output=True, text=True, check=True)
         assert "usage:" in hproc.stdout
 
-    # Socket unreachable produces structured AXI error
+    # Socket unreachable produces structured AXI error on stdout (exit 1).
     unreach = subprocess.run(
-        [str(BOARD_BIN), "list", "--json"],
-        env={**env, "PF_BOARD_SOCK": str(tmp_path / "missing.sock")},
+        [str(BOARD_BIN), "status", "--json"],
+        env=offline_env,
         capture_output=True,
         text=True,
         check=False,

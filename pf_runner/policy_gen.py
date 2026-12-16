@@ -88,6 +88,7 @@ def build_effective_policy_layer(
     seed_dir: Path | str,
     *,
     user_policy_path: Path | str | None = None,
+    strip_shared: bool = False,
 ) -> tuple[PolicyLayer, tuple[str, ...]]:
     """Build the merged `HOST_TASK` `PolicyLayer` and return `(layer, auto_derived_patterns)`."""
     auto_derived = generate_auto_derived_patterns(spec, seed_dir)
@@ -122,14 +123,14 @@ def build_effective_policy_layer(
             tier1_include=user_layer.tier1_include,
             derived_include=merged_derived,
             tests_include=user_layer.tests_include,
-            shared_paths=user_layer.shared_paths,
+            shared_paths=() if strip_shared else user_layer.shared_paths,
             max_text_bytes=user_layer.max_text_bytes,
             sample_bytes=user_layer.sample_bytes,
             replace_tier3_ignore=user_layer.replace_tier3_ignore,
             replace_tier2_include=user_layer.replace_tier2_include,
             replace_derived_include=user_layer.replace_derived_include,
             replace_tests_include=user_layer.replace_tests_include,
-            replace_shared_paths=user_layer.replace_shared_paths,
+            replace_shared_paths=False if strip_shared else user_layer.replace_shared_paths,
             origin_label=EFFECTIVE_POLICY_FILENAME,
         ),
         auto_derived,
@@ -213,6 +214,7 @@ def write_effective_policy(
     spec: HarborTaskSpec,
     seed_dir: Path | str,
     user_policy_path: Path | str | None = None,
+    strip_shared: bool = False,
 ) -> Path:
     """Generate, validate, and atomically write `effective_policy.toml` to `dest_path`."""
     target = Path(dest_path).resolve()
@@ -221,6 +223,7 @@ def write_effective_policy(
         spec,
         seed_dir,
         user_policy_path=user_policy_path,
+        strip_shared=strip_shared,
     )
     rendered = render_effective_policy_toml(
         layer,

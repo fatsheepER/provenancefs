@@ -653,7 +653,7 @@ def test_orchestrator_real_sigterm_with_vanishing_ctl_sock_records_clean_operato
     assert saved_state["pause_reason"] == "operator_stop"
     assert len(saved_state["workers"]) == 3
     for w_snap in saved_state["workers"]:
-        assert w_snap["status"] == str(WorkerStatus.WAITING)
+        assert w_snap["status"] == str(WorkerStatus.PAUSED)
         assert w_snap["pause_reason"] == str(PauseReason.OPERATOR_STOP)
 
     for wid in ("w1", "w2", "w3"):

@@ -9,32 +9,95 @@
 #include <string.h>
 #include <unistd.h>
 
-static const char *const BOARD_ACTIONS[] = {
-    "list",
-    "show",
-    "post",
-    "claim",
-    "done",
-    "cancel",
-    "note",
-    "release",
-    "finalize",
-};
-static const size_t BOARD_ACTIONS_COUNT = sizeof(BOARD_ACTIONS) / sizeof(BOARD_ACTIONS[0]);
-
-static bool is_valid_action(const char *cmd) {
-    for (size_t i = 0; i < BOARD_ACTIONS_COUNT; i++) {
-        if (strcmp(cmd, BOARD_ACTIONS[i]) == 0) {
-            return true;
-        }
+static bool is_legacy_protocol_env(const char *val) {
+    if (val == NULL || val[0] == '\0') {
+        return false;
     }
-    return false;
+    return strcmp(val, "legacy") == 0 || strcmp(val, "claim-board") == 0;
 }
 
-static void print_top_help(void) {
+static bool is_explicit_free_protocol_env(const char *val) {
+    if (val == NULL || val[0] == '\0') {
+        return false;
+    }
+    return strcmp(val, "free") == 0 || strcmp(val, "free-collab") == 0;
+}
+
+static void print_free_top_help(void) {
     const char text[] =
         "usage: board [--json] <subcommand> [args...]\n"
-        "description: Decentralized attachment-free task board RPC client\n"
+        "description: Attachment-free peer communication and readiness board\n"
+        "subcommands:\n"
+        "  status    Show team phase, member states, and recent notes (default with no args)\n"
+        "  note      Broadcast a short team message (max 1200 chars)\n"
+        "  wait      Pause until new team notes, trunk updates, or wake signals arrive\n"
+        "  ready     Declare your deliverables are published or dropped\n"
+        "  wake      Wake a peer (or `all`) back to working and revoke active acceptance\n"
+        "  finalize  Confirm bound trunk snapshot for `--epoch <N>` and finish\n"
+        "flags:\n"
+        "  --json          Output structured JSON\n"
+        "  -h, --help      Show help (use `board <subcommand> --help` for details)\n"
+        "  -v, --version   Print version and exit\n";
+    (void)pf_write_all(STDOUT_FILENO, text, sizeof(text) - 1);
+}
+
+static void print_free_subcommand_help(const char *cmd) {
+    const char *text = NULL;
+    if (strcmp(cmd, "status") == 0) {
+        text =
+            "usage: board [status] [--notes <N>] [--since <seq>] [--full] [--json]\n"
+            "description: Show collaboration phase, member states, acceptance epoch, and recent team notes.\n"
+            "examples:\n"
+            "  board\n"
+            "  board status --notes 20 --full\n"
+            "  board status --since 12 --json\n";
+    } else if (strcmp(cmd, "note") == 0) {
+        text =
+            "usage: board note \"<message>\" [--json]\n"
+            "description: Broadcast a short attachment-free team note (max 1200 chars). Wakes WAITING peers.\n"
+            "examples:\n"
+            "  board note \"Parser API updated; unit tests green\"\n"
+            "  board note \"Investigating timeout in solver\" --json\n";
+    } else if (strcmp(cmd, "wait") == 0) {
+        text =
+            "usage: board wait [-m \"<reason>\"] [--since <seq>] [--json]\n"
+            "description: Pause polling until a peer note, trunk publish, wake, or phase change arrives.\n"
+            "examples:\n"
+            "  board wait -m \"waiting for peer trunk publish\"\n"
+            "  board wait --since 10 --json\n";
+    } else if (strcmp(cmd, "ready") == 0) {
+        text =
+            "usage: board ready [-m \"<summary>\"] [--json]\n"
+            "description: Declare your deliverables are published to trunk (or dropped).\n"
+            "examples:\n"
+            "  board ready -m \"Core fix and tests published\"\n"
+            "  board ready --json\n";
+    } else if (strcmp(cmd, "wake") == 0) {
+        text =
+            "usage: board wake <worker_id|all> -m \"<reason>\" [--json]\n"
+            "description: Wake one peer or all available peers back to WORKING and revoke active acceptance.\n"
+            "examples:\n"
+            "  board wake w2 -m \"Need edge-case check on parser output\"\n"
+            "  board wake all -m \"Reopening after integration failure\" --json\n";
+    } else if (strcmp(cmd, "finalize") == 0) {
+        text =
+            "usage: board finalize --epoch <N> [-m \"<summary>\"] [--json]\n"
+            "description: Confirm the bound trunk snapshot for acceptance epoch <N> and finalize the run.\n"
+            "examples:\n"
+            "  board finalize --epoch 1 -m \"Verified trunk snapshot end-to-end\"\n"
+            "  board finalize --epoch 2 --json\n";
+    }
+    if (text != NULL) {
+        (void)pf_write_all(STDOUT_FILENO, text, strlen(text));
+    } else {
+        print_free_top_help();
+    }
+}
+
+static void print_legacy_top_help(void) {
+    const char text[] =
+        "usage: board [--json] <subcommand> [args...]\n"
+        "description: Decentralized attachment-free task board RPC client (legacy claim-board)\n"
         "subcommands:\n"
         "  list      List tasks on the board (default when run with no args)\n"
         "  show      Show full details and notes for a task\n"
@@ -52,15 +115,11 @@ static void print_top_help(void) {
         "flags:\n"
         "  --json          Output structured JSON\n"
         "  -h, --help      Show help (use `board <subcommand> --help` for details)\n"
-        "  -v, --version   Print version and exit\n"
-        "env:\n"
-        "  PF_BOARD_SOCK   Override socket path (default /e2e_workspace/board-rpc/board.sock)\n"
-        "  PF_WORKER_ID    Worker identifier attached to RPC requests\n"
-        "  PF_SESSION_ID   Session identifier attached to RPC requests\n";
+        "  -v, --version   Print version and exit\n";
     (void)pf_write_all(STDOUT_FILENO, text, sizeof(text) - 1);
 }
 
-static void print_subcommand_help(const char *cmd) {
+static void print_legacy_subcommand_help(const char *cmd) {
     const char *text = NULL;
     if (strcmp(cmd, "list") == 0) {
         text =
@@ -131,21 +190,30 @@ static void print_subcommand_help(const char *cmd) {
     if (text != NULL) {
         (void)pf_write_all(STDOUT_FILENO, text, strlen(text));
     } else {
-        print_top_help();
+        print_legacy_top_help();
     }
 }
 
-static void emit_usage_error(bool json_mode, const char *err, const char *help) {
+static void emit_usage_error(bool json_mode, const char *err, const char *code, const char *help) {
     pf_buf_t out;
     pf_buf_init(&out);
     if (json_mode) {
         pf_buf_append_cstr(&out, "{\"error\":");
         pf_json_append_cstr(&out, err);
-        pf_buf_append_cstr(&out, ",\"help\":");
-        pf_json_append_cstr(&out, help);
+        if (code != NULL && code[0] != '\0') {
+            pf_buf_append_cstr(&out, ",\"error_code\":");
+            pf_json_append_cstr(&out, code);
+        }
+        if (help != NULL && help[0] != '\0') {
+            pf_buf_append_cstr(&out, ",\"help\":");
+            pf_json_append_cstr(&out, help);
+        }
         pf_buf_append_cstr(&out, "}\n");
     } else {
-        pf_buf_appendf(&out, "error: %s\nhelp: %s\n", err, help);
+        pf_buf_appendf(&out, "error: %s\n", err);
+        if (help != NULL && help[0] != '\0') {
+            pf_buf_appendf(&out, "help: %s\n", help);
+        }
     }
     if (out.data != NULL && out.len > 0) {
         (void)pf_write_all(STDOUT_FILENO, out.data, out.len);
@@ -154,6 +222,7 @@ static void emit_usage_error(bool json_mode, const char *err, const char *help) 
 }
 
 int main(int argc, char **argv) {
+    /* Zero-RPC fast path for bare -v / -V / --version (AXI §10). */
     if (argc == 2 &&
         (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "--version") == 0)) {
         const char ver[] = PF_TOOLCHAIN_VERSION "\n";
@@ -163,67 +232,44 @@ int main(int argc, char **argv) {
 
     bool json_mode = false;
     bool help_requested = false;
+    bool has_worker_flag = false;
     int subcmd_idx = -1;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--") == 0) {
+        const char *tok = argv[i];
+        if (strcmp(tok, "--") == 0) {
             break;
         }
-        if (strcmp(argv[i], "--json") == 0) {
+        if (strcmp(tok, "--json") == 0) {
             json_mode = true;
-        }
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            help_requested = true;
-        }
-    }
-
-    /* Locate first positional token (subcommand) and reject unknown leading flags. */
-    for (int i = 1; i < argc; i++) {
-        const char *tok = argv[i];
-        if (strcmp(tok, "--json") == 0 || strcmp(tok, "-h") == 0 || strcmp(tok, "--help") == 0) {
             continue;
         }
-        if (tok[0] == '-') {
-            char errmsg[256];
-            snprintf(errmsg, sizeof(errmsg), "unknown flag %s", tok);
-            emit_usage_error(json_mode, errmsg,
-                             "valid global flags: --json, --help, --version; subcommands: list, show, post, claim, done, cancel, note, release, finalize");
-            return 2;
+        if (strcmp(tok, "-h") == 0 || strcmp(tok, "--help") == 0) {
+            help_requested = true;
+            continue;
         }
-        subcmd_idx = i;
-        break;
+        if (strcmp(tok, "--worker") == 0 || strncmp(tok, "--worker=", 9) == 0) {
+            has_worker_flag = true;
+            if (strcmp(tok, "--worker") == 0 && i + 1 < argc) {
+                i++;
+            }
+            continue;
+        }
+        if (subcmd_idx < 0 && tok[0] != '-') {
+            subcmd_idx = i;
+        }
     }
 
-    if (help_requested) {
-        if (subcmd_idx >= 0 && is_valid_action(argv[subcmd_idx])) {
-            print_subcommand_help(argv[subcmd_idx]);
-        } else {
-            print_top_help();
-        }
-        return 0;
-    }
+    const char *proto_env = getenv(PF_BOARD_PROTOCOL_ENV);
 
-    if (subcmd_idx >= 0 && !is_valid_action(argv[subcmd_idx])) {
-        char errmsg[256];
-        snprintf(errmsg, sizeof(errmsg), "unknown subcommand '%s'", argv[subcmd_idx]);
-        emit_usage_error(json_mode, errmsg,
-                         "valid subcommands: list, show, post, claim, done, cancel, note, release, finalize (run `board --help` for usage)");
+    /* Defense-in-depth: reject `--worker` locally when PF_BOARD_PROTOCOL explicitly selects free-collab. */
+    if (has_worker_flag && is_explicit_free_protocol_env(proto_env)) {
+        emit_usage_error(
+            json_mode,
+            "flag --worker is forbidden in free-collaboration mode: identity is bound to the container connection",
+            "worker_override_forbidden",
+            "Remove `--worker`; each member operates under its own authenticated connection");
         return 2;
-    }
-
-    /* AXI Content-First: bare `board` or `board --json` defaults to `list`. */
-    char *default_argv_text[1] = {"list"};
-    char *default_argv_json[2] = {"list", "--json"};
-    char *const *forward_argv = argv + 1;
-    int forward_argc = argc - 1;
-    if (subcmd_idx < 0) {
-        if (json_mode) {
-            forward_argv = default_argv_json;
-            forward_argc = 2;
-        } else {
-            forward_argv = default_argv_text;
-            forward_argc = 1;
-        }
     }
 
     const char *sock_path = getenv(PF_BOARD_SOCK_ENV);
@@ -237,11 +283,12 @@ int main(int argc, char **argv) {
         cwd = "";
     }
 
+    /* Forward argv[1..] verbatim (including empty argv and --help) to host BoardRpcServer. */
     pf_rpc_opts_t opts = {
         .prog_name = "board",
         .sock_path = sock_path,
-        .argv = forward_argv,
-        .argc = forward_argc,
+        .argv = argv + 1,
+        .argc = argc - 1,
         .cwd = cwd,
         .attempt_id = getenv(PF_ATTEMPT_ENV),
         .session_id = getenv(PF_SESSION_ENV),
@@ -250,7 +297,28 @@ int main(int argc, char **argv) {
         .stdin_len = 0,
         .json_mode = json_mode,
         .axi_stdout_errors = true,
+        .suppress_connect_error = help_requested,
     };
 
-    return pf_rpc_execute(&opts);
+    bool connect_failed = false;
+    int rc = pf_rpc_execute_ex(&opts, &connect_failed);
+    if (connect_failed && help_requested) {
+        /* Offline fallback help strictly respects PF_BOARD_PROTOCOL (default: free). */
+        if (is_legacy_protocol_env(proto_env)) {
+            if (subcmd_idx >= 0) {
+                print_legacy_subcommand_help(argv[subcmd_idx]);
+            } else {
+                print_legacy_top_help();
+            }
+        } else {
+            if (subcmd_idx >= 0) {
+                print_free_subcommand_help(argv[subcmd_idx]);
+            } else {
+                print_free_top_help();
+            }
+        }
+        return 0;
+    }
+
+    return rc;
 }

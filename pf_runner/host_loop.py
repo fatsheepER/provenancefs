@@ -563,7 +563,9 @@ def _run_traced_shell(
         raise ToolCancelled("Traced shell command cancelled before start")
     host_trace_dir.mkdir(parents=True, exist_ok=True)
     scope = None
+    begin_ms = 0
     if activity_recorder is not None:
+        t_begin = time.monotonic()
         try:
             scope = activity_recorder.begin_activity(command, ".")
         except (OSError, RuntimeError) as exc:
@@ -575,6 +577,7 @@ def _run_traced_shell(
                 )
                 raise ToolCancelled(f"Traced shell command cancelled during begin_activity: {exc}") from exc
             raise
+        begin_ms = max(0, round((time.monotonic() - t_begin) * 1000.0))
     attempt_id = scope.act_id if scope is not None else f"cmd-{uuid.uuid4().hex[:12]}"
     trace_filename = f"{attempt_id}-{uuid.uuid4().hex[:8]}.jsonl"
     host_trace_path = host_trace_dir / trace_filename
@@ -655,6 +658,9 @@ def _run_traced_shell(
                             if observed.observation.duration_ms is not None
                             else wall_ms
                         )
+                        extra_finish_kwargs: dict[str, Any] = {}
+                        if _callable_accepts_kwarg(activity_recorder.finish_activity, "trace_overhead_ms"):
+                            extra_finish_kwargs["trace_overhead_ms"] = max(0, begin_ms + max(0, wall_ms - int(dur)))
                         activity_recorder.finish_activity(
                             scope,
                             observation=observed.observation,
@@ -665,6 +671,7 @@ def _run_traced_shell(
                             workspace_root=workspace_root,
                             stdout=stdout_text,
                             stderr=stderr_text,
+                            **extra_finish_kwargs,
                         )
                     else:
                         activity_recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
@@ -1176,6 +1183,8 @@ def _execute_next_tool(
     tier1_max_tool_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
     should_stop: Callable[[], bool] | None = None,
     cancellation_pause_reason: Callable[[], str] | None = None,
+    finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
+    on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
     call = state["queue"][0]
     name = call["function"]["name"]
@@ -1183,6 +1192,10 @@ def _execute_next_tool(
     state["active_tool"] = call
     checkpoint(db, state, "tool_start", call)
     tier1_truncation_saved = 0
+    tool_t0 = time.monotonic()
+    set_call_ctx = getattr(workspace, "set_call_context", None)
+    if callable(set_call_ctx):
+        set_call_ctx(logical_id=str(state.get("logical_id") or ""), call_id=str(call.get("id") or ""))
     try:
         try:
             args = json.loads(raw)
@@ -1228,7 +1241,20 @@ def _execute_next_tool(
         state["pause"] = str(PauseReason.WORKSPACE_ERROR)
         checkpoint(db, state, "uncertain_tool", {"call": call, "error": clean(str(error))})
         return
-    _record_tool(db, state, result, finish_after_tool, tier1_truncation_saved=tier1_truncation_saved)
+    finally:
+        if callable(set_call_ctx):
+            set_call_ctx(logical_id=None, call_id=None)
+    tool_elapsed_ms = max(0, round((time.monotonic() - tool_t0) * 1000.0))
+    _record_tool(
+        db,
+        state,
+        result,
+        finish_after_tool,
+        tier1_truncation_saved=tier1_truncation_saved,
+        tool_elapsed_ms=tool_elapsed_ms,
+        finish_after_tool_cancel_message=finish_after_tool_cancel_message,
+        on_tool_recorded=on_tool_recorded,
+    )
 
 
 def _record_tool(
@@ -1238,6 +1264,9 @@ def _record_tool(
     finish_after_tool: Callable[[dict[str, Any]], bool] | None,
     *,
     tier1_truncation_saved: int = 0,
+    tool_elapsed_ms: int | None = None,
+    finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
+    on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> None:
     call = state["active_tool"]
     name, raw = call["function"]["name"], call["function"]["arguments"]
@@ -1254,9 +1283,16 @@ def _record_tool(
     state["queue"].pop(0)
     group = state["logical_id"]
     cancelled: list[dict[str, Any]] = []
+    cancel_msg = "Tool call cancelled after submission."
     if finish_after_tool and finish_after_tool(result):
         cancelled = state["queue"]
         state.update(phase="complete", answer=encoded_res, queue=[])
+        if callable(finish_after_tool_cancel_message):
+            resolved_msg = finish_after_tool_cancel_message(result)
+            if isinstance(resolved_msg, str) and resolved_msg.strip():
+                cancel_msg = resolved_msg.strip()
+        elif isinstance(finish_after_tool_cancel_message, str) and finish_after_tool_cancel_message.strip():
+            cancel_msg = finish_after_tool_cancel_message.strip()
     elif not state["queue"]:
         state.update(phase="model", logical_id=new_id())
     with db:
@@ -1264,8 +1300,23 @@ def _record_tool(
             "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
             (group, call["id"], name, raw, encoded_res),
         )
+        if tool_elapsed_ms is not None and not (
+            isinstance(result, dict)
+            and isinstance(result.get("duration_ms"), (int, float))
+            and not isinstance(result.get("duration_ms"), bool)
+        ):
+            event(
+                db,
+                "tool_telemetry",
+                {
+                    "logical_id": group,
+                    "call_id": call["id"],
+                    "name": name,
+                    "duration_ms": max(0, int(tool_elapsed_ms)),
+                },
+            )
         for skipped in cancelled:
-            receipt = encode({"error": "Tool call cancelled after submission."})
+            receipt = encode({"error": cancel_msg})
             state["messages"].append({"role": "tool", "tool_call_id": skipped["id"], "content": receipt})
             db.execute(
                 "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
@@ -1287,6 +1338,17 @@ def _record_tool(
                 },
             )
         save(db, state)
+    if on_tool_recorded is not None:
+        on_tool_recorded(
+            {
+                "session_id": str(state.get("id") or ""),
+                "logical_id": str(group),
+                "call_id": str(call["id"]),
+                "name": str(name),
+                "tier1_truncated": bool(isinstance(result, dict) and result.get("tier1_truncated")),
+            },
+            result,
+        )
 
 
 def _transport_accepts_should_cancel(transport: Callable[..., Any]) -> bool:
@@ -1458,6 +1520,9 @@ def run_session(
     transport: Callable[..., dict[str, Any]] = send,
     wait: Callable[[float], None] = time.sleep,
     finish_after_tool: Callable[[dict[str, Any]], bool] | None = None,
+    finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
+    on_task_persisted: Callable[[dict[str, Any]], None] | None = None,
+    on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     retry_tool: Callable[[dict[str, Any]], bool] | None = None,
     task_id: str | None = None,
     system: str = SYSTEM,
@@ -1684,6 +1749,16 @@ def run_session(
                 state["task_id"] = task_id
             state.update(phase="model", logical_id=new_id(), answer=None, pause=None)
             checkpoint(db, state, "task", clean_task)
+            if on_task_persisted is not None:
+                msg_idx = len(state["messages"]) - 1
+                on_task_persisted(
+                    {
+                        "session_id": str(state.get("id") or ""),
+                        "logical_id": str(state.get("logical_id") or ""),
+                        "message_index": msg_idx,
+                        "message_id": f"{state.get('id') or 'session'}:msg:{msg_idx}",
+                    }
+                )
 
         # Clean up any interrupted in_flight attempts from an unclean crash.
         with db:
@@ -1844,6 +1919,7 @@ def run_session(
                     "message": "This tool was interrupted. Inspect the saved workspace before choosing your next action.",
                 },
                 finish_after_tool,
+                finish_after_tool_cancel_message=finish_after_tool_cancel_message,
             )
         elif state.get("active_tool"):
             state["pause"] = str(PauseReason.WORKSPACE_ERROR)
@@ -1877,6 +1953,8 @@ def run_session(
                     tier1_max_tool_chars=tier1_max_tool_chars,
                     should_stop=_should_stop,
                     cancellation_pause_reason=_cancellation_pause_reason,
+                    finish_after_tool_cancel_message=finish_after_tool_cancel_message,
+                    on_tool_recorded=on_tool_recorded,
                 )
                 if state.get("active_tool"):
                     return state
@@ -2183,6 +2261,7 @@ def run_session(
                         "retry_wait",
                         {"physical_attempt": number, "retry": transient_retries, "seconds": delay},
                     )
+                    wait_t0 = time.monotonic()
                     try:
                         stop_reason = _sleep_interruptible(
                             delay,
@@ -2192,9 +2271,35 @@ def run_session(
                             pause_reason_fn=pause_reason_fn,
                         )
                     except KeyboardInterrupt:
+                        actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
+                        with db:
+                            event(
+                                db,
+                                "retry_wait_done",
+                                {
+                                    "physical_attempt": number,
+                                    "retry": transient_retries,
+                                    "planned_seconds": delay,
+                                    "actual_wait_ms": actual_wait_ms,
+                                    "interrupted": True,
+                                },
+                            )
                         state["pause"] = "interrupted"
                         checkpoint(db, state, "interrupted", {"during": "backoff", "physical_attempt": number})
                         return state
+                    actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
+                    with db:
+                        event(
+                            db,
+                            "retry_wait_done",
+                            {
+                                "physical_attempt": number,
+                                "retry": transient_retries,
+                                "planned_seconds": delay,
+                                "actual_wait_ms": actual_wait_ms,
+                                "interrupted": stop_reason is not None,
+                            },
+                        )
                     if stop_reason is not None:
                         state["pause"] = stop_reason
                         checkpoint(db, state, stop_reason, {"during": "backoff", "physical_attempt": number})
@@ -2214,6 +2319,7 @@ def run_session(
                         "retry_wait",
                         {"physical_attempt": number, "retry": incomplete_retries, "seconds": delay, "reason": kind},
                     )
+                    wait_t0 = time.monotonic()
                     try:
                         stop_reason = _sleep_interruptible(
                             delay,
@@ -2223,9 +2329,37 @@ def run_session(
                             pause_reason_fn=pause_reason_fn,
                         )
                     except KeyboardInterrupt:
+                        actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
+                        with db:
+                            event(
+                                db,
+                                "retry_wait_done",
+                                {
+                                    "physical_attempt": number,
+                                    "retry": incomplete_retries,
+                                    "planned_seconds": delay,
+                                    "actual_wait_ms": actual_wait_ms,
+                                    "reason": kind,
+                                    "interrupted": True,
+                                },
+                            )
                         state["pause"] = "interrupted"
                         checkpoint(db, state, "interrupted", {"during": "backoff", "physical_attempt": number})
                         return state
+                    actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
+                    with db:
+                        event(
+                            db,
+                            "retry_wait_done",
+                            {
+                                "physical_attempt": number,
+                                "retry": incomplete_retries,
+                                "planned_seconds": delay,
+                                "actual_wait_ms": actual_wait_ms,
+                                "reason": kind,
+                                "interrupted": stop_reason is not None,
+                            },
+                        )
                     if stop_reason is not None:
                         state["pause"] = stop_reason
                         checkpoint(db, state, stop_reason, {"during": "backoff", "physical_attempt": number})

@@ -31,6 +31,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -54,14 +55,28 @@ from pf_core.mount import is_user_allow_other_enabled
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
 from pf_plugins.harbor.spec import HarborTaskSpec
-from pf_runner.board import BoardService, dispatch_board_cli
+from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board_cli
 from pf_runner.compaction import build_git_workspace_snapshot, truncate_head_tail
-from pf_runner.contracts import Arm, utc_now_iso
+from pf_runner.contracts import (
+    BOARD_PROTOCOL_ENV,
+    CONTAINER_REVIEW_DIR,
+    Arm,
+    BoardProtocol,
+    container_prefix_for_run_id,
+    utc_now_iso,
+)
+from pf_runner.free_board import FinalizeGateResult
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
     DEFAULT_HOST_NATIVE_BIN_DIR,
     ContainerToolWorkspace,
+)
+from pf_runner.level1_prompts import build_level1_workspace_reference
+from pf_runner.trunk_gate import (
+    InFlightWriteTracker,
+    compute_workspace_manifest_digest,
+    ensure_tree_readable,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,6 +101,7 @@ _MUTATING_GIT_SUBCOMMANDS = frozenset(
         "switch",
         "branch",
         "reset",
+        "stash",
         "worktree",
         "tag",
         "send-pack",
@@ -143,6 +159,7 @@ _WORKTREE_RECLAIM_GIT_SUBCOMMANDS = frozenset(
 )
 _CONFLICT_GIT_SUBCOMMANDS = frozenset({"pull", "merge", "rebase", "cherry-pick"})
 _SYNC_FACT_GIT_SUBCOMMANDS = frozenset({"pull", "merge", "rebase", "cherry-pick", "fetch"})
+_TRUNK_WRITE_GIT_SUBCOMMANDS = frozenset({"push", "send-pack", "receive-pack", "update-ref", "symbolic-ref"})
 
 
 def _rev_parse_ref(cwd: Path, ref: str, *, env: dict[str, str]) -> str | None:
@@ -160,12 +177,13 @@ def _rev_parse_ref(cwd: Path, ref: str, *, env: dict[str, str]) -> str | None:
     return val or None
 
 
-def _rev_parse_bare_ref(bare_repo_dir: Path, ref: str, *, env: dict[str, str]) -> str | None:
+def _rev_parse_bare_ref(bare_repo_dir: Path, ref: str, *, env: dict[str, str] | None = None) -> str | None:
     """Resolve a Git ref inside a bare repo via `--git-dir` (returns None when unborn/missing)."""
+    eff_env = env if env is not None else _worker_git_env("host")
     proc = _run_host_git(
         ["--git-dir", str(bare_repo_dir), "rev-parse", "--verify", ref],
         cwd=bare_repo_dir,
-        env=env,
+        env=eff_env,
         timeout_sec=15.0,
         check=False,
     )
@@ -225,8 +243,19 @@ def is_container_running(container_ref: str | None, *, docker_bin: str = "docker
     return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
 
 
-def build_git_workspace_prompt() -> str:
-    """Concise workspace synchronization reference for the Git arm (symmetric with PF)."""
+def build_git_workspace_prompt(
+    *,
+    protocol: BoardProtocol | str = BoardProtocol.CLAIM_BOARD,
+    workers_count: int = 3,
+) -> str:
+    """Workspace reference for the Git arm (`free-collab` Level 1 or legacy `claim-board`)."""
+    resolved_proto = (
+        protocol
+        if isinstance(protocol, BoardProtocol)
+        else BoardProtocol(str(protocol).strip().lower())
+    )
+    if resolved_proto == BoardProtocol.FREE_COLLAB:
+        return build_level1_workspace_reference(Arm.GIT, workers_count=workers_count)
     return (
         "Workspace synchronization (Git):\n"
         "- Share all source edits and generated artifacts through Git on trunk `main`; "
@@ -472,6 +501,59 @@ def _detect_git_subcommand(git_argv: Sequence[str]) -> str:
     return _find_git_subcommand(git_argv)[1]
 
 
+def _rewrite_container_dash_c(
+    git_argv: Sequence[str],
+    *,
+    container_workdir: str,
+    worktree_dir: Path,
+) -> list[str]:
+    """Translate leading `-C <container_workdir[/sub]>` global options to host `worktree_dir` paths.
+
+    Paths outside `container_workdir` (such as `/tmp/...`) or relative paths are left untouched
+    so host filesystem paths outside the worker worktree are never silently aliased.
+    """
+    out = list(git_argv)
+    root_p = PurePosixPath(posixpath.normpath(container_workdir))
+    resolved_wt = worktree_dir.resolve()
+
+    def _map_path(raw_path: str) -> str:
+        if not raw_path or not raw_path.startswith("/"):
+            return raw_path
+        norm = posixpath.normpath(raw_path)
+        target_p = PurePosixPath(norm)
+        if target_p == root_p:
+            return str(resolved_wt)
+        if target_p.is_relative_to(root_p):
+            rel = target_p.relative_to(root_p).as_posix()
+            candidate = (resolved_wt / rel).resolve()
+            if candidate.is_relative_to(resolved_wt):
+                return str(candidate)
+        return raw_path
+
+    i = 0
+    n = len(out)
+    while i < n:
+        tok = out[i]
+        if tok == "--":
+            break
+        if tok == "-C" and i + 1 < n:
+            out[i + 1] = _map_path(out[i + 1])
+            i += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            out[i] = "-C" + _map_path(tok[2:])
+            i += 1
+            continue
+        if tok in _GIT_GLOBAL_OPTS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    return out
+
+
 class GitRpcServer:
     """Host AF_UNIX RPC server executing real host `git` inside each worker's worktree."""
 
@@ -483,12 +565,18 @@ class GitRpcServer:
         events_log_path: Path,
         bare_repo_dir: Path | str | None = None,
         socket_mode: int = 0o666,
+        on_trunk_publish: Callable[[str, str, str], None] | None = None,
+        write_tracker: InFlightWriteTracker | None = None,
+        on_trunk_writes_drained: Callable[[str], None] | None = None,
     ) -> None:
         self.sock_path = Path(sock_path)
         self.container_workdir = posixpath.normpath(container_workdir)
         self.events_log_path = Path(events_log_path)
         self.bare_repo_dir: Path | None = Path(bare_repo_dir).resolve() if bare_repo_dir is not None else None
         self.socket_mode = socket_mode
+        self._on_trunk_publish = on_trunk_publish
+        self._write_tracker = write_tracker if write_tracker is not None else InFlightWriteTracker()
+        self._on_trunk_writes_drained = on_trunk_writes_drained
 
         self._worktrees: dict[str, Path] = {}
         self._reclaim_callbacks: dict[str, Callable[[Sequence[str]], bool]] = {}
@@ -507,21 +595,35 @@ class GitRpcServer:
         self._conn_lock = threading.Lock()
         self._conn_threads: set[threading.Thread] = set()
 
-    def freeze_trunk(self, reason: str = "frozen") -> None:
+    def freeze_trunk(self, reason: str = "frozen", *, pinned_version: str = "") -> None:
         """Immediately reject all further Git push and mutating ref write ops."""
+        self._write_tracker.freeze(reason, pinned_version=pinned_version)
         with self._freeze_lock:
             if not self._trunk_frozen.is_set():
                 self._freeze_reason = str(reason or "frozen")
                 self._trunk_frozen.set()
 
+    def unfreeze_trunk(self) -> None:
+        """Clear trunk freeze (used on B-line Multi-step-SWE step transitions)."""
+        self._write_tracker.unfreeze()
+        with self._freeze_lock:
+            self._freeze_reason = ""
+            self._trunk_frozen.clear()
+
+    @property
+    def write_tracker(self) -> InFlightWriteTracker:
+        return self._write_tracker
+
     @property
     def is_trunk_frozen(self) -> bool:
-        return self._trunk_frozen.is_set()
+        tracker = getattr(self, "_write_tracker", None)
+        return self._trunk_frozen.is_set() or (tracker is not None and tracker.is_frozen)
 
     @property
     def freeze_reason(self) -> str:
+        tracker = getattr(self, "_write_tracker", None)
         with self._freeze_lock:
-            return self._freeze_reason
+            return self._freeze_reason or (tracker.freeze_reason if tracker is not None else "")
 
     def register_worker(
         self,
@@ -674,13 +776,47 @@ class GitRpcServer:
         raw_argv = list(frame.argv)
         if raw_argv and raw_argv[0] == GIT_SHIM_MARKER:
             raw_argv = raw_argv[1:]
-        git_argv = _rewrite_push_main_refspec(raw_argv, worker_id=worker_id)
+        mapped_argv = _rewrite_container_dash_c(
+            raw_argv,
+            container_workdir=self.container_workdir,
+            worktree_dir=worktree_dir,
+        )
+        git_argv = _rewrite_push_main_refspec(mapped_argv, worker_id=worker_id)
         subcmd = _detect_git_subcommand(git_argv)
         host_cwd = self._resolve_host_cwd(worktree_dir, frame.cwd)
 
         is_help_flag = _git_argv_has_flag(git_argv, frozenset({"-h", "--help"}))
         is_abort_flag = _git_argv_has_flag(git_argv, frozenset({"--abort"}))
+        is_trunk_write = (subcmd in _TRUNK_WRITE_GIT_SUBCOMMANDS) and (not is_help_flag)
         is_frozen_write = (subcmd in _FROZEN_REJECTED_GIT_SUBCOMMANDS) and (not is_help_flag)
+
+        t0 = time.monotonic()
+        env = _worker_git_env(worker_id)
+        track_sync_facts = subcmd in _SYNC_FACT_GIT_SUBCOMMANDS
+        track_push_facts = subcmd == "push"
+        write_op_id: str | None = None
+        if is_trunk_write:
+            write_op_id, reject_reason = self._write_tracker.begin_write(worker_id, subcmd)
+            if write_op_id is None:
+                reason = reject_reason or self.freeze_reason or "trunk_frozen"
+                msg = f"git {subcmd}: rejected because trunk is frozen ({reason})\n"
+                dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
+                reject_record: dict[str, Any] = {
+                    "ts": utc_now_iso(),
+                    "worker_id": worker_id,
+                    "subcommand": subcmd,
+                    "argv": git_argv,
+                    "exit_code": 1,
+                    "conflict_detected": False,
+                    "duration_ms": dur_ms,
+                    "frozen_rejected": True,
+                    "freeze_reason": reason,
+                }
+                if track_push_facts:
+                    reject_record["trunk_head_changed"] = False
+                    reject_record["effective_publish"] = False
+                self._append_event(reject_record)
+                return RpcResponseFrame(exit_code=1, stderr=msg)
 
         host_uid = os.getuid()
         reclaimed = False
@@ -688,7 +824,7 @@ class GitRpcServer:
             reclaim_cb is not None
             and host_uid != 0
             and subcmd in _WORKTREE_RECLAIM_GIT_SUBCOMMANDS
-            and not (self._trunk_frozen.is_set() and is_frozen_write)
+            and not (self._trunk_frozen.is_set() and is_frozen_write and write_op_id is None)
         ):
             root_foreign = False
             with contextlib.suppress(OSError):
@@ -711,27 +847,25 @@ class GitRpcServer:
                     reclaim_cb(target_paths)
                 reclaimed = True
 
-        t0 = time.monotonic()
-        env = _worker_git_env(worker_id)
         needs_repo_lock = subcmd in _MUTATING_GIT_SUBCOMMANDS or is_frozen_write
         lock_ctx: Any = self._git_repo_lock if needs_repo_lock else contextlib.nullcontext()
         conflict_detected = False
-        track_sync_facts = subcmd in _SYNC_FACT_GIT_SUBCOMMANDS
-        track_push_facts = subcmd == "push"
         head_changed = False
         refs_changed = False
         effective_sync = False
         trunk_head_changed = False
         effective_publish = False
         frozen_rejected = False
+        bare_repo: Path | None = None
+        trunk_head_after: str | None = None
         try:
             with lock_ctx:
-                if self._trunk_frozen.is_set() and is_frozen_write:
+                if write_op_id is None and self._trunk_frozen.is_set() and is_frozen_write:
                     frozen_rejected = True
                     reason = self.freeze_reason or "trunk_frozen"
                     msg = f"git {subcmd}: rejected because trunk is frozen ({reason})\n"
                     dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
-                    reject_record: dict[str, Any] = {
+                    reject_record = {
                         "ts": utc_now_iso(),
                         "worker_id": worker_id,
                         "subcommand": subcmd,
@@ -753,13 +887,12 @@ class GitRpcServer:
                     return RpcResponseFrame(exit_code=1, stderr=msg)
                 head_before: str | None = None
                 origin_main_before: str | None = None
-                bare_repo: Path | None = None
                 trunk_head_before: str | None = None
                 if track_sync_facts:
                     head_before = _rev_parse_ref(worktree_dir, "HEAD", env=env)
                     if subcmd == "fetch":
                         origin_main_before = _rev_parse_ref(worktree_dir, "refs/remotes/origin/main", env=env)
-                if track_push_facts:
+                if is_trunk_write:
                     bare_repo = self._resolve_bare_repo_dir(worktree_dir, env=env)
                     if bare_repo is not None:
                         trunk_head_before = _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
@@ -818,7 +951,7 @@ class GitRpcServer:
                         and (head_changed or conflict_detected)
                     )
 
-                if track_push_facts:
+                if is_trunk_write:
                     trunk_head_after = (
                         _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
                         if bare_repo is not None
@@ -831,6 +964,29 @@ class GitRpcServer:
                         and trunk_head_after is not None
                         and trunk_head_changed
                     )
+                    if effective_publish and trunk_head_after is not None and self._on_trunk_publish is not None:
+                        pub_summary = ""
+                        if bare_repo is not None:
+                            with contextlib.suppress(Exception):
+                                log_proc = _run_host_git(
+                                    [f"--git-dir={bare_repo}", "log", "-1", "--format=%s", trunk_head_after],
+                                    cwd=bare_repo,
+                                    env=env,
+                                    timeout_sec=5.0,
+                                    check=False,
+                                )
+                                if log_proc.returncode == 0:
+                                    pub_summary = (log_proc.stdout or "").strip()
+                        try:
+                            # Recorded BEFORE removing write_op_id from tracker (global lock order).
+                            self._on_trunk_publish(worker_id, trunk_head_after, pub_summary)
+                        except Exception:
+                            logger.warning(
+                                "GitRpcServer on_trunk_publish callback failed for %s (%s)",
+                                worker_id,
+                                trunk_head_after,
+                                exc_info=True,
+                            )
         except subprocess.TimeoutExpired:
             dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
             timeout_record: dict[str, Any] = {
@@ -860,6 +1016,21 @@ class GitRpcServer:
             ):
                 with contextlib.suppress(Exception):
                     grant_cb()
+            if write_op_id is not None:
+                drained = self._write_tracker.end_write(write_op_id)
+                if drained and self._on_trunk_writes_drained is not None:
+                    latest = trunk_head_after
+                    if not latest and bare_repo is not None:
+                        with contextlib.suppress(Exception):
+                            latest = _rev_parse_bare_ref(bare_repo, "refs/heads/main", env=env)
+                    try:
+                        self._on_trunk_writes_drained(latest or "")
+                    except Exception:
+                        logger.warning(
+                            "GitRpcServer on_trunk_writes_drained callback failed for %s",
+                            worker_id,
+                            exc_info=True,
+                        )
 
         dur_ms = max(0, round((time.monotonic() - t0) * 1000.0))
         record: dict[str, Any] = {
@@ -1131,7 +1302,7 @@ class GitRuntime:
         run_id: str,
         spec: HarborTaskSpec,
         adapter: HarborAdapter,
-        board: BoardService,
+        board: BoardService | FreeCollabBoardService,
         board_rpc_dir: Path,
         allow_internet: bool = False,
         host_user_fallback: bool | None = None,
@@ -1166,39 +1337,115 @@ class GitRuntime:
         self.bin_dir = self.runtime_dir / "bin"
         self.git_rpc_dir = self.runtime_dir / "git-rpc"
         self.git_rpc_sock = self.git_rpc_dir / "git.sock"
+        self.review_root_dir = self.runtime_dir / "review"
 
         self._agent_image: str | None = agent_image
         self._image_path: str = _DEFAULT_CONTAINER_PATH
         self._seed_info: SeedWorkspaceInfo | None = None
         self._rpc_server: GitRpcServer | None = None
         self._lock = threading.RLock()
+        self._write_tracker = InFlightWriteTracker()
         self._freeze_lock = threading.Lock()
         self._trunk_frozen = threading.Event()
         self._freeze_reason: str = ""
         self._closed = False
         self._workers: dict[str, GitWorkerHandle] = {}
+        self._container_cpu_ms_by_worker: dict[str, int] = {}
 
-    def freeze_trunk(self, reason: str = "frozen") -> None:
+    def _record_container_cpu(self, worker_id: str, container: AgentContainer, *, docker_bin: str) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(container, "_cpu_collected", False):
+                    return
+                container._cpu_collected = True  # type: ignore[attr-defined]
+        else:
+            if getattr(container, "_cpu_collected", False):
+                return
+            container._cpu_collected = True  # type: ignore[attr-defined]
+        from pf_runner.ledger import collect_container_cpu_ms
+
+        cid = getattr(container, "container_id", None) or getattr(container, "name", None)
+        ms = collect_container_cpu_ms(cid, docker_bin=docker_bin)
+        if ms is not None:
+            if lock is not None:
+                with lock:
+                    cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                    if not isinstance(cpu_map, dict):
+                        cpu_map = {}
+                        self._container_cpu_ms_by_worker = cpu_map
+                    cpu_map[worker_id] = cpu_map.get(worker_id, 0) + ms
+            else:
+                cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                if not isinstance(cpu_map, dict):
+                    cpu_map = {}
+                    self._container_cpu_ms_by_worker = cpu_map
+                cpu_map[worker_id] = cpu_map.get(worker_id, 0) + ms
+
+    def collected_container_cpu_ms(self) -> dict[str, int]:
+        """Return cumulative collected container CPU ms per worker."""
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+                return dict(cpu_map) if isinstance(cpu_map, dict) else {}
+        cpu_map = getattr(self, "_container_cpu_ms_by_worker", None)
+        return dict(cpu_map) if isinstance(cpu_map, dict) else {}
+
+    def freeze_trunk(self, reason: str = "frozen", *, pinned_version: str = "") -> None:
         """Immediately reject all further Git push and mutating ref write ops."""
+        tracker = getattr(self, "_write_tracker", None)
+        if tracker is not None:
+            tracker.freeze(reason, pinned_version=pinned_version)
         with self._freeze_lock:
             if not self._trunk_frozen.is_set():
                 self._freeze_reason = str(reason or "frozen")
                 self._trunk_frozen.set()
         srv = self._rpc_server
         if srv is not None:
-            srv.freeze_trunk(reason)
+            if pinned_version:
+                srv.freeze_trunk(reason, pinned_version=pinned_version)
+            else:
+                srv.freeze_trunk(reason)
+
+    def unfreeze_trunk(self) -> None:
+        """Clear trunk freeze (used on B-line Multi-step-SWE step transitions)."""
+        tracker = getattr(self, "_write_tracker", None)
+        if tracker is not None:
+            tracker.unfreeze()
+        with self._freeze_lock:
+            self._freeze_reason = ""
+            self._trunk_frozen.clear()
+        srv = self._rpc_server
+        if srv is not None and callable(getattr(srv, "unfreeze_trunk", None)):
+            srv.unfreeze_trunk()
+
+    def in_flight_trunk_writes(self) -> tuple[dict[str, Any], ...]:
+        """Return currently active trunk-mutating Git RPC writes."""
+        return self._write_tracker.active_writes()
+
+    def acquire_finalize_gate(self) -> FinalizeGateResult:
+        """Atomically block new Git trunk writes and read `bare.git` `refs/heads/main` if 0 writes are in flight."""
+        return self._write_tracker.acquire_finalize_gate(self.current_trunk_version)
+
+    def release_finalize_gate(self) -> None:
+        """Release a pending finalize gate if board finalize validation rejected."""
+        self._write_tracker.release_finalize_gate()
 
     @property
     def is_trunk_frozen(self) -> bool:
-        return self._trunk_frozen.is_set()
+        tracker = getattr(self, "_write_tracker", None)
+        return self._trunk_frozen.is_set() or (tracker is not None and tracker.is_frozen)
 
     @property
     def freeze_reason(self) -> str:
+        tracker = getattr(self, "_write_tracker", None)
         with self._freeze_lock:
-            return self._freeze_reason
+            return self._freeze_reason or (tracker.freeze_reason if tracker is not None else "")
 
     def workspace_prompt(self) -> str:
-        return build_git_workspace_prompt()
+        proto = getattr(self.board, "protocol_mode", BoardProtocol.CLAIM_BOARD)
+        return build_git_workspace_prompt(protocol=proto)
 
     def _init_bare_and_worktrees_repo(self) -> None:
         """Idempotently initialize `bare.git` (trunk `main`) and `worktrees.git` from seed workspace."""
@@ -1305,12 +1552,29 @@ class GitRuntime:
         _run_host_git(["config", "push.default", "upstream"], cwd=wt_dir)
         return wt_dir
 
+    def current_trunk_version(self) -> str:
+        """Return authoritative `bare.git` `refs/heads/main` commit SHA (or empty string if absent)."""
+        if not self.bare_repo_dir.is_dir():
+            return ""
+        return _rev_parse_bare_ref(self.bare_repo_dir, "refs/heads/main") or ""
+
+    def _on_trunk_publish(self, worker_id: str, trunk_version: str, summary: str) -> None:
+        if isinstance(self.board, FreeCollabBoardService):
+            self.board.record_trunk_publish(worker_id, trunk_version, summary=summary)
+
+    def _on_trunk_writes_drained(self, latest_trunk_version: str) -> None:
+        if isinstance(self.board, FreeCollabBoardService):
+            self.board.on_trunk_writes_drained(latest_trunk_version or self.current_trunk_version())
+
     def prepare(self, worker_ids: Sequence[str]) -> None:
         """Initialize or reattach Git bare repo, worktrees, bin dir, and `GitRpcServer`."""
         with self._lock:
             self._closed = False
             self._init_bare_and_worktrees_repo()
             _prepare_git_bin_dir(self.bin_dir, self.native_bin_dir)
+            self.review_root_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(self.review_root_dir, 0o755)
             if self._rpc_server is None:
                 self._rpc_server = GitRpcServer(
                     self.git_rpc_sock,
@@ -1318,16 +1582,23 @@ class GitRuntime:
                     events_log_path=self.events_log_path,
                     bare_repo_dir=self.bare_repo_dir,
                     socket_mode=0o666,
+                    on_trunk_publish=self._on_trunk_publish,
+                    write_tracker=self._write_tracker,
+                    on_trunk_writes_drained=self._on_trunk_writes_drained,
                 ).start()
-                if self._trunk_frozen.is_set():
-                    self._rpc_server.freeze_trunk(self.freeze_reason)
+                if self._trunk_frozen.is_set() or self._write_tracker.is_frozen:
+                    self._rpc_server.freeze_trunk(
+                        self.freeze_reason,
+                        pinned_version=self._write_tracker.pinned_version,
+                    )
             for wid in worker_ids:
                 wt = self._ensure_worker_worktree(wid)
                 self._rpc_server.register_worker(wid, wt)
 
     def compaction_snapshot(self, worker_id: str) -> str:
-        """Return symmetric Git arm compaction snapshot (`git status -s` + `board list`)."""
+        """Return symmetric Git arm compaction snapshot (`git status -s` + board status/list)."""
         wt = self.worktrees_root / worker_id
+        is_free = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
 
         def _git_status() -> str:
             if not wt.is_dir():
@@ -1338,12 +1609,18 @@ class GitRuntime:
             return bounded
 
         def _board_list() -> str:
-            board_resp = dispatch_board_cli(self.board, ["list"], worker_id=worker_id)
+            argv = ["status"] if is_free else ["list"]
+            board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
             raw = board_resp.stdout.strip()
             bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
             return bounded
 
-        return build_git_workspace_snapshot(_git_status, board_list_fn=_board_list)
+        return build_git_workspace_snapshot(
+            _git_status,
+            board_list_fn=_board_list,
+            board_section_title="board status" if is_free else "board list",
+            board_empty_text="(empty board status)" if is_free else "(no board tasks)",
+        )
 
     def start_worker(self, worker_id: str) -> GitWorkerHandle:
         """Start an isolated Docker container mounted onto `worker_id`'s private `git worktree`."""
@@ -1386,22 +1663,36 @@ class GitRuntime:
                         info.workdir_mode, wd_uid, wd_gid, container_uid, container_gid
                     )
 
-            extra_mounts = (
+            is_free_board = getattr(self.board, "protocol_mode", None) == BoardProtocol.FREE_COLLAB
+            worker_board_rpc_dir = self.board_rpc_dir / worker_id
+            effective_board_rpc_dir = (
+                worker_board_rpc_dir if (is_free_board and worker_board_rpc_dir.is_dir()) else self.board_rpc_dir
+            )
+            extra_mount_list = [
                 MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                 MountSpec(source=str(self.git_rpc_dir), target=GIT_RPC_DIR, read_only=False),
-                MountSpec(source=str(self.board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
-            )
+                MountSpec(source=str(effective_board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
+            ]
+            if is_free_board:
+                self.review_root_dir.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(OSError):
+                    os.chmod(self.review_root_dir, 0o755)
+                extra_mount_list.append(
+                    MountSpec(source=str(self.review_root_dir), target=CONTAINER_REVIEW_DIR, read_only=True)
+                )
+            extra_mounts = tuple(extra_mount_list)
             extra_env: dict[str, str] = {
                 "PATH": f"{CONTAINER_BIN_DIR}:{self._image_path}",
                 "PF_WORKER_ID": worker_id,
                 PF_SESSION_ENV: session_id,
                 BOARD_RPC_SOCK_ENV: BOARD_RPC_SOCK,
+                BOARD_PROTOCOL_ENV: "free" if is_free_board else "legacy",
             }
             if effective_home is not None:
                 extra_env["HOME"] = effective_home
 
             ac_mounts = self._seed_info.anti_cheat_mounts if self._seed_info is not None else ()
-            cname = f"tb4-r1-git-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
+            cname = f"{container_prefix_for_run_id(self.run_id)}git-{self.run_id.lower()}-{worker_id}-{os.getpid()}"
             # Sanitize docker container name length/chars.
             cname = "".join(ch if (ch.isalnum() or ch in "._-") else "-" for ch in cname)[:63].strip("-")
 
@@ -1575,6 +1866,7 @@ class GitRuntime:
                 continue
             if handle.is_container_alive():
                 self._reclaim_worker_worktree_on_teardown(handle)
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
@@ -1596,22 +1888,29 @@ class GitRuntime:
                     grant_ownership=None,
                 )
             if not getattr(handle, "_container_stopped", False):
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
                 with contextlib.suppress(Exception):
                     handle.container.remove(force=True)
                 handle._container_stopped = True  # type: ignore[attr-defined]
 
-    def export_trunk(self, dest_dir: Path) -> Path:
-        """Export authoritative `bare.git` `refs/heads/main` cleanly into `dest_dir`."""
+    def materialize_version(self, version: str, dest_dir: Path) -> Path:
+        """Archive an exact commit SHA from `bare.git` cleanly into `dest_dir`."""
         target = Path(dest_dir).resolve()
         if target.exists():
             shutil.rmtree(target)
         target.mkdir(parents=True, exist_ok=True)
         if not self.bare_repo_dir.exists():
             return target
+        clean_ref = str(version or "").strip()
+        if not clean_ref:
+            raise ValueError("Git materialize_version requires a non-empty commit SHA or ref")
+        resolved = _rev_parse_bare_ref(self.bare_repo_dir, f"{clean_ref}^{{commit}}")
+        if not resolved:
+            raise RuntimeError(f"Git commit {clean_ref!r} not found in {self.bare_repo_dir}")
 
         with tempfile.TemporaryFile() as archive_fh:
             proc = subprocess.run(
-                ["git", f"--git-dir={self.bare_repo_dir}", "archive", "--format=tar", "main"],
+                ["git", f"--git-dir={self.bare_repo_dir}", "archive", "--format=tar", resolved],
                 env={
                     **os.environ,
                     "LC_ALL": "C",
@@ -1624,13 +1923,77 @@ class GitRuntime:
             )
             if proc.returncode != 0:
                 raise RuntimeError(
-                    f"Failed to export Git trunk from {self.bare_repo_dir}: "
+                    f"Failed to archive Git commit {resolved} from {self.bare_repo_dir}: "
                     f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
                 )
             archive_fh.seek(0)
             with tarfile.open(fileobj=archive_fh, mode="r:") as tf:
                 tf.extractall(target, filter="tar")
         return target
+
+    def host_review_dir_for_epoch(self, epoch: int) -> Path:
+        return self.review_root_dir / f"epoch-{int(epoch)}"
+
+    def prepare_review_view(self, epoch: int, trunk_version: str) -> tuple[str, str]:
+        """Atomically materialize read-only review snapshot for `(epoch, trunk_version)`."""
+        self.review_root_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(self.review_root_dir, 0o755)
+        staging = self.review_root_dir / f".staging-epoch-{int(epoch)}-{uuid.uuid4().hex[:8]}"
+        final_dir = self.host_review_dir_for_epoch(epoch)
+        try:
+            self.materialize_version(trunk_version, staging)
+            ensure_tree_readable(staging)
+            digest = compute_workspace_manifest_digest(staging) or ""
+            old_dir: Path | None = None
+            if final_dir.exists():
+                old_dir = self.review_root_dir / f".stale-epoch-{int(epoch)}-{uuid.uuid4().hex[:8]}"
+                final_dir.rename(old_dir)
+            staging.rename(final_dir)
+            if old_dir is not None:
+                shutil.rmtree(old_dir, ignore_errors=True)
+            return f"{CONTAINER_REVIEW_DIR}/epoch-{int(epoch)}", digest
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+    def verify_review_view(self, epoch: int, expected_digest: str) -> tuple[bool, str]:
+        """Verify that host review snapshot for `epoch` exists and matches `expected_digest`."""
+        host_dir = self.host_review_dir_for_epoch(epoch)
+        if not host_dir.is_dir():
+            return False, f"review directory missing for epoch {epoch}"
+        actual = compute_workspace_manifest_digest(host_dir)
+        if not actual:
+            return False, f"failed to compute manifest digest for epoch {epoch}"
+        if expected_digest and actual != expected_digest:
+            return False, f"review directory digest mismatch (expected {expected_digest}, actual {actual})"
+        return True, "ok"
+
+    def discard_review_view(self, epoch: int) -> None:
+        """Remove a stale review snapshot directory if its epoch was revoked during preparation."""
+        shutil.rmtree(self.host_review_dir_for_epoch(epoch), ignore_errors=True)
+
+    def export_trunk(self, dest_dir: Path, *, expected_version: str | None = None) -> Path:
+        """Export authoritative `bare.git` `refs/heads/main` (strictly pinning `expected_version` when set)."""
+        target = Path(dest_dir).resolve()
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True, exist_ok=True)
+        if not self.bare_repo_dir.exists():
+            return target
+
+        actual_head = _rev_parse_bare_ref(self.bare_repo_dir, "refs/heads/main")
+        if expected_version is not None and str(expected_version).strip():
+            exp = str(expected_version).strip()
+            if actual_head != exp:
+                raise RuntimeError(
+                    f"Git trunk head mismatch during export: expected {exp}, actual {actual_head}"
+                )
+            ref_to_archive = exp
+        else:
+            ref_to_archive = actual_head or "main"
+
+        return self.materialize_version(ref_to_archive, target)
 
     def checkpoint_state(self) -> None:
         """Ensure all host Git metadata is safely flushed (no-op beyond git atomic refs)."""
@@ -1654,6 +2017,7 @@ class GitRuntime:
         for handle in handles:
             if not getattr(handle, "_container_stopped", False):
                 self._reclaim_worker_worktree_on_teardown(handle)
+                self._record_container_cpu(handle.worker_id, handle.container, docker_bin=handle.docker_bin)
             with contextlib.suppress(Exception):
                 handle.container.remove(force=True)
             handle._container_stopped = True  # type: ignore[attr-defined]

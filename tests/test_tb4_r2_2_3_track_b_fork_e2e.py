@@ -159,7 +159,7 @@ def _create_prefix_checkpoint(tmp_path: Path) -> tuple[Path, Any]:
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 900, "completion_tokens": 180}
             return {"role": "assistant", "content": _mock_five_section_summary()}
@@ -248,7 +248,7 @@ def test_track_b_e2e_symmetric_pf_and_git_fork_recovery_context_and_ledger(tmp_p
             captured_requests.append(parsed["messages"])
             observed["http_status"] = 200
             observed["done"] = True
-            if "当前目标与子单" in parsed["messages"][0]["content"]:
+            if "当前目标与进展" in parsed["messages"][0]["content"]:
                 observed["finish"] = "stop"
                 observed["usage"] = {"prompt_tokens": 500, "completion_tokens": 100}
                 return {"role": "assistant", "content": _mock_five_section_summary()}
@@ -552,7 +552,7 @@ def test_track_b_harbor_adapter_integration_real_containers_and_verifier(tmp_pat
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 800, "completion_tokens": 150}
             return {"role": "assistant", "content": _mock_five_section_summary()}
@@ -690,7 +690,7 @@ def test_track_b_tier3_seed_scratch_and_prefix_scratch_sha256_parity(tmp_path: P
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 600, "completion_tokens": 120}
             return {"role": "assistant", "content": _mock_five_section_summary()}

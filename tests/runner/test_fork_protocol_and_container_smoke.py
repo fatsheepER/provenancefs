@@ -185,7 +185,7 @@ def test_real_zero_python_container_smoke_all_six_tools_and_compaction(tmp_path:
             parsed = json.loads(body)
             observed["http_status"] = 200
             observed["done"] = True
-            if "当前目标与子单" in parsed["messages"][0]["content"]:
+            if "当前目标与进展" in parsed["messages"][0]["content"]:
                 compacted_count += 1
                 observed["finish"] = "stop"
                 observed["usage"] = {"prompt_tokens": 750, "completion_tokens": 160}
@@ -269,7 +269,7 @@ def test_resume_failed_prefix_summary_keeps_exact_boundary(tmp_path: Path, trigg
     def transport(_prov: Provider, _sid: str, body: str, observed: dict[str, Any]) -> dict[str, Any]:
         nonlocal turns
         observed.update(http_status=200, done=True, usage={"prompt_tokens": 100, "completion_tokens": 20})
-        if "当前目标与子单" in json.loads(body)["messages"][0]["content"]:
+        if "当前目标与进展" in json.loads(body)["messages"][0]["content"]:
             summaries.append(body)
             if len(summaries) == 1:
                 observed.update(finish="length", usage={"prompt_tokens": 500, "completion_tokens": 16_384})
@@ -345,7 +345,7 @@ def test_track_b_silent_prefix_6_turns_and_symmetric_git_pf_resume(tmp_path: Pat
         parsed = json.loads(body)
         observed["http_status"] = 200
         observed["done"] = True
-        if "当前目标与子单" in parsed["messages"][0]["content"]:
+        if "当前目标与进展" in parsed["messages"][0]["content"]:
             observed["finish"] = "stop"
             observed["usage"] = {"prompt_tokens": 1_200, "completion_tokens": 220}
             return {"role": "assistant", "content": _mock_five_section_summary()}
@@ -483,7 +483,7 @@ def test_track_b_fork_at_tokens_trigger_and_operator_sovereignty_resume(tmp_path
         observed["http_status"] = 200
         observed["done"] = True
         first_input = parsed["input"][0]["content"]
-        if "当前目标与子单" in first_input:
+        if "当前目标与进展" in first_input:
             observed["finish"] = "stop"
             observed["usage"] = {"input_tokens": 600, "output_tokens": 120}
             return {"role": "assistant", "content": _mock_five_section_summary()}
