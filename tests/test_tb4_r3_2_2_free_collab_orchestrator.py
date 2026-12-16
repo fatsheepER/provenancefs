@@ -189,12 +189,22 @@ class _C11BoardShellWorkspace:
                     check=False,
                     timeout=10.0,
                 )
+                combined_out = proc.stdout + proc.stderr
                 return {
                     "exit_code": proc.returncode,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
+                    "output": combined_out,
+                    "bytes": len(combined_out.encode("utf-8", "replace")),
+                    "truncated": False,
+                    "duration_ms": 1,
                 }
-            return {"exit_code": 0, "stdout": f"ran: {cmd}\n", "stderr": ""}
+            text_out = f"ran: {cmd}\n"
+            return {
+                "exit_code": 0,
+                "output": text_out,
+                "bytes": len(text_out.encode("utf-8")),
+                "truncated": False,
+                "duration_ms": 1,
+            }
         if name == "read_file":
             return {"content": "sample content\n", "path": str(arguments.get("path") or "app.py")}
         if name in ("edit_file", "write_file"):
@@ -523,7 +533,7 @@ def test_two_waiting_on_one_inflight_tool_ready_silence_and_def4_skip_message(
         if wid == "w1" and name == "bash" and "INFLIGHT_WORK" in str(args.get("command") or ""):
             w1_inflight_started.set()
             w1_inflight_release.wait(timeout=5.0)
-            return {"exit_code": 0, "stdout": "build done\n", "stderr": ""}
+            return {"exit_code": 0, "output": "build done\n", "bytes": 11, "truncated": False, "duration_ms": 5}
         if wid == "w2" and name == "write_file":
             w2_trailing_write_executed.set()
             return {"ok": True, "path": "should_not_run.py"}
@@ -822,18 +832,18 @@ def test_t04_t05_t06_t22_lost_wakeup_defenses_cursor_safety_truncation_and_crash
         assert st["phase"] == "complete"
         # Check receipt #2 (T-22 gap delivery): contains first 2 notes AND full long note tail, NOT already-acked msg-3!
         gap_receipt = json.loads(tool_receipts_seen[1])
-        assert "immediate_wakeup" in gap_receipt["stdout"]
-        assert "msg-1 from w1" in gap_receipt["stdout"]
-        assert "msg-2 from w1" in gap_receipt["stdout"]
-        assert "LONG_NOTE_TAIL" in gap_receipt["stdout"]
-        assert "msg-3 from w1" not in gap_receipt["stdout"]
+        assert "immediate_wakeup" in gap_receipt["output"]
+        assert "msg-1 from w1" in gap_receipt["output"]
+        assert "msg-2 from w1" in gap_receipt["output"]
+        assert "LONG_NOTE_TAIL" in gap_receipt["output"]
+        assert "msg-3 from w1" not in gap_receipt["output"]
         # Check receipt #3 (invalid --since): exit 2!
         bad_since_receipt = json.loads(tool_receipts_seen[2])
         assert bad_since_receipt["exit_code"] == 2
         # Check receipt #6 (T-04/T-06): immediate_wakeup with trunk_published pub:10!
         t04_receipt = json.loads(tool_receipts_seen[-1])
-        assert "immediate_wakeup" in t04_receipt["stdout"]
-        assert "pub:10" in t04_receipt["stdout"]
+        assert "immediate_wakeup" in t04_receipt["output"]
+        assert "pub:10" in t04_receipt["output"]
 
         # Verify event_deliveries recorded durable message_id / request_id for long_seq!
         conn = sqlite3.connect(str(db_path))
@@ -867,7 +877,7 @@ def test_t04_t05_t06_t22_lost_wakeup_defenses_cursor_safety_truncation_and_crash
         crash_note = board.post_note("must survive unpersisted crash", worker_id="w1")
         # Call guarded.call directly WITHOUT invoking on_tool_recorded (simulates crash before SQLite commit!).
         raw_res = guarded.call("bash", {"command": "board wait -m 'before crash'"})
-        assert "must survive unpersisted crash" in raw_res["stdout"]
+        assert "must survive unpersisted crash" in raw_res["output"]
         # Discard pending acks without calling acknowledge_events (crash happened before _record_tool commit!).
         guarded.pop_pending_free_board_acks()
         m2_after_crash = board.get_member("w2")
@@ -1220,7 +1230,14 @@ def test_free_collab_010_empty_replies_and_timeout_never_exit_or_imply_ready(
 
     def _on_tool(wid: str, name: str, args: dict[str, Any]) -> dict[str, Any] | None:
         if wid == "w3" and name == "bash" and "SIM_TIMEOUT" in str(args.get("command") or ""):
-            return {"exit_code": 124, "timed_out": True, "stdout": "", "stderr": "Command timed out"}
+            return {
+                "exit_code": 124,
+                "output": "Command timed out",
+                "bytes": 17,
+                "truncated": False,
+                "duration_ms": 1000,
+                "timeout": True,
+            }
         return None
 
     monkeypatch.setattr(
@@ -1757,8 +1774,8 @@ def test_cli_free_collab_launch_and_zero_block_resume_protocol_audit(
     # w3 was ISOLATED before resume and must NEVER be started or sent LLM turns!
     assert "w3" not in started_transport_workers
     assert "w3" not in runtime_box[0].handles
-    # w1 had no session.sqlite3 in this synthetic dir so note: w1 had state=READY in board.sqlite3;
-    # ensure w1 was NOT falsely treated as ISOLATED and w2 converged cleanly to COMPLETED!
+    # w1 was READY before resume (even without session.sqlite3) and must stay parked with 0 LLM turns!
+    assert "w1" not in started_transport_workers
     assert res_resume.run_state.degraded is True
     assert "w3" in res_resume.run_state.isolated_workers
 
@@ -1889,4 +1906,449 @@ def test_t22_resume_redelivers_crashed_wakeup_and_keeps_ready_peer_parked(
     # w2 received the exact unacked event payload in its resumed wakeup prompt and acked it on task persistence!
     assert "CRITICAL_CRASH_RECOVERY_PAYLOAD_42" in w2_first_resumed_user_prompt
     assert w2_acked_at_first_turn_start >= note_seq
+
+
+def test_verifier_f1_real_bash_output_timeout_and_truncated_cli_acking(
+    tmp_path: Path,
+    built_board_binary: Path,
+) -> None:
+    """Finding #1 regression: verify real `host_loop.py` bash receipt schema (`output`, `timeout`,
+    `truncated`) properly acks normal `board status`/`board wait` deliveries (so `board wait`
+    parks instead of spinning), never acks on `timeout=True`, and records `truncated_seqs` without
+    advancing `last_acked_seq` when container bash output has `truncated=True`.
+    """
+    from pf_runner.host_loop import run_session as _real_run_session
+    from pf_runner.orchestrator import _LivenessGuardedWorkspace
+
+    db_path = tmp_path / "board.sqlite3"
+    rpc_dir = tmp_path / "board-rpc"
+    with (
+        FreeCollabBoardService(db_path, worker_ids=("w1", "w2"), initial_trunk_version="pub:0") as board,
+        PerWorkerBoardRpcPool(board, rpc_dir, ("w1", "w2")).start() as pool,
+    ):
+        n1 = board.post_note("REAL_OUTPUT_NOTE_1", worker_id="w1")
+        n2 = board.post_note("TIMEOUT_NOTE_2", worker_id="w1")
+        n3 = board.post_note("TRUNCATED_NOTE_3", worker_id="w1")
+
+        # 1. Timeout receipt (`timeout=True`) MUST NOT ack staged deliveries!
+        w2_sock = pool.socket_path_for("w2")
+
+        def _timeout_override(_wid: str, name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+            if name == "bash" and "SIM_BOARD_TIMEOUT" in str(args.get("command") or ""):
+                # Dispatch real `board status` so CLI staging occurs, then return timeout receipt!
+                res = _C11BoardShellWorkspace("w2", built_board_binary, w2_sock).call(
+                    "bash", {"command": "board status --full"}
+                )
+                return {**res, "exit_code": 0, "timeout": True}
+            if name == "bash" and "SIM_BOARD_TRUNC" in str(args.get("command") or ""):
+                res = _C11BoardShellWorkspace("w2", built_board_binary, w2_sock).call(
+                    "bash", {"command": "board status --full"}
+                )
+                return {**res, "exit_code": 0, "truncated": True}
+            return None
+
+        inner_ws = _C11BoardShellWorkspace(
+            "w2",
+            built_board_binary,
+            w2_sock,
+            on_tool_call=_timeout_override,
+        )
+        guarded = _LivenessGuardedWorkspace(inner_ws, lambda: True, board=board, worker_id="w2")
+
+        def _on_tool_rec(call_meta: dict[str, Any], result: dict[str, Any]) -> None:
+            bundle = guarded.pop_pending_free_board_acks()
+            if not bundle:
+                return
+            stdout_truncated = bool(call_meta.get("tier1_truncated")) or bool(
+                isinstance(result, dict) and result.get("truncated")
+            )
+            ev_seqs = tuple(bundle.get("delivered_event_seqs") or ())
+            trunc_seqs = tuple(bundle.get("truncated_seqs") or ())
+            if stdout_truncated:
+                all_trunc = tuple(sorted({*ev_seqs, *trunc_seqs}))
+                if all_trunc:
+                    board.acknowledge_events(
+                        "w2",
+                        (),
+                        message_id=str(call_meta.get("call_id") or ""),
+                        request_id=str(call_meta.get("logical_id") or ""),
+                        truncated_seqs=all_trunc,
+                    )
+            elif ev_seqs or trunc_seqs:
+                board.acknowledge_events(
+                    "w2",
+                    ev_seqs,
+                    message_id=str(call_meta.get("call_id") or ""),
+                    request_id=str(call_meta.get("logical_id") or ""),
+                    truncated_seqs=trunc_seqs,
+                )
+
+        step = 0
+
+        def _transport(_prov: Provider, _sid: str, _body: str, observed: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            nonlocal step
+            observed["done"] = True
+            observed["usage"] = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            step += 1
+            if step == 1:
+                return _tool_call_msg("c-timeout", "bash", {"command": "SIM_BOARD_TIMEOUT"})
+            if step == 2:
+                # After timeout, cursor MUST still be 0!
+                m2 = board.get_member("w2")
+                assert m2 is not None and m2.last_acked_seq == 0
+                return _tool_call_msg("c-trunc", "bash", {"command": "SIM_BOARD_TRUNC"})
+            if step == 3:
+                # After container-level `truncated=True`, cursor MUST still be 0!
+                m2 = board.get_member("w2")
+                assert m2 is not None and m2.last_acked_seq == 0
+                return _tool_call_msg("c-real-status", "bash", {"command": "board status --full"})
+            if step == 4:
+                # Normal real `output` receipt MUST have acked all 3 notes!
+                m2 = board.get_member("w2")
+                assert m2 is not None and m2.last_acked_seq >= n3.event_seq
+                # Subsequent `board wait` MUST park in WAITING (NOT spin in immediate_wakeup)!
+                return _tool_call_msg("c-wait", "bash", {"command": 'board wait -m "park after real output ack"'})
+            return _text_msg("done")
+
+        st = _real_run_session(
+            tmp_path / "sess-f1",
+            _mock_provider(),
+            guarded,
+            task="test real output acking",
+            transport=_transport,
+            wait=lambda _s: None,
+            finish_after_tool=lambda _r: (
+                (m := board.get_member("w2")) is not None and m.state == MemberLogicalState.WAITING
+            ),
+            on_tool_recorded=_on_tool_rec,
+        )
+        assert st["phase"] == "complete"
+        m2_end = board.get_member("w2")
+        assert m2_end is not None
+        assert m2_end.state == MemberLogicalState.WAITING
+        assert m2_end.last_acked_seq >= max(n1.event_seq, n2.event_seq, n3.event_seq)
+
+
+def test_verifier_f2_verifier_assigned_and_all_waiting_break_render_all_acked_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    built_board_binary: Path,
+) -> None:
+    """Finding #2 regression:
+    - READY `w2` stays parked while `w1` emits `trunk_published` + a long note (>500 chars).
+    - `w3` (original verifier) dies -> `w2` promoted to `VERIFYING`.
+    - Both the `trunk_published` event and the FULL note body MUST appear verbatim in `w2`'s
+      persisted `session.sqlite3` wakeup message before `w2.last_acked_seq` advances!
+    - Also verifies `_build_free_collab_wakeup_prompt` renders unacked events & `has_more` hint
+      on `all_waiting_break`.
+    """
+    from pf_runner.free_board import FreeWakeupResult
+    from pf_runner.orchestrator import _build_free_collab_wakeup_prompt, _rendered_wakeup_ack_seqs
+
+    # Unit check on `all_waiting_break` rendering + strict ack intersection invariant:
+    fake_ev = {
+        "seq": 17,
+        "worker_id": "w1",
+        "action": "note",
+        "detail": {"body": "UNREAD_BEFORE_ALL_WAITING_BREAK_TOKEN"},
+    }
+    brk_wake = FreeWakeupResult(
+        woken=True,
+        reason="all_waiting_break",
+        events=(fake_ev,),
+        delivered_event_seqs=(17, 99),  # 99 not rendered -> MUST NOT be acked!
+        has_more=True,
+        next_unread_seq=18,
+        all_waiting_nudges=1,
+    )
+    brk_prompt = _build_free_collab_wakeup_prompt(
+        brk_wake,
+        worker_id="w2",
+        board_snapshot="phase: running",
+        max_all_waiting_nudges=3,
+    )
+    assert "UNREAD_BEFORE_ALL_WAITING_BREAK_TOKEN" in brk_prompt
+    assert "seq #18" in brk_prompt
+    assert _rendered_wakeup_ack_seqs(brk_wake) == (17,)
+
+    # Full end-to-end orchestrator repro of Finding #2:
+    task_dir = _make_fake_task_dir(tmp_path)
+    spec = _make_fake_spec(task_dir)
+    run_dir = tmp_path / "run-f2-verifier-events"
+    runtime_box: list[_FakeFreeRuntime] = []
+
+    monkeypatch.setattr(
+        orch_mod,
+        "PFRuntime",
+        _make_runtime_factory(runtime_box, board_bin=built_board_binary, initial_trunk="pub:1"),
+    )
+
+    orch_ref: list[MultiWorkerOrchestrator] = []
+    long_note_body = "CRITICAL_LONG_NOTE_HEAD_" + ("X" * 520) + "_CRITICAL_LONG_NOTE_TAIL"
+    w2_verifying_prompt = ""
+    w2_persisted_before_ack_ok = False
+    w1_emitted_events = threading.Event()
+    w3_killed = threading.Event()
+    turns: dict[str, int] = {"w1": 0, "w2": 0, "w3": 0}
+
+    def _wait_until(pred: Callable[[], bool], timeout: float = 5.0) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def _transport_for(wid: str) -> Callable[..., dict[str, Any]]:
+        def _send(_prov: Provider, _sid: str, body: str, observed: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            nonlocal w2_verifying_prompt, w2_persisted_before_ack_ok
+            observed["done"] = True
+            observed["usage"] = {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40}
+            turns[wid] += 1
+            step = turns[wid]
+            msgs = json.loads(body)["messages"]
+            last_user = next((str(m["content"]) for m in reversed(msgs) if m.get("role") == "user"), "")
+            board = orch_ref[0]._board
+            assert isinstance(board, FreeCollabBoardService)
+            rt = runtime_box[0]
+
+            if wid == "w1":
+                if step == 1:
+                    # w1 declares READY first so w2 has higher ready_seq and inherits epoch 2 when w3 dies!
+                    return _tool_call_msg("w1-r1", "bash", {"command": 'board ready -m "w1 ready first"'})
+                return _tool_call_msg("w1-noop", "bash", {"command": "board status"})
+
+            if wid == "w2":
+                if step == 1:
+                    assert _wait_until(
+                        lambda: (m1 := board.get_member("w1")) is not None and m1.state == MemberLogicalState.READY,
+                        timeout=5.0,
+                    )
+                    return _tool_call_msg("w2-r1", "bash", {"command": 'board ready -m "w2 ready second"'})
+                # Woken by reassignment to VERIFYING epoch 2 after w3 died!
+                w2_verifying_prompt = last_user
+                # Check persisted session.sqlite3 actually contains the full wakeup message!
+                sdb = run_dir / "workers" / "w2" / "session.sqlite3"
+                conn = sqlite3.connect(str(sdb))
+                try:
+                    raw_ckpt = conn.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()[0]
+                    w2_persisted_before_ack_ok = (
+                        long_note_body in raw_ckpt and "pub:2" in raw_ckpt and "w3 shipped pub2" in raw_ckpt
+                    )
+                finally:
+                    conn.close()
+                return _tool_call_msg("w2-fin2", "bash", {"command": 'board finalize --epoch 2 -m "verified all"'})
+
+            # wid == "w3": while w2 is READY and parked, emits pub:2 + long note, wins epoch 1, then dies!
+            if step == 1:
+                assert _wait_until(
+                    lambda: (
+                        (m1 := board.get_member("w1")) is not None
+                        and m1.state == MemberLogicalState.READY
+                        and (m2 := board.get_member("w2")) is not None
+                        and m2.state == MemberLogicalState.READY
+                    ),
+                    timeout=5.0,
+                )
+                rt.simulate_publish("w3", "pub:2", summary="w3 shipped pub2")
+                board.post_note(long_note_body, worker_id="w3")
+                w1_emitted_events.set()
+                return _tool_call_msg("w3-r1", "bash", {"command": 'board ready -m "w3 last ready"'})
+            # Kill w3 container while w3 is VERIFYING epoch 1!
+            rt.handles["w3"].alive = False
+            w3_killed.set()
+            return _tool_call_msg("w3-dead", "bash", {"command": "echo dead"})
+
+        return _send
+
+    cfg = RunConfig(
+        task_dir=task_dir,
+        arm=Arm.PF,
+        run_dir=run_dir,
+        run_id="TB4-R3-2.2-f2-n3-PF-001",
+        provider=_mock_provider(),
+        mode=RunMode.FREE_COLLAB,
+        workers_count=3,
+        wall_timeout_sec=20,
+        skip_verifier=True,
+        watchdog_interval_sec=0.02,
+        transport_factory=_transport_for,
+        wait=lambda _s: None,
+    )
+    orch = MultiWorkerOrchestrator(cfg, adapter=_FakeAdapter(spec))
+    orch_ref.append(orch)
+    res = orch.run()
+
+    assert res.run_state.status == RunStatus.COMPLETED
+    assert w3_killed.is_set()
+    assert res.run_state.acceptance_epoch == 2
+    assert long_note_body in w2_verifying_prompt
+    assert "pub:2" in w2_verifying_prompt
+    assert "w3 shipped pub2" in w2_verifying_prompt
+    assert w2_persisted_before_ack_ok is True
+
+
+def test_verifier_f3_f4_peer_events_backoff_review_dir_and_resume_wake_without_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    built_board_binary: Path,
+) -> None:
+    """Findings #3 & #4 regressions:
+    - Finding #3:
+      (a) Peer board events emitted while a member gives empty replies NEVER reset its
+          `consecutive_empty_replies` backoff counter (scoped to `board.max_event_id(worker_id)`).
+      (b) Empty-reply continuation while `VERIFYING` includes the epoch's `review_dir`.
+    - Finding #4:
+      On `--resume` when `w1` is `READY` in `board.sqlite3` with NO `session.sqlite3`, `w1` stays
+      parked (0 turns) until `w2` wakes it via `board wake w1`; upon wakeup, `w1` receives BOTH
+      the initial task prompt and the wakeup payload, and acks the wake event strictly on persistence.
+    """
+    from pf_runner.orchestrator import _build_free_collab_empty_reply_prompt
+
+    # Part A (Finding #3): verify `max_event_id(worker_id)` is per-worker AND `review_dir` renders on VERIFYING.
+    db_path = tmp_path / "f3-board.sqlite3"
+    with FreeCollabBoardService(db_path, worker_ids=("w1", "w2"), initial_trunk_version="pub:1") as b:
+        w2_ev_before = b.max_event_id("w2")
+        b.post_note("peer w1 noise", worker_id="w1")
+        assert b.max_event_id("w2") == w2_ev_before
+        assert b.max_event_id("w1") > w2_ev_before
+        b.declare_ready("w1", summary="w1 ready")
+        b.declare_ready("w2", summary="w2 ready")
+        b.set_review_view_ready(1, review_dir="/e2e_workspace/review/epoch-1", manifest_digest="abc123")
+        ep = b.get_acceptance_epoch(1)
+        assert ep is not None and ep.review_dir == "/e2e_workspace/review/epoch-1"
+        cont = _build_free_collab_empty_reply_prompt(
+            worker_id="w2",
+            member_state=MemberLogicalState.VERIFYING,
+            summary=b.summary(),
+            notices=(),
+            board_snapshot="phase: verifying",
+            review_dir=ep.review_dir,
+        )
+        assert "/e2e_workspace/review/epoch-1" in cont
+
+    # Part B (Finding #3 backoff + Finding #4 `--resume` READY w1 without session.sqlite3 woken by peer w2):
+    task_dir = _make_fake_task_dir(tmp_path)
+    spec = _make_fake_spec(task_dir)
+    resume_dir = tmp_path / "run-f3-f4-resume"
+    with FreeCollabBoardService(
+        resume_dir / BOARD_DB_FILENAME,
+        worker_ids=("w1", "w2", "w3"),
+        initial_trunk_version="pub:2",
+    ) as b:
+        b.declare_ready("w1", summary="w1 ready prior to resume")
+
+    runtime_box: list[_FakeFreeRuntime] = []
+    monkeypatch.setattr(
+        orch_mod,
+        "PFRuntime",
+        _make_runtime_factory(runtime_box, board_bin=built_board_binary, initial_trunk="pub:2"),
+    )
+
+    orch_ref: list[MultiWorkerOrchestrator] = []
+    turns: dict[str, int] = {"w1": 0, "w2": 0, "w3": 0}
+    w1_first_prompt = ""
+    w1_acked_on_first_turn = 0
+    w2_empty_timestamps: list[float] = []
+    w2_in_step1 = threading.Event()
+    w3_emitted_peer_event = threading.Event()
+    w2_woke_w1 = threading.Event()
+    w1_re_ready = threading.Event()
+
+    def _wait_until(pred: Callable[[], bool], timeout: float = 5.0) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def _transport_for(wid: str) -> Callable[..., dict[str, Any]]:
+        def _send(_prov: Provider, _sid: str, body: str, observed: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            nonlocal w1_first_prompt, w1_acked_on_first_turn
+            observed["done"] = True
+            observed["usage"] = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+            turns[wid] += 1
+            step = turns[wid]
+            msgs = json.loads(body)["messages"]
+            last_user = next((str(m["content"]) for m in reversed(msgs) if m.get("role") == "user"), "")
+            board = orch_ref[0]._board
+            assert isinstance(board, FreeCollabBoardService)
+
+            if wid == "w3":
+                # Emit a non-waking peer board event (`MEMBER_READY`) right during w2's step-1 empty reply
+                # so global `board.max_event_id()` advances while `w2` has zero own progress!
+                assert w2_in_step1.wait(timeout=5.0)
+                w3_emitted_peer_event.set()
+                return _tool_call_msg("w3-r1", "bash", {"command": 'board ready -m "w3 ready peer event"'})
+
+            if wid == "w2":
+                if step == 1:
+                    global_before = board.max_event_id()
+                    w2_in_step1.set()
+                    assert w3_emitted_peer_event.wait(timeout=5.0)
+                    assert _wait_until(lambda: board.max_event_id() > global_before, timeout=5.0)
+                    w2_empty_timestamps.append(time.monotonic())
+                    return _text_msg("w2 empty 1")
+                if step == 2:
+                    w2_empty_timestamps.append(time.monotonic())
+                    return _text_msg("w2 empty 2")
+                if step == 3:
+                    w2_empty_timestamps.append(time.monotonic())
+                    # Before waking w1, w1 MUST have taken 0 turns!
+                    assert turns["w1"] == 0
+                    w2_woke_w1.set()
+                    return _tool_call_msg("w2-wake", "bash", {"command": 'board wake w1 -m "WAKE_NO_SESSION_TOKEN"'})
+                if step == 4:
+                    assert w1_re_ready.wait(timeout=5.0)
+                    assert _wait_until(
+                        lambda: (m1 := board.get_member("w1")) is not None and m1.state == MemberLogicalState.READY,
+                        timeout=5.0,
+                    )
+                    return _tool_call_msg("w2-r", "bash", {"command": 'board ready -m "w2 ready"'})
+                return _tool_call_msg("w2-fin", "bash", {"command": 'board finalize --epoch 1 -m "f3 f4 ok"'})
+
+            # wid == "w1": woken from READY despite having no saved session.sqlite3!
+            assert w2_woke_w1.is_set()
+            w1_first_prompt = last_user
+            m1 = board.get_member("w1")
+            assert m1 is not None
+            w1_acked_on_first_turn = m1.last_acked_seq
+            w1_re_ready.set()
+            return _tool_call_msg("w1-r2", "bash", {"command": 'board ready -m "w1 reworked"'})
+
+        return _send
+
+    cfg = RunConfig(
+        task_dir=task_dir,
+        arm=Arm.PF,
+        run_dir=resume_dir,
+        run_id="TB4-R3-2.2-f34-n3-PF-001",
+        provider=_mock_provider(),
+        mode=RunMode.FREE_COLLAB,
+        workers_count=3,
+        wall_timeout_sec=20,
+        empty_reply_backoff_sec=0.05,
+        resume=True,
+        skip_verifier=True,
+        watchdog_interval_sec=0.02,
+        transport_factory=_transport_for,
+        wait=lambda _s: None,
+    )
+    orch = MultiWorkerOrchestrator(cfg, adapter=_FakeAdapter(spec))
+    orch_ref.append(orch)
+    res = orch.run()
+
+    assert res.run_state.status == RunStatus.COMPLETED
+    assert turns["w3"] == 1
+    assert turns["w1"] == 1
+    # Finding #3: backoff between empty reply 1->2 (~0.05s) and 2->3 (~0.10s) held despite w3's peer event!
+    gap1 = w2_empty_timestamps[1] - w2_empty_timestamps[0]
+    gap2 = w2_empty_timestamps[2] - w2_empty_timestamps[1]
+    assert gap1 >= 0.04 and gap2 >= 0.08, f"Expected exponential backoff (~0.05s, ~0.10s), got {gap1:.3f}s, {gap2:.3f}s"
+    # Finding #4: w1 received BOTH original task instructions AND the wake reason, and acked on persistence!
+    assert spec.instruction_text in w1_first_prompt
+    assert "WAKE_NO_SESSION_TOKEN" in w1_first_prompt
+    assert w1_acked_on_first_turn > 0
+
 

@@ -1304,9 +1304,16 @@ class FreeCollabBoardService:
             row = self._conn.execute("SELECT * FROM acceptance_epochs WHERE epoch = ?", (epoch,)).fetchone()
             return _row_to_epoch(row) if row is not None else None
 
-    def max_event_id(self) -> int:
+    def max_event_id(self, worker_id: str | None = None) -> int:
         with self._lock:
-            return self._latest_event_seq_in_tx()
+            if worker_id is None:
+                return self._latest_event_seq_in_tx()
+            clean_worker = self._validate_worker(worker_id)
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM events WHERE worker_id = ?",
+                (clean_worker,),
+            ).fetchone()
+            return int(row["max_id"] or 0) if row is not None else 0
 
     def list_events(self, *, after_seq: int = 0, limit: int = 1000) -> list[FreeBoardEvent]:
         with self._lock:

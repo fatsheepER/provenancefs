@@ -98,6 +98,7 @@ from pf_runner.contracts import (
 )
 from pf_runner.free_board import (
     FreeBoardSummary,
+    _format_event_oneliner,
     _format_status_text,
 )
 from pf_runner.git_runtime import GitRuntime
@@ -565,6 +566,30 @@ def _build_free_collab_initial_prompt(
     return build_free_collab_task_prompt(spec, workers_count=workers_count)
 
 
+def _format_wakeup_events_block(wake: FreeWakeupResult) -> str:
+    """Format every event in `wake.events` in full plus unread backlog hint when `has_more`."""
+    parts: list[str] = []
+    if wake.events:
+        ev_lines = [f"- {_format_event_oneliner(ev)}" for ev in wake.events]
+        parts.append("New board events:\n" + "\n".join(ev_lines))
+    if wake.has_more and wake.next_unread_seq is not None:
+        parts.append(
+            f"Additional unread events remain starting at seq #{wake.next_unread_seq} "
+            "(inspect with `board status --since <seq> --full` or `board wait`)."
+        )
+    return "\n\n".join(parts)
+
+
+def _rendered_wakeup_ack_seqs(wake: FreeWakeupResult) -> tuple[int, ...]:
+    """Return strictly the `delivered_event_seqs` whose full event payload was rendered in `wake.events`."""
+    rendered_seqs = {
+        int(ev.get("seq") or ev.get("id") or 0)
+        for ev in wake.events
+        if isinstance(ev, dict)
+    }
+    return tuple(int(s) for s in wake.delivered_event_seqs if int(s) > 0 and int(s) in rendered_seqs)
+
+
 def _build_free_collab_wakeup_prompt(
     wake: FreeWakeupResult,
     *,
@@ -580,20 +605,30 @@ def _build_free_collab_wakeup_prompt(
         if isinstance(item, dict) and str(item.get("message") or "").strip()
     ]
     notice_block = ("\n".join(f"[BOARD NOTICE] {line}" for line in notice_texts) + "\n\n") if notice_texts else ""
+    events_block = _format_wakeup_events_block(wake)
+    events_prefix = f"{events_block}\n\n" if events_block else ""
 
     if wake.reason == "all_waiting_break":
-        return notice_block + build_free_collab_all_waiting_nudge_prompt(
-            nudge_count=wake.all_waiting_nudges,
-            max_nudges=max_all_waiting_nudges,
-            board_snapshot=board_snapshot,
+        return (
+            notice_block
+            + events_prefix
+            + build_free_collab_all_waiting_nudge_prompt(
+                nudge_count=wake.all_waiting_nudges,
+                max_nudges=max_all_waiting_nudges,
+                board_snapshot=board_snapshot,
+            )
         )
 
     if wake.reason == "verifier_assigned":
-        return notice_block + build_free_collab_review_prompt(
-            epoch=wake.acceptance_epoch or 0,
-            bound_trunk=wake.bound_trunk_version,
-            review_dir=wake.review_dir,
-            board_snapshot=board_snapshot,
+        return (
+            notice_block
+            + events_prefix
+            + build_free_collab_review_prompt(
+                epoch=wake.acceptance_epoch or 0,
+                bound_trunk=wake.bound_trunk_version,
+                review_dir=wake.review_dir,
+                board_snapshot=board_snapshot,
+            )
         )
 
     base = build_free_collab_wakeup_prompt(
@@ -618,6 +653,7 @@ def _build_free_collab_empty_reply_prompt(
     summary: FreeBoardSummary,
     notices: Sequence[dict[str, Any]],
     board_snapshot: str,
+    review_dir: str | None = None,
 ) -> str:
     """Build neutral continuation prompt after a plain-text / empty reply (anti-implicit-ready)."""
     notice_lines = [
@@ -631,6 +667,7 @@ def _build_free_collab_empty_reply_prompt(
         review_prompt = build_free_collab_review_prompt(
             epoch=summary.acceptance_epoch,
             bound_trunk=summary.bound_trunk_version,
+            review_dir=review_dir,
             board_snapshot=board_snapshot,
         )
         return (
@@ -828,11 +865,15 @@ class _LivenessGuardedWorkspace:
                 delivered_seqs: list[int] = []
                 truncated_seqs: list[int] = []
                 stdout_notice_ids: list[int] = []
+                bash_output = out.get("output")
+                if bash_output is None:
+                    bash_output = out.get("stdout")
+                bash_timed_out = bool(out.get("timeout")) or bool(out.get("timed_out"))
                 bash_stdout_ok = (
                     name == "bash"
                     and int(out.get("exit_code", -1)) == 0
-                    and not bool(out.get("timed_out"))
-                    and bool(str(out.get("stdout") or "").strip())
+                    and not bash_timed_out
+                    and bool(str(bash_output or "").strip())
                 )
                 if bash_stdout_ok and staged:
                     for item in staged:
@@ -2347,7 +2388,7 @@ class MultiWorkerOrchestrator:
 
                 # 1. Explicit WAITING or READY event-driven parking (0 LLM polling, 0 busy-spin).
                 if (
-                    prompt_sent
+                    (prompt_sent or self.config.resume)
                     and not has_unfinished_saved_session
                     and member.state in (MemberLogicalState.WAITING, MemberLogicalState.READY)
                 ):
@@ -2414,7 +2455,7 @@ class MultiWorkerOrchestrator:
 
                 # 2. Construct prompt (simultaneous kickoff, unfinished resume, event wakeup, or neutral continuation).
                 if (
-                    prompt_sent
+                    (prompt_sent or self.config.resume)
                     and not has_unfinished_saved_session
                     and pending_wakeup is None
                     and member.state in (MemberLogicalState.WORKING, MemberLogicalState.VERIFYING)
@@ -2447,11 +2488,30 @@ class MultiWorkerOrchestrator:
                 task_prompt: str | None
                 pinned_ctx: str | None = None
                 if not prompt_sent:
-                    task_prompt = _build_free_collab_initial_prompt(
+                    base_initial = _build_free_collab_initial_prompt(
                         self.spec,
                         workers_count=self.config.workers_count,
                     )
-                    pinned_ctx = build_pinned_task_context(task_prompt)
+                    pinned_ctx = build_pinned_task_context(base_initial)
+                    if pending_wakeup is not None:
+                        wake_obj = pending_wakeup
+                        pending_wakeup = None
+                        ack_event_seqs = _rendered_wakeup_ack_seqs(wake_obj)
+                        ack_notice_ids = tuple(
+                            int(n["id"])
+                            for n in wake_obj.notices
+                            if isinstance(n, dict) and int(n.get("id") or 0) > 0
+                        )
+                        snap_notes = 3 if wake_obj.reason == "all_waiting_break" else 10
+                        wake_text = _build_free_collab_wakeup_prompt(
+                            wake_obj,
+                            worker_id=worker_id,
+                            board_snapshot=self._render_compact_board_snapshot(notes_limit=snap_notes),
+                            max_all_waiting_nudges=self.config.max_all_waiting_nudges,
+                        )
+                        task_prompt = f"{base_initial.rstrip()}\n\n## Resumed Wakeup Context\n{wake_text}"
+                    else:
+                        task_prompt = base_initial
                     prompt_sent = True
                 elif has_unfinished_saved_session:
                     logger.info(
@@ -2465,7 +2525,7 @@ class MultiWorkerOrchestrator:
                 elif pending_wakeup is not None:
                     wake_obj = pending_wakeup
                     pending_wakeup = None
-                    ack_event_seqs = tuple(int(s) for s in wake_obj.delivered_event_seqs if int(s) > 0)
+                    ack_event_seqs = _rendered_wakeup_ack_seqs(wake_obj)
                     ack_notice_ids = tuple(
                         int(n["id"])
                         for n in wake_obj.notices
@@ -2485,12 +2545,20 @@ class MultiWorkerOrchestrator:
                         for n in pending_notices
                         if isinstance(n, dict) and int(n.get("id") or 0) > 0
                     )
+                    bs_now = board.summary()
+                    active_ep = (
+                        board.get_acceptance_epoch(bs_now.acceptance_epoch)
+                        if bs_now.acceptance_epoch > 0
+                        else None
+                    )
+                    review_dir = (active_ep.review_dir or None) if active_ep is not None else None
                     task_prompt = _build_free_collab_empty_reply_prompt(
                         worker_id=worker_id,
                         member_state=member.state,
-                        summary=board.summary(),
+                        summary=bs_now,
                         notices=pending_notices,
                         board_snapshot=self._render_compact_board_snapshot(),
+                        review_dir=review_dir,
                     )
 
                 remaining_wall = max(0.0, wall_deadline - time.monotonic())
@@ -2509,7 +2577,7 @@ class MultiWorkerOrchestrator:
                 self._update_worker_snapshot(worker_id, status=active_status, clear_pause=True)
 
                 last_tool_before = guarded_ws.activity_snapshot().get("last_tool_finished_mono")
-                board_event_before = board.max_event_id()
+                board_event_before = board.max_event_id(worker_id)
                 task_persisted_fired = False
                 tools_recorded_in_session = 0
 
@@ -2696,7 +2764,7 @@ class MultiWorkerOrchestrator:
                     made_progress = (
                         tools_recorded_in_session > 0
                         or guarded_ws.activity_snapshot().get("last_tool_finished_mono") != last_tool_before
-                        or board.max_event_id() > board_event_before
+                        or board.max_event_id(worker_id) > board_event_before
                     )
                     if made_progress:
                         consecutive_empty_replies = 0
