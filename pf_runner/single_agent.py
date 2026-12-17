@@ -114,6 +114,7 @@ from pf_runner.git_runtime import (
     GitRpcServer,
     _chown_container_paths_best_effort,
     _chown_worktree_owner_best_effort,
+    _configure_relative_worktrees,
     _copy_seed_without_git,
     _run_host_git,
     _worker_git_env,
@@ -431,6 +432,7 @@ def _init_git_single_workspace(
         _run_host_git(["branch", "-D", "main"], cwd=worktrees_repo_dir, check=False)
         _run_host_git(["config", "pull.rebase", "false"], cwd=worktrees_repo_dir)
         _run_host_git(["config", "push.default", "upstream"], cwd=worktrees_repo_dir)
+        _configure_relative_worktrees(worktrees_repo_dir)
 
     wt_dir = worktrees_root / worker_id
     branch_name = f"worker/{worker_id}"
@@ -1828,7 +1830,7 @@ class _SingleAgentRunner:
                     seed_dir,
                     existing_state=bare_repo_dir.exists(),
                 )
-                bare_repo_dir, _wt_repo_dir, wt_dir = _init_git_single_workspace(
+                bare_repo_dir, worktrees_repo_dir, wt_dir = _init_git_single_workspace(
                     git_state_dir,
                     seed_dir,
                     slug=self.spec.slug,
@@ -1874,6 +1876,9 @@ class _SingleAgentRunner:
                         container_workdir=self.spec.workdir,
                         events_log_path=events_log_path,
                         bare_repo_dir=bare_repo_dir,
+                        git_state_dir=git_state_dir,
+                        worktrees_repo_dir=worktrees_repo_dir,
+                        run_dir=self.run_dir,
                         socket_mode=0o666,
                     ).start()
                     git_rpc_server.register_worker(self.worker_id, wt_dir)

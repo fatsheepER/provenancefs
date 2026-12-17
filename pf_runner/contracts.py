@@ -280,10 +280,32 @@ def collect_repo_git_metadata(repo_root: Path = _DEFAULT_REPO_ROOT) -> tuple[str
     commit_short = "unknown"
     dirty = False
 
+    sealed_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+        and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+    sealed_env.update(
+        {
+            "LC_ALL": "C",
+            "LANG": "C",
+            "LANGUAGE": "C",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_EDITOR": "true",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ATTR_NOSYSTEM": "1",
+            "XDG_CONFIG_HOME": "/dev/null",
+        }
+    )
+
     try:
         head_proc = subprocess.run(
-            ["git", "rev-parse", "--short=7", "HEAD"],
+            ["git", "-c", "safe.directory=*", "rev-parse", "--short=7", "HEAD"],
             cwd=str(resolved),
+            env=sealed_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -298,8 +320,10 @@ def collect_repo_git_metadata(repo_root: Path = _DEFAULT_REPO_ROOT) -> tuple[str
 
     try:
         status_proc = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "-c", "safe.directory=*", "status", "--porcelain"],
             cwd=str(resolved),
+            env=sealed_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5.0,

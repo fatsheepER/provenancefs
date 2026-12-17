@@ -127,6 +127,8 @@ from pf_runner.git_runtime import (
     GIT_STATE_DIRNAME,
     GitRpcServer,
     _chown_container_paths_best_effort,
+    _clean_git_env,
+    _configure_relative_worktrees,
     _copy_seed_without_git,
     _run_host_git,
     _worker_git_env,
@@ -724,6 +726,7 @@ def _setup_git_worktree_from_checkpoint(
         _run_host_git(["branch", "-D", "main"], cwd=worktrees_repo_dir, check=False)
         _run_host_git(["config", "pull.rebase", "false"], cwd=worktrees_repo_dir)
         _run_host_git(["config", "push.default", "upstream"], cwd=worktrees_repo_dir)
+        _configure_relative_worktrees(worktrees_repo_dir)
 
     branch_name = f"worker/{worker_id}"
     if not (wt_dir.is_dir() and (wt_dir / ".git").exists()):
@@ -2395,27 +2398,53 @@ def resume_fork(
             copy_workspace_tree(ckpt_ws, ws_dir)
             if init_separate_git_dir:
                 git_dir = out_dir / "git-repo.git"
-                env = {
-                    **os.environ,
-                    "GIT_DIR": str(git_dir),
-                    "GIT_WORK_TREE": str(ws_dir),
-                    "GIT_AUTHOR_NAME": "ProvenanceFS",
-                    "GIT_AUTHOR_EMAIL": "pf@local",
-                    "GIT_COMMITTER_NAME": "ProvenanceFS",
-                    "GIT_COMMITTER_EMAIL": "pf@local",
-                }
-                subprocess.run(["git", "init", "--quiet"], env=env, check=True, capture_output=True)
-                subprocess.run(["git", "add", "-A"], env=env, check=True, capture_output=True)
+                env = _clean_git_env(
+                    {
+                        "GIT_DIR": str(git_dir),
+                        "GIT_WORK_TREE": str(ws_dir),
+                        "GIT_AUTHOR_NAME": "ProvenanceFS",
+                        "GIT_AUTHOR_EMAIL": "pf@local",
+                        "GIT_COMMITTER_NAME": "ProvenanceFS",
+                        "GIT_COMMITTER_EMAIL": "pf@local",
+                    }
+                )
                 subprocess.run(
-                    ["git", "commit", "--allow-empty", "--quiet", "-m", "track-b fork checkpoint"],
+                    ["git", "-c", "safe.directory=*", "init", "--quiet"],
                     env=env,
+                    stdin=subprocess.DEVNULL,
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "-c", "safe.directory=*", "add", "-A"],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "-c", "safe.directory=*", "commit", "--allow-empty", "--quiet", "-m", "track-b fork checkpoint"],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
                     check=True,
                     capture_output=True,
                 )
 
                 def _git_status_sep() -> str:
                     proc = subprocess.run(
-                        ["git", "--git-dir", str(git_dir), "--work-tree", str(ws_dir), "status", "-s"],
+                        [
+                            "git",
+                            "-c",
+                            "safe.directory=*",
+                            "--git-dir",
+                            str(git_dir),
+                            "--work-tree",
+                            str(ws_dir),
+                            "status",
+                            "-s",
+                        ],
+                        env=_clean_git_env(),
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
                         timeout=15.0,
@@ -3426,7 +3455,7 @@ def run_fork_arm(
             wt_candidate = git_state_dir / "worktrees" / worker_id
             if resume and wt_candidate.is_dir() and (wt_candidate / ".git").exists():
                 reused_existing_workspace = True
-            bare_repo_dir, _wt_repo_dir, wt_dir = _setup_git_worktree_from_checkpoint(
+            bare_repo_dir, worktrees_repo_dir, wt_dir = _setup_git_worktree_from_checkpoint(
                 ckpt_dir, manifest, git_state_dir, worker_id=worker_id
             )
             _prepare_git_fork_bin_dir(bin_dir, native_bins, install_git_shim=run_in_docker)
@@ -3452,6 +3481,9 @@ def run_fork_arm(
                     container_workdir=effective_workdir,
                     events_log_path=events_log_path,
                     bare_repo_dir=bare_repo_dir,
+                    git_state_dir=git_state_dir,
+                    worktrees_repo_dir=worktrees_repo_dir,
+                    run_dir=out_dir,
                     socket_mode=0o666,
                 ).start()
                 git_rpc_server.register_worker(worker_id, wt_dir)
