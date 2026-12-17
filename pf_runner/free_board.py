@@ -64,7 +64,8 @@ FREE_BOARD_SUBCOMMANDS: tuple[str, ...] = (
 _FREE_BOARD_SUBCOMMAND_SET = frozenset(FREE_BOARD_SUBCOMMANDS)
 _ATTACHMENT_FLAGS = frozenset({"--file", "--attach", "--attachment", "-f", "-a"})
 DEFAULT_STATUS_NOTES_LIMIT = 10
-DEFAULT_NOTE_PREVIEW_CHARS = 200
+DEFAULT_STATUS_EVENTS_LIMIT = 10
+DEFAULT_NOTE_PREVIEW_CHARS = DEFAULT_BOARD_NOTE_MAX_CHARS
 DEFAULT_WAIT_BATCH_LIMIT = 10
 FREE_BOARD_VERSION = "0.2.0"
 
@@ -86,6 +87,20 @@ class FreeBoardEventAction(StrEnum):
     STEP_OPENED = "step_opened"
     FINALIZE_ATTEMPT = "finalize_attempt"
     FINALIZED = "finalized"
+
+
+_NON_NOTE_KEY_EVENT_ACTIONS: tuple[str, ...] = (
+    str(FreeBoardEventAction.TRUNK_PUBLISHED),
+    str(FreeBoardEventAction.WAKE),
+    str(FreeBoardEventAction.MEMBER_ISOLATED),
+    str(FreeBoardEventAction.STEP_OPENED),
+    str(FreeBoardEventAction.FINALIZED),
+    str(FreeBoardEventAction.VERIFIER_ASSIGNED),
+    str(FreeBoardEventAction.VERIFIER_REVOKED),
+    str(FreeBoardEventAction.ALL_WAITING_BREAK),
+)
+_NON_NOTE_KEY_EVENT_ACTION_SET = frozenset(_NON_NOTE_KEY_EVENT_ACTIONS)
+_NON_NOTE_KEY_EVENT_PLACEHOLDERS = ",".join("?" for _ in _NON_NOTE_KEY_EVENT_ACTIONS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,6 +641,55 @@ def _format_event_oneliner(ev: dict[str, Any]) -> str:
         trunk = str(ev.get("trunk_version") or "")
         return f"#{seq} finalized by {actor} (epoch={epoch}, trunk={trunk})"
     return f"#{seq} {action} by {actor}"
+
+
+def _format_event_compact_summary(ev: dict[str, Any]) -> str:
+    """Return a concise single-line summary for `events[K]{seq,action,worker,summary}:`."""
+    action = str(ev.get("action") or "")
+    detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+    if action == str(FreeBoardEventAction.TRUNK_PUBLISHED):
+        trunk = str(ev.get("trunk_version") or detail.get("trunk_version") or "").strip()
+        summary = str(detail.get("summary") or "").strip()
+        if trunk and summary:
+            return f"{trunk}: {summary}"
+        return trunk or summary or "-"
+    if action == str(FreeBoardEventAction.WAKE):
+        target = str(ev.get("target_worker_id") or "").strip()
+        reason = str(detail.get("reason") or "").strip()
+        if target and reason:
+            return f"->{target}: {reason}"
+        if target:
+            return f"->{target}"
+        return reason or "-"
+    if action == str(FreeBoardEventAction.MEMBER_ISOLATED):
+        reason = str(detail.get("reason") or "").strip() or "isolated"
+        pub = str(detail.get("last_published_trunk") or "none").strip()
+        drafts = int(detail.get("unpublished_draft_count") or 0)
+        return f"{reason} (last_published={pub}; unpublished_drafts={drafts})"
+    if action == str(FreeBoardEventAction.VERIFIER_ASSIGNED):
+        target = str(ev.get("target_worker_id") or "").strip()
+        epoch = ev.get("acceptance_epoch")
+        trunk = str(ev.get("trunk_version") or "").strip() or "none"
+        return f"target={target} epoch={epoch} trunk={trunk}"
+    if action == str(FreeBoardEventAction.VERIFIER_REVOKED):
+        epoch = ev.get("acceptance_epoch")
+        reason = str(detail.get("reason") or "").strip()
+        return f"epoch={epoch} ({reason})" if reason else f"epoch={epoch}"
+    if action == str(FreeBoardEventAction.ALL_WAITING_BREAK):
+        target = str(ev.get("target_worker_id") or "").strip()
+        nudges = detail.get("all_waiting_nudges")
+        return f"target={target} nudge={nudges}"
+    if action == str(FreeBoardEventAction.STEP_OPENED):
+        step = ev.get("step_index")
+        step_name = str(detail.get("step_name") or "").strip()
+        return f"step={step} ({step_name})" if step_name else f"step={step}"
+    if action == str(FreeBoardEventAction.FINALIZED):
+        epoch = ev.get("acceptance_epoch")
+        trunk = str(ev.get("trunk_version") or "").strip() or "none"
+        summary = str(detail.get("summary") or "").strip()
+        base = f"epoch={epoch} trunk={trunk}"
+        return f"{base}: {summary}" if summary else base
+    return "-"
 
 
 # ---------------------------------------------------------------------------
@@ -1427,6 +1491,28 @@ class FreeCollabBoardService:
             if len(bucket) > 64:
                 del bucket[:-64]
 
+    def _staged_cli_seen_in_current_tool(self, worker_id: str) -> tuple[set[int], set[int]]:
+        """Return `(delivered_event_seqs, stdout_notice_ids)` already printed in the current tool call."""
+        with self._lock:
+            items = self._staged_cli_deliveries.get(worker_id, ())
+            delivered: set[int] = set()
+            truncated: set[int] = set()
+            notice_ids: set[int] = set()
+            for item in items:
+                for s in item.get("delivered_event_seqs") or ():
+                    seq_val = int(s)
+                    if seq_val > 0:
+                        delivered.add(seq_val)
+                for s in item.get("truncated_seqs") or ():
+                    seq_val = int(s)
+                    if seq_val > 0:
+                        truncated.add(seq_val)
+                for nid in item.get("stdout_notice_ids") or ():
+                    nid_val = int(nid)
+                    if nid_val > 0:
+                        notice_ids.add(nid_val)
+            return delivered - truncated, notice_ids
+
     def peek_worker_notices(self, worker_id: str) -> list[dict[str, Any]]:
         """Return undelivered `worker_notices` without marking them delivered yet."""
         clean_worker = self._validate_worker(worker_id)
@@ -1754,6 +1840,7 @@ class FreeCollabBoardService:
         *,
         worker_id: str | None = None,
         notes_limit: int = DEFAULT_STATUS_NOTES_LIMIT,
+        events_limit: int | None = None,
         since_seq: int | None = None,
         full: bool = False,
         record_call: bool = True,
@@ -1766,6 +1853,17 @@ class FreeCollabBoardService:
                 code="invalid_notes_limit",
                 exit_code=2,
             )
+        if events_limit is not None and events_limit < 0:
+            raise FreeBoardError(
+                f"invalid events_limit value '{events_limit}' (must be >= 0 integer)",
+                code="invalid_events_limit",
+                exit_code=2,
+            )
+        effective_events_limit = (
+            events_limit
+            if events_limit is not None
+            else (notes_limit if notes_limit > 0 else DEFAULT_STATUS_EVENTS_LIMIT)
+        )
 
         probed_trunk, inflight = self._probe_runtime_trunk_and_inflight()
         clean_worker = self._validate_worker(worker_id) if worker_id else None
@@ -1808,6 +1906,22 @@ class FreeCollabBoardService:
 
                 members = self._list_members_in_tx()
 
+                unread_count = 0
+                earliest_unread_seq: int | None = None
+                unacked: list[FreeBoardEvent] = []
+                unacked_by_seq: dict[int, FreeBoardEvent] = {}
+                unacked_notes: list[FreeBoardEvent] = []
+                unacked_non_note_events: list[FreeBoardEvent] = []
+                if clean_worker is not None:
+                    member_row = next((m for m in members if m.worker_id == clean_worker), None)
+                    last_acked = member_row.last_acked_seq if member_row is not None else 0
+                    unacked = self._relevant_events_in_tx(clean_worker, after_seq=last_acked, only_unacked=True)
+                    unread_count = len(unacked)
+                    earliest_unread_seq = unacked[0].id if unacked else None
+                    unacked_by_seq = {e.id: e for e in unacked}
+                    unacked_notes = [e for e in unacked if e.action == str(FreeBoardEventAction.NOTE)]
+                    unacked_non_note_events = [e for e in unacked if e.action != str(FreeBoardEventAction.NOTE)]
+
                 notes_total_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM notes").fetchone()
                 notes_total = int(notes_total_row["cnt"] or 0) if notes_total_row is not None else 0
 
@@ -1823,6 +1937,13 @@ class FreeCollabBoardService:
                     note_rows = self._conn.execute(
                         "SELECT * FROM notes WHERE event_seq > ? ORDER BY event_seq ASC LIMIT ?",
                         (since_seq, notes_limit),
+                    ).fetchall()
+                elif clean_worker is not None and unacked_notes:
+                    # Strictly advance from the oldest unacked note forward (never stall `last_acked_seq`).
+                    notes_matching_total = notes_total
+                    note_rows = self._conn.execute(
+                        "SELECT * FROM notes WHERE event_seq >= ? ORDER BY event_seq ASC LIMIT ?",
+                        (unacked_notes[0].id, notes_limit),
                     ).fetchall()
                 else:
                     notes_matching_total = notes_total
@@ -1858,22 +1979,56 @@ class FreeCollabBoardService:
                         }
                     )
 
-                has_more = notes_matching_total > len(formatted_notes) or bool(truncated_seqs)
-                unread_count = 0
-                earliest_unread_seq: int | None = None
-                delivered_event_seqs: list[int] = []
+                # Non-`note` key events (all 8 relevant non-note event types for member, or team-level for host).
+                all_non_note_rows = self._conn.execute(
+                    f"SELECT * FROM events WHERE action IN ({_NON_NOTE_KEY_EVENT_PLACEHOLDERS}) ORDER BY id ASC",
+                    _NON_NOTE_KEY_EVENT_ACTIONS,
+                ).fetchall()
                 if clean_worker is not None:
-                    member_row = next((m for m in members if m.worker_id == clean_worker), None)
-                    last_acked = member_row.last_acked_seq if member_row is not None else 0
-                    unacked = self._relevant_events_in_tx(clean_worker, after_seq=last_acked, only_unacked=True)
-                    unread_count = len(unacked)
-                    earliest_unread_seq = unacked[0].id if unacked else None
-                    unacked_by_seq = {e.id: e for e in unacked}
-                    delivered_event_seqs = [s for s in full_note_seqs if s in unacked_by_seq]
-                    # Record pending/truncated delivery hints (never auto-ack!).
-                    shown_relevant = [
-                        n["seq"] for n in formatted_notes if int(n["seq"]) in unacked_by_seq
+                    relevant_non_note_events = [
+                        ev
+                        for ev in (_row_to_event(r) for r in all_non_note_rows)
+                        if is_relevant_event_for_member(clean_worker, ev)
                     ]
+                else:
+                    relevant_non_note_events = [_row_to_event(r) for r in all_non_note_rows]
+                events_total = len(relevant_non_note_events)
+
+                if effective_events_limit == 0:
+                    selected_events: list[FreeBoardEvent] = []
+                    events_matching_total = 0
+                elif since_seq is not None:
+                    after_since_events = [ev for ev in relevant_non_note_events if ev.id > since_seq]
+                    events_matching_total = len(after_since_events)
+                    selected_events = after_since_events[:effective_events_limit]
+                elif clean_worker is not None and unacked_non_note_events:
+                    events_matching_total = len(unacked_non_note_events)
+                    selected_events = unacked_non_note_events[:effective_events_limit]
+                else:
+                    events_matching_total = events_total
+                    selected_events = relevant_non_note_events[-effective_events_limit:]
+
+                formatted_events: list[dict[str, Any]] = []
+                for ev in selected_events:
+                    ev_dict = _format_event_summary_dict(ev)
+                    ev_dict["summary"] = _format_event_compact_summary(ev_dict)
+                    formatted_events.append(ev_dict)
+
+                delivered_event_seqs: list[int] = []
+                has_more_unread = False
+                if clean_worker is not None:
+                    delivered_note_seqs = [s for s in full_note_seqs if s in unacked_by_seq]
+                    delivered_non_note_seqs = [
+                        int(ev["seq"]) for ev in formatted_events if int(ev["seq"]) in unacked_by_seq
+                    ]
+                    delivered_event_seqs = sorted({*delivered_note_seqs, *delivered_non_note_seqs})
+                    # Record pending/truncated delivery hints (never auto-ack!).
+                    shown_relevant = sorted(
+                        {
+                            *(int(n["seq"]) for n in formatted_notes if int(n["seq"]) in unacked_by_seq),
+                            *(int(ev["seq"]) for ev in formatted_events if int(ev["seq"]) in unacked_by_seq),
+                        }
+                    )
                     if shown_relevant:
                         self._record_pending_deliveries_in_tx(
                             clean_worker,
@@ -1881,8 +2036,14 @@ class FreeCollabBoardService:
                             truncated_seqs=[s for s in truncated_seqs if s in unacked_by_seq],
                             now=now,
                         )
-                    if unread_count > len(delivered_event_seqs):
-                        has_more = True
+                    has_more_unread = unread_count > len(delivered_event_seqs)
+                    has_more = has_more_unread
+                else:
+                    has_more = (
+                        notes_matching_total > len(formatted_notes)
+                        or events_matching_total > len(formatted_events)
+                        or bool(truncated_seqs)
+                    )
 
                 self._conn.execute("COMMIT")
 
@@ -1911,6 +2072,10 @@ class FreeCollabBoardService:
                     "notes": formatted_notes,
                     "notes_shown": len(formatted_notes),
                     "notes_total": notes_total,
+                    "events": formatted_events,
+                    "events_shown": len(formatted_events),
+                    "events_total": events_total,
+                    "has_more_unread": has_more_unread,
                     "has_more": has_more,
                     "truncated_seqs": truncated_seqs,
                     "unread_count": unread_count,
@@ -2054,13 +2219,21 @@ class FreeCollabBoardService:
                 # Explicit `--since N` may look back, never skip past unacked events.
                 check_cursor = min(since_seq, member.last_acked_seq) if since_seq is not None else member.last_acked_seq
 
+                # Consult in-memory staged CLI deliveries from earlier commands in the SAME tool call
+                # (e.g. `board status; board wait`) ONLY for this bounce check — NEVER write DB ack early.
+                staged_delivered_seqs, staged_notice_ids = self._staged_cli_seen_in_current_tool(clean_worker)
+
                 # Always include unacked gaps after `check_cursor`, plus any lookback range
                 # `[since_seq + 1 .. last_acked_seq]` if explicit lookback was requested.
-                unacked_events = self._relevant_events_in_tx(
-                    clean_worker,
-                    after_seq=check_cursor,
-                    only_unacked=True,
-                )
+                unacked_events = [
+                    ev
+                    for ev in self._relevant_events_in_tx(
+                        clean_worker,
+                        after_seq=check_cursor,
+                        only_unacked=True,
+                    )
+                    if ev.id not in staged_delivered_seqs
+                ]
                 lookback_events: list[FreeBoardEvent] = []
                 if since_seq is not None and since_seq < member.last_acked_seq:
                     all_since = self._relevant_events_in_tx(
@@ -2075,7 +2248,11 @@ class FreeCollabBoardService:
 
                 combined_by_id = {e.id: e for e in (*lookback_events, *unacked_events)}
                 missed_events = [combined_by_id[k] for k in sorted(combined_by_id)]
-                pending_notices = self._undelivered_notices_in_tx(clean_worker)
+                pending_notices = [
+                    n
+                    for n in self._undelivered_notices_in_tx(clean_worker)
+                    if int(n.get("id") or 0) not in staged_notice_ids
+                ]
 
                 if missed_events or pending_notices:
                     # Defense 1 hit: refuse to sleep, stay/return to WORKING, deliver full batch.
@@ -4185,31 +4362,37 @@ def format_free_help_text(
     if subcmd == str(FreeBoardAction.STATUS):
         return (
             "usage: board [status] [--notes <N>] [--since <seq>] [--full] [--json]\n"
-            "description: Show collaboration phase, member states, acceptance epoch, and recent team notes.\n"
+            "description: Show collaboration phase, member states, full notes, key events, and review state.\n"
             "flags:\n"
             f"  --notes <N>    Max notes to show (default {DEFAULT_STATUS_NOTES_LIMIT})\n"
-            "  --since <seq>  Show notes after event sequence <seq>\n"
-            f"  --full         Show complete note bodies without {DEFAULT_NOTE_PREVIEW_CHARS}-char preview truncation\n"
-            "  --json         Output structured JSON\n"
+            "  --since <seq>  Show notes and key events after event sequence <seq>\n"
+            "  --full         Keep full note bodies (default already shows valid notes in full)\n"
+            "  --json         Output structured JSON (always full)\n"
             "examples:\n"
             "  board\n"
-            "  board status --notes 20 --full\n"
+            "  board status --notes 20\n"
             "  board status --since 12 --json\n"
         )
     if subcmd == str(FreeBoardAction.NOTE):
         return (
             'usage: board note "<message>" [--json]\n'
+            '       board note -m "<message>" [--json]\n'
             f"description: Broadcast a short attachment-free team note (max {max_note_chars} chars). Wakes WAITING peers.\n"
+            "flags:\n"
+            "  -m, --message <text>  Note message (alternative to positional argument)\n"
+            "  --json                Output structured JSON\n"
             "examples:\n"
             '  board note "Parser API updated; unit tests green"\n'
-            '  board note "Investigating timeout in solver" --json\n'
+            '  board note -m "Investigating timeout in solver" --json\n'
         )
     if subcmd == str(FreeBoardAction.WAIT):
         return (
             'usage: board wait [-m "<reason>"] [--since <seq>] [--json]\n'
-            f"description: Pause polling until a peer note, trunk publish, wake, or phase change arrives "
+            f"description: Non-blocking state-transition command that returns immediately "
             f"(optional -m reason, max {max_note_chars} chars).\n"
-            "  Returns immediately without sleeping if unread relevant events already exist.\n"
+            "  If unread relevant events exist, returns them immediately while staying `working`.\n"
+            "  Otherwise switches to `waiting` and the host suspends the session until a new relevant event arrives\n"
+            "  (no need to wrap with `timeout` or write `sleep` polling loops).\n"
             "examples:\n"
             '  board wait -m "waiting for peer trunk publish"\n'
             "  board wait --since 10 --json\n"
@@ -4249,9 +4432,9 @@ def format_free_help_text(
         "usage: board [--json] <subcommand> [args...]\n"
         "description: Attachment-free peer communication and readiness board\n"
         "subcommands:\n"
-        "  status    Show team phase, member states, and recent notes (default with no args)\n"
-        f'  note      Broadcast a short team message (max {max_note_chars} chars)\n'
-        "  wait      Pause until new team notes, trunk updates, or wake signals arrive\n"
+        "  status    Show team phase, member states, full notes, key events, and review state (default)\n"
+        f"  note      Broadcast a short team message via arg or `-m` (max {max_note_chars} chars)\n"
+        "  wait      Non-blocking transition to `waiting` (returns immediately; host pauses until next event)\n"
         "  ready     Declare your deliverables are published or dropped\n"
         "  wake      Wake a peer (or `all`) back to working and revoke active acceptance\n"
         "  finalize  Confirm bound trunk snapshot for `--epoch <N>` and finish\n"
@@ -4429,19 +4612,39 @@ def _format_status_text(state: dict[str, Any]) -> str:
         if notes_total > len(notes):
             lines.append(f"notes_showing: {len(notes)} of {notes_total} total")
 
+    events: list[dict[str, Any]] = state.get("events") or []
+    events_total = int(state.get("events_total", len(events)))
+    if events:
+        lines.append(f"events[{len(events)}]{{seq,action,worker,summary}}:")
+        for ev in events:
+            ev_summary = str(ev.get("summary") or _format_event_compact_summary(ev))
+            lines.append(
+                f"  {ev['seq']},{_toon_cell(str(ev.get('action') or ''))},"
+                f"{_toon_cell(str(ev.get('worker_id') or ''))},{_toon_cell(ev_summary)}"
+            )
+        if events_total > len(events):
+            lines.append(f"events_showing: {len(events)} of {events_total} total")
+
     unread_cnt = int(state.get("unread_count", 0))
     earliest_unread = state.get("earliest_unread_seq")
-    if unread_cnt > 0 or state.get("has_more"):
+    has_more_unread = bool(state.get("has_more_unread", False))
+    if unread_cnt > 0 or has_more_unread:
         unread_parts = [f"unread: {unread_cnt}"]
         if earliest_unread is not None:
             unread_parts.append(f"earliest_seq: {earliest_unread}")
-        if state.get("has_more"):
-            unread_parts.append("has_more: true")
-        lines.append(" (" .join([unread_parts[0], ", ".join(unread_parts[1:])]) + ")" if len(unread_parts) > 1 else unread_parts[0])
+        if has_more_unread:
+            unread_parts.append("has_more_unread: true")
+        lines.append(
+            f"{unread_parts[0]} ({', '.join(unread_parts[1:])})"
+            if len(unread_parts) > 1
+            else unread_parts[0]
+        )
 
     help_hints: list[str] = []
     if state.get("truncated_seqs") and earliest_unread is not None:
         help_hints.append(f"Run `board status --since {max(0, earliest_unread - 1)} --full` to see complete messages")
+    elif has_more_unread:
+        help_hints.append("Run `board status` again to read remaining unread items")
     elif notes_total > len(notes):
         help_hints.append(f"Run `board status --notes {notes_total}` to see earlier notes")
 
@@ -4620,7 +4823,7 @@ def dispatch_free_collab_cli(
                 worker_id=auth_worker,
                 notes_limit=notes_limit,
                 since_seq=since_seq,
-                full="full" in opts,
+                full=("full" in opts) or json_mode,
                 record_call=True,
             )
             status_review_epoch = (
@@ -4651,18 +4854,18 @@ def dispatch_free_collab_cli(
             resp = _format_ok_json(state) if json_mode else RpcResponseFrame(exit_code=0, stdout=_format_status_text(state))
 
         elif subcmd == str(FreeBoardAction.NOTE):
-            pos, _opts = _parse_free_subcommand_args(
+            pos, opts = _parse_free_subcommand_args(
                 "note",
                 sub_args,
-                value_flags={},
-                valid_flags_help="--json",
+                value_flags={"-m": "message", "--message": "message"},
+                valid_flags_help='-m "<message>", --json',
                 forbid_attachments=True,
             )
-            if not pos:
+            if pos and "message" in opts:
                 raise FreeBoardError(
-                    "message is required for `note`",
-                    help_text=f'Run `board note "<message>"` (max {board.max_note_chars} chars)',
-                    code="missing_note",
+                    'pass either a positional message or `-m "<message>"`, not both',
+                    help_text=f'Run `board note "<message>"` or `board note -m "<message>"` (max {board.max_note_chars} chars)',
+                    code="unexpected_args",
                     exit_code=2,
                 )
             if len(pos) > 1:
@@ -4672,8 +4875,16 @@ def dispatch_free_collab_cli(
                     code="unexpected_args",
                     exit_code=2,
                 )
+            if not pos and "message" not in opts:
+                raise FreeBoardError(
+                    "message is required for `note`",
+                    help_text=f'Run `board note "<message>"` or `board note -m "<message>"` (max {board.max_note_chars} chars)',
+                    code="missing_note",
+                    exit_code=2,
+                )
+            raw_msg = pos[0] if pos else opts.get("message", "")
             actor = _require_auth_worker("note")
-            note = board.post_note(pos[0], worker_id=actor)
+            note = board.post_note(raw_msg, worker_id=actor)
             if json_mode:
                 resp = _format_ok_json({"note": note.to_dict()})
             else:
@@ -4743,7 +4954,10 @@ def dispatch_free_collab_cli(
                 reason_txt = f' — "{res["wait_reason"]}"' if res.get("wait_reason") else ""
                 resp = RpcResponseFrame(
                     exit_code=0,
-                    stdout=f"wait: {actor} (waiting, since_seq {res['wait_since_seq']}){reason_txt}\n",
+                    stdout=(
+                        f"wait: {actor} parked (waiting, since_seq {res['wait_since_seq']}); "
+                        f"session will pause until next event{reason_txt}\n"
+                    ),
                 )
 
         elif subcmd == str(FreeBoardAction.READY):
@@ -4926,18 +5140,32 @@ def dispatch_free_collab_cli(
                     ),
                 )
 
-        # Deliver queued notices on non-wait commands (wait returns them directly without consuming prematurely).
+        # Peek queued notices on non-wait commands and stage them for post-persistence ack in `_on_tool_recorded`.
         if subcmd != str(FreeBoardAction.WAIT) and auth_worker:
-            notices = board.consume_worker_notices(auth_worker)
-            resp = _apply_notices_to_response(resp, notices, json_mode=json_mode)
-        return resp
-    except FreeBoardError as err:
-        resp = _format_error_response(err, json_mode=json_mode)
-        if err.exit_code == 1 and worker_id and err.code != "worker_identity_mismatch":
-            with contextlib.suppress(FreeBoardError):
-                notices = board.consume_worker_notices(worker_id)
+            _, already_staged_notice_ids = board._staged_cli_seen_in_current_tool(auth_worker)
+            notices = [
+                n
+                for n in board.peek_worker_notices(auth_worker)
+                if int(n.get("id") or 0) not in already_staged_notice_ids
+            ]
+            if notices:
+                notice_ids = [int(n["id"]) for n in notices if isinstance(n, dict) and int(n.get("id") or 0) > 0]
+                if notice_ids:
+                    board._stage_cli_delivery(
+                        auth_worker,
+                        {
+                            "subcmd": subcmd,
+                            "delivered_event_seqs": [],
+                            "truncated_seqs": [],
+                            "stdout_notice_ids": notice_ids,
+                        },
+                    )
                 resp = _apply_notices_to_response(resp, notices, json_mode=json_mode)
         return resp
+    except FreeBoardError as err:
+        # Never prematurely consume `worker_notices` on error: orchestrator attaches undelivered
+        # notices to `out["board_notice"]` and persists acks only in `_on_tool_recorded`.
+        return _format_error_response(err, json_mode=json_mode)
     except Exception as exc:  # pragma: no cover - defensive guard
         err = FreeBoardError(
             f"internal board error: {exc}",

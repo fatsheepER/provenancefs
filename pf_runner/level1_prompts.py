@@ -95,10 +95,13 @@ def build_shared_collaboration_boundary(
         f"You are one of {peers_phrase}. Each has a private workspace at `{clean_workdir}`. "
         "Deliver one shared trunk. You may divide work, overlap, review, or wait. "
         "Keep deliverables in the workspace. Team messages carry text only.\n\n"
-        "- `board status` shows members, recent notes and review status. Use `--full` for full text.\n"
-        f'- `board note "<message>"` broadcasts a short text message (<= {DEFAULT_BOARD_NOTE_MAX_CHARS} chars; '
-        "same limit for `-m`).\n"
-        '- `board wait [-m "<reason>"]` pauses until a relevant event. Waiting does not declare readiness.\n'
+        "- `board status` shows members, full notes, key events, and review state.\n"
+        f'- `board note "<message>"` (or `board note -m "<message>"`) broadcasts a short text message '
+        f"(<= {DEFAULT_BOARD_NOTE_MAX_CHARS} chars; same limit for `-m`).\n"
+        '- `board wait [-m "<reason>"]` is a non-blocking state-transition command that returns immediately: '
+        "if unread events exist, it returns them and keeps you `working`; otherwise it switches you to `waiting` "
+        "and the host pauses your session until a new relevant event arrives (do not wrap with `timeout` or "
+        "write `sleep` polling loops). Waiting does not declare readiness.\n"
         '- `board ready [-m "<summary>"]` declares your intended changes published or set aside. '
         "Only you can declare yourself ready.\n"
         '- `board wake <worker|all> -m "<reason>"` requests help or rework and revokes the current review.\n'
