@@ -40,7 +40,7 @@ from pf_runner.contracts import (
     RunStatus,
     utc_now_iso,
 )
-from pf_runner.git_runtime import GIT_STATE_DIRNAME
+from pf_runner.git_runtime import GIT_STATE_DIRNAME, _clean_git_env
 from pf_runner.trunk_gate import compute_workspace_manifest_digest
 
 _CLI_FAMILIES = frozenset({"git", "board", "pf"})
@@ -1029,7 +1029,9 @@ def _git_rev_parse(git_dir: Path, ref: str = "HEAD") -> str | None:
         return None
     try:
         proc = subprocess.run(
-            ["git", f"--git-dir={git_dir}", "rev-parse", ref],
+            ["git", "-c", "safe.directory=*", f"--git-dir={git_dir}", "rev-parse", ref],
+            env=_clean_git_env(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=4.0,

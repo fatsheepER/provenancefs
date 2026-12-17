@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import shutil
 import socket
 import stat
@@ -32,7 +33,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -86,8 +87,31 @@ GIT_EVENTS_FILENAME = "events.jsonl"
 GIT_RPC_DIR = "/e2e_workspace/git-rpc"
 GIT_RPC_SOCK = f"{GIT_RPC_DIR}/git.sock"
 GIT_SHIM_MARKER = "__pf_git__"
+GIT_RPC_REMOTE_URI = "git-rpc://origin/main.git"
+GIT_CONTAINER_STATE_DIR = "/git"
+GIT_CONTAINER_WORKTREES_REPO_DIR = "/git/worktrees.git"
 _DEFAULT_CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
+_BINARY_STDOUT_GIT_SUBCOMMANDS = frozenset(
+    {
+        "archive",
+        "bundle",
+        "pack-objects",
+        "fast-export",
+        "cat-file",
+        "hash-object",
+    }
+)
+_LOGICAL_URI_SKIP_REWRITE_SUBCOMMANDS = frozenset({"commit", "tag", "notes"})
+_HOST_GIT_VERSION_CACHE: tuple[int, int] | None = None
+_HOST_GIT_CONFIG_STRIP_KEYS = frozenset(
+    {
+        "GIT_CONFIG",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    }
+)
 _MUTATING_GIT_SUBCOMMANDS = frozenset(
     {
         "fetch",
@@ -298,6 +322,89 @@ def _read_jsonl_line(conn: socket.socket, *, max_bytes: int = MAX_RPC_REQUEST_BY
             raise ValueError(f"RPC request frame exceeds {max_bytes} bytes")
 
 
+def _clean_git_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a host `git` subprocess environment sealed against global/system host config."""
+    merged = dict(os.environ)
+    for key in list(merged):
+        if key in _HOST_GIT_CONFIG_STRIP_KEYS or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            merged.pop(key, None)
+    merged.update(
+        {
+            "LC_ALL": "C",
+            "LANG": "C",
+            "LANGUAGE": "C",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_EDITOR": "true",
+        }
+    )
+    if extra:
+        merged.update(extra)
+    merged["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    merged["GIT_CONFIG_NOSYSTEM"] = "1"
+    merged["GIT_ATTR_NOSYSTEM"] = "1"
+    merged["XDG_CONFIG_HOME"] = "/dev/null"
+    return merged
+
+
+def _parse_git_version_output(raw: str) -> tuple[int, int]:
+    """Parse `(major, minor)` from `git --version` output, or `(0, 0)` if unparseable."""
+    match = re.search(r"\b(\d+)\.(\d+)(?:\.\d+)?\b", raw or "")
+    if not match:
+        return (0, 0)
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _detect_host_git_version() -> tuple[int, int]:
+    """Return cached `(major, minor)` of host `git`, or `(0, 0)` if unavailable."""
+    global _HOST_GIT_VERSION_CACHE
+    if _HOST_GIT_VERSION_CACHE is not None:
+        return _HOST_GIT_VERSION_CACHE
+    try:
+        proc = subprocess.run(
+            ["git", "--version"],
+            env=_clean_git_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            check=False,
+        )
+        ver = _parse_git_version_output(proc.stdout or proc.stderr) if proc.returncode == 0 else (0, 0)
+    except (OSError, subprocess.SubprocessError):
+        ver = (0, 0)
+    _HOST_GIT_VERSION_CACHE = ver
+    return ver
+
+
+def _configure_relative_worktrees(worktrees_repo_dir: Path) -> bool:
+    """Enable `worktree.useRelativePaths true` when host Git >= 2.48; degrade gracefully otherwise."""
+    ver = _detect_host_git_version()
+    if ver < (2, 48):
+        logger.warning(
+            "Host git %d.%d < 2.48 does not support worktree.useRelativePaths; "
+            "continuing with default absolute worktree metadata.",
+            ver[0],
+            ver[1],
+        )
+        return False
+    proc = _run_host_git(
+        ["config", "worktree.useRelativePaths", "true"],
+        cwd=worktrees_repo_dir,
+        check=False,
+    )
+    if proc.returncode != 0:
+        logger.warning(
+            "Failed to enable worktree.useRelativePaths in %s (rc=%d): %s",
+            worktrees_repo_dir,
+            proc.returncode,
+            (proc.stderr or proc.stdout).strip(),
+        )
+        return False
+    return True
+
+
 def _run_host_git(
     argv: Sequence[str],
     *,
@@ -307,15 +414,7 @@ def _run_host_git(
     check: bool = True,
     raw_bytes: bool = False,
 ) -> subprocess.CompletedProcess[Any]:
-    merged_env = {
-        **os.environ,
-        "LC_ALL": "C",
-        "LANG": "C",
-        "LANGUAGE": "C",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_EDITOR": "true",
-        **(env or {}),
-    }
+    merged_env = _clean_git_env(env)
     raw_proc = subprocess.run(
         ["git", "-c", "safe.directory=*", *argv],
         cwd=str(cwd),
@@ -554,6 +653,109 @@ def _rewrite_container_dash_c(
     return out
 
 
+def _path_variants(value: Path | str | None) -> tuple[Path | None, tuple[str, ...]]:
+    """Return `(resolved_path, (resolved_str, raw_str_if_different))` with trailing slashes stripped."""
+    if value is None:
+        return None, ()
+    raw = Path(value)
+    resolved = raw.resolve()
+    variants: list[str] = []
+    for candidate in (str(resolved), str(raw)):
+        cleaned = candidate.rstrip("/")
+        if cleaned and cleaned not in variants:
+            variants.append(cleaned)
+    return resolved, tuple(variants)
+
+
+def _rewrite_logical_remote_uri(
+    git_argv: Sequence[str],
+    *,
+    bare_repo_dir: Path | None,
+) -> list[str]:
+    """Reverse-map logical `git-rpc://origin/main.git` remote URIs back to host `bare.git`."""
+    out = list(git_argv)
+    if bare_repo_dir is None:
+        return out
+    subcmd = _detect_git_subcommand(out)
+    if subcmd in _LOGICAL_URI_SKIP_REWRITE_SUBCOMMANDS:
+        return out
+    bare_str = str(bare_repo_dir)
+    prefix = f"{GIT_RPC_REMOTE_URI}/"
+
+    def _map_uri(val: str) -> str:
+        if val in (GIT_RPC_REMOTE_URI, prefix):
+            return bare_str
+        if val.startswith(prefix):
+            return bare_str + "/" + val[len(prefix) :]
+        return val
+
+    for idx, tok in enumerate(out):
+        if GIT_RPC_REMOTE_URI not in tok:
+            continue
+        mapped = _map_uri(tok)
+        if mapped != tok:
+            out[idx] = mapped
+            continue
+        if "=" in tok:
+            lhs, sep, rhs = tok.partition("=")
+            mapped_rhs = _map_uri(rhs)
+            if mapped_rhs != rhs:
+                out[idx] = lhs + sep + mapped_rhs
+    return out
+
+
+def _apply_git_path_projections(
+    raw_stream: bytes,
+    mappings: Sequence[tuple[str, str]],
+    *,
+    subcommand: str,
+    is_stdout: bool,
+) -> bytes:
+    """Deterministically project host absolute paths in Git text streams to container paths.
+
+    Binary safety:
+    - Streams containing NUL (`\\x00`) are returned byte-for-byte untouched.
+    - `stdout` of binary/pack subcommands (`archive`, `bundle`, `pack-objects`,
+      `fast-export`, `cat-file`, `hash-object`) is returned byte-for-byte untouched.
+    - Non-UTF-8 binary payloads are returned byte-for-byte untouched.
+    """
+    if not raw_stream or not mappings:
+        return raw_stream
+    if is_stdout and subcommand in _BINARY_STDOUT_GIT_SUBCOMMANDS:
+        return raw_stream
+    if b"\x00" in raw_stream:
+        return raw_stream
+    try:
+        text = raw_stream.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_stream
+
+    deduped: dict[str, str] = {}
+    for host_path, target in mappings:
+        cleaned = str(host_path).rstrip("/")
+        if cleaned and cleaned not in deduped:
+            deduped[cleaned] = target
+
+    ordered = sorted(deduped.items(), key=lambda item: len(item[0]), reverse=True)
+    projected = text
+    for host_path, target in ordered:
+        if host_path not in projected:
+            continue
+        pattern = re.compile(
+            r"(?<![A-Za-z0-9._-])" + re.escape(host_path) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
+        )
+        if target == "/":
+            projected = pattern.sub(
+                lambda m, src=projected: "" if src[m.end() : m.end() + 1] == "/" else "/",
+                projected,
+            )
+        else:
+            projected = pattern.sub(lambda _m, rep=target: rep, projected)
+    if projected == text:
+        return raw_stream
+    return projected.encode("utf-8")
+
+
 class GitRpcServer:
     """Host AF_UNIX RPC server executing real host `git` inside each worker's worktree."""
 
@@ -564,6 +766,9 @@ class GitRpcServer:
         container_workdir: str,
         events_log_path: Path,
         bare_repo_dir: Path | str | None = None,
+        git_state_dir: Path | str | None = None,
+        worktrees_repo_dir: Path | str | None = None,
+        run_dir: Path | str | None = None,
         socket_mode: int = 0o666,
         on_trunk_publish: Callable[[str, str, str], None] | None = None,
         write_tracker: InFlightWriteTracker | None = None,
@@ -572,13 +777,17 @@ class GitRpcServer:
         self.sock_path = Path(sock_path)
         self.container_workdir = posixpath.normpath(container_workdir)
         self.events_log_path = Path(events_log_path)
-        self.bare_repo_dir: Path | None = Path(bare_repo_dir).resolve() if bare_repo_dir is not None else None
+        self.bare_repo_dir, self._bare_repo_variants = _path_variants(bare_repo_dir)
+        self.git_state_dir, self._git_state_variants = _path_variants(git_state_dir)
+        self.worktrees_repo_dir, self._worktrees_repo_variants = _path_variants(worktrees_repo_dir)
+        self.run_dir, self._run_dir_variants = _path_variants(run_dir)
         self.socket_mode = socket_mode
         self._on_trunk_publish = on_trunk_publish
         self._write_tracker = write_tracker if write_tracker is not None else InFlightWriteTracker()
         self._on_trunk_writes_drained = on_trunk_writes_drained
 
         self._worktrees: dict[str, Path] = {}
+        self._worktree_variants: dict[str, tuple[str, ...]] = {}
         self._reclaim_callbacks: dict[str, Callable[[Sequence[str]], bool]] = {}
         self._grant_callbacks: dict[str, Callable[[], bool]] = {}
         self._exclude_relpaths: dict[str, frozenset[str]] = {}
@@ -635,7 +844,10 @@ class GitRpcServer:
         exclude_relpaths: Sequence[str] = (),
     ) -> None:
         with self._registry_lock:
-            self._worktrees[worker_id] = worktree_dir.resolve()
+            resolved_wt, wt_variants = _path_variants(worktree_dir)
+            assert resolved_wt is not None
+            self._worktrees[worker_id] = resolved_wt
+            self._worktree_variants[worker_id] = wt_variants
             if reclaim_ownership is not None:
                 self._reclaim_callbacks[worker_id] = reclaim_ownership
             else:
@@ -655,6 +867,7 @@ class GitRpcServer:
     def unregister_worker(self, worker_id: str) -> None:
         with self._registry_lock:
             self._worktrees.pop(worker_id, None)
+            self._worktree_variants.pop(worker_id, None)
             self._reclaim_callbacks.pop(worker_id, None)
             self._grant_callbacks.pop(worker_id, None)
             self._exclude_relpaths.pop(worker_id, None)
@@ -756,6 +969,78 @@ class GitRpcServer:
                     return candidate
         return None
 
+    def _project_git_output_paths(
+        self,
+        raw_stream: bytes,
+        *,
+        worktree_dir: Path,
+        subcommand: str,
+        is_stdout: bool,
+        worker_id: str | None = None,
+        bare_repo_dir: Path | None = None,
+    ) -> bytes:
+        """Project host absolute paths in a Git text stream to canonical container paths."""
+        mappings: list[tuple[str, str]] = []
+
+        # 1. Caller's own worktree -> container_workdir (e.g. `/app`).
+        wt_variants: tuple[str, ...] = ()
+        if worker_id is not None:
+            with self._registry_lock:
+                wt_variants = self._worktree_variants.get(worker_id, ())
+        if not wt_variants:
+            _, wt_variants = _path_variants(worktree_dir)
+        for v in wt_variants:
+            mappings.append((v, self.container_workdir))
+
+        # 2. Bare trunk repo -> logical remote URI (`git-rpc://origin/main.git`).
+        bare_variants = self._bare_repo_variants
+        if not bare_variants:
+            candidate_bare = bare_repo_dir
+            if candidate_bare is None:
+                sibling_bare = self.events_log_path.parent / "bare.git"
+                if sibling_bare.is_dir():
+                    candidate_bare = sibling_bare
+            if candidate_bare is not None:
+                _, bare_variants = _path_variants(candidate_bare)
+        for v in bare_variants:
+            mappings.append((v, GIT_RPC_REMOTE_URI))
+            # `git fetch` strips a trailing `.git` suffix when printing `From <repo>` on stderr.
+            if v.endswith(".git") and len(v) > 4:
+                mappings.append((v[:-4], GIT_RPC_REMOTE_URI))
+
+        # 3. Worktrees repository -> `/git/worktrees.git`.
+        wt_repo_variants = self._worktrees_repo_variants
+        inferred_git_state: Path | None = self.git_state_dir
+        if inferred_git_state is None and self.events_log_path.parent.name == GIT_STATE_DIRNAME:
+            inferred_git_state = self.events_log_path.parent
+        if not wt_repo_variants:
+            wt_repo_parent = inferred_git_state if inferred_git_state is not None else self.events_log_path.parent
+            sibling_wt_repo = wt_repo_parent / "worktrees.git"
+            if sibling_wt_repo.is_dir():
+                _, wt_repo_variants = _path_variants(sibling_wt_repo)
+        for v in wt_repo_variants:
+            mappings.append((v, GIT_CONTAINER_WORKTREES_REPO_DIR))
+
+        # 4. `git-state` dir and `run_dir` -> `/git`.
+        git_state_variants = self._git_state_variants
+        if not git_state_variants and inferred_git_state is not None:
+            _, git_state_variants = _path_variants(inferred_git_state)
+        for v in git_state_variants:
+            mappings.append((v, GIT_CONTAINER_STATE_DIR))
+
+        run_dir_variants = self._run_dir_variants
+        if not run_dir_variants and inferred_git_state is not None and inferred_git_state.name == GIT_STATE_DIRNAME:
+            _, run_dir_variants = _path_variants(inferred_git_state.parent)
+        for v in run_dir_variants:
+            mappings.append((v, GIT_CONTAINER_STATE_DIR))
+
+        return _apply_git_path_projections(
+            raw_stream,
+            mappings,
+            subcommand=subcommand,
+            is_stdout=is_stdout,
+        )
+
     def _append_event(self, record: dict[str, Any]) -> None:
         line = json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n"
         with self._events_lock, self.events_log_path.open("a", encoding="utf-8") as fh:
@@ -776,12 +1061,17 @@ class GitRpcServer:
         raw_argv = list(frame.argv)
         if raw_argv and raw_argv[0] == GIT_SHIM_MARKER:
             raw_argv = raw_argv[1:]
+        env = _worker_git_env(worker_id)
         mapped_argv = _rewrite_container_dash_c(
             raw_argv,
             container_workdir=self.container_workdir,
             worktree_dir=worktree_dir,
         )
-        git_argv = _rewrite_push_main_refspec(mapped_argv, worker_id=worker_id)
+        effective_bare = self.bare_repo_dir
+        if effective_bare is None and any(GIT_RPC_REMOTE_URI in tok for tok in mapped_argv):
+            effective_bare = self._resolve_bare_repo_dir(worktree_dir, env=env)
+        unaliased_argv = _rewrite_logical_remote_uri(mapped_argv, bare_repo_dir=effective_bare)
+        git_argv = _rewrite_push_main_refspec(unaliased_argv, worker_id=worker_id)
         subcmd = _detect_git_subcommand(git_argv)
         host_cwd = self._resolve_host_cwd(worktree_dir, frame.cwd)
 
@@ -791,7 +1081,6 @@ class GitRpcServer:
         is_frozen_write = (subcmd in _FROZEN_REJECTED_GIT_SUBCOMMANDS) and (not is_help_flag)
 
         t0 = time.monotonic()
-        env = _worker_git_env(worker_id)
         track_sync_facts = subcmd in _SYNC_FACT_GIT_SUBCOMMANDS
         track_push_facts = subcmd == "push"
         write_op_id: str | None = None
@@ -1050,10 +1339,26 @@ class GitRpcServer:
             record["trunk_head_changed"] = trunk_head_changed
             record["effective_publish"] = effective_publish
         self._append_event(record)
+        projected_stdout = self._project_git_output_paths(
+            raw_stdout,
+            worktree_dir=worktree_dir,
+            subcommand=subcmd,
+            is_stdout=True,
+            worker_id=worker_id,
+            bare_repo_dir=bare_repo or effective_bare,
+        )
+        projected_stderr = self._project_git_output_paths(
+            raw_stderr,
+            worktree_dir=worktree_dir,
+            subcommand=subcmd,
+            is_stdout=False,
+            worker_id=worker_id,
+            bare_repo_dir=bare_repo or effective_bare,
+        )
         return RpcResponseFrame.from_raw_bytes(
             exit_code=int(raw_proc.returncode),
-            stdout=raw_stdout,
-            stderr=raw_stderr,
+            stdout=projected_stdout,
+            stderr=projected_stderr,
         )
 
     def _handle_conn(self, conn: socket.socket) -> None:
@@ -1258,9 +1563,9 @@ class GitWorkerHandle:
 
 
 def _prepare_git_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
-    """Populate read-only container bin dir for Git arm (board, pf-fsop, pf-trace, git shim; NO pf)."""
+    """Populate read-only container bin dir for Git arm (board, pf-fsop, git shim; NO pf/pf-trace)."""
     target_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("board", "pf-fsop", "pf-trace"):
+    for name in ("board", "pf-fsop"):
         src = native_bin_dir / name
         if not src.is_file():
             raise FileNotFoundError(f"Required C11 static binary missing: {src}. Run `make -C native all` first.")
@@ -1276,10 +1581,11 @@ def _prepare_git_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
     shutil.copy2(pf_src, git_rpc_dst)
     os.chmod(git_rpc_dst, 0o755)
 
-    # Strictly ensure `pf` is NOT exposed in Git arm.
-    pf_dst = target_dir / "pf"
-    if pf_dst.exists():
-        pf_dst.unlink()
+    # Strictly ensure `pf` and `pf-trace` are NOT exposed in Git arm.
+    for forbidden in ("pf", "pf-trace"):
+        bad = target_dir / forbidden
+        if bad.exists() or bad.is_symlink():
+            bad.unlink()
 
     git_shim = target_dir / "git"
     git_shim.write_text(
@@ -1521,6 +1827,7 @@ class GitRuntime:
             _run_host_git(["branch", "-D", "main"], cwd=self.worktrees_repo_dir, check=False)
             _run_host_git(["config", "pull.rebase", "false"], cwd=self.worktrees_repo_dir)
             _run_host_git(["config", "push.default", "upstream"], cwd=self.worktrees_repo_dir)
+            _configure_relative_worktrees(self.worktrees_repo_dir)
 
     def _ensure_worker_worktree(self, worker_id: str) -> Path:
         wt_dir = self.worktrees_root / worker_id
@@ -1581,6 +1888,9 @@ class GitRuntime:
                     container_workdir=self.spec.workdir,
                     events_log_path=self.events_log_path,
                     bare_repo_dir=self.bare_repo_dir,
+                    git_state_dir=self.git_state_dir,
+                    worktrees_repo_dir=self.worktrees_repo_dir,
+                    run_dir=self.run_dir,
                     socket_mode=0o666,
                     on_trunk_publish=self._on_trunk_publish,
                     write_tracker=self._write_tracker,
@@ -1910,13 +2220,9 @@ class GitRuntime:
 
         with tempfile.TemporaryFile() as archive_fh:
             proc = subprocess.run(
-                ["git", f"--git-dir={self.bare_repo_dir}", "archive", "--format=tar", resolved],
-                env={
-                    **os.environ,
-                    "LC_ALL": "C",
-                    "LANG": "C",
-                    "LANGUAGE": "C",
-                },
+                ["git", "-c", "safe.directory=*", f"--git-dir={self.bare_repo_dir}", "archive", "--format=tar", resolved],
+                env=_clean_git_env(),
+                stdin=subprocess.DEVNULL,
                 stdout=archive_fh,
                 stderr=subprocess.PIPE,
                 check=False,
