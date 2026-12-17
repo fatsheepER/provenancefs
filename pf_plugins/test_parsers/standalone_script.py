@@ -495,11 +495,19 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
             nodeid = script_rel
             file_path: str | None = script_rel
             file_complete = True
+            scope = "file"
         else:
-            unit_cmd = shlex.join(unit.argv) if unit.argv else (unit.exec_path or ctx.cmd)
+            canonical_exe_path = unit.exec_realpath or unit.exec_path
+            if canonical_exe_path:
+                canonical_exe = PurePosixPath(canonical_exe_path).name
+                rest_args = list(unit.argv[1:]) if unit.argv else []
+                unit_cmd = shlex.join([canonical_exe, *rest_args])
+            else:
+                unit_cmd = shlex.join(unit.argv) if unit.argv else ctx.cmd
             nodeid = clean_message_head(unit_cmd, max_chars=120) or "check"
             file_path = None
             file_complete = False
+            scope = "case"
 
         status = TestCaseStatus.PASS if rc == 0 else TestCaseStatus.FAIL
         duration_ms: int | None = None
@@ -519,6 +527,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
             file_path=file_path,
             framework=self.name,
             file_complete=file_complete,
+            scope=scope,
         )
 
     def match_unit_in_context(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> bool:
@@ -591,6 +600,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
                         file_path=script_rel,
                         framework=self.name,
                         file_complete=True,
+                        scope="file",
                     ),
                 )
             nodeid = clean_message_head(ctx.cmd, max_chars=120) or "check"
@@ -626,6 +636,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
                         file_path=s_rel,
                         framework=self.name,
                         file_complete=True,
+                        scope="file",
                     )
                 )
         return tuple(cases)

@@ -268,6 +268,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     test_group TEXT,
     test_ended_ns INTEGER,
     file_complete INTEGER NOT NULL DEFAULT 0,
+    scope TEXT NOT NULL DEFAULT 'case',
+    suite_key TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -473,6 +475,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     test_group TEXT,
     test_ended_ns INTEGER,
     file_complete INTEGER NOT NULL DEFAULT 0,
+    scope TEXT NOT NULL DEFAULT 'case',
+    suite_key TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -832,9 +836,7 @@ class Store:
                     self.db.execute("PRAGMA synchronous=NORMAL")
                 else:
                     self.db.execute("PRAGMA synchronous=FULL")
-                self.ensure_plugin_tables()
-                self.ensure_collab_tables()
-                self.ensure_lineage_columns()
+                self._migrate_schema()
 
     @property
     def plugins(self) -> PluginRegistry:
@@ -893,6 +895,12 @@ class Store:
                             ],
                         )
 
+    def _migrate_schema(self) -> None:
+        """Idempotently migrate writable v2 stores to the current satellite & lineage schema."""
+        self.ensure_plugin_tables()
+        self.ensure_collab_tables()
+        self.ensure_lineage_columns()
+
     def ensure_lineage_columns(self) -> None:
         """Idempotently add nullable lineage columns and satellite tables on writable v2 stores."""
         if self._read_only:
@@ -907,6 +915,8 @@ class Store:
             ("pf_activity_test_cases", "test_group", "TEXT"),
             ("pf_activity_test_cases", "test_ended_ns", "INTEGER"),
             ("pf_activity_test_cases", "file_complete", "INTEGER"),
+            ("pf_activity_test_cases", "scope", "TEXT NOT NULL DEFAULT 'case'"),
+            ("pf_activity_test_cases", "suite_key", "TEXT"),
         ):
             cols = {
                 str(row["name"])
@@ -1740,15 +1750,17 @@ class Store:
                 case.test_group,
                 case.test_ended_ns,
                 1 if case.file_complete else 0,
+                case.scope,
+                case.suite_key,
             )
             for case in result.cases
         ]
         sql = """
             INSERT INTO pf_activity_test_cases(
                 act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                test_group, test_ended_ns, file_complete
+                test_group, test_ended_ns, file_complete, scope, suite_key
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(act_id, nodeid) DO UPDATE SET
                 framework=excluded.framework,
                 status=excluded.status,
@@ -1757,7 +1769,9 @@ class Store:
                 file_path=excluded.file_path,
                 test_group=excluded.test_group,
                 test_ended_ns=excluded.test_ended_ns,
-                file_complete=excluded.file_complete
+                file_complete=excluded.file_complete,
+                scope=excluded.scope,
+                suite_key=excluded.suite_key
         """
         if self.db.in_transaction:
             self.db.executemany(sql, rows)
@@ -1777,10 +1791,12 @@ class Store:
             tg_select = "test_group" if "test_group" in cols else "NULL AS test_group"
             te_select = "test_ended_ns" if "test_ended_ns" in cols else "NULL AS test_ended_ns"
             fc_select = "file_complete" if "file_complete" in cols else "0 AS file_complete"
+            sc_select = "scope" if "scope" in cols else "'case' AS scope"
+            sk_select = "suite_key" if "suite_key" in cols else "NULL AS suite_key"
             rows = self.db.execute(
                 f"""
                 SELECT framework, nodeid, status, duration_ms, message_head, file_path,
-                       {tg_select}, {te_select}, {fc_select}
+                       {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}
                 FROM pf_activity_test_cases
                 WHERE act_id = ?
                 ORDER BY rowid ASC
@@ -1803,6 +1819,8 @@ class Store:
                 test_ended_ns=int(r["test_ended_ns"]) if r["test_ended_ns"] is not None else None,
                 framework=str(r["framework"]),
                 file_complete=bool(r["file_complete"]),
+                scope=str(r["scope"]) if r["scope"] else "case",
+                suite_key=str(r["suite_key"]) if r["suite_key"] is not None else None,
             )
             for r in rows
         )

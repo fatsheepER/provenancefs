@@ -1441,6 +1441,16 @@ class StalenessEngine:
 
         all_unit_reads = sorted({p for u in exited_units for p in u.causal_read_paths})
         all_unit_execs = sorted({u.exec_path for u in exited_units if u.exec_path})
+        # Resolve indirect artifact reads (e.g. `.pyc -> .py`, `.so -> .pyx`) BEFORE parsing tests
+        # so per-unit parse contexts carry real source paths even with pre-warmed `__pycache__`.
+        known_read_paths = set(pre_versions) | externally_introduced | set(live) | set(transitions_by_path)
+        resolved_read_map = self.plugins.resolve_read_paths(all_unit_reads, known_read_paths)
+        expanded_all_reads = sorted(
+            {
+                *all_unit_reads,
+                *(target for targets in resolved_read_map.values() for target in targets),
+            }
+        )
         parse_ctx = TestParseContext(
             act_id=active_trace.act_id,
             cmd=active_trace.cmd,
@@ -1448,7 +1458,7 @@ class StalenessEngine:
             exit_code=None,
             stdout="",
             stderr="",
-            read_paths=tuple(all_unit_reads),
+            read_paths=tuple(expanded_all_reads),
             write_paths=tuple(sorted(in_flight_writes)),
             exec_paths=tuple(all_unit_execs),
             extra={
@@ -1458,6 +1468,7 @@ class StalenessEngine:
                 "explicit_check": bool(active_trace.explicit_check),
                 "explicit_check_unit_ids": explicit_check_unit_ids,
                 "workspace_root": active_trace.workspace_root,
+                "resolved_read_map": resolved_read_map,
             },
             exec_units=exited_units,
             has_stdio_capture=obs.has_stdio_capture,
@@ -1465,10 +1476,6 @@ class StalenessEngine:
         parsed_test = self.plugins.parse_test_activity(parse_ctx)
         if parsed_test is None or not parsed_test.cases:
             return True
-
-        # Resolve indirect artifact reads (e.g. `.pyc -> .py`, `.so -> .pyx`) before Tier-3 filtering.
-        known_read_paths = set(pre_versions) | externally_introduced | set(live) | set(transitions_by_path)
-        resolved_read_map = self.plugins.resolve_read_paths(all_unit_reads, known_read_paths)
 
         read_ts_by_path = self._extract_overlay_read_ts(parsed.events, active_trace.workspace_root)
         for raw_p, first_ts in obs.read_first_ns:
@@ -1953,12 +1960,14 @@ class StalenessEngine:
                     tg_select = "test_group" if "test_group" in tc_cols else "NULL AS test_group"
                     te_select = "test_ended_ns" if "test_ended_ns" in tc_cols else "NULL AS test_ended_ns"
                     fc_select = "file_complete" if "file_complete" in tc_cols else "0 AS file_complete"
+                    sc_select = "scope" if "scope" in tc_cols else "'case' AS scope"
+                    sk_select = "suite_key" if "suite_key" in tc_cols else "NULL AS suite_key"
                     for chunk in _iter_chunks(act_ids):
                         placeholders = ",".join("?" for _ in chunk)
                         case_rows = self.store.db.execute(
                             f"""
                             SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                                   {tg_select}, {te_select}, {fc_select}
+                                   {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}
                             FROM pf_activity_test_cases
                             WHERE act_id IN ({placeholders})
                             ORDER BY rowid ASC
@@ -1984,6 +1993,8 @@ class StalenessEngine:
                                         ),
                                         framework=fw,
                                         file_complete=bool(cr["file_complete"]),
+                                        scope=str(cr["scope"]) if cr["scope"] else "case",
+                                        suite_key=str(cr["suite_key"]) if cr["suite_key"] is not None else None,
                                     )
                                 )
                 except sqlite3.OperationalError:
@@ -2512,6 +2523,63 @@ class StalenessEngine:
             return True
         return norm in live
 
+    @staticmethod
+    def _effective_case_scope(case: TestCaseOutcome) -> str:
+        """Return canonical scope (`case | file | suite`), preserving legacy file-level rows."""
+        if case.scope in ("file", "suite"):
+            return case.scope
+        if case.file_path and case.nodeid == case.file_path and "::" not in case.nodeid:
+            return "file"
+        return "case"
+
+    @classmethod
+    def _case_fp(cls, case: TestCaseOutcome) -> str | None:
+        if case.file_path:
+            return _safe_relpath(case.file_path) or case.file_path
+        if cls._effective_case_scope(case) != "suite" and "::" in case.nodeid and case.suite_key is None:
+            head = case.nodeid.split("::", 1)[0]
+            if "/" in head or head.endswith(
+                (".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".go")
+            ):
+                return _safe_relpath(head) or head
+        return None
+
+    @staticmethod
+    def _parse_dir_suite_key(suite_key: str) -> tuple[str, str, str] | None:
+        """Parse `<prefix>:<dir>[|p=<pat>]` into `(prefix, norm_dir, pattern)` for directory-scoped suites."""
+        if ":" not in suite_key:
+            return None
+        prefix, rest = suite_key.split(":", 1)
+        if prefix not in ("discover", "pytest", "jest", "vitest"):
+            return None
+        if "," in rest:
+            return None
+        if "|p=" in rest:
+            raw_dir, pat = rest.split("|p=", 1)
+        else:
+            raw_dir, pat = rest, ""
+        norm_dir = "." if raw_dir in ("", ".", "/") else raw_dir.strip("/")
+        return prefix, norm_dir, pat
+
+    @classmethod
+    def _suite_key_is_superset(cls, new_key: str | None, old_key: str | None) -> tuple[bool, str | None]:
+        """Return `(True, old_dir)` iff `new_key` is a deterministic strict parent/superset of `old_key`."""
+        if not new_key or not old_key or new_key == old_key:
+            return False, None
+        new_parsed = cls._parse_dir_suite_key(new_key)
+        old_parsed = cls._parse_dir_suite_key(old_key)
+        if new_parsed is None or old_parsed is None:
+            return False, None
+        new_prefix, new_dir, new_pat = new_parsed
+        old_prefix, old_dir, old_pat = old_parsed
+        if new_prefix != old_prefix or new_pat != old_pat:
+            return False, None
+        if new_dir == ".":
+            return True, old_dir
+        if old_dir != "." and old_dir.startswith(new_dir + "/"):
+            return True, old_dir
+        return False, None
+
     def _latest_test_cases(
         self,
         activities: dict[str, _ActivityInfo],
@@ -2535,6 +2603,33 @@ class StalenessEngine:
                 a.rowid,
             ),
         )
+
+        def _case_inputs(a: _ActivityInfo, c: TestCaseOutcome) -> set[str]:
+            m = (
+                a.test_inputs.get(c.test_group)
+                if c.test_group is not None and c.test_group in a.test_inputs
+                else a.reads
+            )
+            return set(m)
+
+        def _covers_old_suite_dir(
+            old_act: _ActivityInfo,
+            old_case: TestCaseOutcome,
+            old_dir: str,
+            new_inputs: set[str],
+        ) -> bool:
+            old_inputs = _case_inputs(old_act, old_case)
+            if not old_inputs:
+                return True
+            if old_dir == ".":
+                scoped_old = old_inputs
+            else:
+                scoped_old = {p for p in old_inputs if p == old_dir or p.startswith(old_dir + "/")}
+            if not scoped_old:
+                return old_inputs.issubset(new_inputs)
+            live_scoped = {p for p in scoped_old if live is None or p in live}
+            return live_scoped.issubset(new_inputs)
+
         for act in ordered:
             # Group by `test_group` so multi-unit activities apply earlier runs before later ones.
             grouped: dict[str | None, list[TestCaseOutcome]] = {}
@@ -2552,40 +2647,162 @@ class StalenessEngine:
                     group_order[kv[0]],
                 ),
             )
-            for _tg, group_cases in ordered_groups:
+            for tg, group_cases in ordered_groups:
+                group_in_map = (
+                    act.test_inputs.get(tg)
+                    if tg is not None and tg in act.test_inputs
+                    else act.reads
+                )
+                current_group_inputs: set[str] = set(group_in_map)
+                for gc in group_cases:
+                    if gc.file_path:
+                        current_group_inputs.add(_safe_relpath(gc.file_path) or gc.file_path)
+
                 for case in group_cases:
                     fw = case.framework or act.test_framework or "unknown"
-                    fp = case.file_path or (case.nodeid.split("::", 1)[0] if "::" in case.nodeid else None)
-                    if fp and (
-                        (case.nodeid == fp and case.status == TestCaseStatus.PASS)
-                        or ("::" in case.nodeid and case.file_complete)
-                    ):
-                        # A later file-level PASS or unfiltered full-file case-level rerun (`file_complete`)
-                        # supersedes earlier case-level records for the same `(framework, file_path)`,
-                        # while a file-level FAIL/ERROR (e.g. 0-test import error) leaves prior case failures intact.
-                        to_drop = [
-                            key
-                            for key, (old_act, old_case) in latest.items()
-                            if key[0] == fw
-                            and (old_act.act_id, old_case.test_group) != (act.act_id, case.test_group)
-                            and "::" in key[1]
-                            and (old_case.file_path == fp or key[1].split("::", 1)[0] == fp)
-                        ]
+                    cur_group_id = (act.act_id, case.test_group)
+                    scope = self._effective_case_scope(case)
+                    fp = self._case_fp(case)
+
+                    if scope == "file":
+                        # Rule A (file -> case/file): unfiltered file-level PASS overrides earlier
+                        # case/file records for the same `(fw, file_path)`; file-level FAIL/ERROR
+                        # leaves previously exposed failing cases intact.
+                        if fp and case.status == TestCaseStatus.PASS and case.file_complete:
+                            to_drop = [
+                                key
+                                for key, (old_act, old_case) in latest.items()
+                                if key[0] == fw
+                                and (old_act.act_id, old_case.test_group) != cur_group_id
+                                and self._effective_case_scope(old_case) in ("case", "file")
+                                and self._case_fp(old_case) == fp
+                            ]
+                            for key in to_drop:
+                                del latest[key]
+                        # Rule B (file -> suite): unfiltered passing file run overrides matching or
+                        # deterministically covered parent-scope suite records in the same `fw`.
+                        if case.status == TestCaseStatus.PASS and case.file_complete and case.suite_key:
+                            to_drop = []
+                            for key, (old_act, old_case) in latest.items():
+                                if (
+                                    key[0] != fw
+                                    or (old_act.act_id, old_case.test_group) == cur_group_id
+                                    or self._effective_case_scope(old_case) != "suite"
+                                ):
+                                    continue
+                                if old_case.suite_key == case.suite_key:
+                                    to_drop.append(key)
+                                    continue
+                                is_sup, old_dir = self._suite_key_is_superset(case.suite_key, old_case.suite_key)
+                                if (
+                                    is_sup
+                                    and old_dir is not None
+                                    and _covers_old_suite_dir(old_act, old_case, old_dir, current_group_inputs)
+                                ):
+                                    to_drop.append(key)
+                            for key in to_drop:
+                                del latest[key]
+                    elif scope == "case":
+                        # Rule A (case -> file & full-file case pruning): unfiltered full-file case runs
+                        # override earlier file-level records and prune unrepeated older cases for `(fw, fp)`.
+                        if fp and case.file_complete:
+                            to_drop = [
+                                key
+                                for key, (old_act, old_case) in latest.items()
+                                if key[0] == fw
+                                and (old_act.act_id, old_case.test_group) != cur_group_id
+                                and self._effective_case_scope(old_case) in ("case", "file")
+                                and self._case_fp(old_case) == fp
+                            ]
+                            for key in to_drop:
+                                del latest[key]
+                        elif fp is None and case.file_complete and case.suite_key:
+                            to_drop = [
+                                key
+                                for key, (old_act, old_case) in latest.items()
+                                if key[0] == fw
+                                and (old_act.act_id, old_case.test_group) != cur_group_id
+                                and self._effective_case_scope(old_case) == "case"
+                                and self._case_fp(old_case) is None
+                                and old_case.suite_key == case.suite_key
+                            ]
+                            for key in to_drop:
+                                del latest[key]
+                        # Rule B (case -> suite): unfiltered full-case-producing run overrides matching
+                        # or deterministically covered parent-scope older suite records in the same `fw`.
+                        if case.file_complete and case.suite_key:
+                            to_drop = []
+                            for key, (old_act, old_case) in latest.items():
+                                if (
+                                    key[0] != fw
+                                    or (old_act.act_id, old_case.test_group) == cur_group_id
+                                    or self._effective_case_scope(old_case) != "suite"
+                                ):
+                                    continue
+                                if old_case.suite_key == case.suite_key:
+                                    to_drop.append(key)
+                                    continue
+                                is_sup, old_dir = self._suite_key_is_superset(case.suite_key, old_case.suite_key)
+                                if (
+                                    is_sup
+                                    and old_dir is not None
+                                    and _covers_old_suite_dir(old_act, old_case, old_dir, current_group_inputs)
+                                ):
+                                    to_drop.append(key)
+                            for key in to_drop:
+                                del latest[key]
+                    elif scope == "suite" and case.status == TestCaseStatus.PASS and case.file_complete:
+                        # Rule B (suite -> suite/case/file): ONLY unfiltered, passing (`status=PASS`)
+                        # suite runs override older records in the same `fw`.
+                        to_drop = []
+                        for key, (old_act, old_case) in latest.items():
+                            if key[0] != fw or (old_act.act_id, old_case.test_group) == cur_group_id:
+                                continue
+                            old_scope = self._effective_case_scope(old_case)
+                            if old_scope == "suite":
+                                if case.suite_key and old_case.suite_key == case.suite_key:
+                                    to_drop.append(key)
+                                    continue
+                                is_sup, old_dir = self._suite_key_is_superset(
+                                    case.suite_key, old_case.suite_key
+                                )
+                                if (
+                                    is_sup
+                                    and old_dir is not None
+                                    and _covers_old_suite_dir(
+                                        old_act, old_case, old_dir, current_group_inputs
+                                    )
+                                ):
+                                    to_drop.append(key)
+                            else:
+                                old_fp = self._case_fp(old_case)
+                                if old_fp is not None and old_fp in current_group_inputs:
+                                    to_drop.append(key)
+                                    continue
+                                if case.suite_key is not None and old_case.suite_key == case.suite_key:
+                                    to_drop.append(key)
+                                    continue
+                                if case.suite_key is not None and old_case.suite_key is not None:
+                                    is_sup, _ = self._suite_key_is_superset(
+                                        case.suite_key, old_case.suite_key
+                                    )
+                                    if is_sup and (old_fp is None or old_fp in current_group_inputs):
+                                        to_drop.append(key)
                         for key in to_drop:
                             del latest[key]
-                    if "::" in case.nodeid:
-                        # A later case-level result supersedes any earlier file-level record (PASS/FAIL/ERROR) for that file.
-                        case_fp = fp or case.nodeid.split("::", 1)[0]
-                        if case_fp:
-                            file_key = (fw, case_fp)
-                            prev = latest.get(file_key)
-                            if (
-                                prev is not None
-                                and (prev[0].act_id, prev[1].test_group) != (act.act_id, case.test_group)
-                                and prev[1].file_path == case_fp
-                                and prev[1].nodeid == prev[1].file_path
-                            ):
-                                del latest[file_key]
+
+                    # Safety guard: a filtered (`file_complete=False`) passing file/suite record must never
+                    # overwrite an earlier unfiltered (`file_complete=True`) file/suite record.
+                    if scope in ("file", "suite") and not case.file_complete and case.status == TestCaseStatus.PASS:
+                        prev = latest.get((fw, case.nodeid))
+                        if (
+                            prev is not None
+                            and (prev[0].act_id, prev[1].test_group) != cur_group_id
+                            and prev[1].file_complete
+                            and self._effective_case_scope(prev[1]) in ("file", "suite")
+                        ):
+                            continue
+
                     latest[(fw, case.nodeid)] = (act, case)
         if live is not None:
             latest = {

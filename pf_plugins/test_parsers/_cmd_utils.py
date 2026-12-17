@@ -295,6 +295,23 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
     return toks
 
 
+def normalize_target_path(raw_path: str | None, *, cwd: str = ".") -> str:
+    """Normalize a CLI target directory or file relative to `cwd` (`'.'` for workspace root)."""
+    norm_cwd = "" if cwd in ("", ".", "/") else cwd.strip("/")
+    cleaned = (raw_path or "").strip().replace("\\", "/")
+    if not cleaned or cleaned == ".":
+        return norm_cwd or "."
+    if cleaned.startswith("/"):
+        return posixpath.normpath(cleaned)
+    joined = posixpath.normpath(posixpath.join(norm_cwd, cleaned)) if norm_cwd else posixpath.normpath(cleaned)
+    if joined in ("", "."):
+        return "."
+    try:
+        return normalize_relpath(joined)
+    except ValueError:
+        return joined
+
+
 def normalize_case_file_path(raw_path: str | None, *, cwd: str = ".") -> str | None:
     """Normalize a framework-reported test file path to workspace-relative POSIX form."""
     if not raw_path:
@@ -341,6 +358,8 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
                 test_ended_ns=case.test_ended_ns if case.test_ended_ns is not None else prev_case.test_ended_ns,
                 framework=case.framework or prev_case.framework,
                 file_complete=case.file_complete or prev_case.file_complete,
+                scope=case.scope if case.scope != "case" else prev_case.scope,
+                suite_key=case.suite_key or prev_case.suite_key,
             )
             best[case.nodeid] = (rank, merged)
         elif rank == prev_rank:
@@ -357,6 +376,8 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
                 ),
                 framework=prev_case.framework or case.framework,
                 file_complete=prev_case.file_complete or case.file_complete,
+                scope=prev_case.scope if prev_case.scope != "case" else case.scope,
+                suite_key=prev_case.suite_key or case.suite_key,
             )
             best[case.nodeid] = (prev_rank, merged)
     return tuple(best[nid][1] for nid in order)
@@ -386,6 +407,8 @@ def make_case(
     message_head: str | None = None,
     file_path: str | None = None,
     file_complete: bool = False,
+    scope: str = "case",
+    suite_key: str | None = None,
 ) -> TestCaseOutcome:
     return TestCaseOutcome(
         nodeid=nodeid.strip(),
@@ -394,4 +417,6 @@ def make_case(
         message_head=clean_message_head(message_head),
         file_path=file_path,
         file_complete=file_complete,
+        scope=scope,
+        suite_key=suite_key,
     )

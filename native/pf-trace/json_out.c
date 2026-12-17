@@ -358,7 +358,7 @@ int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
 
 int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     int64_t spawn_ns, const char *attempt_id, const char *syscall_name,
-                    const char *path, const char *cwd,
+                    const char *path, const char *exe_realpath, const char *cwd,
                     uint32_t unit_seq, bool has_argv, char *const *exec_argv, size_t exec_argc) {
     jbuf_t b;
     jbuf_begin_frame(&b, "exec", ts_ns, pid, ppid, tgid, attempt_id);
@@ -368,7 +368,8 @@ int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
     if (cwd && cwd[0] != '\0') {
         jbuf_kv_str(&b, "cwd", cwd);
     }
-    bool has_extra = (unit_seq > 0) || (spawn_ns > 0) || has_argv;
+    bool has_exe_realpath = (exe_realpath && exe_realpath[0] != '\0');
+    bool has_extra = (unit_seq > 0) || (spawn_ns > 0) || has_exe_realpath || has_argv;
     if (has_extra) {
         bool first = true;
         jbuf_append_cstr(&b, ",\"extra\":{");
@@ -381,6 +382,14 @@ int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                 jbuf_append_char(&b, ',');
             }
             jbuf_append_printf(&b, "\"spawn_ns\":%" PRId64, spawn_ns);
+            first = false;
+        }
+        if (has_exe_realpath) {
+            if (!first) {
+                jbuf_append_char(&b, ',');
+            }
+            jbuf_append_cstr(&b, "\"exe_realpath\":");
+            jbuf_append_json_str(&b, exe_realpath);
             first = false;
         }
         if (has_argv) {

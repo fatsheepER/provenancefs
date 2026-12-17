@@ -1000,14 +1000,16 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
         t->unit_seq = seq;
         const char *path = t->pending.path;
         char exe_buf[PF_MAX_PATH];
-        if (!path || path[0] == '\0') {
-            if (read_proc_link(t->tid, "exe", exe_buf, sizeof(exe_buf)) == 0) {
+        const char *exe_realpath = NULL;
+        if (read_proc_link(t->tid, "exe", exe_buf, sizeof(exe_buf)) == 0 && exe_buf[0] != '\0') {
+            exe_realpath = exe_buf;
+            if (!path || path[0] == '\0') {
                 path = exe_buf;
             }
         }
         if (path && path[0] != '\0') {
             emit_exec_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, t->spawn_ns,
-                            ctx->attempt_id, t->pending.syscall_name, path, t->pending.cwd,
+                            ctx->attempt_id, t->pending.syscall_name, path, exe_realpath, t->pending.cwd,
                             seq, t->pending.has_exec_argv, t->pending.exec_argv, t->pending.exec_argc);
         }
         t->spawn_ns = 0;
@@ -1032,6 +1034,7 @@ void handle_exec_event(trace_ctx_t *ctx, tracee_t *t, pid_t former_tid, tracee_t
     char exe_buf[PF_MAX_PATH];
     char cwd_buf[PF_MAX_PATH];
     const char *path = NULL;
+    const char *exe_realpath = NULL;
     const char *cwd = NULL;
     const char *sc_name = "execve";
     bool has_argv = false;
@@ -1053,8 +1056,11 @@ void handle_exec_event(trace_ctx_t *ctx, tracee_t *t, pid_t former_tid, tracee_t
         exec_argc = t->pending.exec_argc;
     }
 
-    if (!path && read_proc_link(t->tid, "exe", exe_buf, sizeof(exe_buf)) == 0) {
-        path = exe_buf;
+    if (read_proc_link(t->tid, "exe", exe_buf, sizeof(exe_buf)) == 0 && exe_buf[0] != '\0') {
+        exe_realpath = exe_buf;
+        if (!path) {
+            path = exe_buf;
+        }
     }
     if (!cwd && read_proc_link(t->tid, "cwd", cwd_buf, sizeof(cwd_buf)) == 0) {
         cwd = cwd_buf;
@@ -1068,7 +1074,7 @@ void handle_exec_event(trace_ctx_t *ctx, tracee_t *t, pid_t former_tid, tracee_t
 
     if (path && path[0] != '\0') {
         emit_exec_event(ctx->out_fd, realtime_ns(), t->tid, t->ppid, t->tgid, t->spawn_ns,
-                        ctx->attempt_id, sc_name, path, cwd,
+                        ctx->attempt_id, sc_name, path, exe_realpath, cwd,
                         seq, has_argv, exec_argv, exec_argc);
     }
 

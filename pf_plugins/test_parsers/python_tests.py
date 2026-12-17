@@ -20,6 +20,7 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,7 @@ from ._cmd_utils import (
     is_python_interpreter,
     make_case,
     normalize_case_file_path,
+    normalize_target_path,
     split_command_segments,
     strip_ansi,
     strip_python_flags,
@@ -149,6 +151,16 @@ _PYTEST_SUMMARY_SKIPPED_RE = re.compile(
 )
 _PYTEST_COLLECT_ERR_RE = re.compile(r"^ERROR\s+collecting\s+(?P<target>\S+)\s*$")
 _PYTEST_FAILURE_HDR_RE = re.compile(r"^_{3,}\s+(?P<title>.+?)\s+_{3,}$")
+_PYTEST_PROGRESS_LINE_RE = re.compile(
+    r"^(?P<file>\S+\.py)\s+(?P<dots>[.sFxEX]+)(?:\s+\[\s*\d+%\s*\])?\s*$"
+)
+_PYTEST_PROGRESS_CONT_RE = re.compile(r"^(?P<dots>[.sFxEX]+)(?:\s+\[\s*\d+%\s*\])?\s*$")
+_PYTEST_SUMMARY_FOOTER_RE = re.compile(
+    r"^(?:=+\s+)?(?P<body>.+?)\s+in\s+(?P<sec>\d+(?:\.\d+)?)s(?:\s*\([^)]*\))?(?:\s+=+)?\s*$"
+)
+_PYTEST_COUNT_TOKEN_RE = re.compile(
+    r"\b(?P<num>\d+)\s+(?P<kind>passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b"
+)
 
 
 def _extract_pytest_failure_messages(text: str) -> dict[str, str]:
@@ -336,6 +348,93 @@ def _extract_pytest_args_from_tokens(toks: Sequence[str]) -> list[str] | None:
     return None
 
 
+_PYTEST_VALUE_FLAGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "-c",
+        "-o",
+        "-p",
+        "-r",
+        "-W",
+        "-n",
+        "--rootdir",
+        "--basetemp",
+        "--junitxml",
+        "--junit-prefix",
+        "--maxfail",
+        "--tb",
+        "--show-capture",
+        "--color",
+        "--durations",
+        "--durations-min",
+        "--log-level",
+        "--log-format",
+        "--log-date-format",
+        "--log-cli-level",
+        "--log-file",
+        "--ignore",
+        "--ignore-glob",
+        "--deselect",
+        "--confcutdir",
+        "--import-mode",
+        "--override-ini",
+        "--pythonwarnings",
+        "--cov",
+        "--cov-report",
+        "--cov-config",
+        "--timeout",
+        "--timeout-method",
+        "--dist",
+        "--tx",
+    }
+)
+
+
+def _extract_pytest_cli_args(
+    ctx: TestParseContext,
+    *,
+    unit: ExecutionUnitSummary | None = None,
+) -> list[str] | None:
+    if unit is not None:
+        if not unit.exec_path:
+            return None
+        toks = [unit.exec_path, *(list(unit.argv[1:]) if unit.argv else [])]
+        return _extract_pytest_args_from_tokens(toks)
+    for toks in split_command_segments(ctx.cmd):
+        pargs = _extract_pytest_args_from_tokens(toks)
+        if pargs is not None:
+            return pargs
+    return None
+
+
+def _pytest_suite_key(args: Sequence[str] | None, *, cwd: str) -> str | None:
+    if args is None:
+        return f"pytest:{normalize_target_path('.', cwd=cwd)}"
+    targets: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            targets.extend(args[i + 1 :])
+            break
+        if tok in _PYTEST_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        targets.append(tok)
+        i += 1
+    if any("::" in t for t in targets):
+        return None
+    if not targets:
+        return f"pytest:{normalize_target_path('.', cwd=cwd)}"
+    norm_targets = sorted({normalize_target_path(t, cwd=cwd) for t in targets})
+    return f"pytest:{norm_targets[0]}" if len(norm_targets) == 1 else "pytest:" + ",".join(norm_targets)
+
+
 def _is_pytest_run_file_complete(
     ctx: TestParseContext,
     *,
@@ -352,6 +451,24 @@ def _is_pytest_run_file_complete(
         if pargs is not None and _has_pytest_case_filter(pargs):
             return False
     return True
+
+
+def _extract_pytest_summary_footer(text: str) -> tuple[dict[str, int], int | None] | None:
+    for raw_line in reversed(text.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _PYTEST_SUMMARY_FOOTER_RE.match(line)
+        if not m:
+            continue
+        counts: dict[str, int] = {}
+        for cm in _PYTEST_COUNT_TOKEN_RE.finditer(m.group("body")):
+            kind = cm.group("kind")
+            counts[kind] = counts.get(kind, 0) + int(cm.group("num"))
+        if counts:
+            dur_ms = max(0, round(float(m.group("sec")) * 1000.0))
+            return counts, dur_ms
+    return None
 
 
 class PytestParserPlugin(BaseTestParserPlugin):
@@ -415,14 +532,30 @@ class PytestParserPlugin(BaseTestParserPlugin):
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx, unit=unit))
+        pargs = _extract_pytest_cli_args(ctx, unit=unit)
+        return self._parse_body(
+            ctx,
+            file_complete=_is_pytest_run_file_complete(ctx, unit=unit),
+            suite_key=_pytest_suite_key(pargs, cwd=ctx.cwd),
+        )
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
-        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx))
+        pargs = _extract_pytest_cli_args(ctx)
+        return self._parse_body(
+            ctx,
+            file_complete=_is_pytest_run_file_complete(ctx),
+            suite_key=_pytest_suite_key(pargs, cwd=ctx.cwd),
+        )
 
-    def _parse_body(self, ctx: TestParseContext, *, file_complete: bool = False) -> TestParseResult | None:
+    def _parse_body(
+        self,
+        ctx: TestParseContext,
+        *,
+        file_complete: bool = False,
+        suite_key: str | None = None,
+    ) -> TestParseResult | None:
         cases: list[TestCaseOutcome] = []
 
         # Optional structured sideband inputs (e.g., CTRF JSON or hook JSONL in ctx.extra).
@@ -434,16 +567,26 @@ class PytestParserPlugin(BaseTestParserPlugin):
 
         text = strip_ansi(ctx.combined_output)
         failure_msgs = _extract_pytest_failure_messages(text)
+        footer_info = _extract_pytest_summary_footer(text)
+        deselected_count = footer_info[0].get("deselected", 0) if footer_info is not None else 0
+        eff_complete = bool(file_complete and deselected_count == 0)
+
         summary_skipped_fallback: list[TestCaseOutcome] = []
         skipped_files_seen: set[str] = set()
+        case_level_files: set[str] = {c.file_path for c in cases if c.file_path}
+        progress_files: dict[str, list[str]] = {}
+        progress_order: list[str] = []
+        last_progress_file: str | None = None
 
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line:
+                last_progress_file = None
                 continue
 
             m_verbose = _PYTEST_VERBOSE_LINE_RE.match(line)
             if m_verbose:
+                last_progress_file = None
                 nodeid = m_verbose.group("nodeid").strip()
                 status = normalize_test_status(m_verbose.group("status"))
                 reason = m_verbose.group("reason")
@@ -451,6 +594,8 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 if msg is None and status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
                     msg = _match_failure_msg(nodeid, failure_msgs)
                 fp = normalize_case_file_path(nodeid.split("::", 1)[0], cwd=ctx.cwd)
+                if fp:
+                    case_level_files.add(fp)
                 if status == TestCaseStatus.SKIP and fp:
                     skipped_files_seen.add(fp)
                 cases.append(
@@ -459,32 +604,40 @@ class PytestParserPlugin(BaseTestParserPlugin):
                         status,
                         message_head=msg,
                         file_path=fp,
-                        file_complete=bool(file_complete and fp),
+                        file_complete=bool(eff_complete and fp),
+                        scope="case",
+                        suite_key=suite_key,
                     )
                 )
                 continue
 
             m_summary = _PYTEST_SUMMARY_LINE_RE.match(line)
             if m_summary:
+                last_progress_file = None
                 nodeid = m_summary.group("nodeid").strip()
                 status = normalize_test_status(m_summary.group("status"))
                 msg = m_summary.group("msg")
                 if not msg and status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
                     msg = _match_failure_msg(nodeid, failure_msgs)
                 fp = normalize_case_file_path(nodeid.split("::", 1)[0], cwd=ctx.cwd)
+                if fp:
+                    case_level_files.add(fp)
                 cases.append(
                     make_case(
                         nodeid,
                         status,
                         message_head=msg,
                         file_path=fp,
-                        file_complete=bool(file_complete and fp),
+                        file_complete=bool(eff_complete and fp),
+                        scope="case",
+                        suite_key=suite_key,
                     )
                 )
                 continue
 
             m_skip = _PYTEST_SUMMARY_SKIPPED_RE.match(line)
             if m_skip:
+                last_progress_file = None
                 raw_nid = m_skip.group("nodeid").strip()
                 # Skip summary format can be `tests/test_a.py:12` (aggregated by line) or `tests/test_a.py::test_x`.
                 fp = normalize_case_file_path(raw_nid.split("::", 1)[0], cwd=ctx.cwd)
@@ -493,11 +646,14 @@ class PytestParserPlugin(BaseTestParserPlugin):
                     TestCaseStatus.SKIP,
                     message_head=m_skip.group("msg"),
                     file_path=fp,
-                    file_complete=bool(file_complete and fp),
+                    file_complete=bool(eff_complete and fp),
+                    scope="case",
+                    suite_key=suite_key,
                 )
                 if "::" in raw_nid:
                     if fp:
                         skipped_files_seen.add(fp)
+                        case_level_files.add(fp)
                     cases.append(outcome)
                 else:
                     summary_skipped_fallback.append(outcome)
@@ -505,22 +661,88 @@ class PytestParserPlugin(BaseTestParserPlugin):
 
             m_collect = _PYTEST_COLLECT_ERR_RE.match(line)
             if m_collect:
+                last_progress_file = None
                 target = m_collect.group("target").strip()
                 msg = failure_msgs.get(f"ERROR collecting {target}") or _match_failure_msg(target, failure_msgs)
                 fp = normalize_case_file_path(target, cwd=ctx.cwd)
+                if fp:
+                    case_level_files.add(fp)
                 cases.append(
                     make_case(
                         target,
                         TestCaseStatus.ERROR,
                         message_head=msg,
                         file_path=fp,
-                        file_complete=bool(file_complete and fp),
+                        file_complete=False,
+                        scope="file",
+                        suite_key=suite_key,
                     )
                 )
+                continue
+
+            m_prog = _PYTEST_PROGRESS_LINE_RE.match(line)
+            if m_prog and "::" not in m_prog.group("file"):
+                fp = normalize_case_file_path(m_prog.group("file"), cwd=ctx.cwd)
+                if fp:
+                    if fp not in progress_files:
+                        progress_files[fp] = []
+                        progress_order.append(fp)
+                    progress_files[fp].append(m_prog.group("dots"))
+                    last_progress_file = fp
+                else:
+                    last_progress_file = None
+                continue
+
+            if last_progress_file is not None:
+                m_cont = _PYTEST_PROGRESS_CONT_RE.match(line)
+                if m_cont:
+                    progress_files[last_progress_file].append(m_cont.group("dots"))
+                    continue
+                last_progress_file = None
 
         for outcome in summary_skipped_fallback:
             if outcome.file_path is None or outcome.file_path not in skipped_files_seen:
                 cases.append(outcome)
+
+        # Emit file-level outcomes for default non-`-v` progress lines when all tests in that file passed/skipped.
+        for fp in progress_order:
+            if fp in case_level_files:
+                continue
+            dots = "".join(progress_files[fp])
+            if not dots or any(ch not in (".", "s", "x") for ch in dots):
+                continue
+            st = TestCaseStatus.PASS if any(ch in (".", "x") for ch in dots) else TestCaseStatus.SKIP
+            cases.append(
+                make_case(
+                    fp,
+                    st,
+                    file_path=fp,
+                    file_complete=bool(eff_complete and fp),
+                    scope="file",
+                    suite_key=suite_key,
+                )
+            )
+
+        # Quiet `-q` summary-only fallback (`N passed`, `N > 0`, unfiltered) -> `scope="suite"`.
+        if not cases and footer_info is not None and eff_complete and ctx.exit_code in (None, 0):
+            counts, dur_ms = footer_info
+            passed = counts.get("passed", 0)
+            failed = counts.get("failed", 0)
+            errors = counts.get("error", 0) + counts.get("errors", 0)
+            xpassed = counts.get("xpassed", 0)
+            if passed > 0 and failed == 0 and errors == 0 and xpassed == 0:
+                sk = suite_key or f"pytest:{normalize_target_path('.', cwd=ctx.cwd)}"
+                cases.append(
+                    make_case(
+                        sk,
+                        TestCaseStatus.PASS,
+                        duration_ms=dur_ms,
+                        file_path=None,
+                        file_complete=True,
+                        scope="suite",
+                        suite_key=sk,
+                    )
+                )
 
         folded = fold_test_cases(cases)
         if not folded:
@@ -537,6 +759,231 @@ _UNITTEST_STATUS_TAIL_RE = re.compile(
     r"\.\.\.\s+(?P<status>ok|FAIL|ERROR|expected failure|unexpected success|skipped(?:\s+'(?P<reason>[^']*)'|\s+\"(?P<reason2>[^\"]*)\")?)\s*$"
 )
 _UNITTEST_FAIL_BLOCK_RE = re.compile(r"^(?P<kind>FAIL|ERROR):\s+(?P<method>[A-Za-z_]\w*)\s+\((?P<qual>[^)]+)\)\s*$")
+_UNITTEST_RAN_RE = re.compile(r"^Ran\s+(?P<count>\d+)\s+tests?\s+in\s+(?P<sec>\d+(?:\.\d+)?)s\s*$")
+_UNITTEST_OK_RE = re.compile(r"^OK(?:\s+\([^)]*\))?\s*$")
+
+
+@dataclass(frozen=True, slots=True)
+class _UnittestInvocation:
+    is_discover: bool
+    file_complete: bool
+    suite_key: str | None
+    single_file_target: str | None
+
+
+def _extract_unittest_args_from_tokens(toks: Sequence[str]) -> list[str] | None:
+    if not toks:
+        return None
+    exe_name = PurePosixPath(toks[0]).name.lower()
+    if not is_python_interpreter(exe_name):
+        return None
+    stripped = strip_python_flags(toks[1:])
+    if (
+        len(stripped) >= 2
+        and stripped[0] == "-m"
+        and stripped[1] == "unittest"
+        and not COMMON_INFO_ARGS.intersection(stripped[2:])
+    ):
+        return list(stripped[2:])
+    return None
+
+
+def _parse_unittest_invocation(
+    ctx: TestParseContext,
+    *,
+    unit: ExecutionUnitSummary | None = None,
+) -> _UnittestInvocation:
+    uargs: list[str] | None = None
+    if unit is not None:
+        if unit.exec_path:
+            toks = [unit.exec_path, *(list(unit.argv[1:]) if unit.argv else [])]
+            uargs = _extract_unittest_args_from_tokens(toks)
+    else:
+        for toks in split_command_segments(ctx.cmd):
+            uargs = _extract_unittest_args_from_tokens(toks)
+            if uargs is not None:
+                break
+
+    if uargs is None:
+        return _UnittestInvocation(
+            is_discover=False,
+            file_complete=False,
+            suite_key=None,
+            single_file_target=None,
+        )
+
+    has_filter = False
+    is_discover = False
+    start_dir = "."
+    pattern = "test*.py"
+    saw_s = False
+    saw_p = False
+    targets: list[str] = []
+
+    i = 0
+    n = len(uargs)
+    while i < n:
+        tok = uargs[i]
+        if tok == "--":
+            targets.extend(uargs[i + 1 :])
+            break
+        if tok == "discover" and not targets and not is_discover:
+            is_discover = True
+            i += 1
+            continue
+        if tok in ("-f", "--failfast"):
+            has_filter = True
+            i += 1
+            continue
+        if tok == "-k":
+            has_filter = True
+            i += 2 if i + 1 < n else 1
+            continue
+        if tok.startswith("-k") and not tok.startswith("--"):
+            has_filter = True
+            i += 1
+            continue
+        if tok in ("--durations",):
+            i += 2 if i + 1 < n else 1
+            continue
+        if tok.startswith("--durations="):
+            i += 1
+            continue
+        if tok in ("-s", "--start-directory"):
+            if i + 1 < n:
+                start_dir = uargs[i + 1]
+                saw_s = True
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--start-directory="):
+            start_dir = tok.split("=", 1)[1]
+            saw_s = True
+            i += 1
+            continue
+        if tok.startswith("-s") and len(tok) > 2 and not tok.startswith("--"):
+            start_dir = tok[2:]
+            saw_s = True
+            i += 1
+            continue
+        if tok in ("-p", "--pattern"):
+            if i + 1 < n:
+                pattern = uargs[i + 1]
+                saw_p = True
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--pattern="):
+            pattern = tok.split("=", 1)[1]
+            saw_p = True
+            i += 1
+            continue
+        if tok.startswith("-p") and len(tok) > 2 and not tok.startswith("--"):
+            pattern = tok[2:]
+            saw_p = True
+            i += 1
+            continue
+        if tok in ("-t", "--top-level-directory"):
+            i += 2 if i + 1 < n else 1
+            continue
+        if tok.startswith("--top-level-directory=") or (
+            tok.startswith("-t") and len(tok) > 2 and not tok.startswith("--")
+        ):
+            i += 1
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            body = tok[1:]
+            if "f" in body:
+                has_filter = True
+            if "k" in body:
+                has_filter = True
+                if body.endswith("k"):
+                    i += 2 if i + 1 < n else 1
+                    continue
+            i += 1
+            continue
+        targets.append(tok)
+        i += 1
+
+    # `python -m unittest` with no positional targets defaults to discovery from `.`.
+    if is_discover or not targets:
+        if is_discover and targets:
+            if not saw_s and len(targets) >= 1:
+                start_dir = targets[0]
+            if not saw_p and len(targets) >= 2:
+                pattern = targets[1]
+        norm_start = normalize_target_path(start_dir, cwd=ctx.cwd)
+        suite_key = (
+            f"discover:{norm_start}"
+            if pattern == "test*.py"
+            else f"discover:{norm_start}|p={pattern}"
+        )
+        return _UnittestInvocation(
+            is_discover=True,
+            file_complete=not has_filter,
+            suite_key=suite_key,
+            single_file_target=None,
+        )
+
+    # Explicit targets: determine whether every target is a whole file/module or a class/method sub-target.
+    read_set = set(ctx.read_paths)
+    resolved_files: list[str] = []
+    has_subtarget = False
+    has_package_target = False
+
+    for tgt in targets:
+        if tgt.endswith(".py") or "/" in tgt:
+            fp = normalize_case_file_path(tgt, cwd=ctx.cwd)
+            if fp:
+                resolved_files.append(fp)
+            else:
+                has_subtarget = True
+            continue
+        # Dotted module/class/method specifier: resolve strictly against observed reads.
+        mod_rel = tgt.replace(".", "/") + ".py"
+        cwd_mod_rel = normalize_case_file_path(mod_rel, cwd=ctx.cwd)
+        pkg_rel = tgt.replace(".", "/") + "/__init__.py"
+        cwd_pkg_rel = normalize_case_file_path(pkg_rel, cwd=ctx.cwd)
+        if cwd_mod_rel and cwd_mod_rel in read_set:
+            resolved_files.append(cwd_mod_rel)
+        elif mod_rel in read_set:
+            resolved_files.append(mod_rel)
+        elif (cwd_pkg_rel and cwd_pkg_rel in read_set) or pkg_rel in read_set:
+            has_package_target = True
+        else:
+            has_subtarget = True
+
+    if has_subtarget:
+        return _UnittestInvocation(
+            is_discover=False,
+            file_complete=False,
+            suite_key=None,
+            single_file_target=None,
+        )
+
+    unique_files = sorted(set(resolved_files))
+    if not has_package_target and len(unique_files) == 1:
+        single_fp = unique_files[0]
+        return _UnittestInvocation(
+            is_discover=False,
+            file_complete=not has_filter,
+            suite_key=f"unittest:{single_fp}",
+            single_file_target=single_fp,
+        )
+
+    norm_tgts = sorted(set(unique_files) | ({t for t in targets if not t.endswith(".py") and "/" not in t} if has_package_target else set()))
+    suite_key = "unittest:" + ",".join(norm_tgts) if norm_tgts else None
+    return _UnittestInvocation(
+        is_discover=False,
+        file_complete=not has_filter,
+        suite_key=suite_key,
+        single_file_target=None,
+    )
 
 
 def _unittest_nodeid(qual: str, method: str) -> str:
@@ -550,26 +997,39 @@ def _unittest_nodeid(qual: str, method: str) -> str:
 
 def _unittest_file_path(qual: str, method: str, read_paths: Iterable[str]) -> str | None:
     clean_qual = qual.strip()
+    read_set = set(read_paths)
+    if "unittest.loader._FailedTest" in clean_qual:
+        mod_parts = [p for p in method.strip().split(".") if p]
+        for end in range(len(mod_parts), 0, -1):
+            for suffix in (".py", "/__init__.py"):
+                cand = "/".join(mod_parts[:end]) + suffix
+                if cand in read_set:
+                    return cand
+                matches = [rp for rp in read_set if rp.endswith("/" + cand)]
+                if matches:
+                    return sorted(matches)[0]
+        return None
     if clean_qual.endswith(f".{method}"):
         clean_qual = clean_qual[: -(len(method) + 1)]
     parts = clean_qual.split(".")
     if len(parts) < 2:
         return None
-    # Strip trailing class name; try progressively shorter prefixes against observed reads.
-    mod_parts = parts[:-1]
-    cand = "/".join(mod_parts) + ".py"
-    read_set = set(read_paths)
-    if cand in read_set:
-        return cand
-    for rp in read_set:
-        if rp.endswith("/" + cand) or rp == cand:
-            return rp
+    # Strip trailing class/nested-class names; try progressively shorter prefixes against observed reads.
+    for end in range(len(parts) - 1, 0, -1):
+        mod_parts = parts[:end]
+        for suffix in (".py", "/__init__.py"):
+            cand = "/".join(mod_parts) + suffix
+            if cand in read_set:
+                return cand
+            matches = [rp for rp in read_set if rp.endswith("/" + cand)]
+            if matches:
+                return sorted(matches)[0]
     return None
 
 
-def _parse_unittest_failure_blocks(text: str) -> dict[str, tuple[TestCaseStatus, str | None]]:
-    """Extract `FAIL:` / `ERROR:` blocks with their terminal exception line."""
-    results: dict[str, tuple[TestCaseStatus, str | None]] = {}
+def _parse_unittest_failure_blocks(text: str) -> dict[str, tuple[str, str, TestCaseStatus, str | None]]:
+    """Extract `FAIL:` / `ERROR:` blocks with their `(qual, method, status, terminal_exception_line)`."""
+    results: dict[str, tuple[str, str, TestCaseStatus, str | None]] = {}
     lines = text.splitlines()
     i = 0
     n = len(lines)
@@ -579,7 +1039,9 @@ def _parse_unittest_failure_blocks(text: str) -> dict[str, tuple[TestCaseStatus,
             i += 1
             continue
         status = TestCaseStatus.FAIL if m.group("kind") == "FAIL" else TestCaseStatus.ERROR
-        nid = _unittest_nodeid(m.group("qual"), m.group("method"))
+        qual = m.group("qual")
+        method = m.group("method")
+        nid = _unittest_nodeid(qual, method)
         i += 1
         block_lines: list[str] = []
         while i < n:
@@ -595,7 +1057,7 @@ def _parse_unittest_failure_blocks(text: str) -> dict[str, tuple[TestCaseStatus,
                 block_lines.append(cur.strip())
             i += 1
         msg = clean_message_head(block_lines[-1]) if block_lines else None
-        results[nid] = (status, msg)
+        results[nid] = (qual, method, status, msg)
     return results
 
 
@@ -605,36 +1067,13 @@ class UnittestParserPlugin(BaseTestParserPlugin):
     name = "unittest"
 
     def matches(self, ctx: TestParseContext) -> bool:
-        for toks in split_command_segments(ctx.cmd):
-            if not toks:
-                continue
-            exe_name = PurePosixPath(toks[0]).name.lower()
-            if not is_python_interpreter(exe_name):
-                continue
-            stripped = strip_python_flags(toks[1:])
-            if (
-                len(stripped) >= 2
-                and stripped[0] == "-m"
-                and stripped[1] == "unittest"
-                and not COMMON_INFO_ARGS.intersection(stripped[2:])
-            ):
-                return True
-        return False
+        return any(_extract_unittest_args_from_tokens(toks) is not None for toks in split_command_segments(ctx.cmd))
 
     def match_unit(self, unit: ExecutionUnitSummary) -> bool:
         if not unit.exec_path:
             return False
-        exe_name = PurePosixPath(unit.exec_path).name.lower()
-        if not is_python_interpreter(exe_name):
-            return False
-        args = list(unit.argv[1:]) if unit.argv else []
-        stripped = strip_python_flags(args)
-        return (
-            len(stripped) >= 2
-            and stripped[0] == "-m"
-            and stripped[1] == "unittest"
-            and not COMMON_INFO_ARGS.intersection(stripped[2:])
-        )
+        toks = [unit.exec_path, *(list(unit.argv[1:]) if unit.argv else [])]
+        return _extract_unittest_args_from_tokens(toks) is not None
 
     def resolve_read_paths(
         self,
@@ -646,24 +1085,40 @@ class UnittestParserPlugin(BaseTestParserPlugin):
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx, unit=unit))
+        inv = _parse_unittest_invocation(ctx, unit=unit)
+        return self._parse_body(ctx, inv=inv)
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
-        return self._parse_body(ctx, file_complete=_is_pytest_run_file_complete(ctx))
+        inv = _parse_unittest_invocation(ctx)
+        return self._parse_body(ctx, inv=inv)
 
-    def _parse_body(self, ctx: TestParseContext, *, file_complete: bool = False) -> TestParseResult | None:
+    def _parse_body(self, ctx: TestParseContext, *, inv: _UnittestInvocation) -> TestParseResult | None:
         text = strip_ansi(ctx.combined_output)
         failure_blocks = _parse_unittest_failure_blocks(text)
         cases: list[TestCaseOutcome] = []
 
         lines = text.splitlines()
         pending_hdr: tuple[str, str] | None = None  # (method, qual) for 2-line docstring output
+        ran_count: int | None = None
+        ran_dur_ms: int | None = None
+        saw_ok = False
 
         for raw_line in lines:
             line = raw_line.strip()
             if not line:
+                pending_hdr = None
+                continue
+
+            m_ran = _UNITTEST_RAN_RE.match(line)
+            if m_ran:
+                ran_count = int(m_ran.group("count"))
+                ran_dur_ms = max(0, round(float(m_ran.group("sec")) * 1000.0))
+                pending_hdr = None
+                continue
+            if _UNITTEST_OK_RE.match(line):
+                saw_ok = True
                 pending_hdr = None
                 continue
 
@@ -689,13 +1144,64 @@ class UnittestParserPlugin(BaseTestParserPlugin):
             nid = _unittest_nodeid(qual, method)
             msg = clean_message_head(reason) if reason else None
             if msg is None and nid in failure_blocks:
-                msg = failure_blocks[nid][1]
-            fp = _unittest_file_path(qual, method, ctx.read_paths)
-            cases.append(make_case(nid, status, message_head=msg, file_path=fp))
+                msg = failure_blocks[nid][3]
+            is_loader_err = "unittest.loader._FailedTest" in qual
+            fp = _unittest_file_path(qual, method, ctx.read_paths) or inv.single_file_target
+            cases.append(
+                make_case(
+                    nid,
+                    status,
+                    message_head=msg,
+                    file_path=fp,
+                    file_complete=bool(inv.file_complete and not is_loader_err),
+                    scope="case",
+                    suite_key=inv.suite_key,
+                )
+            )
 
         # Include any non-verbose FAIL/ERROR blocks not seen in verbose output.
-        for nid, (status, msg) in failure_blocks.items():
-            cases.append(make_case(nid, status, message_head=msg))
+        for nid, (qual, method, status, msg) in failure_blocks.items():
+            is_loader_err = "unittest.loader._FailedTest" in qual
+            fp = _unittest_file_path(qual, method, ctx.read_paths) or inv.single_file_target
+            cases.append(
+                make_case(
+                    nid,
+                    status,
+                    message_head=msg,
+                    file_path=fp,
+                    file_complete=bool(inv.file_complete and not is_loader_err),
+                    scope="case",
+                    suite_key=inv.suite_key,
+                )
+            )
+
+        # Non-`-v` passing summary (`Ran N tests in X.XXXs` + `OK`, `N > 0`, `exit_code == 0`).
+        if not cases and ran_count is not None and ran_count > 0 and saw_ok and ctx.exit_code in (None, 0):
+            if inv.single_file_target is not None:
+                cases.append(
+                    make_case(
+                        inv.single_file_target,
+                        TestCaseStatus.PASS,
+                        duration_ms=ran_dur_ms,
+                        file_path=inv.single_file_target,
+                        file_complete=inv.file_complete,
+                        scope="file",
+                        suite_key=inv.suite_key,
+                    )
+                )
+            else:
+                sk = inv.suite_key or f"discover:{normalize_target_path('.', cwd=ctx.cwd)}"
+                cases.append(
+                    make_case(
+                        sk,
+                        TestCaseStatus.PASS,
+                        duration_ms=ran_dur_ms,
+                        file_path=None,
+                        file_complete=inv.file_complete,
+                        scope="suite",
+                        suite_key=sk,
+                    )
+                )
 
         folded = fold_test_cases(cases)
         if not folded:

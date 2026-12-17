@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,8 @@ from ._cmd_utils import (
 )
 
 _GO_SKIP_FLAGS = frozenset({"-h", "--help", "-c", "-list"})
+_GO_FILTER_FLAGS = frozenset({"-run", "--run", "-skip", "--skip", "-fuzz", "--fuzz"})
+_GO_FILTER_PREFIXES = ("-run=", "--run=", "-skip=", "--skip=", "-fuzz=", "--fuzz=")
 _GO_RUN_RE = re.compile(r"^=== RUN\s+(?P<name>\S+)\s*$")
 _GO_RESULT_RE = re.compile(
     r"^\s*--- (?P<status>PASS|FAIL|SKIP):\s+(?P<name>\S+)\s+\((?P<num>\d+(?:\.\d+)?)(?P<unit>ms|s)\)\s*$"
@@ -38,7 +41,41 @@ _GO_PKG_SUMMARY_RE = re.compile(
 _GO_FAIL_FILE_LINE_RE = re.compile(r"^\s*(?P<file>[^\s:]+\.go):\d+:\s*(?P<msg>.+)$")
 
 
-def _parse_go_json(text: str) -> list[TestCaseOutcome]:
+def _has_go_test_filter(args: Sequence[str]) -> bool:
+    for tok in args:
+        if tok in _GO_FILTER_FLAGS or tok.startswith(_GO_FILTER_PREFIXES):
+            return True
+        if tok in ("-failfast", "--failfast"):
+            return True
+        if tok.startswith(("-failfast=", "--failfast=")):
+            val = tok.split("=", 1)[1].strip().lower()
+            if val not in ("false", "0"):
+                return True
+    return False
+
+
+def _is_go_test_pkg_complete(
+    ctx: TestParseContext,
+    *,
+    unit: ExecutionUnitSummary | None = None,
+) -> bool:
+    if unit is not None:
+        if not unit.exec_path:
+            return False
+        args = list(unit.argv[1:]) if unit.argv else []
+        if not args or args[0] != "test":
+            return False
+        return not _has_go_test_filter(args[1:])
+    for toks in split_command_segments(ctx.cmd):
+        if len(toks) < 2:
+            continue
+        base = PurePosixPath(toks[0]).name.lower()
+        if base == "go" and toks[1] == "test" and _has_go_test_filter(toks[2:]):
+            return False
+    return True
+
+
+def _parse_go_json(text: str, *, pkg_complete: bool = False) -> list[TestCaseOutcome]:
     outputs: dict[tuple[str, str], list[str]] = {}
     cases: list[TestCaseOutcome] = []
     parsed_any_json = False
@@ -80,7 +117,17 @@ def _parse_go_json(text: str) -> list[TestCaseOutcome]:
                 lines = outputs.get(key, [])
                 if lines:
                     msg = clean_message_head(lines[0])
-            cases.append(make_case(nodeid, status, duration_ms=dur_ms, message_head=msg))
+            cases.append(
+                make_case(
+                    nodeid,
+                    status,
+                    duration_ms=dur_ms,
+                    message_head=msg,
+                    file_complete=bool(pkg_complete and pkg),
+                    scope="case",
+                    suite_key=pkg or None,
+                )
+            )
 
     return cases if parsed_any_json else []
 
@@ -117,17 +164,17 @@ class GoTestParserPlugin(BaseTestParserPlugin):
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, pkg_complete=_is_go_test_pkg_complete(ctx, unit=unit))
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
             return None
-        return self._parse_body(ctx)
+        return self._parse_body(ctx, pkg_complete=_is_go_test_pkg_complete(ctx))
 
-    def _parse_body(self, ctx: TestParseContext) -> TestParseResult | None:
+    def _parse_body(self, ctx: TestParseContext, *, pkg_complete: bool = False) -> TestParseResult | None:
 
         text = strip_ansi(ctx.combined_output)
-        json_cases = _parse_go_json(text)
+        json_cases = _parse_go_json(text, pkg_complete=pkg_complete)
         if json_cases:
             return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=fold_test_cases(json_cases))
 
@@ -141,7 +188,17 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         def _flush_pending(pkg: str | None) -> None:
             for name, status, dur_ms, msg in pending_tests:
                 nid = f"{pkg}::{name}" if pkg else name
-                cases.append(make_case(nid, status, duration_ms=dur_ms, message_head=msg))
+                cases.append(
+                    make_case(
+                        nid,
+                        status,
+                        duration_ms=dur_ms,
+                        message_head=msg,
+                        file_complete=bool(pkg_complete and pkg),
+                        scope="case",
+                        suite_key=pkg,
+                    )
+                )
             pending_tests.clear()
 
         for raw in lines:
@@ -178,13 +235,25 @@ class GoTestParserPlugin(BaseTestParserPlugin):
                 if pending_tests:
                     _flush_pending(pkg)
                 else:
+                    if m_pkg.group("status") == "ok" and "[no tests to run]" in stripped:
+                        active_test = None
+                        continue
                     status = TestCaseStatus.PASS if m_pkg.group("status") == "ok" else TestCaseStatus.FAIL
                     dur_ms = (
                         parse_duration_ms(m_pkg.group("num"), m_pkg.group("unit"))
                         if m_pkg.group("num") and m_pkg.group("unit")
                         else None
                     )
-                    pkg_cases.append(make_case(pkg, status, duration_ms=dur_ms))
+                    pkg_cases.append(
+                        make_case(
+                            pkg,
+                            status,
+                            duration_ms=dur_ms,
+                            file_complete=bool(pkg_complete and status == TestCaseStatus.PASS),
+                            scope="suite",
+                            suite_key=pkg,
+                        )
+                    )
                 active_test = None
                 continue
 
@@ -198,7 +267,7 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         if pending_tests:
             _flush_pending(None)
 
-        final_cases = cases if cases else pkg_cases
+        final_cases = [*cases, *pkg_cases]
         folded = fold_test_cases(final_cases)
         if not folded:
             return None

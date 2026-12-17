@@ -1773,6 +1773,7 @@ class ActivityRecorder:
             extract_explicit_check_unit_ids(exec_units),
         )
         parse_extra.setdefault("workspace_root", workspace_root)
+        parse_extra.setdefault("resolved_read_map", resolved_read_map)
         parse_ctx = TestParseContext(
             act_id=scope.act_id,
             cmd=scope.cmd,

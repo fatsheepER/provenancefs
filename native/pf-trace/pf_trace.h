@@ -139,7 +139,7 @@ int emit_unlink_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                       const char *path, bool has_flags, uint64_t flags);
 int emit_exec_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     int64_t spawn_ns, const char *attempt_id, const char *syscall_name,
-                    const char *path, const char *cwd,
+                    const char *path, const char *exe_realpath, const char *cwd,
                     uint32_t unit_seq, bool has_argv, char *const *exec_argv, size_t exec_argc);
 int emit_proc_exit(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                    const char *attempt_id,

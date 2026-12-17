@@ -31,6 +31,8 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from .contracts import normalize_relpath
+
 if TYPE_CHECKING:
     from .observer import ExecutionUnitSummary
 
@@ -102,6 +104,9 @@ def clean_message_head(text: str | None, *, max_chars: int = MAX_MESSAGE_HEAD_CH
     return cleaned
 
 
+VALID_TEST_SCOPES = frozenset({"case", "file", "suite"})
+
+
 @dataclass(frozen=True, slots=True)
 class TestCaseOutcome:
     """Single parsed test case bound to an observed parent `act_id`."""
@@ -117,6 +122,8 @@ class TestCaseOutcome:
     test_ended_ns: int | None = None
     framework: str | None = None
     file_complete: bool = False
+    scope: str = "case"
+    suite_key: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.nodeid, str) or not self.nodeid.strip():
@@ -127,6 +134,11 @@ class TestCaseOutcome:
             raise ValueError(f"duration_ms must be >= 0: {self.duration_ms}")
         if self.message_head is not None:
             object.__setattr__(self, "message_head", clean_message_head(self.message_head))
+        if self.scope not in VALID_TEST_SCOPES:
+            raise ValueError(f"unsupported test case scope: {self.scope!r}")
+        if self.suite_key is not None:
+            cleaned_sk = str(self.suite_key).strip()
+            object.__setattr__(self, "suite_key", cleaned_sk or None)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -147,6 +159,10 @@ class TestCaseOutcome:
             payload["framework"] = self.framework
         if self.file_complete:
             payload["file_complete"] = True
+        if self.scope != "case":
+            payload["scope"] = self.scope
+        if self.suite_key is not None:
+            payload["suite_key"] = self.suite_key
         return payload
 
 
@@ -394,6 +410,13 @@ def extract_explicit_check_unit_ids(exec_units: Sequence[ExecutionUnitSummary]) 
     return frozenset(checked_ids)
 
 
+def _safe_relpath(path: str) -> str | None:
+    try:
+        return normalize_relpath(path)
+    except ValueError:
+        return None
+
+
 def _build_unit_parse_context(
     unit: ExecutionUnitSummary,
     outer_ctx: TestParseContext,
@@ -412,7 +435,29 @@ def _build_unit_parse_context(
     else:
         u_stdout = ""
         u_stderr = ""
-    u_reads = unit.causal_read_paths if unit.causal_read_paths else outer_ctx.read_paths
+    resolved_read_map = outer_ctx.extra.get("resolved_read_map") if outer_ctx.extra else None
+    if unit.causal_read_paths:
+        if isinstance(resolved_read_map, Mapping) and resolved_read_map:
+            expanded_reads: list[str] = []
+            seen_reads: set[str] = set()
+            for raw_in in unit.causal_read_paths:
+                in_rel = _safe_relpath(raw_in)
+                canon = in_rel or raw_in
+                if canon not in seen_reads:
+                    seen_reads.add(canon)
+                    expanded_reads.append(canon)
+                targets = resolved_read_map.get(in_rel, ()) if in_rel is not None else ()
+                if not targets and raw_in != in_rel:
+                    targets = resolved_read_map.get(raw_in, ())
+                for mapped_target in targets:
+                    if mapped_target not in seen_reads:
+                        seen_reads.add(mapped_target)
+                        expanded_reads.append(mapped_target)
+            u_reads = tuple(expanded_reads)
+        else:
+            u_reads = unit.causal_read_paths
+    else:
+        u_reads = outer_ctx.read_paths
     u_extra: dict[str, Any] = dict(outer_ctx.extra)
     if unit.stdio_combined:
         u_extra["unit_stdio_combined"] = unit.stdio_combined
@@ -873,16 +918,24 @@ class PluginRegistry:
             order: list[str] = []
             by_nodeid: dict[str, TestCaseOutcome] = {}
             frameworks_seen: list[str] = []
-            matched_unit_ids: set[int] = set()
+            claimed_unit_ids: set[int] = set()
+            parsed_unit_ids: set[int] = set()
 
-            def _run_unit_pass(pass_parsers: Sequence[TestParserPlugin], *, check_matched_tree: bool) -> None:
+            def _run_unit_pass(
+                pass_parsers: Sequence[TestParserPlugin],
+                *,
+                is_primary: bool,
+                check_blocked_tree: bool,
+            ) -> None:
                 for unit in terminal_units:
-                    if check_matched_tree and (
-                        unit.unit_id in matched_unit_ids
-                        or _has_matched_ancestor(unit.unit_id, matched_unit_ids)
-                        or _has_matched_descendant(unit.unit_id, matched_unit_ids)
-                    ):
-                        continue
+                    if check_blocked_tree:
+                        blocked = claimed_unit_ids | parsed_unit_ids
+                        if (
+                            unit.unit_id in blocked
+                            or _has_matched_ancestor(unit.unit_id, blocked)
+                            or _has_matched_descendant(unit.unit_id, blocked)
+                        ):
+                            continue
                     for plugin in pass_parsers:
                         if not _plugin_implements_unit_matcher(plugin):
                             continue
@@ -895,6 +948,10 @@ class PluginRegistry:
                             )
                             if not is_match:
                                 continue
+                            if is_primary:
+                                # Hard ownership boundary: once any primary framework recognizes a unit,
+                                # fallback parsers must never hijack this unit or its ancestor/descendant subtree.
+                                claimed_unit_ids.add(unit.unit_id)
                             unit_ctx = _build_unit_parse_context(
                                 unit,
                                 ctx,
@@ -934,19 +991,54 @@ class PluginRegistry:
                                     ),
                                     framework=case.framework or fw,
                                     file_complete=case.file_complete,
+                                    scope=case.scope,
+                                    suite_key=case.suite_key,
                                 )
                                 if tagged.nodeid not in by_nodeid:
                                     order.append(tagged.nodeid)
                                 by_nodeid[tagged.nodeid] = tagged
-                            matched_unit_ids.add(unit.unit_id)
+                            parsed_unit_ids.add(unit.unit_id)
                             break
 
             # Pass 1: primary framework parsers.
-            _run_unit_pass(primary_parsers, check_matched_tree=False)
+            _run_unit_pass(primary_parsers, is_primary=True, check_blocked_tree=False)
 
             any_unit_has_argv = any(bool(u.argv) for u in terminal_units)
+            primary_claimed_cmd = False
             if not order:
                 for plugin in primary_parsers:
+                    if any_unit_has_argv and _plugin_implements_unit_matcher(plugin):
+                        continue
+                    try:
+                        if not plugin.matches(ctx):
+                            continue
+                        primary_claimed_cmd = True
+                        result = plugin.parse(ctx)
+                        if result is not None and result.cases:
+                            return result
+                    except Exception:
+                        logger.debug(
+                            "test parser plugin %s failed on act %s",
+                            plugin.name,
+                            ctx.act_id,
+                            exc_info=True,
+                        )
+                        continue
+
+            # Pass 2: fallback explicit parsers (skipped when unit/ancestor/descendant already claimed/parsed).
+            if not primary_claimed_cmd:
+                _run_unit_pass(fallback_parsers, is_primary=False, check_blocked_tree=True)
+
+            if order:
+                return TestParseResult(
+                    framework=frameworks_seen[0],
+                    act_id=ctx.act_id,
+                    cases=tuple(by_nodeid[nid] for nid in order),
+                )
+
+            # Fallback for legacy traces without `argv` or custom plugins that only implement `matches()`.
+            if not claimed_unit_ids and not primary_claimed_cmd:
+                for plugin in fallback_parsers:
                     if any_unit_has_argv and _plugin_implements_unit_matcher(plugin):
                         continue
                     try:
@@ -963,43 +1055,32 @@ class PluginRegistry:
                             exc_info=True,
                         )
                         continue
-
-            # Pass 2: fallback explicit parsers (skipped when unit/ancestor/descendant already matched).
-            _run_unit_pass(fallback_parsers, check_matched_tree=True)
-
-            if order:
-                return TestParseResult(
-                    framework=frameworks_seen[0],
-                    act_id=ctx.act_id,
-                    cases=tuple(by_nodeid[nid] for nid in order),
-                )
-
-            # Fallback for legacy traces without `argv` or custom plugins that only implement `matches()`.
-            for plugin in fallback_parsers:
-                if any_unit_has_argv and _plugin_implements_unit_matcher(plugin):
-                    continue
-                try:
-                    if not plugin.matches(ctx):
-                        continue
-                    result = plugin.parse(ctx)
-                    if result is not None and result.cases:
-                        return result
-                except Exception:
-                    logger.debug("test parser plugin %s failed on act %s", plugin.name, ctx.act_id, exc_info=True)
-                    continue
             return None
 
-        for pass_parsers in (primary_parsers, fallback_parsers):
-            for plugin in pass_parsers:
-                try:
-                    if not plugin.matches(ctx):
-                        continue
-                    result = plugin.parse(ctx)
-                    if result is not None and result.cases:
-                        return result
-                except Exception:
-                    logger.debug("test parser plugin %s failed on act %s", plugin.name, ctx.act_id, exc_info=True)
+        primary_claimed = False
+        for plugin in primary_parsers:
+            try:
+                if not plugin.matches(ctx):
                     continue
+                primary_claimed = True
+                result = plugin.parse(ctx)
+                if result is not None and result.cases:
+                    return result
+            except Exception:
+                logger.debug("test parser plugin %s failed on act %s", plugin.name, ctx.act_id, exc_info=True)
+                continue
+        if primary_claimed:
+            return None
+        for plugin in fallback_parsers:
+            try:
+                if not plugin.matches(ctx):
+                    continue
+                result = plugin.parse(ctx)
+                if result is not None and result.cases:
+                    return result
+            except Exception:
+                logger.debug("test parser plugin %s failed on act %s", plugin.name, ctx.act_id, exc_info=True)
+                continue
         return None
 
     def find_semantics_plugin(self, path: str) -> SemanticsPlugin | None:
