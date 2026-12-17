@@ -285,9 +285,17 @@ def test_ws1_single_status_acks_trunk_long_note_and_wake_then_wait_parks_in_one_
             ev_actions = {ev["action"] for ev in payload["events"]}
             assert {"trunk_published", "wake"}.issubset(ev_actions)
             assert sorted(payload["delivered_event_seqs"]) == sorted([pub["event_seq"], note.event_seq, wk["event_seq"]])
+            assert payload["members"][0]["worker_id"] == "w1"
+            assert payload["members"][0]["trunk"] == "pub:1"
+            assert "note" in payload["members"][0]
+            assert payload["notes"][0]["worker_id"] == "w1"
+            assert payload["events"][0]["worker_id"] == "w1"
+            assert "summary" in payload["events"][0]
             assert payload["has_more_unread"] is False
         else:
-            assert "events[2]{seq,action,worker,summary}:" in status_out
+            assert "members[3]{worker_id,state,trunk,note}:" in status_out
+            assert "notes[1]{seq,worker_id,body}:" in status_out
+            assert "events[2]{seq,action,worker_id,summary}:" in status_out
             assert "trunk_published" in status_out
             assert "wake" in status_out
             assert "[BOARD NOTICE] Woken by w1: please review pub:1" in status_out
@@ -705,3 +713,40 @@ def test_ws1_c11_board_help_in_sync_and_static_elf(tmp_path: Path, built_board_b
         assert "full notes, key events, and review state" in status_help
         note_help = format_free_help_text("note")
         assert "board note -m" in note_help
+
+
+def test_ws1_status_text_headers_match_json_keys_one_to_one(tmp_path: Path) -> None:
+    """Every TOON table column header in `board status` text must exist as an exact key in `--json`."""
+    import re
+
+    db_path = tmp_path / BOARD_DB_FILENAME
+    with FreeCollabBoardService(db_path, worker_ids=("w1", "w2", "w3"), initial_trunk_version="pub:0") as board:
+        board.record_trunk_publish("w1", "pub:1", summary="fix core")
+        board.post_note("hello team", worker_id="w1")
+        board.declare_ready("w1", summary="w1 ready on pub:1")
+        # Ack all for w2 so w2 can park cleanly
+        board.acknowledge_events("w2", [e.id for e in board.list_events()])
+        board.register_wait("w2", reason="awaiting w3")
+        board.isolate_member("w3", reason="provider_401")
+
+        text_resp = dispatch_free_collab_cli(board, ["status"], worker_id="w1")
+        json_resp = dispatch_free_collab_cli(board, ["status", "--json"], worker_id="w1")
+        assert text_resp.exit_code == 0
+        assert json_resp.exit_code == 0
+        payload = json.loads(json_resp.stdout)
+
+        headers = dict(re.findall(r"^(members|notes|events)\[\d+\]\{([^}]+)\}:$", text_resp.stdout, re.MULTILINE))
+        assert set(headers.keys()) == {"members", "notes", "events"}
+        for section, cols_csv in headers.items():
+            cols = [c.strip() for c in cols_csv.split(",")]
+            items = payload[section]
+            assert items, f"expected non-empty {section}"
+            for item in items:
+                for col in cols:
+                    assert col in item, f"column {col!r} from {section} text header missing in JSON keys {sorted(item)}"
+
+        by_wid = {m["worker_id"]: m for m in payload["members"]}
+        assert by_wid["w1"]["trunk"] == "pub:1"
+        assert by_wid["w1"]["note"] == "w1 ready on pub:1"
+        assert by_wid["w2"]["note"] == "awaiting w3"
+        assert by_wid["w3"]["note"] == "provider_401"

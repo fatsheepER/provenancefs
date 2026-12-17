@@ -644,7 +644,7 @@ def _format_event_oneliner(ev: dict[str, Any]) -> str:
 
 
 def _format_event_compact_summary(ev: dict[str, Any]) -> str:
-    """Return a concise single-line summary for `events[K]{seq,action,worker,summary}:`."""
+    """Return a concise single-line summary for `events[K]{seq,action,worker_id,summary}:`."""
     action = str(ev.get("action") or "")
     detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
     if action == str(FreeBoardEventAction.TRUNK_PUBLISHED):
@@ -2045,6 +2045,13 @@ class FreeCollabBoardService:
                         or bool(truncated_seqs)
                     )
 
+                formatted_members: list[dict[str, Any]] = []
+                for m in members:
+                    md = m.to_dict()
+                    md["trunk"] = m.ready_trunk_version or m.last_published_trunk or ""
+                    md["note"] = m.wait_reason or m.ready_note or m.isolated_reason or ""
+                    formatted_members.append(md)
+
                 self._conn.execute("COMMIT")
 
                 return {
@@ -2068,7 +2075,7 @@ class FreeCollabBoardService:
                     "finalized_epoch": finalized_epoch,
                     "finalized_trunk_version": finalized_trunk,
                     "finalize_summary": finalize_summary,
-                    "members": [m.to_dict() for m in members],
+                    "members": formatted_members,
                     "notes": formatted_notes,
                     "notes_shown": len(formatted_notes),
                     "notes_total": notes_total,
@@ -4589,10 +4596,10 @@ def _format_status_text(state: dict[str, Any]) -> str:
     if not members:
         lines.append("members: 0 members registered")
     else:
-        lines.append(f"members[{len(members)}]{{id,state,trunk,note}}:")
+        lines.append(f"members[{len(members)}]{{worker_id,state,trunk,note}}:")
         for m in members:
-            m_trunk = m.get("ready_trunk_version") or m.get("last_published_trunk") or "-"
-            m_note = m.get("wait_reason") or m.get("ready_note") or m.get("isolated_reason") or "-"
+            m_trunk = m.get("trunk") or m.get("ready_trunk_version") or m.get("last_published_trunk") or "-"
+            m_note = m.get("note") or m.get("wait_reason") or m.get("ready_note") or m.get("isolated_reason") or "-"
             lines.append(
                 f"  {_toon_cell(m['worker_id'])},{_toon_cell(m['state'])},"
                 f"{_toon_cell(m_trunk)},{_toon_cell(m_note)}"
@@ -4603,7 +4610,7 @@ def _format_status_text(state: dict[str, Any]) -> str:
     if not notes:
         lines.append("notes: 0 notes on the board")
     else:
-        lines.append(f"notes[{len(notes)}]{{seq,worker,body}}:")
+        lines.append(f"notes[{len(notes)}]{{seq,worker_id,body}}:")
         for n in notes:
             body_text = str(n["body"])
             if n.get("truncated"):
@@ -4615,7 +4622,7 @@ def _format_status_text(state: dict[str, Any]) -> str:
     events: list[dict[str, Any]] = state.get("events") or []
     events_total = int(state.get("events_total", len(events)))
     if events:
-        lines.append(f"events[{len(events)}]{{seq,action,worker,summary}}:")
+        lines.append(f"events[{len(events)}]{{seq,action,worker_id,summary}}:")
         for ev in events:
             ev_summary = str(ev.get("summary") or _format_event_compact_summary(ev))
             lines.append(

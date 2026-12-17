@@ -190,7 +190,7 @@ def test_t01_free_board_schema_command_hiding_axi_and_static_elf(
         bare = _run_c11_board(built_board_binary, w1_sock, [], worker_id="w1", protocol="free")
         assert bare.returncode == 0, bare.stdout + bare.stderr
         assert "phase: running (step 1," in bare.stdout
-        assert "members[3]{id,state,trunk,note}:" in bare.stdout
+        assert "members[3]{worker_id,state,trunk,note}:" in bare.stdout
 
         bare_json = _run_c11_board(built_board_binary, w1_sock, ["--json"], worker_id="w1", protocol="free")
         assert bare_json.returncode == 0
