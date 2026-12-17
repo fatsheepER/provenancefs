@@ -103,7 +103,8 @@ from pf_runner.host_provider import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_HOST_NATIVE_BIN_DIR = Path(__file__).resolve().parents[1] / "native" / "build"
-DEFAULT_BASH_TIMEOUT_SEC = 540.0
+DEFAULT_BASH_TIMEOUT_SEC = 120.0
+MAX_BASH_TIMEOUT_SEC = 600.0
 DEFAULT_FSOP_TIMEOUT_SEC = 60.0
 DEFAULT_BASH_OUTPUT_LIMIT = 16_384
 
@@ -116,7 +117,7 @@ SYSTEM = (
     "- Use glob_files(pattern, path, max_results) to locate files by glob.\n"
     "- Use edit_file(path, old, new, replace_all) or edit_file(path, edits) for targeted edits, "
     "and write_file(path, content) to create or replace files.\n"
-    "- Reserve bash(command) for running tests, builds, linters, and repository commands."
+    "- Reserve bash(command, timeout_sec) for running tests, builds, linters, and repository commands."
 )
 
 
@@ -236,7 +237,14 @@ def validate_tool_args(name: str, args: Any) -> dict[str, Any]:
             continue
         cleaned[key] = _validate_value(value, props[key], key)
 
-    if name == "edit_file":
+    if name == "bash":
+        if "timeout_sec" in cleaned:
+            timeout_val = cleaned["timeout_sec"]
+            if timeout_val < 1 or timeout_val > int(MAX_BASH_TIMEOUT_SEC):
+                raise ValueError(
+                    f"Argument 'timeout_sec' must be between 1 and {int(MAX_BASH_TIMEOUT_SEC)}"
+                )
+    elif name == "edit_file":
         has_single_keys = "old" in cleaned or "new" in cleaned
         has_nonempty_single = bool(cleaned.get("old")) or bool(cleaned.get("new"))
         has_nonempty_edits = bool(cleaned.get("edits"))
@@ -491,6 +499,12 @@ def _run_fsop_json(
     raise RuntimeError(f"pf-fsop returned non-JSON output: {raw_out[:500]}")
 
 
+def _format_timeout_notice(timeout_sec: float) -> str:
+    rounded = round(float(timeout_sec), 1)
+    label = str(int(rounded)) if rounded.is_integer() else f"{rounded:g}"
+    return f"[command timed out after {label}s and was terminated]"
+
+
 def _run_direct_shell(
     exec_prefix: Sequence[str],
     shell_bin: str,
@@ -519,6 +533,8 @@ def _run_direct_shell(
     total_bytes = len(combined)
     text = combined.decode("utf-8", "replace")
     bounded, truncated = truncate_head_tail(text, max_chars=output_limit)
+    if timed_out and not bounded.strip():
+        bounded = _format_timeout_notice(timeout_sec)
     res: dict[str, Any] = {
         "exit_code": rc,
         "output": bounded,
@@ -528,6 +544,7 @@ def _run_direct_shell(
     }
     if timed_out:
         res["timeout"] = True
+        res["timeout_sec"] = round(timeout_sec, 1)
     return res
 
 
@@ -695,13 +712,16 @@ def _run_traced_shell(
     timed_out = observed.host_timed_out or (
         observed.observation.truncated and observed.observation.truncation_reason == "timeout"
     )
+    if timed_out and not bounded.strip():
+        bounded = _format_timeout_notice(timeout_sec)
     duration_ms = (
         observed.observation.duration_ms
         if observed.observation.duration_ms is not None
         else max(0, round((time.monotonic() - t0) * 1000.0))
     )
+    exit_code = 124 if (timed_out and observed.returncode <= 0) else int(observed.returncode)
     res: dict[str, Any] = {
-        "exit_code": int(observed.returncode),
+        "exit_code": exit_code,
         "output": bounded,
         "bytes": total_bytes,
         "truncated": truncated,
@@ -709,6 +729,7 @@ def _run_traced_shell(
     }
     if timed_out:
         res["timeout"] = True
+        res["timeout_sec"] = round(timeout_sec, 1)
     if expose_act_id and scope is not None:
         res["act_id"] = scope.act_id
     return res
@@ -889,7 +910,12 @@ class ContainerToolWorkspace:
 
         if name == "bash":
             command = str(clean_args["command"])
-            eff_timeout = self._effective_timeout(self._bash_timeout_sec)
+            requested_timeout = (
+                float(clean_args["timeout_sec"])
+                if "timeout_sec" in clean_args
+                else self._bash_timeout_sec
+            )
+            eff_timeout = self._effective_timeout(requested_timeout)
             exec_prefix, reap_fn = self._tokenized_exec()
             if self._trace_enabled:
                 assert self._host_trace_dir is not None
@@ -1062,7 +1088,12 @@ class LocalToolWorkspace:
 
         if name == "bash":
             command = str(clean_args["command"])
-            eff_timeout = self._effective_timeout(self._bash_timeout_sec)
+            requested_timeout = (
+                float(clean_args["timeout_sec"])
+                if "timeout_sec" in clean_args
+                else self._bash_timeout_sec
+            )
+            eff_timeout = self._effective_timeout(requested_timeout)
             if self._trace_enabled:
                 return _run_traced_shell(
                     self._exec_prefix,

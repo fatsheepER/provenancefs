@@ -44,6 +44,7 @@ from pf_runner.contracts import (
 from pf_runner.git_runtime import GitRuntime, GitWorkerHandle, build_git_workspace_prompt
 from pf_runner.host_archive import archive, encode
 from pf_runner.host_loop import (
+    DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_HOST_NATIVE_BIN_DIR,
     ContainerToolWorkspace,
     LocalToolWorkspace,
@@ -263,7 +264,7 @@ def test_container_workspace_clamps_timeout_to_remaining_wall(monkeypatch: pytes
     cws._workdir = "/app"
     cws._shell_bin = "/bin/sh"
     cws._trace_enabled = False
-    cws._bash_timeout_sec = 540.0
+    cws._bash_timeout_sec = DEFAULT_BASH_TIMEOUT_SEC
     cws._fsop_timeout_sec = 60.0
     cws._boundary = None
     cws.exec_prefix = ["docker", "exec", "-i", "-w", "/app", "cid-test"]
