@@ -129,6 +129,7 @@ class ExecutionUnitSummary:
     unit_id: int
     unit_seq: int | None = None
     exec_path: str = ""
+    exec_realpath: str | None = None
     argv: tuple[str, ...] = ()
     cwd: str | None = None
     exit_code: int | None = None
@@ -159,6 +160,7 @@ class ExecutionUnitSummary:
             "unit_id": self.unit_id,
             "unit_seq": self.unit_seq,
             "exec_path": self.exec_path,
+            "exec_realpath": self.exec_realpath,
             "argv": list(self.argv),
             "cwd": self.cwd,
             "exit_code": self.exit_code,
@@ -909,6 +911,7 @@ def _compute_exact_causal_graph(
     unit_has_explicit_exit: set[int] = set()
 
     unit_exec_path: dict[int, str] = {}
+    unit_exec_realpath: dict[int, str | None] = {}
     unit_argv: dict[int, tuple[str, ...]] = {}
     unit_cwd: dict[int, str | None] = {}
     unit_seq_by_unit: dict[int, int | None] = {}
@@ -1052,6 +1055,11 @@ def _compute_exact_causal_graph(
                 replaces_unit[new_u] = prev_u
 
             unit_exec_path[new_u] = posixpath.normpath(ev.path) if ev.path else ""
+            raw_exe_realpath = ev.extra.get("exe_realpath")
+            if isinstance(raw_exe_realpath, str) and raw_exe_realpath:
+                unit_exec_realpath[new_u] = posixpath.normpath(raw_exe_realpath)
+            else:
+                unit_exec_realpath[new_u] = None
             raw_argv = ev.extra.get("argv")
             if isinstance(raw_argv, (list, tuple)):
                 unit_argv[new_u] = tuple(str(item) for item in raw_argv)
@@ -1725,6 +1733,7 @@ def _compute_exact_causal_graph(
                 unit_id=u,
                 unit_seq=unit_seq_by_unit.get(u),
                 exec_path=unit_exec_path.get(u, ""),
+                exec_realpath=unit_exec_realpath.get(u),
                 argv=unit_argv.get(u, ()),
                 cwd=unit_cwd.get(u),
                 exit_code=eff_exit,
