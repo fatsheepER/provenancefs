@@ -37,12 +37,16 @@ from typing import Any, BinaryIO, Literal, overload
 
 from .cas import CasGcResult, CasPutResult, CasStore, try_ficlone
 from .contracts import (
+    HANDLE_NUMBERING_MODE_LEGACY,
+    HANDLE_NUMBERING_MODE_META_KEY,
+    HANDLE_NUMBERING_MODE_SPLIT_V1,
     SHARED_DIRNAME,
     STORE_SCHEMA_VERSION,
     CasObjectRef,
     PolicySource,
     Tier,
     VersionedPathRef,
+    format_version_handle,
     normalize_relpath,
     validate_identifier,
     validate_sha256,
@@ -101,10 +105,16 @@ CREATE TABLE versions(
     mtime_ns INTEGER NOT NULL,
     previous INTEGER REFERENCES versions(id),
     author TEXT,
+    trunk_version INTEGER,
+    draft_seq INTEGER,
     UNIQUE(path, version)
 );
 CREATE INDEX versions_path_version ON versions(path, version);
 CREATE INDEX versions_tier_sha256 ON versions(tier, sha256);
+CREATE UNIQUE INDEX versions_path_trunk_version
+    ON versions(path, trunk_version) WHERE trunk_version IS NOT NULL;
+CREATE UNIQUE INDEX versions_author_path_draft_seq
+    ON versions(author, path, draft_seq) WHERE draft_seq IS NOT NULL;
 
 CREATE TABLE publications(
     id INTEGER PRIMARY KEY,
@@ -801,6 +811,7 @@ class Store:
         self._cache_bytes = 0
         self._write_epoch = 0
         self._closed = False
+        self._handle_numbering_mode: str | None = None
         self._active_tx_exit_stack: ExitStack | None = None
         self._active_tx_has_cas_guard = False
         self._host_task_layer = _resolve_host_task_layer(host_task_policy)
@@ -900,6 +911,137 @@ class Store:
         self.ensure_plugin_tables()
         self.ensure_collab_tables()
         self.ensure_lineage_columns()
+        self.ensure_handle_columns()
+
+    def ensure_handle_columns(self) -> None:
+        """Idempotently add split-handle columns and partial unique indexes on writable v2 stores.
+
+        Intentionally does NOT set `handle_numbering_mode = 'split_v1'` in `store_meta` so
+        historical / `--resume` stores continue operating cleanly in `'legacy'` mode.
+        """
+        if self._read_only:
+            return
+        cols = {
+            str(row["name"])
+            for row in self.db.execute("PRAGMA table_info(versions)").fetchall()
+        }
+        for column, col_type in (
+            ("trunk_version", "INTEGER"),
+            ("draft_seq", "INTEGER"),
+        ):
+            if cols and column not in cols:
+                self.db.execute(f"ALTER TABLE versions ADD COLUMN {column} {col_type}")
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS versions_path_trunk_version "
+            "ON versions(path, trunk_version) WHERE trunk_version IS NOT NULL"
+        )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS versions_author_path_draft_seq "
+            "ON versions(author, path, draft_seq) WHERE draft_seq IS NOT NULL"
+        )
+
+    @property
+    def handle_numbering_mode(self) -> str:
+        """Return `'split_v1'` for newly initialized stores or `'legacy'` for historical stores."""
+        if self._handle_numbering_mode is not None:
+            return self._handle_numbering_mode
+        try:
+            row = self.db.execute(
+                "SELECT value FROM store_meta WHERE key = ?",
+                (HANDLE_NUMBERING_MODE_META_KEY,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return HANDLE_NUMBERING_MODE_LEGACY
+        mode = str(row["value"]) if row is not None and row["value"] else HANDLE_NUMBERING_MODE_LEGACY
+        if mode != HANDLE_NUMBERING_MODE_SPLIT_V1:
+            mode = HANDLE_NUMBERING_MODE_LEGACY
+        self._handle_numbering_mode = mode
+        return mode
+
+    @property
+    def is_split_handle_mode(self) -> bool:
+        return self.handle_numbering_mode == HANDLE_NUMBERING_MODE_SPLIT_V1
+
+    def version_handle_cols(self, alias: str = "v", *, prefix: str = "") -> str:
+        """Return SQL SELECT projection for split-handle columns, safe on legacy read-only DBs."""
+        if self.is_split_handle_mode:
+            if prefix:
+                return f"{alias}.trunk_version AS {prefix}trunk_version, {alias}.draft_seq AS {prefix}draft_seq"
+            return f"{alias}.trunk_version, {alias}.draft_seq"
+        if prefix:
+            return f"NULL AS {prefix}trunk_version, NULL AS {prefix}draft_seq"
+        return "NULL AS trunk_version, NULL AS draft_seq"
+
+    def resolve_display_version(
+        self,
+        version: int,
+        trunk_version: int | None = None,
+        draft_seq: int | None = None,
+    ) -> tuple[int, bool]:
+        """Resolve `(display_version, is_draft)` for a version row under the store's numbering mode."""
+        if not self.is_split_handle_mode:
+            return int(version), False
+        if trunk_version is not None:
+            return int(trunk_version), False
+        if draft_seq is not None:
+            return int(draft_seq), True
+        return int(version), False
+
+    def resolve_row_display_version(
+        self,
+        row: sqlite3.Row | dict[str, Any],
+        *,
+        version_col: str = "version",
+        trunk_col: str = "trunk_version",
+        draft_col: str = "draft_seq",
+    ) -> tuple[int, bool]:
+        """Resolve `(display_version, is_draft)` from a SQLite row or snapshot dict."""
+        if not self.is_split_handle_mode:
+            return int(row[version_col]), False
+        try:
+            tv = row[trunk_col]
+        except (KeyError, IndexError):
+            tv = None
+        if tv is not None:
+            return int(tv), False
+        try:
+            ds = row[draft_col]
+        except (KeyError, IndexError):
+            ds = None
+        if ds is not None:
+            return int(ds), True
+        return int(row[version_col]), False
+
+    def format_row_handle(
+        self,
+        row: sqlite3.Row | dict[str, Any],
+        *,
+        path: str | None = None,
+        path_col: str = "path",
+        version_col: str = "version",
+        trunk_col: str = "trunk_version",
+        draft_col: str = "draft_seq",
+    ) -> str:
+        """Format the canonical handle (`path@vN` or `path@~N`) for a `versions` row."""
+        rel = path if path is not None else str(row[path_col])
+        disp_ver, is_draft = self.resolve_row_display_version(
+            row,
+            version_col=version_col,
+            trunk_col=trunk_col,
+            draft_col=draft_col,
+        )
+        return format_version_handle(rel, disp_ver, is_draft=is_draft)
+
+    def format_version_id_handle(self, version_id: int) -> str:
+        """Query `versions` by `id` and format its canonical handle (`path@vN` or `path@~N`)."""
+        cols = self.version_handle_cols("v")
+        row = self.db.execute(
+            f"SELECT v.path, v.version, {cols} FROM versions v WHERE v.id = ?",
+            (int(version_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown version id: {version_id}")
+        return self.format_row_handle(row)
 
     def ensure_lineage_columns(self) -> None:
         """Idempotently add nullable lineage columns and satellite tables on writable v2 stores."""
@@ -1183,8 +1325,10 @@ class Store:
                         ("schema_version", STORE_SCHEMA_VERSION),
                         ("origin", origin),
                         ("created_at", now_iso),
+                        (HANDLE_NUMBERING_MODE_META_KEY, HANDLE_NUMBERING_MODE_SPLIT_V1),
                     ],
                 )
+                store._handle_numbering_mode = HANDLE_NUMBERING_MODE_SPLIT_V1
                 pub = store.db.execute(
                     "INSERT INTO publications(session, reason, parent_pub, origin, created_at) VALUES(NULL, ?, NULL, ?, ?)",
                     ("initial seed", origin, now_iso),
@@ -1211,6 +1355,7 @@ class Store:
                         sha256=sha256,
                         size=size,
                         author=None,
+                        is_trunk=True,
                     )
                     store.db.execute(
                         "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
@@ -1560,6 +1705,7 @@ class Store:
         previous: int | None = None,
         author: str | None = None,
         data: bytes | None = None,
+        is_trunk: bool = False,
     ) -> int:
         """Insert the next consecutive version row for `path` (Tier 1 or Tier 2 only)."""
         key = path_key(path)
@@ -1584,14 +1730,58 @@ class Store:
                     sha256, size = put.sha256, put.size
             if sha256 is not None:
                 validate_sha256(sha256)
-            cur = self.db.execute(
-                """
-                INSERT INTO versions(path, version, tier, mode, sha256, size, mtime_ns, previous, author)
-                SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?
-                FROM versions WHERE path = ?
-                """,
-                (key, int(tier_enum), int(mode), sha256, int(size), int(mtime_ns), previous, author, key),
-            )
+            if self.is_split_handle_mode:
+                if is_trunk or author is None:
+                    cur = self.db.execute(
+                        """
+                        INSERT INTO versions(
+                            path, version, tier, mode, sha256, size, mtime_ns, previous, author,
+                            trunk_version, draft_seq
+                        )
+                        SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?,
+                               COALESCE(MAX(trunk_version), 0) + 1, NULL
+                        FROM versions WHERE path = ?
+                        """,
+                        (key, int(tier_enum), int(mode), sha256, int(size), int(mtime_ns), previous, author, key),
+                    )
+                else:
+                    next_draft_row = self.db.execute(
+                        "SELECT COALESCE(MAX(draft_seq), 0) + 1 FROM versions WHERE author = ? AND path = ?",
+                        (author, key),
+                    ).fetchone()
+                    next_draft_seq = int(next_draft_row[0])
+                    cur = self.db.execute(
+                        """
+                        INSERT INTO versions(
+                            path, version, tier, mode, sha256, size, mtime_ns, previous, author,
+                            trunk_version, draft_seq
+                        )
+                        SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?,
+                               NULL, ?
+                        FROM versions WHERE path = ?
+                        """,
+                        (
+                            key,
+                            int(tier_enum),
+                            int(mode),
+                            sha256,
+                            int(size),
+                            int(mtime_ns),
+                            previous,
+                            author,
+                            next_draft_seq,
+                            key,
+                        ),
+                    )
+            else:
+                cur = self.db.execute(
+                    """
+                    INSERT INTO versions(path, version, tier, mode, sha256, size, mtime_ns, previous, author)
+                    SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?, ?
+                    FROM versions WHERE path = ?
+                    """,
+                    (key, int(tier_enum), int(mode), sha256, int(size), int(mtime_ns), previous, author, key),
+                )
             assert cur.lastrowid is not None
             vid = int(cur.lastrowid)
         if (
@@ -1602,6 +1792,35 @@ class Store:
         ):
             self.refresh_version_semantics(vid)
         return vid
+
+    def assign_trunk_version_in_tx(self, path: str, version_id: int) -> int:
+        """Atomically assign the next contiguous `trunk_version` when publishing `version_id` to trunk.
+
+        Preserves any existing `draft_seq` on the row so prior `@~N` handles remain resolvable
+        for the author after fast-forward publication.
+        """
+        key = path_key(path)
+        cols = self.version_handle_cols("v")
+        row = self.db.execute(
+            f"SELECT v.version, {cols} FROM versions v WHERE v.id = ?",
+            (int(version_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown version id: {version_id}")
+        if not self.is_split_handle_mode:
+            return int(row["version"])
+        if row["trunk_version"] is not None:
+            return int(row["trunk_version"])
+        next_tv_row = self.db.execute(
+            "SELECT COALESCE(MAX(trunk_version), 0) + 1 FROM versions WHERE path = ?",
+            (key,),
+        ).fetchone()
+        next_tv = int(next_tv_row[0])
+        self.db.execute(
+            "UPDATE versions SET trunk_version = ? WHERE id = ?",
+            (next_tv, int(version_id)),
+        )
+        return next_tv
 
     # ------------------------------------------------------------------
     # Optional plugin satellite persistence (`version_semantics`, `pf_activity_test_cases`)
@@ -2015,17 +2234,20 @@ class Store:
         return "tier1_chunks"
 
     def version_ref(self, version_id: int) -> VersionedPathRef:
+        cols = self.version_handle_cols("v")
         row = self.db.execute(
-            "SELECT path, version, tier, sha256 FROM versions WHERE id=?",
+            f"SELECT v.path, v.version, {cols}, v.tier, v.sha256 FROM versions v WHERE v.id=?",
             (version_id,),
         ).fetchone()
         if row is None:
             raise ValueError(f"unknown version id: {version_id}")
+        disp_ver, is_draft = self.resolve_row_display_version(row)
         return VersionedPathRef(
             path=row["path"],
-            version=int(row["version"]),
+            version=disp_ver,
             tier=Tier(int(row["tier"])),
             sha256=row["sha256"],
+            is_draft=is_draft,
         )
 
     def cas_object_ref(self, version_id: int) -> CasObjectRef:
@@ -2288,6 +2510,8 @@ class Store:
                 (session, reason.strip(), head, now_iso),
             ).lastrowid
             assert pub is not None
+            for r in change_rows:
+                self.assign_trunk_version_in_tx(str(r["path"]), int(r["version"]))
             self.db.executemany(
                 "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, ?)",
                 [(pub, r["path"], r["version"], notes_map.get(r["path"])) for r in change_rows],
@@ -2362,13 +2586,15 @@ class Store:
 
     def drafts(self, session: str) -> list[dict[str, Any]]:
         self.session(session)
+        v_cols = self.version_handle_cols("v")
+        b_cols = self.version_handle_cols("b", prefix="base_")
         return [
             dict(r)
             for r in self.db.execute(
-                """
-                SELECT c.path, c.version AS version_id, v.version, v.tier, v.mode, v.sha256,
+                f"""
+                SELECT c.path, c.version AS version_id, v.version, {v_cols}, v.tier, v.mode, v.sha256,
                        v.size, v.mtime_ns, v.previous, c.base AS base_version_id,
-                       b.version AS base_version
+                       b.version AS base_version, {b_cols}
                 FROM changes c
                 JOIN versions v ON v.id = c.version
                 LEFT JOIN versions b ON b.id = c.base
@@ -2381,11 +2607,12 @@ class Store:
 
     def snapshot(self, session: str) -> list[dict[str, Any]]:
         self.session(session)
+        v_cols = self.version_handle_cols("v")
         return [
             dict(r)
             for r in self.db.execute(
-                """
-                SELECT n.id AS inode, n.path, v.id AS version_id, v.version, v.tier,
+                f"""
+                SELECT n.id AS inode, n.path, v.id AS version_id, v.version, {v_cols}, v.tier,
                        v.mode, v.sha256, v.size, v.mtime_ns, v.previous
                 FROM nodes n
                 JOIN versions v ON v.id = n.version
@@ -2400,11 +2627,12 @@ class Store:
         exists = self.db.execute("SELECT 1 FROM publications WHERE id=?", (int(publication),)).fetchone()
         if exists is None:
             raise ValueError(f"unknown publication: {publication}")
+        v_cols = self.version_handle_cols("v")
         return [
             dict(r)
             for r in self.db.execute(
-                """
-                SELECT v.path, v.id AS version_id, v.version, v.tier, v.mode,
+                f"""
+                SELECT v.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.mode,
                        v.sha256, v.size, v.mtime_ns, v.previous
                 FROM (
                     SELECT path, MAX(publication) AS pub
@@ -2422,11 +2650,12 @@ class Store:
 
     def history(self, path: str) -> list[dict[str, Any]]:
         key = path_key(path)
+        v_cols = self.version_handle_cols("v")
         return [
             dict(r)
             for r in self.db.execute(
-                """
-                SELECT h.path, v.id AS version_id, v.version, v.tier, v.sha256, v.mode,
+                f"""
+                SELECT h.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.sha256, v.mode,
                        v.size, v.mtime_ns, p.id AS publication, p.session AS author,
                        p.reason, h.note, p.origin, p.created_at
                 FROM history h

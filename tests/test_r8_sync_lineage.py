@@ -234,7 +234,7 @@ def test_pf_sync_then_build_records_synced_versions_and_new_files_fresh(
         assert read_by_path["submission/run_gait.py"] == "submission/run_gait.py@v2"
         assert read_by_path["submission/new_helper.py"] == "submission/new_helper.py@v1"
         if with_trace_events:
-            assert read_by_path["results/run.npz"] == "results/run.npz@v2"
+            assert read_by_path["results/run.npz"] == "results/run.npz@~2"
 
         # Verify persisted DB rows and StalenessEngine / `pf status` report 100% fresh!
         loaded = get_activity(store, rec2.act_id)
@@ -255,7 +255,7 @@ def test_pf_sync_then_build_records_synced_versions_and_new_files_fresh(
         after_edit = StalenessEngine(store, "w3").analyze()
         assert [a.artifact_path for a in after_edit.stale_artifacts] == ["results/run.npz"]
         assert after_edit.stale_artifacts[0].direct_drifts[0].format_short() == (
-            "from submission/new_helper.py@v1, now @v2"
+            "from submission/new_helper.py@v1, now @~1"
         )
     finally:
         store.close()
@@ -328,7 +328,7 @@ def test_pyc_read_path_resolution_for_newly_synced_module(tmp_path: Path) -> Non
         rep = StalenessEngine(store, "w2").analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/out.npz"]
         assert rep.stale_artifacts[0].direct_drifts[0].format_short() == (
-            "from submission/fresh_mod.py@v1, now @v2"
+            "from submission/fresh_mod.py@v1, now @~1"
         )
     finally:
         store.close()
@@ -513,7 +513,7 @@ def test_self_created_and_self_read_file_produces_no_spurious_read_dependency(tm
         # `submission/gen_cfg.py` is self-created: appears in writes, NEVER in reads or resolved_read_paths!
         assert rec.read_handles == ("submission/solve.py@v1",)
         assert "submission/gen_cfg.py" not in rec.resolved_read_paths
-        assert set(rec.write_handles) == {"submission/gen_cfg.py@v1", "results/out.npz@v1"}
+        assert set(rec.write_handles) == {"submission/gen_cfg.py@~1", "results/out.npz@~1"}
         assert StalenessEngine(store, "w1").analyze().is_fresh
     finally:
         store.close()
@@ -563,7 +563,7 @@ def test_self_created_and_self_read_without_boundary_does_not_leak_read_edge(tmp
 
         # Externally synced `synced_mod.py@v1` IS in reads; self-created `local_gen.py` is ONLY in writes!
         assert set(rec.read_handles) == {"submission/solve.py@v1", "submission/synced_mod.py@v1"}
-        assert set(rec.write_handles) == {"submission/local_gen.py@v1", "results/out.npz@v1"}
+        assert set(rec.write_handles) == {"submission/local_gen.py@~1", "results/out.npz@~1"}
         assert StalenessEngine(store, "w2").analyze().is_fresh
     finally:
         store.close()
@@ -598,15 +598,15 @@ def test_same_command_edit_existing_file_then_subprocess_read_vs_reverse(tmp_pat
             TraceEventFrame(kind=TraceEventKind.OPEN, ts_ns=t_art, pid=81, ppid=1, path="/app/results/out.npz", mode=AccessMode.TRUNCATE),
         )
         rec1 = recorder.finish_activity(s1, observation=summarize_trace(ev1, workspace_root="/app"), events=ev1, workspace_root="/app")
-        assert rec1.read_handles == ("a_solve.py@v2",)
-        assert set(rec1.write_handles) == {"a_solve.py@v2", "results/out.npz@v1"}
+        assert rec1.read_handles == ("a_solve.py@~1",)
+        assert set(rec1.write_handles) == {"a_solve.py@~1", "results/out.npz@~1"}
         assert StalenessEngine(store, "w1").analyze().is_fresh
 
-        # Later edit a_solve.py -> @v3 must report drift accurately from @v2 (not @v1)!
+        # Later edit a_solve.py -> @~2 must report drift accurately from @~1 (not @v1)!
         _write_via_view(v1, "a_solve.py", "V = 3\n")
         rep = StalenessEngine(store, "w1").analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/out.npz"]
-        assert rep.stale_artifacts[0].direct_drifts[0].format_short() == "from a_solve.py@v2, now @v3"
+        assert rep.stale_artifacts[0].direct_drifts[0].format_short() == "from a_solve.py@~1, now @~2"
 
         # Case B: Read a_solve.py@v3 and build results/out.npz FIRST, THEN edit a_solve.py -> @v4!
         s2 = recorder.begin_activity("python a_solve.py && echo 'V = 4' > a_solve.py", ".")
@@ -623,10 +623,10 @@ def test_same_command_edit_existing_file_then_subprocess_read_vs_reverse(tmp_pat
             TraceEventFrame(kind=TraceEventKind.OPEN, ts_ns=t_src2, pid=91, ppid=1, path="/app/a_solve.py", mode=AccessMode.TRUNCATE),
         )
         rec2 = recorder.finish_activity(s2, observation=summarize_trace(ev2, workspace_root="/app"), events=ev2, workspace_root="/app")
-        assert rec2.read_handles == ("a_solve.py@v3",)
+        assert rec2.read_handles == ("a_solve.py@~2",)
         rep2 = StalenessEngine(store, "w1").analyze()
         assert [a.artifact_path for a in rep2.stale_artifacts] == ["results/out.npz"]
-        assert rep2.stale_artifacts[0].direct_drifts[0].format_short() == "from a_solve.py@v3, now @v4"
+        assert rep2.stale_artifacts[0].direct_drifts[0].format_short() == "from a_solve.py@~2, now @~3"
     finally:
         store.close()
 
@@ -731,10 +731,10 @@ def test_pf_discard_before_vs_after_build_in_same_command(tmp_path: Path) -> Non
             TraceEventFrame(kind=TraceEventKind.OPEN, ts_ns=t_write2, pid=111, ppid=1, path="/app/results/out.npz", mode=AccessMode.TRUNCATE),
         )
         rec2 = r1.recorder.finish_activity(s2, observation=summarize_trace(ev2, workspace_root="/app"), events=ev2, workspace_root="/app")
-        assert rec2.read_handles == ("submission/solve.py@v3",)
+        assert rec2.read_handles == ("submission/solve.py@~2",)
         rep = StalenessEngine(store, "w1").analyze()
         assert [a.artifact_path for a in rep.stale_artifacts] == ["results/out.npz"]
-        assert rep.stale_artifacts[0].direct_drifts[0].format_short() == "from submission/solve.py@v3, now @v1"
+        assert rep.stale_artifacts[0].direct_drifts[0].format_short() == "from submission/solve.py@~2, now @v1"
     finally:
         store.close()
 
@@ -845,7 +845,7 @@ def test_real_fuse_mounted_pf_sync_then_build_end_to_end(tmp_path: Path) -> None
             "submission/jump_gait.py@v2",
             "submission/extra.py@v1",
         }
-        assert rec.write_handles == ("results/run.npz@v1",)
+        assert rec.write_handles == ("results/run.npz@~1",)
 
         # Post-command `StalenessEngine` & `pf status` must BOTH report fresh!
         assert StalenessEngine(store2, "w2").analyze().is_fresh

@@ -331,7 +331,7 @@ def test_track_b_e2e_symmetric_pf_and_git_fork_recovery_context_and_ledger(tmp_p
     assert "[Arm: pf]" in pf_snap_slot
     assert "### pf status" in pf_snap_slot
     assert "session: prefix_s1" in pf_snap_slot
-    assert "calc.sh@v" in pf_snap_slot
+    assert "calc.sh@~" in pf_snap_slot
     assert "git status" not in pf_snap_slot
 
     assert "[Arm: git]" in git_snap_slot

@@ -157,7 +157,7 @@ def test_cross_session_unpublished_private_draft_never_leaks_as_deleted(tmp_path
         _write_via_view(v2, "config.toml", b"dt = 0.005\n")
         rep2_mod = eng2.analyze()
         assert len(rep2_mod.stale_artifacts) == 1
-        assert rep2_mod.stale_artifacts[0].format_compact() == "results/out.npz@v1 (from config.toml@v1, now @v2)"
+        assert rep2_mod.stale_artifacts[0].format_compact() == "results/out.npz@v1 (from config.toml@v1, now @~1)"
         assert "scratch/" not in rep2_mod.stale_artifacts[0].format_compact()
 
         # When w2 deletes shared trunk config.toml, legitimate deleted-input drift IS reported.
@@ -171,7 +171,7 @@ def test_cross_session_unpublished_private_draft_never_leaks_as_deleted(tmp_path
         v1.unlink("scratch/core.py", pid=100)
         rep1_del = StalenessEngine(store, "w1").analyze()
         assert len(rep1_del.stale_artifacts) == 1
-        assert "from scratch/core.py@v1, now deleted" in rep1_del.stale_artifacts[0].format_compact()
+        assert "from scratch/core.py@~1, now deleted" in rep1_del.stale_artifacts[0].format_compact()
 
 
 def test_multiline_commands_compacted_in_status_impact_and_check(tmp_path: Path) -> None:

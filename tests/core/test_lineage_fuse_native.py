@@ -162,13 +162,13 @@ def test_real_fuse_pf_trace_stale_artifacts_and_clear(
             st2 = _run_pf_cli(pf_bin, rpc_sock, ["status"], cwd=mnt)
             assert st2.returncode == 0
             st2_text = st2.stdout.decode()
-            assert "STALE ARTIFACTS: results/walk.npz@v1 (from solve.py@v1, now @v2)" in st2_text
+            assert "STALE ARTIFACTS: results/walk.npz@~1 (from solve.py@v1, now @~1)" in st2_text
             assert "STALE COMMANDS" not in st2_text
 
             imp2 = _run_pf_cli(pf_bin, rpc_sock, ["impact", "solve.py"], cwd=mnt)
             assert imp2.returncode == 0
             imp2_text = imp2.stdout.decode()
-            assert "STALE ARTIFACTS: results/walk.npz@v1 (from solve.py@v1, now @v2)" in imp2_text
+            assert "STALE ARTIFACTS: results/walk.npz@~1 (from solve.py@v1, now @~1)" in imp2_text
             assert "STALE COMMANDS" not in imp2_text
 
             chk2 = _run_pf_cli(pf_bin, rpc_sock, ["check", "--json"], cwd=mnt)
@@ -196,7 +196,7 @@ def test_real_fuse_pf_trace_stale_artifacts_and_clear(
             imp3_text = imp3.stdout.decode()
             assert "STALE ARTIFACTS: none" in imp3_text
             assert "STALE COMMANDS" not in imp3_text
-            assert "FRESH ARTIFACTS: results/walk.npz@v2" in imp3_text
+            assert "FRESH ARTIFACTS: results/walk.npz@~2" in imp3_text
 
             walk_v_after = host_store.versions_for_path("results/walk.npz")
             assert [v["version"] for v in walk_v_after] == [1, 2]
@@ -288,8 +288,8 @@ def test_real_fuse_cross_command_promotion_and_mktemp_loggc(
             imp = _run_pf_cli(pf_bin, rpc_sock, ["impact", "solver.c"], cwd=mnt)
             assert imp.returncode == 0
             imp_text = imp.stdout.decode()
-            assert "solver@v1 (from solver.c@v1, now @v2)" in imp_text
-            assert "results/sim.npz@v1 (via solver; from solver.c@v1, now @v2)" in imp_text
+            assert "solver@~1 (from solver.c@v1, now @~1)" in imp_text
+            assert "results/sim.npz@~1 (via solver; from solver.c@v1, now @~1)" in imp_text
 
             # Verify UTF-8 extensionless script stays immutable Tier 1 on cross-cmd exec (`promoted_to_tier2 == ()`):
             res_gen = runner.run(

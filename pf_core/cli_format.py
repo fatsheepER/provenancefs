@@ -34,6 +34,7 @@ _TRACK_TESTS_HINT = (
 
 _TOON_SCALAR_UNSAFE_RE = re.compile(r'[:\"\\\n\r\t]')
 _TOON_CELL_UNSAFE_RE = re.compile(r'[,:\"\\\n\r\t]')
+_DISPLAY_HANDLE_SUFFIX_RE = re.compile(r"@[v~][0-9]+$")
 
 
 def compact_text(text: Any, limit: int = 160) -> str:
@@ -72,13 +73,13 @@ def format_display_path(path: Any, *, max_len: int | None = DEFAULT_DISPLAY_PATH
 
 
 def format_display_handle(handle: Any, *, max_len: int | None = DEFAULT_DISPLAY_PATH_CHARS) -> str:
-    """Sanitize and bound `path@vN` handles while preserving the `@vN` version suffix."""
+    """Sanitize and bound `path@vN` / `path@~N` handles while preserving the version suffix."""
     text = str(handle or "")
-    idx = text.rfind("@v")
-    if idx > 0 and text[idx + 2 :].isdigit():
-        suffix = text[idx:]
+    match = _DISPLAY_HANDLE_SUFFIX_RE.search(text)
+    if match is not None and match.start() > 0:
+        suffix = match.group(0)
         path_max = None if max_len is None else max(16, max_len - len(suffix))
-        return f"{format_display_path(text[:idx], max_len=path_max)}{suffix}"
+        return f"{format_display_path(text[: match.start()], max_len=path_max)}{suffix}"
     return format_display_path(text, max_len=max_len)
 
 
