@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from pf_runner.contracts import OutcomeMetrics
+
+_STEP_DETAIL_FILE_RE = re.compile(r"^step([0-9A-Za-z_-]+)-detail\.json$")
+_STEP_NAME_PREFIX_RE = re.compile(r"^(\d+)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +209,110 @@ def _parse_ctrf(log_dir: Path) -> tuple[int, int, int, int, int, int, tuple[Ctrf
     return passed, failed, skipped, pending, other, total, tuple(tests)
 
 
+def _try_parse_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    return None
+
+
+def _select_step_detail_file(log_dir: Path, *, step_name: str | None = None) -> Path | None:
+    if not log_dir.is_dir():
+        return None
+    candidates = sorted(p for p in log_dir.glob("step*-detail.json") if p.is_file())
+    if not candidates:
+        return None
+    if step_name:
+        m = _STEP_NAME_PREFIX_RE.match(step_name.strip())
+        if m:
+            prefix = m.group(1)
+            preferred_names = {f"step{prefix}-detail.json"}
+            if prefix.isdigit():
+                preferred_names.add(f"step{int(prefix):02d}-detail.json")
+            for cand in candidates:
+                if cand.name in preferred_names:
+                    return cand
+    return candidates[-1]
+
+
+def parse_step_detail(log_dir: Path, *, step_name: str | None = None) -> dict[str, Any] | None:
+    """Optionally detect and parse `step<NN>-detail.json` in `log_dir`.
+
+    Supports Multi-step-SWE detail layouts (including `21-py-packaging-to-lockfiles`,
+    `ise-cpp98-to-cpp26`, and `react-classes-to-19`) without affecting primary reward scoring.
+    """
+    detail_path = _select_step_detail_file(log_dir, step_name=step_name)
+    if detail_path is None:
+        return None
+
+    try:
+        data = json.loads(detail_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    file_match = _STEP_DETAIL_FILE_RE.match(detail_path.name)
+    raw_step = data.get("step")
+    step_id = str(raw_step) if raw_step is not None else (file_match.group(1) if file_match else None)
+
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else None
+    own_total: int | None = None
+    own_failed: int | None = None
+    inherited_total: int | None = None
+    inherited_failed: int | None = None
+
+    if summary is not None:
+        own_total = _try_parse_int(summary.get("own_total"))
+        own_failed = _try_parse_int(summary.get("own_failed"))
+        inherited_total = _try_parse_int(summary.get("inherited_total"))
+        inherited_failed = _try_parse_int(summary.get("inherited_failed"))
+
+    result_groups: dict[str, dict[str, int]] = {}
+    for key in sorted(data):
+        if key.startswith("results") and isinstance(data[key], list):
+            rows = data[key]
+            failed_count = sum(1 for row in rows if isinstance(row, dict) and not row.get("ok"))
+            result_groups[key] = {"total": len(rows), "failed": failed_count}
+
+    # Fallback derivation for layouts that emit `results<NN>` groups without a `summary` block.
+    if summary is None and result_groups and step_id is not None:
+        own_key = f"results{step_id}"
+        own_stats = result_groups.get(own_key, {"total": 0, "failed": 0})
+        own_total = own_stats["total"]
+        own_failed = own_stats["failed"]
+        inherited_total = sum(v["total"] for k, v in result_groups.items() if k != own_key)
+        inherited_failed = sum(v["failed"] for k, v in result_groups.items() if k != own_key)
+
+    parsed: dict[str, Any] = {
+        "file": detail_path.name,
+        "step": step_id,
+        "own_total": own_total,
+        "own_failed": own_failed,
+        "inherited_total": inherited_total,
+        "inherited_failed": inherited_failed,
+    }
+    if result_groups:
+        parsed["result_groups"] = result_groups
+
+    # Preserve key diagnostic top-level metadata when present (never alters primary reward).
+    detail_reward = _try_parse_float(data.get("reward"))
+    if detail_reward is not None:
+        parsed["reward"] = detail_reward
+    for meta_key in ("formula", "t1_migrated", "t2_preserved", "problems", "families"):
+        if meta_key in data:
+            parsed[meta_key] = data[meta_key]
+
+    return parsed
+
+
 def parse_verifier_logs(
     log_dir: Path,
     *,
@@ -214,8 +322,9 @@ def parse_verifier_logs(
     stderr: str = "",
     duration_ms: int = 0,
     artifacts_extracted: Sequence[dict[str, Any]] = (),
+    step_name: str | None = None,
 ) -> VerificationResult:
-    """Parse `/logs/verifier/{reward.json,reward.txt,ctrf.json,reward-details.json}`."""
+    """Parse `/logs/verifier/{reward.json,reward.txt,ctrf.json,reward-details.json,step*-detail.json}`."""
     reward_json_val, reward_json_dict = _parse_reward_json(log_dir / "reward.json")
     reward_txt_val = _parse_reward_txt(log_dir / "reward.txt")
     details_val, details_dict = _parse_reward_details(log_dir / "reward-details.json")
@@ -234,9 +343,13 @@ def parse_verifier_logs(
 
     reward_details: dict[str, Any] = {}
     if details_dict:
-        reward_details = details_dict
+        reward_details = dict(details_dict)
     elif reward_json_dict:
-        reward_details = reward_json_dict
+        reward_details = dict(reward_json_dict)
+
+    step_detail = parse_step_detail(log_dir, step_name=step_name)
+    if step_detail is not None:
+        reward_details["step_detail"] = step_detail
 
     passed, failed, skipped, pending, other, total, tests = _parse_ctrf(log_dir)
 

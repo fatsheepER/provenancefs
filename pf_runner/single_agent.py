@@ -29,6 +29,7 @@ arm symmetry between Git and ProvenanceFS v2:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import math
@@ -172,6 +173,35 @@ SINGLE_AGENT_WORKER_ID = "w1"
 FINAL_WORKSPACE_DIRNAME = "final-workspace"
 PF_SINGLE_ALLOWED_BINS: tuple[str, ...] = ("pf", "pf-fsop", "pf-trace")
 _COMPACTION_SNAPSHOT_SECTION_MAX_CHARS = 8_000
+
+
+def _normalize_step_name(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _resolve_step_name_from_spec(spec: Any, step_index: int | None) -> str | None:
+    if step_index is None:
+        return None
+    multi_step = getattr(spec, "multi_step", None)
+    if multi_step is None:
+        return None
+    for step in getattr(multi_step, "steps", ()):
+        if getattr(step, "index", None) == int(step_index):
+            resolved = _normalize_step_name(getattr(step, "name", None))
+            if resolved is not None:
+                return resolved
+    return None
 
 
 def _coerce_arm(arm: Arm | str) -> Arm:
@@ -698,6 +728,8 @@ class _SingleAgentRunner:
         self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
         self._resume_segments: list[dict[str, Any]] = []
         self._hold_counted_this_segment: bool = False
+        self._resumed_step_index: int | None = None
+        self._resumed_step_name: str | None = None
 
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
@@ -733,6 +765,19 @@ class _SingleAgentRunner:
         if self.config.resume and self._original_wall_timeout_sec is not None:
             return self._original_wall_timeout_sec
         return max(1, int(math.ceil(float(self.config.wall_timeout_sec))))
+
+    def _resolve_active_step_index(self) -> int | None:
+        if self.config.step_index is not None:
+            return int(self.config.step_index)
+        return self._resumed_step_index
+
+    def _resolve_active_step_name(self) -> str | None:
+        direct = _normalize_step_name(self.config.step_name)
+        if direct is not None:
+            return direct
+        if self._resumed_step_name is not None:
+            return self._resumed_step_name
+        return _resolve_step_name_from_spec(self.spec, self._resolve_active_step_index())
 
     def _update_worker_snapshot(
         self,
@@ -787,8 +832,8 @@ class _SingleAgentRunner:
             ended_at=ended_at,
             workers=(worker_snap,),
             warnings=warnings,
-            step_index=self.config.step_index,
-            step_name=self.config.step_name,
+            step_index=self._resolve_active_step_index(),
+            step_name=self._resolve_active_step_name(),
             comparison_unit_id=self.config.comparison_unit_id,
             model_batch_id=self.config.model_batch_id,
             order_seed=self.config.order_seed,
@@ -834,8 +879,8 @@ class _SingleAgentRunner:
             "run_kind": normalize_run_kind(self.config.run_kind),
             "repeat_idx": self.config.repeat_idx,
             "parent_unit_id": self.config.parent_unit_id,
-            "step_index": self.config.step_index,
-            "step_name": self.config.step_name,
+            "step_index": self._resolve_active_step_index(),
+            "step_name": self._resolve_active_step_name(),
             "model": self.config.provider.model,
             "provider": self.config.provider.provider,
             "endpoint": self.config.provider.endpoint,
@@ -1001,6 +1046,16 @@ class _SingleAgentRunner:
                 raw_orig_wall = saved_cfg.get("wall_timeout_sec")
                 if isinstance(raw_orig_wall, int) and not isinstance(raw_orig_wall, bool) and raw_orig_wall > 0:
                     self._original_wall_timeout_sec = raw_orig_wall
+                raw_saved_step_name = _normalize_step_name(saved_cfg.get("step_name"))
+                if raw_saved_step_name is not None:
+                    self._resumed_step_name = raw_saved_step_name
+                raw_saved_step_index = saved_cfg.get("step_index")
+                if (
+                    isinstance(raw_saved_step_index, int)
+                    and not isinstance(raw_saved_step_index, bool)
+                    and raw_saved_step_index > 0
+                ):
+                    self._resumed_step_index = raw_saved_step_index
                 if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
                     self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
                 saved_repo_root = saved_cfg.get("repo_root")
@@ -1098,6 +1153,14 @@ class _SingleAgentRunner:
                 self._started_at = saved_state.started_at
                 if self._original_wall_timeout_sec is None and saved_state.wall_timeout_sec > 0:
                     self._original_wall_timeout_sec = int(saved_state.wall_timeout_sec)
+                if self._resumed_step_name is None:
+                    self._resumed_step_name = _normalize_step_name(saved_state.step_name)
+                if (
+                    self._resumed_step_index is None
+                    and saved_state.step_index is not None
+                    and int(saved_state.step_index) > 0
+                ):
+                    self._resumed_step_index = int(saved_state.step_index)
                 self._merge_warnings(saved_state.warnings)
                 if saved_state.git_commit_short and saved_state.git_commit_short != self.git_commit_short:
                     warnings.append(
@@ -2195,6 +2258,7 @@ class _SingleAgentRunner:
             # Run clean separate Harbor verifier (or injected verifier_fn) on live exported workspace.
             if final_ws_exported and not self.config.skip_verifier:
                 verifier_root = self.run_dir / VERIFIER_DIRNAME
+                active_step_name = self._resolve_active_step_name()
                 if self.config.verifier_fn is not None:
                     raw_ver = self.config.verifier_fn(final_ws_dir)
                     if isinstance(raw_ver, VerificationResult):
@@ -2207,21 +2271,30 @@ class _SingleAgentRunner:
                             exit_code=0 if reward_val > 0.0 else 1,
                         )
                 else:
+                    verify_kwargs: dict[str, Any] = {
+                        "log_dir": verifier_root / "logs",
+                        "allow_internet": self.config.allow_internet,
+                        "run_id": self.config.run_id,
+                        "arm": self.config.arm,
+                    }
+                    if active_step_name is not None or _callable_accepts_kwarg(
+                        self.adapter.verify_workspace, "step_name"
+                    ):
+                        verify_kwargs["step_name"] = active_step_name
                     verification = self.adapter.verify_workspace(
                         self.spec,
                         final_ws_dir,
-                        log_dir=verifier_root / "logs",
-                        allow_internet=self.config.allow_internet,
-                        run_id=self.config.run_id,
-                        arm=self.config.arm,
+                        **verify_kwargs,
                     )
                 if verification is not None:
-                    ver_payload = {
+                    ver_payload: dict[str, Any] = {
                         "verification": verification.to_dict(),
                         "outcome_metrics": verification.to_outcome_metrics(
                             cap_reached=(run_status == RunStatus.CAP_REACHED)
                         ).to_dict(),
                     }
+                    if active_step_name is not None:
+                        ver_payload["step_name"] = active_step_name
                     _atomic_write_text(
                         verifier_root / "verification.json",
                         json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
