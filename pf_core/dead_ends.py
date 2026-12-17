@@ -210,8 +210,8 @@ def _build_path_diff_and_symbols(
     """Build unified diff snippet and touched symbol names for one discarded path."""
     base_mode = int(base_row["mode"]) if base_row is not None else 0
     draft_mode = int(draft_row["mode"]) if draft_row is not None else 0
-    base_handle = f"{path}@v{base_row['version']}" if base_row is not None and base_mode else "/dev/null"
-    draft_handle = f"{path}@v{draft_row['version']}" if draft_row is not None and draft_mode else "/dev/null"
+    base_handle = store.format_row_handle(base_row, path=path) if base_row is not None and base_mode else "/dev/null"
+    draft_handle = store.format_row_handle(draft_row, path=path) if draft_row is not None and draft_mode else "/dev/null"
 
     if (base_mode and stat.S_ISDIR(base_mode)) or (draft_mode and stat.S_ISDIR(draft_mode)):
         return "", ()

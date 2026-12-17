@@ -31,6 +31,8 @@ from .contracts import (
     Tier,
     TraceEventFrame,
     TraceEventKind,
+    format_version_handle,
+    format_version_tag,
     normalize_relpath,
     validate_identifier,
 )
@@ -101,10 +103,11 @@ class LiveFileNode:
     tier: Tier
     mode: int
     sha256: str | None = None
+    is_draft: bool = False
 
     @property
     def handle(self) -> str:
-        return f"{self.path}@v{self.version}"
+        return format_version_handle(self.path, self.version, is_draft=self.is_draft)
 
 
 _NATIVE_EXEC_MAGICS: tuple[bytes, ...] = (b"\x7fELF", b"\x00asm")
@@ -183,19 +186,27 @@ class InputDrift:
     current_version_id: int | None
     current_version: int | None
     deleted: bool = False
+    is_draft: bool = False
+    built_from_is_draft: bool = False
 
     def format_short(self) -> str:
+        built_h = format_version_handle(
+            self.input_path, self.built_from_version, is_draft=self.built_from_is_draft
+        )
         if self.deleted or self.current_version is None:
-            return f"from {self.input_path}@v{self.built_from_version}, now deleted"
-        return f"from {self.input_path}@v{self.built_from_version}, now @v{self.current_version}"
+            return f"from {built_h}, now deleted"
+        cur_tag = format_version_tag(self.current_version, is_draft=self.is_draft)
+        return f"from {built_h}, now {cur_tag}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "input_path": self.input_path,
             "built_from_version_id": self.built_from_version_id,
             "built_from_version": self.built_from_version,
+            "built_from_is_draft": self.built_from_is_draft,
             "current_version_id": self.current_version_id,
             "current_version": self.current_version,
+            "is_draft": self.is_draft,
             "deleted": self.deleted,
         }
 
@@ -217,10 +228,11 @@ class StaleArtifactDetail:
     in_trunk: bool = False
     in_trunk_dir: bool = True
     is_explicit_derived: bool = False
+    is_draft: bool = False
 
     @property
     def handle(self) -> str:
-        return f"{self.artifact_path}@v{self.artifact_version}"
+        return format_version_handle(self.artifact_path, self.artifact_version, is_draft=self.is_draft)
 
     @property
     def is_transitive(self) -> bool:
@@ -259,26 +271,31 @@ class StaleArtifactDetail:
                     input_path=drift.input_path,
                     built_from_version=drift.built_from_version,
                     current_version=drift.current_version if drift.current_version is not None else 0,
+                    is_draft=self.is_draft,
+                    built_from_is_draft=drift.built_from_is_draft,
+                    current_is_draft=drift.is_draft,
                 )
             )
         return records
 
     def format_compact(self) -> str:
         """Render exact compact AXI representation matching `StaleArtifactRecord.format_compact()`."""
+        art_h = self.handle
         if self.direct_drifts:
             reasons = "; ".join(d.format_short() for d in self.direct_drifts)
-            return f"{self.artifact_path}@v{self.artifact_version} ({reasons})"
+            return f"{art_h} ({reasons})"
         via_str = ", ".join(self.transitive_via)
         if self.root_drifts:
             root_str = "; ".join(d.format_short() for d in self.root_drifts)
-            return f"{self.artifact_path}@v{self.artifact_version} (via {via_str}; {root_str})"
-        return f"{self.artifact_path}@v{self.artifact_version} (via {via_str})"
+            return f"{art_h} (via {via_str}; {root_str})"
+        return f"{art_h} (via {via_str})"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "artifact_path": self.artifact_path,
             "artifact_version_id": self.artifact_version_id,
             "artifact_version": self.artifact_version,
+            "is_draft": self.is_draft,
             "handle": self.handle,
             "artifact_tier": int(self.artifact_tier),
             "producer_act_id": self.producer_act_id,
@@ -323,10 +340,11 @@ class DependentArtifact:
     producer_act_id: str
     producer_cmd: str
     via_paths: tuple[str, ...] = ()
+    is_draft: bool = False
 
     @property
     def handle(self) -> str:
-        return f"{self.artifact_path}@v{self.artifact_version}"
+        return format_version_handle(self.artifact_path, self.artifact_version, is_draft=self.is_draft)
 
     def format_compact(self, *, max_cmd_chars: int = 120) -> str:
         cmd_preview = compact_cmd(self.producer_cmd, max_chars=max_cmd_chars)
@@ -336,6 +354,7 @@ class DependentArtifact:
         return {
             "artifact_path": self.artifact_path,
             "artifact_version": self.artifact_version,
+            "is_draft": self.is_draft,
             "handle": self.handle,
             "artifact_tier": int(self.artifact_tier),
             "producer_act_id": self.producer_act_id,
@@ -523,7 +542,7 @@ class _OverlayTransition:
     """Discrete mid-command change to a session's visible version of a path for read-only overlay."""
 
     ts_ns: int | None
-    version: tuple[int, int, Tier] | None
+    version: tuple[int, int, Tier, bool] | None
     source: str  # "sync" | "publish" | "publish_conflict" | "basis_advance" | "discard" | "self_write" | "external"
     basis_after: int | None = None
     event_id: int | None = None
@@ -557,14 +576,14 @@ class _ActivityInfo:
     started_ns: int
     ended_ns: int | None
     rowid: int
-    reads: dict[str, tuple[int, int, Tier]]  # path -> (version_id, version_num, tier)
-    writes: dict[str, tuple[int, int, Tier]]  # path -> (version_id, version_num, tier)
+    reads: dict[str, tuple[int, int, Tier, bool]]  # path -> (version_id, display_version, tier, is_draft)
+    writes: dict[str, tuple[int, int, Tier, bool]]  # path -> (version_id, display_version, tier, is_draft)
     read_first_ns: dict[str, int | None] = field(default_factory=dict)
     write_done_ns: dict[str, int | None] = field(default_factory=dict)
-    exact_artifact_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
+    exact_artifact_inputs: dict[str, dict[str, tuple[int, int, Tier, bool]]] = field(default_factory=dict)
     artifact_input_group_by_path: dict[str, str] = field(default_factory=dict)
-    artifact_input_groups: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
-    test_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = field(default_factory=dict)
+    artifact_input_groups: dict[str, dict[str, tuple[int, int, Tier, bool]]] = field(default_factory=dict)
+    test_inputs: dict[str, dict[str, tuple[int, int, Tier, bool]]] = field(default_factory=dict)
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
 
@@ -572,8 +591,8 @@ class _ActivityInfo:
 def _causal_read_items_for_artifact(
     act: _ActivityInfo,
     artifact_path: str,
-) -> list[tuple[str, tuple[int, int, Tier]]]:
-    """Return sorted `(input_path, (version_id, version_num, tier))` causal inputs for `artifact_path`.
+) -> list[tuple[str, tuple[int, int, Tier, bool]]]:
+    """Return sorted `(input_path, (version_id, display_version, tier, is_draft))` causal inputs for `artifact_path`.
 
     Prefers exact per-artifact causal edges persisted in `pf_artifact_input_groups` (or legacy
     `pf_artifact_inputs`), distinguishing an explicitly empty exact input set from missing
@@ -585,7 +604,7 @@ def _causal_read_items_for_artifact(
     if exact is not None:
         return [(in_path, exact[in_path]) for in_path in sorted(exact) if in_path != artifact_path]
     write_ns = act.write_done_ns.get(artifact_path)
-    items: list[tuple[str, tuple[int, int, Tier]]] = []
+    items: list[tuple[str, tuple[int, int, Tier, bool]]] = []
     for in_path in sorted(act.reads):
         if in_path == artifact_path:
             continue
@@ -601,11 +620,13 @@ def _causal_reads_for_artifact(act: _ActivityInfo, artifact_path: str) -> list[s
 
 
 def _dedupe_drifts(drifts: Sequence[InputDrift]) -> tuple[InputDrift, ...]:
-    seen: dict[tuple[str, int, int | None, bool], InputDrift] = {}
+    seen: dict[tuple[str, int, bool, int | None, bool, bool], InputDrift] = {}
     for d in drifts:
-        key = (d.input_path, d.built_from_version, d.current_version, d.deleted)
+        key = (d.input_path, d.built_from_version, d.built_from_is_draft, d.current_version, d.is_draft, d.deleted)
         seen.setdefault(key, d)
-    return tuple(sorted(seen.values(), key=lambda x: (x.input_path, x.built_from_version)))
+    return tuple(
+        sorted(seen.values(), key=lambda x: (x.input_path, x.built_from_is_draft, x.built_from_version))
+    )
 
 
 class StalenessEngine:
@@ -627,14 +648,16 @@ class StalenessEngine:
     def plugins(self) -> PluginRegistry:
         return self._plugins if self._plugins is not None else self.store.plugins
 
-    def _version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier] | None:
+    def _version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier, bool] | None:
+        v_cols = self.store.version_handle_cols("v")
         row = self.store.db.execute(
-            "SELECT id, version, tier, mode FROM versions WHERE id = ?",
+            f"SELECT v.id, v.version, {v_cols}, v.tier, v.mode FROM versions v WHERE v.id = ?",
             (int(version_id),),
         ).fetchone()
         if row is None or int(row["mode"]) == 0:
             return None
-        return (int(row["id"]), int(row["version"]), Tier(int(row["tier"])))
+        disp_ver, is_draft = self.store.resolve_row_display_version(row)
+        return (int(row["id"]), disp_ver, Tier(int(row["tier"])), is_draft)
 
     def _draft_merge_parent_id(self, version_id: int) -> int | None:
         try:
@@ -653,11 +676,11 @@ class StalenessEngine:
         live_node: LiveFileNode | None,
         post_ev: sqlite3.Row | None,
         post_pub: sqlite3.Row | None,
-        fallback: tuple[int, int, Tier],
-    ) -> tuple[int, int, Tier]:
+        fallback: tuple[int, int, Tier, bool],
+    ) -> tuple[int, int, Tier, bool]:
         """Resolve the version of `in_path` that was live in `self.session` when `iw` wrote its artifact."""
 
-        def _from_post_ev() -> tuple[int, int, Tier] | None:
+        def _from_post_ev() -> tuple[int, int, Tier, bool] | None:
             if post_ev is None:
                 return None
             if str(post_ev["op"]) == "discard":
@@ -690,7 +713,7 @@ class StalenessEngine:
                         return resolved
             return None
 
-        def _from_post_pub() -> tuple[int, int, Tier] | None:
+        def _from_post_pub() -> tuple[int, int, Tier, bool] | None:
             if post_pub is None:
                 return None
             if live_node is not None:
@@ -699,9 +722,10 @@ class StalenessEngine:
                     resolved = self._version_tuple_by_id(draft_parent)
                     if resolved is not None:
                         return resolved
+            v_cols = self.store.version_handle_cols("v")
             hist_row = self.store.db.execute(
-                """
-                SELECT v.id, v.version, v.tier, v.mode
+                f"""
+                SELECT v.id, v.version, {v_cols}, v.tier, v.mode
                 FROM history h
                 JOIN versions v ON v.id = h.version
                 WHERE h.path = ? AND h.publication <= ?
@@ -711,7 +735,8 @@ class StalenessEngine:
                 (in_path, iw.basis),
             ).fetchone()
             if hist_row is not None and int(hist_row["mode"]) != 0:
-                return (int(hist_row["id"]), int(hist_row["version"]), Tier(int(hist_row["tier"])))
+                disp_ver, is_draft = self.store.resolve_row_display_version(hist_row)
+                return (int(hist_row["id"]), disp_ver, Tier(int(hist_row["tier"])), is_draft)
             return None
 
         ev_before_pub = post_pub is None or (
@@ -817,7 +842,7 @@ class StalenessEngine:
                 continue
 
             prior_prod = existing_prod if existing_prod is not None else latest_prior_producer_by_path.get(art_path)
-            in_flight_reads: dict[str, tuple[int, int, Tier]] = {}
+            in_flight_reads: dict[str, tuple[int, int, Tier, bool]] = {}
             in_flight_read_ns: dict[str, int | None] = {}
 
             if prior_prod is not None:
@@ -858,7 +883,12 @@ class StalenessEngine:
                     in_live = live.get(in_path)
                     if post_ev is None and post_pub is None:
                         if in_live is not None:
-                            in_flight_reads[in_path] = (in_live.version_id, in_live.version, in_live.tier)
+                            in_flight_reads[in_path] = (
+                                in_live.version_id,
+                                in_live.version,
+                                in_live.tier,
+                                in_live.is_draft,
+                            )
                             in_flight_read_ns[in_path] = iw.ts_ns
                     else:
                         in_flight_reads[in_path] = self._resolve_version_before_in_flight(
@@ -872,7 +902,7 @@ class StalenessEngine:
                         in_flight_read_ns[in_path] = iw.ts_ns
 
             live_art = live[art_path]
-            in_flight_exact: dict[str, dict[str, tuple[int, int, Tier]]] = {}
+            in_flight_exact: dict[str, dict[str, tuple[int, int, Tier, bool]]] = {}
             if prior_prod is not None and art_path in prior_prod.exact_artifact_inputs:
                 in_flight_exact[art_path] = dict(in_flight_reads)
             producers[art_path] = _ActivityInfo(
@@ -886,25 +916,27 @@ class StalenessEngine:
                 ended_ns=None,
                 rowid=iw.rowid,
                 reads=in_flight_reads,
-                writes={art_path: (live_art.version_id, live_art.version, live_art.tier)},
+                writes={art_path: (live_art.version_id, live_art.version, live_art.tier, live_art.is_draft)},
                 read_first_ns=in_flight_read_ns,
                 write_done_ns={art_path: iw.ts_ns},
                 exact_artifact_inputs=in_flight_exact,
             )
 
-    def _file_version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier] | None:
+    def _file_version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier, bool] | None:
+        v_cols = self.store.version_handle_cols("v")
         row = self.store.db.execute(
-            "SELECT id, version, tier, mode FROM versions WHERE id = ?",
+            f"SELECT v.id, v.version, {v_cols}, v.tier, v.mode FROM versions v WHERE v.id = ?",
             (int(version_id),),
         ).fetchone()
         if row is None or not _is_file_mode(int(row["mode"])):
             return None
-        return (int(row["id"]), int(row["version"]), Tier(int(row["tier"])))
+        disp_ver, is_draft = self.store.resolve_row_display_version(row)
+        return (int(row["id"]), disp_ver, Tier(int(row["tier"])), is_draft)
 
     def _pre_snapshot_file_version_in_tx(
         self,
         snap: Mapping[str, Any] | None,
-    ) -> tuple[int, int, Tier] | None:
+    ) -> tuple[int, int, Tier, bool] | None:
         if not snap:
             return None
         mode = snap.get("mode")
@@ -915,8 +947,18 @@ class StalenessEngine:
             return None
         vnum = snap.get("version")
         tier = snap.get("tier")
-        if vnum is not None and tier is not None and mode is not None:
-            return (int(vid), int(vnum), Tier(int(tier)))
+        if (
+            vnum is not None
+            and tier is not None
+            and mode is not None
+            and (not self.store.is_split_handle_mode or "trunk_version" in snap or "draft_seq" in snap)
+        ):
+            disp_ver, is_draft = self.store.resolve_display_version(
+                int(vnum),
+                snap.get("trunk_version"),
+                snap.get("draft_seq"),
+            )
+            return (int(vid), disp_ver, Tier(int(tier)), is_draft)
         return self._file_version_tuple_by_id(int(vid))
 
     @staticmethod
@@ -996,7 +1038,7 @@ class StalenessEngine:
         *,
         session_basis: int,
         session_dispatch: int,
-        pre_versions: Mapping[str, tuple[int, int, Tier]],
+        pre_versions: Mapping[str, tuple[int, int, Tier, bool]],
         live: Mapping[str, LiveFileNode],
     ) -> tuple[dict[str, list[_OverlayTransition]], set[str]]:
         """Reconstruct mid-command per-path version transitions since `active_trace.started_ns` (read-only)."""
@@ -1039,7 +1081,7 @@ class StalenessEngine:
                     """,
                     (path, eff_basis),
                 ).fetchone()
-                reverted_ver: tuple[int, int, Tier] | None = None
+                reverted_ver: tuple[int, int, Tier, bool] | None = None
                 if (
                     ev_vid is not None
                     and hist_row is not None
@@ -1220,12 +1262,13 @@ class StalenessEngine:
             )
 
         # Dual-parent merge versions created during this command.
-        merge_by_path_peer: dict[tuple[str, int], tuple[tuple[int, int, Tier] | None, int]] = {}
-        all_mid_merges: list[tuple[str, int, tuple[int, int, Tier] | None, int]] = []
+        merge_by_path_peer: dict[tuple[str, int], tuple[tuple[int, int, Tier, bool] | None, int]] = {}
+        all_mid_merges: list[tuple[str, int, tuple[int, int, Tier, bool] | None, int]] = []
+        v_cols = self.store.version_handle_cols("v")
         try:
             merge_rows = self.store.db.execute(
-                """
-                SELECT v.path, v.id AS version_id, v.version, v.tier, v.mode, v.mtime_ns, m.parent AS peer_vid
+                f"""
+                SELECT v.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.mode, v.mtime_ns, m.parent AS peer_vid
                 FROM pf_merge_parents m
                 JOIN versions v ON v.id = m.version
                 WHERE m.role = 'public' AND v.author = ? AND v.mtime_ns >= ?
@@ -1240,7 +1283,11 @@ class StalenessEngine:
             mvid = int(mr["version_id"])
             peer_vid = int(mr["peer_vid"])
             mmode = int(mr["mode"])
-            mver = (mvid, int(mr["version"]), Tier(int(mr["tier"]))) if _is_file_mode(mmode) else None
+            if _is_file_mode(mmode):
+                m_disp, m_draft = self.store.resolve_row_display_version(mr)
+                mver: tuple[int, int, Tier, bool] | None = (mvid, m_disp, Tier(int(mr["tier"])), m_draft)
+            else:
+                mver = None
             mmtime = int(mr["mtime_ns"])
             merge_by_path_peer[(mpath, peer_vid)] = (mver, mvid)
             all_mid_merges.append((mpath, mvid, mver, mmtime))
@@ -1264,8 +1311,8 @@ class StalenessEngine:
             if rp.to_basis <= rp.from_basis:
                 continue
             hist_rows = self.store.db.execute(
-                """
-                SELECT h.path, v.id AS version_id, v.version, v.tier, v.mode
+                f"""
+                SELECT h.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.mode
                 FROM (
                     SELECT path, MAX(publication) AS pub
                     FROM history
@@ -1302,11 +1349,11 @@ class StalenessEngine:
                         and hpath not in events_by_path
                     ):
                         continue
-                    installed = (
-                        (peer_vid, int(hr["version"]), Tier(int(hr["tier"])))
-                        if _is_file_mode(peer_mode)
-                        else None
-                    )
+                    if _is_file_mode(peer_mode):
+                        p_disp, p_draft = self.store.resolve_row_display_version(hr)
+                        installed = (peer_vid, p_disp, Tier(int(hr["tier"])), p_draft)
+                    else:
+                        installed = None
                 transitions_by_path.setdefault(hpath, []).append(
                     _OverlayTransition(
                         ts_ns=rp.ts_ns,
@@ -1400,7 +1447,7 @@ class StalenessEngine:
             return True
 
         # Build pre-snapshot version map and mid-command transitions (strictly read-only).
-        pre_versions: dict[str, tuple[int, int, Tier]] = {}
+        pre_versions: dict[str, tuple[int, int, Tier, bool]] = {}
         pre_modes: dict[str, int] = {}
         for raw_p, snap in active_trace.pre_snapshot.items():
             rel = _safe_relpath(raw_p)
@@ -1499,8 +1546,8 @@ class StalenessEngine:
             if case.test_group and case.test_group in unit_by_group:
                 seen_groups.setdefault(case.test_group, None)
 
-        test_inputs: dict[str, dict[str, tuple[int, int, Tier]]] = {}
-        combined_reads: dict[str, tuple[int, int, Tier]] = {}
+        test_inputs: dict[str, dict[str, tuple[int, int, Tier, bool]]] = {}
+        combined_reads: dict[str, tuple[int, int, Tier, bool]] = {}
         for group in seen_groups:
             unit = unit_by_group[group]
             unit_end_ns = int(unit.ended_ns)
@@ -1517,7 +1564,7 @@ class StalenessEngine:
                 for mapped_target in resolved_read_map.get(in_rel, ()):
                     unit_input_paths.add(mapped_target)
 
-            group_map: dict[str, tuple[int, int, Tier]] = {}
+            group_map: dict[str, tuple[int, int, Tier, bool]] = {}
             for in_rel in sorted(unit_input_paths):
                 if in_rel in unit_explicit_written:
                     continue
@@ -1648,13 +1695,15 @@ class StalenessEngine:
                 mode = int(row["mode"])
                 if path == "/" or not mode or stat.S_ISDIR(mode):
                     continue
+                disp_ver, is_draft = self.store.resolve_row_display_version(row)
                 live[path] = LiveFileNode(
                     path=path,
                     version_id=int(row["version_id"]),
-                    version=int(row["version"]),
+                    version=disp_ver,
                     tier=Tier(int(row["tier"])),
                     mode=mode,
                     sha256=row["sha256"],
+                    is_draft=is_draft,
                 )
 
             # Collect paths that actually existed in this session's trunk history/dispatch
@@ -1750,6 +1799,8 @@ class StalenessEngine:
 
             if activities:
                 act_ids = list(activities.keys())
+                v_cols = self.store.version_handle_cols("v")
+                in_v_cols = self.store.version_handle_cols("v", prefix="input_")
                 read_cols = {
                     str(r["name"])
                     for r in self.store.db.execute("PRAGMA table_info(pf_activity_reads)").fetchall()
@@ -1759,7 +1810,7 @@ class StalenessEngine:
                     placeholders = ",".join("?" for _ in chunk)
                     read_rows = self.store.db.execute(
                         f"""
-                        SELECT r.act_id, r.path, v.id AS version_id, v.version, v.tier,
+                        SELECT r.act_id, r.path, v.id AS version_id, v.version, {v_cols}, v.tier,
                                v.sha256, v.mode, {read_ts_select}
                         FROM pf_activity_reads r
                         JOIN versions v ON v.id = r.version
@@ -1772,14 +1823,16 @@ class StalenessEngine:
                         if info is not None:
                             rpath = str(rr["path"])
                             rvid = int(rr["version_id"])
+                            r_disp, r_draft = self.store.resolve_row_display_version(rr)
                             version_meta[rvid] = (
                                 str(rr["sha256"]) if rr["sha256"] is not None else None,
                                 int(rr["mode"]),
                             )
                             info.reads[rpath] = (
                                 rvid,
-                                int(rr["version"]),
+                                r_disp,
                                 Tier(int(rr["tier"])),
+                                r_draft,
                             )
                             info.read_first_ns[rpath] = (
                                 int(rr["first_read_ns"]) if rr["first_read_ns"] is not None else None
@@ -1796,7 +1849,7 @@ class StalenessEngine:
                     placeholders = ",".join("?" for _ in chunk)
                     write_rows = self.store.db.execute(
                         f"""
-                        SELECT w.act_id, w.path, v.id AS version_id, v.version, v.tier,
+                        SELECT w.act_id, w.path, v.id AS version_id, v.version, {v_cols}, v.tier,
                                v.sha256, v.mode,
                                {write_ts_select}, {exact_select}, {group_select}
                         FROM pf_activity_writes w
@@ -1810,14 +1863,16 @@ class StalenessEngine:
                         if info is not None:
                             wpath = str(wr["path"])
                             wvid = int(wr["version_id"])
+                            w_disp, w_draft = self.store.resolve_row_display_version(wr)
                             version_meta[wvid] = (
                                 str(wr["sha256"]) if wr["sha256"] is not None else None,
                                 int(wr["mode"]),
                             )
                             info.writes[wpath] = (
                                 wvid,
-                                int(wr["version"]),
+                                w_disp,
                                 Tier(int(wr["tier"])),
+                                w_draft,
                             )
                             info.write_done_ns[wpath] = (
                                 int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
@@ -1839,6 +1894,7 @@ class StalenessEngine:
                                 f"""
                                 SELECT g.act_id, g.input_group, g.input_path,
                                        v.id AS input_version_id, v.version AS input_version_num,
+                                       {in_v_cols},
                                        v.tier AS input_tier, v.sha256 AS input_sha256,
                                        v.mode AS input_mode
                                 FROM pf_artifact_input_groups g
@@ -1852,6 +1908,12 @@ class StalenessEngine:
                                 if info is None:
                                     continue
                                 ivid = int(gr["input_version_id"])
+                                i_disp, i_draft = self.store.resolve_row_display_version(
+                                    gr,
+                                    version_col="input_version_num",
+                                    trunk_col="input_trunk_version",
+                                    draft_col="input_draft_seq",
+                                )
                                 version_meta[ivid] = (
                                     str(gr["input_sha256"]) if gr["input_sha256"] is not None else None,
                                     int(gr["input_mode"]),
@@ -1860,8 +1922,9 @@ class StalenessEngine:
                                     str(gr["input_path"])
                                 ] = (
                                     ivid,
-                                    int(gr["input_version_num"]),
+                                    i_disp,
                                     Tier(int(gr["input_tier"])),
+                                    i_draft,
                                 )
                         for aid in group_act_ids:
                             info = activities[aid]
@@ -1879,7 +1942,7 @@ class StalenessEngine:
                             f"""
                             SELECT ai.act_id, ai.artifact_path, ai.artifact_version,
                                    ai.input_path, v.id AS input_version_id,
-                                   v.version AS input_version_num, v.tier AS input_tier,
+                                   v.version AS input_version_num, {in_v_cols}, v.tier AS input_tier,
                                    v.sha256 AS input_sha256, v.mode AS input_mode
                             FROM pf_artifact_inputs ai
                             JOIN versions v ON v.id = ai.input_version
@@ -1897,13 +1960,19 @@ class StalenessEngine:
                             if w_entry is not None and w_entry[0] != avid:
                                 continue
                             ivid = int(air["input_version_id"])
+                            i_disp, i_draft = self.store.resolve_row_display_version(
+                                air,
+                                version_col="input_version_num",
+                                trunk_col="input_trunk_version",
+                                draft_col="input_draft_seq",
+                            )
                             version_meta[ivid] = (
                                 str(air["input_sha256"]) if air["input_sha256"] is not None else None,
                                 int(air["input_mode"]),
                             )
                             existing = info.exact_artifact_inputs.get(apath)
                             if existing is None:
-                                target_map: dict[str, tuple[int, int, Tier]] = {}
+                                target_map: dict[str, tuple[int, int, Tier, bool]] = {}
                                 info.exact_artifact_inputs[apath] = target_map
                             elif apath in info.artifact_input_group_by_path and existing is info.artifact_input_groups.get(
                                 info.artifact_input_group_by_path[apath]
@@ -1914,8 +1983,9 @@ class StalenessEngine:
                                 target_map = existing
                             target_map[str(air["input_path"])] = (
                                 ivid,
-                                int(air["input_version_num"]),
+                                i_disp,
                                 Tier(int(air["input_tier"])),
+                                i_draft,
                             )
                 except sqlite3.OperationalError:
                     pass
@@ -1927,6 +1997,7 @@ class StalenessEngine:
                             f"""
                             SELECT ti.act_id, ti.test_group, ti.input_path,
                                    v.id AS input_version_id, v.version AS input_version_num,
+                                   {in_v_cols},
                                    v.tier AS input_tier, v.sha256 AS input_sha256,
                                    v.mode AS input_mode
                             FROM pf_test_inputs ti
@@ -1940,14 +2011,21 @@ class StalenessEngine:
                             if info is None:
                                 continue
                             ivid = int(tir["input_version_id"])
+                            i_disp, i_draft = self.store.resolve_row_display_version(
+                                tir,
+                                version_col="input_version_num",
+                                trunk_col="input_trunk_version",
+                                draft_col="input_draft_seq",
+                            )
                             version_meta[ivid] = (
                                 str(tir["input_sha256"]) if tir["input_sha256"] is not None else None,
                                 int(tir["input_mode"]),
                             )
                             info.test_inputs.setdefault(str(tir["test_group"]), {})[str(tir["input_path"])] = (
                                 ivid,
-                                int(tir["input_version_num"]),
+                                i_disp,
                                 Tier(int(tir["input_tier"])),
+                                i_draft,
                             )
                 except sqlite3.OperationalError:
                     pass
@@ -2038,7 +2116,7 @@ class StalenessEngine:
                 ),
             )
             for act in ordered_acts:
-                for wpath, (wvid, _, _) in act.writes.items():
+                for wpath, (wvid, _, _, _) in act.writes.items():
                     node = live.get(wpath)
                     if node is not None and is_tracked_derived(
                         node, policy, in_trunk=(wpath in trunk_paths), store=self.store
@@ -2258,7 +2336,7 @@ class StalenessEngine:
         input_items = exact_inputs.items() if exact_inputs is not None else act.reads.items()
         max_read_ns = act.write_done_ns.get(artifact_path)
         level = 2
-        for in_path, (read_vid, _, _) in input_items:
+        for in_path, (read_vid, _, _, _) in input_items:
             if in_path == artifact_path or policy.is_shared(in_path):
                 continue
             if exact_inputs is None and max_read_ns is not None:
@@ -2356,20 +2434,20 @@ class StalenessEngine:
         exclude_self_path: str | None = None,
         known_paths: set[str] | None = None,
         max_read_ns: int | None = None,
-        input_override: Mapping[str, tuple[int, int, Tier]] | None = None,
+        input_override: Mapping[str, tuple[int, int, Tier, bool]] | None = None,
         version_meta: dict[int, tuple[str | None, int]] | None = None,
         policy: PolicyEngine | None = None,
     ) -> list[InputDrift]:
         drifts: list[InputDrift] = []
         eff_version_meta = version_meta if version_meta is not None else {}
         if input_override is not None:
-            exact_inputs: Mapping[str, tuple[int, int, Tier]] | None = input_override
+            exact_inputs: Mapping[str, tuple[int, int, Tier, bool]] | None = input_override
         elif exclude_self_path is not None:
             exact_inputs = act.exact_artifact_inputs.get(exclude_self_path)
         else:
             exact_inputs = None
         input_items = sorted(exact_inputs.items()) if exact_inputs is not None else sorted(act.reads.items())
-        for in_path, (read_vid, read_vnum, _) in input_items:
+        for in_path, (read_vid, read_vnum, _, read_is_draft) in input_items:
             if exclude_self_path is not None and in_path == exclude_self_path:
                 continue
             if policy is not None and policy.is_shared(in_path):
@@ -2409,6 +2487,8 @@ class StalenessEngine:
                         current_version_id=None,
                         current_version=None,
                         deleted=True,
+                        is_draft=False,
+                        built_from_is_draft=read_is_draft,
                     )
                 )
             elif not self._is_content_and_exec_equivalent(live_node, read_vid, eff_version_meta):
@@ -2420,6 +2500,8 @@ class StalenessEngine:
                         current_version_id=live_node.version_id,
                         current_version=live_node.version,
                         deleted=False,
+                        is_draft=live_node.is_draft,
+                        built_from_is_draft=read_is_draft,
                     )
                 )
         return drifts
@@ -2475,6 +2557,7 @@ class StalenessEngine:
                     in_trunk=in_trunk,
                     in_trunk_dir=in_trunk_dir,
                     is_explicit_derived=is_explicit,
+                    is_draft=node.is_draft,
                 )
 
         # Pass 2: Transitive artifact staleness propagation (fixed-point, happens-before filtered).
@@ -2508,6 +2591,7 @@ class StalenessEngine:
                         in_trunk=in_trunk,
                         in_trunk_dir=in_trunk_dir,
                         is_explicit_derived=is_explicit,
+                        is_draft=node.is_draft,
                     )
                     changed = True
 
@@ -2895,7 +2979,7 @@ class StalenessEngine:
         drift: InputDrift,
         *,
         case_file_path: str | None,
-        active_inputs: Mapping[str, tuple[int, int, Tier]],
+        active_inputs: Mapping[str, tuple[int, int, Tier, bool]],
         live: Mapping[str, LiveFileNode],
         trunk_paths: set[str],
         trunk_dirs: set[str],
@@ -3214,6 +3298,7 @@ class StalenessEngine:
                         producer_act_id=prod.act_id,
                         producer_cmd=prod.cmd,
                         via_paths=tuple(sorted(artifact_via.get(art_path, ()))),
+                        is_draft=node.is_draft,
                     )
                 )
 

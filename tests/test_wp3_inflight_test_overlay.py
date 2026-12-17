@@ -413,9 +413,10 @@ def test_e2e_dual_runner_post_test_edit_stale_and_pre_test_edit_fresh(
         assert payload1["fresh"] is False
         assert payload1["stale_test_count"] == 1
         assert payload1["stale_tests"][0]["nodeid"] == "tests/test_math.py::test_add"
-        assert [(d["input_path"], d["built_from_version"], d["current_version"]) for d in payload1["stale_tests"][0]["direct_drifts"]] == [
-            ("src/math_ops.py", 1, 2)
-        ]
+        assert [
+            (d["input_path"], d["built_from_version"], d["built_from_is_draft"], d["current_version"], d["is_draft"])
+            for d in payload1["stale_tests"][0]["direct_drifts"]
+        ] == [("src/math_ops.py", 1, False, 1, True)]
         assert spy.calls[0]["db_test_cases_during_rpc"] == 0
 
         # 2. `edit src/math_ops.py && pytest && pf check --json` -> MUST be FRESH!

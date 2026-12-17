@@ -29,6 +29,10 @@ STORE_SCHEMA_VERSION = "pf.store.v2"
 RPC_SCHEMA_VERSION = "pf.rpc.v2"
 PF_TRACE_SCHEMA_VERSION = "pf.trace.v2"
 
+HANDLE_NUMBERING_MODE_META_KEY = "handle_numbering_mode"
+HANDLE_NUMBERING_MODE_SPLIT_V1 = "split_v1"
+HANDLE_NUMBERING_MODE_LEGACY = "legacy"
+
 # ---------------------------------------------------------------------------
 # Container paths, environment variables, and limits (shared with native/)
 # ---------------------------------------------------------------------------
@@ -191,6 +195,16 @@ class CasObjectRef:
         return cas_relpath_for_sha256(self.sha256)
 
 
+def format_version_tag(version: int, *, is_draft: bool = False) -> str:
+    """Format a version tag suffix (`@vN` for trunk/legacy, `@~N` for private drafts)."""
+    return f"@~{int(version)}" if is_draft else f"@v{int(version)}"
+
+
+def format_version_handle(path: str, version: int, *, is_draft: bool = False) -> str:
+    """Format a canonical version handle (`path@vN` for trunk/legacy, `path@~N` for private drafts)."""
+    return f"{path}{format_version_tag(version, is_draft=is_draft)}"
+
+
 @dataclass(frozen=True, slots=True)
 class VersionedPathRef:
     """First-class version handle for Tier 1 source or Tier 2 artifact."""
@@ -199,6 +213,7 @@ class VersionedPathRef:
     version: int
     tier: Tier
     sha256: str | None = None
+    is_draft: bool = False
 
     def __post_init__(self) -> None:
         normalize_relpath(self.path)
@@ -211,7 +226,7 @@ class VersionedPathRef:
 
     @property
     def handle(self) -> str:
-        return f"{self.path}@v{self.version}"
+        return format_version_handle(self.path, self.version, is_draft=self.is_draft)
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,12 +239,17 @@ class StaleArtifactRecord:
     input_path: str
     built_from_version: int
     current_version: int
+    is_draft: bool = False
+    built_from_is_draft: bool = False
+    current_is_draft: bool = False
 
     def format_compact(self) -> str:
-        return (
-            f"{self.artifact_path}@v{self.artifact_version} "
-            f"(from {self.input_path}@v{self.built_from_version}, now @v{self.current_version})"
+        art_handle = format_version_handle(self.artifact_path, self.artifact_version, is_draft=self.is_draft)
+        built_handle = format_version_handle(
+            self.input_path, self.built_from_version, is_draft=self.built_from_is_draft
         )
+        cur_tag = format_version_tag(self.current_version, is_draft=self.current_is_draft)
+        return f"{art_handle} (from {built_handle}, now {cur_tag})"
 
 
 @dataclass(frozen=True, slots=True)

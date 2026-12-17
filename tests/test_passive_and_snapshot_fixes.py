@@ -307,7 +307,7 @@ def test_pf_runtime_compaction_snapshot_thread_safety_bounding_and_tier2_end_to_
         assert "[Arm: pf]" in snap
         assert "### pf status" in snap
         assert "session: w1" in snap
-        assert "submission/biped_core.py@v2" in snap
+        assert "submission/biped_core.py@~1" in snap
         assert "### board list" in snap
         assert "Verify contact dynamics" in snap
         assert "callback failed" not in snap
@@ -355,7 +355,7 @@ def test_pf_runtime_compaction_snapshot_thread_safety_bounding_and_tier2_end_to_
 
         assert "[Arm: pf]" in res.workspace_snapshot
         assert "### pf status" in res.workspace_snapshot
-        assert "submission/biped_core.py@v2" in res.workspace_snapshot
+        assert "submission/biped_core.py@~1" in res.workspace_snapshot
         assert "### board list" in res.workspace_snapshot
         assert "Verify contact dynamics" in res.workspace_snapshot
         assert "workspace snapshot callback failed" not in res.workspace_snapshot

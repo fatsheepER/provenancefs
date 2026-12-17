@@ -248,7 +248,7 @@ def test_compound_content_changed_rebuild_status_without_publish(tmp_path: Path)
         assert st_json["fresh"] is True
         assert st_json["stale_artifacts"] == []
         assert "stale_commands" not in st_json
-        assert {d["handle"] for d in st_json["drafts"]} >= {"submission/solve.py@v2", "results/out.npz@v2"}
+        assert {d["handle"] for d in st_json["drafts"]} >= {"submission/solve.py@~1", "results/out.npz@~2"}
 
         # Command finishes cleanly and merges prior_flushes.
         rec2 = runner.recorder.finish_activity(
@@ -259,7 +259,7 @@ def test_compound_content_changed_rebuild_status_without_publish(tmp_path: Path)
                 exit_code=0,
             ),
         )
-        assert rec2.write_handles == ("results/out.npz@v2",)
+        assert rec2.write_handles == ("results/out.npz@~2",)
         assert rec2.freeze_result is not None
         assert rec2.freeze_result["modified_versions"] == {"results/out.npz": 2}
         assert runner.status().is_fresh
@@ -367,8 +367,14 @@ def test_compound_write_artifact_then_edit_upstream_reports_stale(
         drifts = mid_st.staleness.stale_artifacts[0].direct_drifts
         assert len(drifts) == 1
         assert drifts[0].input_path == "a_solve.py"
-        assert drifts[0].built_from_version == 2
-        assert drifts[0].current_version == 3
+        if mid_publish:
+            assert drifts[0].built_from_version == 2
+            assert drifts[0].built_from_is_draft is False
+        else:
+            assert drifts[0].built_from_version == 1
+            assert drifts[0].built_from_is_draft is True
+        assert drifts[0].current_version == 2
+        assert drifts[0].is_draft is True
 
         # Post-exit: finish_activity with real wall-clock trace events MUST ALSO report z_out.npz stale!
         events = (
@@ -679,7 +685,7 @@ def test_compound_upstream_deleted_or_discarded_after_rebuild_reports_stale(tmp_
         st_disc = runner.status()
         assert [a.artifact_path for a in st_disc.staleness.stale_artifacts] == ["results/out.npz"]
         assert st_disc.staleness.stale_artifacts[0].direct_drifts[0].format_short() == (
-            "from submission/solve.py@v2, now @v1"
+            "from submission/solve.py@~1, now @v1"
         )
         runner.recorder.finish_activity(
             s2,

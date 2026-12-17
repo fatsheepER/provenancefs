@@ -792,7 +792,7 @@ def test_real_offline_container_production_planning_auto_derived_staleness(
         assert "STALE ARTIFACTS (3):" in st_stale["output"], st_stale["output"]
         for rel in expected_sqls:
             assert rel in st_stale["output"], st_stale["output"]
-            assert "generate_plan.py@v1, now @v2" in st_stale["output"], st_stale["output"]
+            assert "generate_plan.py@~1, now @~2" in st_stale["output"], st_stale["output"]
 
         st_stale_json = ws.call("bash", {"command": "pf --json status"})
         assert st_stale_json["exit_code"] == 0, st_stale_json

@@ -910,9 +910,9 @@ def test_real_post_test_same_command_edit_staleness_vs_pre_test_edit(
             rep1 = StalenessEngine(store, "w1").analyze()
             assert [t.nodeid for t in rep1.stale_tests] == ["tests/test_app.py::test_ver"]
             assert [
-                (d.input_path, d.built_from_version, d.current_version)
+                (d.input_path, d.built_from_version, d.built_from_is_draft, d.current_version, d.is_draft)
                 for d in rep1.stale_tests[0].direct_drifts
-            ] == [("src/app.py", 1, 2)]
+            ] == [("src/app.py", 1, False, 1, True)]
 
             # Case 2: `sed -i` edits `src/app.py` FIRST, THEN test runs in the SAME command -> FRESH!
             cmd2 = "sed -i 's/v2/v3/' src/app.py && sleep 0.02 && ./bin/pytest -v"
@@ -1041,9 +1041,10 @@ def test_mid_command_pf_sync_then_test_then_edit_version_resolution(tmp_path: Pa
         # StalenessEngine reports exact drift `v2 -> v3`!
         rep = StalenessEngine(store, "w1").analyze()
         assert [t.nodeid for t in rep.stale_tests] == ["tests/shared.test.ts::reads v2"]
-        assert [(d.input_path, d.built_from_version, d.current_version) for d in rep.stale_tests[0].direct_drifts] == [
-            ("src/shared.ts", 2, 3)
-        ]
+        assert [
+            (d.input_path, d.built_from_version, d.built_from_is_draft, d.current_version, d.is_draft)
+            for d in rep.stale_tests[0].direct_drifts
+        ] == [("src/shared.ts", 2, False, 1, True)]
 
 
 # ---------------------------------------------------------------------------

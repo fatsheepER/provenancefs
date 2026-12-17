@@ -176,7 +176,8 @@ def build_level1_workspace_reference(
             "Workspace Tool Reference (PF)\n"
             "Your workspace is mounted on ProvenanceFS with a private version history starting from the task seed. "
             "Delivery uses your active workspace directly, including unpublished drafts; publishing is optional. "
-            "PF records file versions, traced shell activity, and supported test results.\n\n"
+            "PF records file versions, traced shell activity, and supported test results. "
+            "Checkpoints use `path@vN`; local drafts use `path@~N`.\n\n"
             "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
             "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
             '- Record: `pf publish [paths...] -m "<message>"` saves a local checkpoint.\n'
@@ -192,7 +193,8 @@ def build_level1_workspace_reference(
     return (
         "Workspace Tool Reference (PF)\n"
         "Your private view is mounted on ProvenanceFS with a session baseline and a shared trunk. "
-        "Edits stay local until published. PF records file versions, traced shell activity, and supported test results.\n\n"
+        "Edits stay local until published. PF records file versions, traced shell activity, and supported test results. "
+        "Trunk versions use `path@vN`; private drafts use `path@~N`.\n\n"
         "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
         "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
         '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '

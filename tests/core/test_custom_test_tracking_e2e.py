@@ -993,9 +993,9 @@ def test_e2e_wp3_inflight_overlay_pf_run_check_tests_policy_and_temp_exclusion(
         assert payload5["stale_test_count"] == 1
         assert payload5["stale_tests"][0]["nodeid"] == "verify_data.py"
         assert [
-            (d["input_path"], d["built_from_version"], d["current_version"])
+            (d["input_path"], d["built_from_version"], d["built_from_is_draft"], d["current_version"], d["is_draft"])
             for d in payload5["stale_tests"][0]["direct_drifts"]
-        ] == [("data.txt", 2, 3)]
+        ] == [("data.txt", 1, True, 2, True)]
 
 
 def test_self_written_temp_input_excluded_in_overlay_for_synthetic_o_rdwr(tmp_path: Path) -> None:

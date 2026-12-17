@@ -36,6 +36,7 @@ from .activity import get_activity
 from .contracts import (
     PassiveNoticeKind,
     Tier,
+    format_version_handle,
     validate_identifier,
 )
 from .dead_ends import (
@@ -60,6 +61,7 @@ DEFAULT_IN_FLIGHT_MAX_IDLE_SEC = 1800
 _DEAD_END_HANDLE_RE = re.compile(r"^d[1-9][0-9]*$")
 _ACT_HANDLE_RE = re.compile(r"^a[1-9][0-9]*$")
 _VER_NUM_RE = re.compile(r"^[1-9][0-9]*$")
+_FILE_REF_SUFFIX_RE = re.compile(r"^(?P<path>.+)@(?P<kind>[v~])(?P<num>[1-9][0-9]*)$")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _CONTROL_PLANE_PF_SUBCMDS = frozenset(
     {
@@ -446,15 +448,19 @@ def is_pure_control_plane_command(command: str) -> bool:
     return saw_control_plane
 
 
-def parse_file_ref(ref: str, *, cwd: str = ".") -> tuple[str, int | None]:
-    """Parse `path` or `path@vN` into `(canonical_relpath, version_number_or_None)`."""
+def parse_file_ref(ref: str, *, cwd: str = ".") -> tuple[str, int | None, bool]:
+    """Parse `path`, `path@vN`, or `path@~N` into `(canonical_relpath, version_number_or_None, is_draft)`."""
     raw = ref.strip()
     if not raw:
         raise ValueError("file reference must be non-empty")
-    path_part, sep, ver_part = raw.rpartition("@v")
-    if sep and _VER_NUM_RE.match(ver_part):
-        return normalize_workspace_path(path_part, cwd=cwd), int(ver_part)
-    return normalize_workspace_path(raw, cwd=cwd), None
+    match = _FILE_REF_SUFFIX_RE.match(raw)
+    if match is not None:
+        return (
+            normalize_workspace_path(match.group("path"), cwd=cwd),
+            int(match.group("num")),
+            match.group("kind") == "~",
+        )
+    return normalize_workspace_path(raw, cwd=cwd), None, False
 
 
 def format_symbol_tokens(delta: Any) -> tuple[str, ...]:
@@ -496,15 +502,15 @@ def _extract_path_diff_block(diff_text: str, path: str) -> str:
     out: list[str] = []
     i = 0
     n = len(lines)
-    prefix = f"{path}@v"
+    prefixes = (f"{path}@v", f"{path}@~")
     while i < n:
         ln = lines[i]
         if ln.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
             from_hdr = ln[4:].strip()
             to_hdr = lines[i + 1][4:].strip()
             matches = (
-                from_hdr.startswith(prefix)
-                or to_hdr.startswith(prefix)
+                from_hdr.startswith(prefixes)
+                or to_hdr.startswith(prefixes)
                 or from_hdr == path
                 or to_hdr == path
             )
@@ -785,7 +791,7 @@ class FileQueries:
     # ------------------------------------------------------------------
 
     def resolve(self, ref: str, *, cwd: str = ".") -> sqlite3.Row:
-        path, ver_num = parse_file_ref(ref, cwd=cwd)
+        path, ver_num, is_draft = parse_file_ref(ref, cwd=cwd)
         if ver_num is None:
             row = self.db.execute(
                 """
@@ -796,6 +802,25 @@ class FileQueries:
                 WHERE c.session = ? AND c.path = ? AND v.mode = 0
                 """,
                 (self.session, path, self.session, path),
+            ).fetchone()
+        elif is_draft:
+            if not self.store.is_split_handle_mode:
+                row = None
+            else:
+                row = self.db.execute(
+                    """
+                    SELECT * FROM versions v
+                    WHERE v.path = ? AND v.draft_seq = ? AND v.author = ?
+                    """,
+                    (path, ver_num, self.session),
+                ).fetchone()
+        elif self.store.is_split_handle_mode:
+            row = self.db.execute(
+                """
+                SELECT * FROM versions v
+                WHERE v.path = ? AND v.trunk_version = ?
+                """,
+                (path, ver_num),
             ).fetchone()
         else:
             row = self.db.execute(
@@ -818,12 +843,14 @@ class FileQueries:
         with self.store.transaction(invalidate_meta=False):
             row = self.resolve(ref, cwd=cwd)
             self.store.set_file_note(int(row["id"]), self.session, cleaned)
-        handle = f"{row['path']}@v{row['version']}"
+        disp_ver, is_draft = self.store.resolve_row_display_version(row)
+        handle = format_version_handle(str(row["path"]), disp_ver, is_draft=is_draft)
         scope = "version note" if row["author"] == self.session else "file note"
         return {
             "handle": handle,
             "path": str(row["path"]),
-            "version": int(row["version"]),
+            "version": disp_ver,
+            "is_draft": is_draft,
             "version_id": int(row["id"]),
             "scope": scope,
             "note": cleaned,
@@ -835,7 +862,7 @@ class FileQueries:
 
     def cat(self, ref: str, *, cwd: str = ".") -> str:
         row = self.resolve(ref, cwd=cwd)
-        handle = f"{row['path']}@v{row['version']}"
+        handle = self.store.format_row_handle(row)
         mode = int(row["mode"])
         if mode == 0:
             raise ValueError(f"{handle} is deleted (mode 0)")
@@ -898,8 +925,8 @@ class FileQueries:
         if old_l is None or new_l is None:
             return ["Binary contents differ."], "binary"
 
-        from_name = f"{left['path']}@v{left['version']}" if left is not None and int(left["mode"]) else "/dev/null"
-        to_name = f"{right['path']}@v{right['version']}" if right is not None and int(right["mode"]) else "/dev/null"
+        from_name = self.store.format_row_handle(left) if left is not None and int(left["mode"]) else "/dev/null"
+        to_name = self.store.format_row_handle(right) if right is not None and int(right["mode"]) else "/dev/null"
         lines = list(difflib.unified_diff(old_l, new_l, fromfile=from_name, tofile=to_name, lineterm="\n"))
         added = sum(1 for ln in lines[2:] if ln.startswith("+"))
         removed = sum(1 for ln in lines[2:] if ln.startswith("-"))
@@ -918,8 +945,8 @@ class FileQueries:
         if left["path"] == right["path"] and int(left["tier"]) == int(Tier.SOURCE) and int(right["tier"]) == int(Tier.SOURCE):
             sem = self.store.plugins.extract_semantics_bytes(str(right["path"]), self._row_bytes(left), self._row_bytes(right))
         return {
-            "left": f"{left['path']}@v{left['version']}",
-            "right": f"{right['path']}@v{right['version']}",
+            "left": self.store.format_row_handle(left),
+            "right": self.store.format_row_handle(right),
             "delta": statline,
             "symbols": list(format_symbol_tokens(sem)),
             "mode_before": f"{int(left['mode']):o}",
@@ -964,8 +991,8 @@ class FileQueries:
                     {
                         "path": path,
                         "action": action,
-                        "draft": f"{path}@v{draft_row['version']}",
-                        "base": f"{path}@v{base_row['version']}" if base_row is not None else None,
+                        "draft": self.store.format_row_handle(draft_row, path=path),
+                        "base": self.store.format_row_handle(base_row, path=path) if base_row is not None else None,
                         "delta": statline,
                         "symbols": list(format_symbol_tokens(sem)),
                         "diff": "" if stat_only else "\n".join(lines),
@@ -987,9 +1014,11 @@ class FileQueries:
         cwd: str = ".",
     ) -> LogResult:
         """Return version history for `ref`, trailing dead-end count, and optional dead-end list."""
-        path, ver_num = parse_file_ref(ref, cwd=cwd)
+        path, ver_num, _ = parse_file_ref(ref, cwd=cwd)
+        max_internal_ver: int | None = None
         if ver_num is not None:
-            self.resolve(ref, cwd=cwd)
+            resolved_row = self.resolve(ref, cwd=cwd)
+            max_internal_ver = int(resolved_row["version"])
 
         with self.store.read_transaction():
             rows = self.db.execute(
@@ -1016,7 +1045,7 @@ class FileQueries:
                   AND (pub.publication IS NOT NULL OR v.author = ?)
                 ORDER BY v.version DESC
                 """,
-                (path, path, ver_num, ver_num, self.session),
+                (path, path, max_internal_ver, max_internal_ver, self.session),
             ).fetchall()
 
             if not rows:
@@ -1045,11 +1074,13 @@ class FileQueries:
                 pub = int(row["publication"]) if row["publication"] is not None else None
                 status = "published" if pub is not None else ("draft" if row["author"] else "seed")
                 notes = list(dict.fromkeys(v for v in (row["file_note"], row["public_note"]) if v))
+                disp_ver, is_draft = self.store.resolve_row_display_version(row)
                 entries.append(
                     {
-                        "handle": f"{row['path']}@v{row['version']}",
+                        "handle": format_version_handle(str(row["path"]), disp_ver, is_draft=is_draft),
                         "version_id": vid,
-                        "version": int(row["version"]),
+                        "version": disp_ver,
+                        "is_draft": is_draft,
                         "tier": int(row["tier"]),
                         "tier_label": Tier(int(row["tier"])).label,
                         "author": author,
@@ -1133,9 +1164,10 @@ class FileQueries:
             if visible_pubs:
                 pub_ids = [int(r["id"]) for r in visible_pubs]
                 placeholders = ",".join("?" for _ in pub_ids)
+                v_cols = self.store.version_handle_cols("v")
                 hist_rows = self.db.execute(
                     f"""
-                    SELECT h.publication, h.path, v.version, v.mode, v.tier
+                    SELECT h.publication, h.path, v.version, {v_cols}, v.mode, v.tier
                     FROM history h
                     JOIN versions v ON v.id = h.version
                     WHERE h.publication IN ({placeholders}) AND h.path != '/'
@@ -1149,7 +1181,7 @@ class FileQueries:
                 for hr in hist_rows:
                     pid = int(hr["publication"])
                     rel = str(hr["path"])
-                    handle = f"{rel}@v{int(hr['version'])}"
+                    handle = self.store.format_row_handle(hr, path=rel)
                     all_by_pub[pid].append((rel, handle))
                     mode = int(hr["mode"])
                     if not (mode and stat.S_ISDIR(mode)):
@@ -1198,19 +1230,43 @@ class FileQueries:
             include_dead_ends=dead_ends,
         )
 
+    def _is_activity_visible_in_tx(self, act: Any) -> bool:
+        """Enforce cross-session isolation for `pf show aN` (own, trunk-published write, or dead-end linked)."""
+        if act.session_id == self.session:
+            return True
+        row = self.db.execute(
+            """
+            SELECT 1
+            WHERE EXISTS (
+                SELECT 1
+                FROM pf_activity_writes aw
+                JOIN history h ON h.version = aw.version
+                WHERE aw.act_id = ?
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pf_dead_ends de
+                WHERE de.last_failed_act_id = ?
+            )
+            """,
+            (act.act_id, act.act_id),
+        ).fetchone()
+        return row is not None
+
     def show(self, handle: str, *, cwd: str = ".") -> tuple[str, Any]:
-        """Inspect `dN` (dead-end diff + failed command output), `aN` (activity), or `path@vN`."""
+        """Inspect `dN` (dead-end diff + failed command output), `aN` (activity), or `path@vN` / `path@~N`."""
         clean = handle.strip()
         if _DEAD_END_HANDLE_RE.match(clean):
             return "dead_end", get_dead_end(self.store, clean)
         if _ACT_HANDLE_RE.match(clean):
-            act = get_activity(self.store, clean)
-            if act is None:
-                raise ValueError(f"unknown activity handle: {clean!r}")
-            out = self.store.get_activity_output(clean) or {"stdout": "", "stderr": ""}
+            with self.store.read_transaction():
+                act = get_activity(self.store, clean)
+                if act is None or not self._is_activity_visible_in_tx(act):
+                    raise ValueError(f"unknown activity handle: {clean!r}")
+                out = self.store.get_activity_output(clean) or {"stdout": "", "stderr": ""}
             return "activity", {"activity": act.to_dict(), "stdout": out["stdout"], "stderr": out["stderr"]}
         with self.store.read_transaction():
-            _, explicit_ver = parse_file_ref(clean, cwd=cwd)
+            _, explicit_ver, _ = parse_file_ref(clean, cwd=cwd)
             explicit_version = explicit_ver is not None
             row = self.resolve(clean, cwd=cwd)
             vid = int(row["id"])
@@ -1225,7 +1281,7 @@ class FileQueries:
             latest_pub = self._query_latest_trunk_pub_in_tx(resolved_path)
             if latest_pub is not None:
                 latest_vid = int(latest_pub["id"])
-                trunk_head_handle: str | None = f"{resolved_path}@v{int(latest_pub['version'])}"
+                trunk_head_handle: str | None = self.store.format_row_handle(latest_pub, path=resolved_path)
                 trunk_head_pub: int | None = int(latest_pub["publication"])
                 trunk_head_author: str | None = short_session_label(
                     latest_pub["pub_session"], latest_pub["worker_id"]
@@ -1246,13 +1302,15 @@ class FileQueries:
             notes = self.store.get_file_notes([vid]).get(vid, [])
             merge_parents = lineage(self.store, vid)
             content = self.cat(clean, cwd=cwd)
+        disp_ver, is_draft = self.store.resolve_row_display_version(row)
         return (
             "version",
             {
-                "handle": f"{resolved_path}@v{row['version']}",
+                "handle": format_version_handle(resolved_path, disp_ver, is_draft=is_draft),
                 "version_id": vid,
                 "path": resolved_path,
-                "version": int(row["version"]),
+                "version": disp_ver,
+                "is_draft": is_draft,
                 "tier": int(row["tier"]),
                 "size": int(row["size"]),
                 "sha256_short": str(row["sha256"])[:7] if row["sha256"] else "none",
@@ -1569,8 +1627,9 @@ class FileQueries:
         basis = int(sess["basis"])
         touched = set(touched_paths) if touched_paths is not None else self._session_touched_paths()
 
+        local_cols = self.store.version_handle_cols("local", prefix="local_")
         rows = self.db.execute(
-            """
+            f"""
             WITH latest AS (
                 SELECT path, MAX(publication) AS pub
                 FROM history
@@ -1579,7 +1638,7 @@ class FileQueries:
             )
             SELECT v.*, l.pub AS publication, p.session AS pub_session, s.worker_id,
                    p.reason, h.note AS public_note, fn.note AS file_note,
-                   local.version AS local_version,
+                   local.version AS local_version, {local_cols},
                    (
                        SELECT version FROM history
                        WHERE path = h.path AND publication < l.pub
@@ -1648,8 +1707,18 @@ class FileQueries:
             notes = list(dict.fromkeys(v for v in (r["file_note"], r["public_note"]) if v))
             summary = PeerUpdateSummary(
                 path=rel,
-                peer_handle=f"{rel}@v{r['version']}",
-                local_handle=f"{rel}@v{r['local_version']}" if r["local_version"] is not None else None,
+                peer_handle=self.store.format_row_handle(r, path=rel),
+                local_handle=(
+                    self.store.format_row_handle(
+                        r,
+                        path=rel,
+                        version_col="local_version",
+                        trunk_col="local_trunk_version",
+                        draft_col="local_draft_seq",
+                    )
+                    if r["local_version"] is not None
+                    else None
+                ),
                 author_label=short_session_label(str(r["pub_session"]), r["worker_id"]),
                 publication=int(r["publication"]),
                 changed_lines=changed_lines,
@@ -1805,7 +1874,7 @@ class FileQueries:
                     claimed_up_paths.add(up_path)
                     continue
                 claimed_up_paths.add(up_path)
-                up_handle = f"{up_path}@v{up_pub['version']}"
+                up_handle = self.store.format_row_handle(up_pub, path=up_path)
                 up_author = short_session_label(str(up_pub["pub_session"]), up_pub["worker_id"])
                 up_notes = list(dict.fromkeys(v for v in (up_pub["file_note"], up_pub["public_note"]) if v))
                 up_reason = str(up_pub["reason"] or "").strip()
@@ -1978,7 +2047,7 @@ class FileQueries:
         ):
             peer_vid = int(latest_pub["id"])
             peer_pub_id = int(latest_pub["publication"])
-            peer_handle = f"{path}@v{latest_pub['version']}"
+            peer_handle = self.store.format_row_handle(latest_pub, path=path)
             author_label = short_session_label(str(latest_pub["pub_session"]), latest_pub["worker_id"])
             explicit_notes = list(dict.fromkeys(v for v in (latest_pub["file_note"], latest_pub["public_note"]) if v))
             reason_text = str(latest_pub["reason"] or "").strip()
@@ -2017,7 +2086,8 @@ class FileQueries:
                     summary = compact_symbol_summary(sem, None)
                     diff_hint = ""
                     if local_row is not None and int(local_row["id"]) != peer_vid:
-                        diff_hint = f" (pf diff {path}@v{local_row['version']} {peer_handle})"
+                        local_handle = self.store.format_row_handle(local_row, path=path)
+                        diff_hint = f" (pf diff {local_handle} {peer_handle})"
                     line = (
                         f"! peer update: {peer_handle} [{author_label}, pub #{peer_pub_id}] "
                         f"{summary}{note_suffix}{diff_hint}"
@@ -2079,9 +2149,10 @@ class FileQueries:
             if local_row["local_base_id"] is not None and int(local_row["local_base_id"]) not in candidate_vids:
                 candidate_vids.append(int(local_row["local_base_id"]))
             placeholders = ",".join("?" for _ in candidate_vids)
+            ver_cols = self.store.version_handle_cols("v", prefix="ver_")
             fn_rows = self.db.execute(
                 f"""
-                SELECT fn.version, fn.session, fn.note, s.worker_id, v.version AS ver_num
+                SELECT fn.version, fn.session, fn.note, s.worker_id, v.version AS ver_num, {ver_cols}
                 FROM file_notes fn
                 JOIN versions v ON v.id = fn.version
                 LEFT JOIN sessions s ON s.id = fn.session
@@ -2100,7 +2171,13 @@ class FileQueries:
                 if self._is_notice_delivered_in_tx(PassiveNoticeKind.FILE_NOTE, target_k):
                     continue
                 author_label = short_session_label(str(fnr["session"]), fnr["worker_id"])
-                handle = f"{path}@v{fnr['ver_num']}"
+                handle = self.store.format_row_handle(
+                    fnr,
+                    path=path,
+                    version_col="ver_num",
+                    trunk_col="ver_trunk_version",
+                    draft_col="ver_draft_seq",
+                )
                 candidates.append(
                     _PendingNotice(
                         priority=4,
