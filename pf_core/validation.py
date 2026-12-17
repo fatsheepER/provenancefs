@@ -46,6 +46,7 @@ from .contracts import (
     CONTAINER_TRACE_BIN,
     MAX_AT_BASE_STDIN_BYTES,
     Tier,
+    format_version_handle,
     validate_identifier,
 )
 from .dead_ends import list_dead_ends
@@ -120,10 +121,11 @@ class DraftEntry:
     mode: int
     size: int
     base_version: int | None = None
+    is_draft: bool = False
 
     @property
     def handle(self) -> str:
-        return f"{self.path}@v{self.version}"
+        return format_version_handle(self.path, self.version, is_draft=self.is_draft)
 
     @property
     def deleted(self) -> bool:
@@ -133,6 +135,7 @@ class DraftEntry:
         return {
             "path": self.path,
             "version": self.version,
+            "is_draft": self.is_draft,
             "handle": self.handle,
             "tier": int(self.tier),
             "tier_label": self.tier.label,
@@ -736,14 +739,24 @@ class ValidationRunner:
         for r in rows:
             if r["path"] == "/":
                 continue
+            disp_ver, is_draft = self.store.resolve_row_display_version(r)
+            base_disp: int | None = None
+            if r["base_version"] is not None:
+                base_disp, _ = self.store.resolve_row_display_version(
+                    r,
+                    version_col="base_version",
+                    trunk_col="base_trunk_version",
+                    draft_col="base_draft_seq",
+                )
             entries.append(
                 DraftEntry(
                     path=str(r["path"]),
-                    version=int(r["version"]),
+                    version=disp_ver,
                     tier=Tier(int(r["tier"])),
                     mode=int(r["mode"]),
                     size=int(r["size"]),
-                    base_version=int(r["base_version"]) if r["base_version"] is not None else None,
+                    base_version=base_disp,
+                    is_draft=is_draft,
                 )
             )
         return tuple(entries)

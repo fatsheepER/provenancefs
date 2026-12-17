@@ -83,7 +83,7 @@ def test_activity_lifecycle_loggc_pruning_and_tier3_exclusion(tmp_path: Path) ->
         assert rec.exit_code == 0
         assert rec.duration_ms == 42
         assert rec.read_handles == ("submission/solve.py@v1",)
-        assert rec.write_handles == ("results/walk.npz@v1",)
+        assert rec.write_handles == ("results/walk.npz@~1",)
         assert rec.writes[0].tier == Tier.ARTIFACT
         assert "tmp_scratch_1234" in rec.pruned_ephemeral_paths
         assert "results/walk.npz.tmp" in rec.pruned_ephemeral_paths
@@ -94,7 +94,7 @@ def test_activity_lifecycle_loggc_pruning_and_tier3_exclusion(tmp_path: Path) ->
         loaded = get_activity(store, "a1")
         assert loaded is not None
         assert loaded.read_handles == ("submission/solve.py@v1",)
-        assert loaded.write_handles == ("results/walk.npz@v1",)
+        assert loaded.write_handles == ("results/walk.npz@~1",)
         assert store.db.execute("SELECT COUNT(*) FROM pf_activity_reads WHERE path LIKE '%tmp%' OR path LIKE '%pyc%'").fetchone()[0] == 0
         assert store.db.execute("SELECT COUNT(*) FROM pf_activity_writes WHERE path LIKE '%tmp%' OR path LIKE '%swp%'").fetchone()[0] == 0
         assert len(list_activities(store, "w1")) == 1
@@ -201,10 +201,10 @@ def test_direct_transitive_staleness_idempotent_rebuild_and_cross_session(tmp_pa
         assert not rep.is_fresh
         by_art = {a.artifact_path: a for a in rep.stale_artifacts}
         assert set(by_art) == {"solver", "results/walk.npz"}
-        assert by_art["solver"].format_compact() == "solver@v1 (from submission/solve.py@v1, now @v2)"
+        assert by_art["solver"].format_compact() == "solver@~1 (from submission/solve.py@v1, now @~1)"
         assert by_art["solver"].producer_act_id == "a1"
         assert by_art["solver"].producer_cmd == "gcc -o solver submission/solve.py"
-        assert by_art["solver"].to_contract_records()[0].format_compact() == "solver@v1 (from submission/solve.py@v1, now @v2)"
+        assert by_art["solver"].to_contract_records()[0].format_compact() == "solver@~1 (from submission/solve.py@v1, now @~1)"
         assert by_art["results/walk.npz"].is_transitive
         assert by_art["results/walk.npz"].transitive_via == ("solver",)
         assert by_art["results/walk.npz"].producer_act_id == "a2"
@@ -222,7 +222,7 @@ def test_direct_transitive_staleness_idempotent_rebuild_and_cross_session(tmp_pa
         )
         rep2 = engine.analyze()
         assert [a.artifact_path for a in rep2.stale_artifacts] == ["results/walk.npz"]
-        assert rep2.stale_artifacts[0].format_compact() == "results/walk.npz@v1 (from solver@v1, now @v2)"
+        assert rep2.stale_artifacts[0].format_compact() == "results/walk.npz@~1 (from solver@~1, now @~2)"
         assert rep2.stale_artifacts[0].producer_act_id == "a2"
         assert rep2.stale_artifacts[0].producer_cmd == "./solver --gait walk"
 
@@ -286,7 +286,7 @@ def test_inplace_edit_does_not_self_invalidate_and_deleted_input_drift(tmp_path:
         view.unlink("config.toml", pid=100)
         rep = engine.analyze()
         assert len(rep.stale_artifacts) == 1
-        assert rep.stale_artifacts[0].format_compact() == "results/out.npz@v1 (from config.toml@v1, now deleted)"
+        assert rep.stale_artifacts[0].format_compact() == "results/out.npz@~1 (from config.toml@v1, now deleted)"
 
 
 def test_axi_dispatcher_flags_help_and_json(tmp_path: Path) -> None:

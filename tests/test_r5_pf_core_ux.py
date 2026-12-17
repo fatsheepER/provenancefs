@@ -684,9 +684,9 @@ def test_pf_sync_and_publish_append_nonblocking_stale_artifacts(tmp_path: Path) 
         assert r_sync.exit_code == 0
         assert "synced: basis #1 -> head #2" in r_sync.stdout
         assert "STALE ARTIFACTS (4):" in r_sync.stdout
-        assert "results/art_1.npz@v1" in r_sync.stdout
-        assert "results/art_3.npz@v1" in r_sync.stdout
-        assert "results/art_4.npz@v1" not in r_sync.stdout
+        assert "results/art_1.npz@~1" in r_sync.stdout
+        assert "results/art_3.npz@~1" in r_sync.stdout
+        assert "results/art_4.npz@~1" not in r_sync.stdout
         assert "... (+1 more; run `pf status`)" in r_sync.stdout
         assert r_sync.stdout.index("PULLED:") < r_sync.stdout.index("STALE ARTIFACTS (4):")
 

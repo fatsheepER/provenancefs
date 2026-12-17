@@ -421,26 +421,26 @@ include = ["archive-clone", "output/report.sql", "work/model.bin", "!negated.txt
         # 2: a_root_note.md, src/new_helper.py (sorted alphabetically)
         # 3: work/aaa_private.bin, work/priv_01.py (private Tier 2 binary no longer jumps into bucket 1!)
         expected_order = [
-            "z_trunk.py@v2",
-            "archive-clone@v1",
-            "output/report.sql@v1",
-            "work/model.bin@v1",
-            "a_root_note.md@v1",
-            "src/new_helper.py@v1",
-            "work/aaa_private.bin@v1",
-            "work/priv_01.py@v1",
+            "z_trunk.py@~1",
+            "archive-clone@~1",
+            "output/report.sql@~1",
+            "work/model.bin@~1",
+            "a_root_note.md@~1",
+            "src/new_helper.py@~1",
+            "work/aaa_private.bin@~1",
+            "work/priv_01.py@~1",
         ]
         positions = [drafts_block.index(item) for item in expected_order]
         assert positions == sorted(positions), f"unexpected DRAFTS order:\n{drafts_block}"
-        assert "work/priv_02.py@v1" not in drafts_block
+        assert "work/priv_02.py@~1" not in drafts_block
         assert "... (+3 more; run `pf status --all`)" in drafts_block
 
         # Verify `derived` tag on Tier 1 explicit derived, and NO duplicate `derived` on Tier 2 artifact.
-        assert "archive-clone@v1 [source, derived, +2/-0]" in drafts_block
-        assert "output/report.sql@v1 [source, derived, +1/-0]" in drafts_block
-        assert "work/model.bin@v1 [artifact, tier2 (" in drafts_block
-        assert "work/model.bin@v1 [artifact, derived" not in drafts_block
-        assert "src/new_helper.py@v1 [source, +2/-0" in drafts_block
+        assert "archive-clone@~1 [source, derived, +2/-0]" in drafts_block
+        assert "output/report.sql@~1 [source, derived, +1/-0]" in drafts_block
+        assert "work/model.bin@~1 [artifact, tier2 (" in drafts_block
+        assert "work/model.bin@~1 [artifact, derived" not in drafts_block
+        assert "src/new_helper.py@~1 [source, +2/-0" in drafts_block
 
         # Verify `negated.txt` negated via `!negated.txt` and deleted files never get `is_explicit_derived=True`.
         v1.unlink("negated.txt", os.getpid())

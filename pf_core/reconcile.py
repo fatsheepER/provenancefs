@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .contracts import Tier
+from .contracts import Tier, format_version_handle
 from .policy import PolicyEngine
 from .store import Store, parent_path
 
@@ -63,6 +63,9 @@ def short_session_label(session_id: str | None, worker_id: str | None = None) ->
     return text[:7] if len(text) > 12 else text
 
 
+_HANDLE_SUFFIX_RE = re.compile(r"@(?P<kind>[v~])(?P<num>[1-9][0-9]*)$")
+
+
 @dataclass(frozen=True, slots=True)
 class VersionSnapshot:
     """Immutable snapshot of a single row in `versions` (or `ABSENT`)."""
@@ -76,6 +79,7 @@ class VersionSnapshot:
     size: int = 0
     mtime_ns: int = 0
     author: str | None = None
+    is_draft: bool = False
 
     @property
     def value(self) -> tuple[int, str | None]:
@@ -86,7 +90,7 @@ class VersionSnapshot:
     def handle(self) -> str | None:
         if self.id is None or not self.path:
             return None
-        return f"{self.path}@v{self.version}"
+        return format_version_handle(self.path, self.version, is_draft=self.is_draft)
 
     @property
     def sha256_short(self) -> str:
@@ -102,10 +106,11 @@ ABSENT = VersionSnapshot()
 
 def lineage(store: Store, version_id: int) -> list[dict[str, Any]]:
     """Return immediate dual-parent DAG merge parents for `version_id`."""
+    v_cols = store.version_handle_cols("v")
     try:
         rows = store.db.execute(
-            """
-            SELECT m.role, v.id AS version_id, v.path, v.version, v.author, s.worker_id
+            f"""
+            SELECT m.role, v.id AS version_id, v.path, v.version, {v_cols}, v.author, s.worker_id
             FROM pf_merge_parents m
             JOIN versions v ON v.id = m.parent
             LEFT JOIN sessions s ON s.id = v.author
@@ -120,7 +125,7 @@ def lineage(store: Store, version_id: int) -> list[dict[str, Any]]:
         {
             "role": str(r["role"]),
             "version_id": int(r["version_id"]),
-            "handle": f"{r['path']}@v{r['version']}",
+            "handle": store.format_row_handle(r),
             "author": r["author"],
             "author_label": short_session_label(r["author"], r["worker_id"]),
         }
@@ -378,23 +383,27 @@ class Reconciliation:
         cached = self.versions.get(ivid)
         if cached is not None:
             return cached
+        v_cols = self.store.version_handle_cols("v")
         row = self.db.execute(
-            "SELECT id, path, version, tier, mode, sha256, size, mtime_ns, author FROM versions WHERE id=?",
+            f"SELECT v.id, v.path, v.version, {v_cols}, v.tier, v.mode, v.sha256, v.size, v.mtime_ns, v.author "
+            "FROM versions v WHERE v.id=?",
             (ivid,),
         ).fetchone()
         if row is None:
             self.versions[ivid] = ABSENT
             return ABSENT
+        disp_ver, is_draft = self.store.resolve_row_display_version(row)
         snap = VersionSnapshot(
             id=int(row["id"]),
             path=str(row["path"]),
-            version=int(row["version"]),
+            version=disp_ver,
             tier=int(row["tier"]),
             mode=int(row["mode"]),
             sha256=row["sha256"],
             size=int(row["size"]),
             mtime_ns=int(row["mtime_ns"]),
             author=row["author"],
+            is_draft=is_draft,
         )
         self.versions[ivid] = snap
         return snap
@@ -474,13 +483,30 @@ class Reconciliation:
     def conflict_inputs(self, path: str, detail: dict[str, Any]) -> tuple[VersionSnapshot, VersionSnapshot, VersionSnapshot]:
         def _resolve_handle(key: str) -> VersionSnapshot:
             handle = detail.get(key)
-            if not handle or "@v" not in str(handle):
+            if not handle:
                 return ABSENT
-            ver_num = int(str(handle).rsplit("@v", 1)[1])
-            row = self.db.execute(
-                "SELECT id FROM versions WHERE path=? AND version=?",
-                (path, ver_num),
-            ).fetchone()
+            match = _HANDLE_SUFFIX_RE.search(str(handle))
+            if match is None:
+                return ABSENT
+            kind = match.group("kind")
+            ver_num = int(match.group("num"))
+            if kind == "~":
+                if not self.store.is_split_handle_mode:
+                    return ABSENT
+                row = self.db.execute(
+                    "SELECT id FROM versions WHERE path=? AND author=? AND draft_seq=?",
+                    (path, self.session, ver_num),
+                ).fetchone()
+            elif self.store.is_split_handle_mode:
+                row = self.db.execute(
+                    "SELECT id FROM versions WHERE path=? AND trunk_version=?",
+                    (path, ver_num),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    "SELECT id FROM versions WHERE path=? AND version=?",
+                    (path, ver_num),
+                ).fetchone()
             return self.version(int(row["id"]) if row is not None else None)
 
         return _resolve_handle("draft"), _resolve_handle("base"), self.public_version(path)
@@ -558,18 +584,19 @@ class Reconciliation:
                 "fresh_inputs": [],
             }
 
-        input_rows: list[tuple[str, int, int, str | None, int]] = []
+        input_rows: list[tuple[str, int, int, bool, str | None, int]] = []
         source = "activity_reads"
         used_exact_table = False
-        exact_rows_by_path: dict[str, tuple[str, int, int, str | None, int]] = {}
+        exact_rows_by_path: dict[str, tuple[str, int, int, bool, str | None, int]] = {}
         has_exact_table = False
+        v_cols = self.store.version_handle_cols("v", prefix="input_")
 
         try:
             if input_group is not None:
                 g_rows = self.db.execute(
-                    """
+                    f"""
                     SELECT g.input_path, v.id AS input_version_id, v.version AS input_version_num,
-                           v.sha256 AS input_sha256, v.mode AS input_mode
+                           {v_cols}, v.sha256 AS input_sha256, v.mode AS input_mode
                     FROM pf_artifact_input_groups g
                     JOIN versions v ON v.id = g.input_version
                     WHERE g.act_id = ? AND g.input_group = ? AND g.input_path != ?
@@ -580,9 +607,9 @@ class Reconciliation:
                 has_exact_table = True
             elif "input_group" in self._table_columns("pf_activity_writes"):
                 g_rows = self.db.execute(
-                    """
+                    f"""
                     SELECT g.input_path, v.id AS input_version_id, v.version AS input_version_num,
-                           v.sha256 AS input_sha256, v.mode AS input_mode
+                           {v_cols}, v.sha256 AS input_sha256, v.mode AS input_mode
                     FROM pf_activity_writes w
                     JOIN pf_artifact_input_groups g
                       ON g.act_id = w.act_id AND g.input_group = w.input_group
@@ -599,10 +626,17 @@ class Reconciliation:
                 g_rows = []
             for r in g_rows:
                 in_path = str(r["input_path"])
+                disp_ver, is_draft = self.store.resolve_row_display_version(
+                    r,
+                    version_col="input_version_num",
+                    trunk_col="input_trunk_version",
+                    draft_col="input_draft_seq",
+                )
                 exact_rows_by_path[in_path] = (
                     in_path,
                     int(r["input_version_id"]),
-                    int(r["input_version_num"]),
+                    disp_ver,
+                    is_draft,
                     r["input_sha256"],
                     int(r["input_mode"]),
                 )
@@ -611,9 +645,9 @@ class Reconciliation:
 
         try:
             ai_rows = self.db.execute(
-                """
+                f"""
                 SELECT ai.input_path, v.id AS input_version_id, v.version AS input_version_num,
-                       v.sha256 AS input_sha256, v.mode AS input_mode
+                       {v_cols}, v.sha256 AS input_sha256, v.mode AS input_mode
                 FROM pf_artifact_inputs ai
                 JOIN versions v ON v.id = ai.input_version
                 WHERE ai.act_id = ? AND ai.artifact_path = ? AND ai.artifact_version = ?
@@ -625,12 +659,19 @@ class Reconciliation:
             has_exact_table = True
             for r in ai_rows:
                 in_path = str(r["input_path"])
+                disp_ver, is_draft = self.store.resolve_row_display_version(
+                    r,
+                    version_col="input_version_num",
+                    trunk_col="input_trunk_version",
+                    draft_col="input_draft_seq",
+                )
                 exact_rows_by_path.setdefault(
                     in_path,
                     (
                         in_path,
                         int(r["input_version_id"]),
-                        int(r["input_version_num"]),
+                        disp_ver,
+                        is_draft,
                         r["input_sha256"],
                         int(r["input_mode"]),
                     ),
@@ -650,7 +691,7 @@ class Reconciliation:
                 r_rows = self.db.execute(
                     f"""
                     SELECT r.path AS input_path, v.id AS input_version_id, v.version AS input_version_num,
-                           v.sha256 AS input_sha256, v.mode AS input_mode, {ts_select}
+                           {v_cols}, v.sha256 AS input_sha256, v.mode AS input_mode, {ts_select}
                     FROM pf_activity_reads r
                     JOIN versions v ON v.id = r.version
                     WHERE r.act_id = ? AND r.path != ?
@@ -669,11 +710,18 @@ class Reconciliation:
                 if read_ns is not None and write_done_ns is not None and read_ns > write_done_ns:
                     continue
                 seen_inputs.add(in_path)
+                disp_ver, is_draft = self.store.resolve_row_display_version(
+                    r,
+                    version_col="input_version_num",
+                    trunk_col="input_trunk_version",
+                    draft_col="input_draft_seq",
+                )
                 input_rows.append(
                     (
                         in_path,
                         int(r["input_version_id"]),
-                        int(r["input_version_num"]),
+                        disp_ver,
+                        is_draft,
                         r["input_sha256"],
                         int(r["input_mode"]),
                     )
@@ -684,8 +732,8 @@ class Reconciliation:
         fresh_inputs: list[str] = []
         untracked_count = 0
 
-        for in_path, built_vid, built_vnum, built_sha256, built_mode in input_rows:
-            built_handle = f"{in_path}@v{built_vnum}"
+        for in_path, built_vid, built_vnum, built_is_draft, built_sha256, built_mode in input_rows:
+            built_handle = format_version_handle(in_path, built_vnum, is_draft=built_is_draft)
             trunk_v = self.public_version(in_path)
             if trunk_v.id is None or trunk_v.mode == 0:
                 if self._path_ever_in_history(in_path):
@@ -718,7 +766,9 @@ class Reconciliation:
                 fresh_inputs.append(built_handle)
                 continue
 
-            trunk_handle = trunk_v.handle or f"{in_path}@v{trunk_v.version}"
+            trunk_handle = trunk_v.handle or format_version_handle(
+                in_path, trunk_v.version, is_draft=trunk_v.is_draft
+            )
             if self._version_in_history(in_path, built_vid):
                 stale_inputs.append(
                     {

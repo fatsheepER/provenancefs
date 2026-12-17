@@ -311,18 +311,18 @@ def test_synthetic_pf003_64_private_artifacts_status_publish_sync_and_all(tmp_pa
         assert "results/jump.npz@v1" in head_18
         assert "results/run.npz@v1" in head_18
         assert "results/walk.npz@v1" in head_18
-        assert head_18.index("results/walk.npz@v1") < head_18.index("aaa_cfgtest/c00.npz@v1")
+        assert head_18.index("results/walk.npz@v1") < head_18.index("aaa_cfgtest/c00.npz@~1")
 
         # `pf check` and `pf impact`: full lossless output sorted by `(scope_rank, artifact_path)`.
         chk_resp = cli2.dispatch(["check"])
         assert chk_resp.exit_code == 0
         assert "STALE ARTIFACTS (67):" in chk_resp.stdout
-        assert chk_resp.stdout.index("results/walk.npz@v1") < chk_resp.stdout.index("aaa_cfgtest/c00.npz@v1")
+        assert chk_resp.stdout.index("results/walk.npz@v1") < chk_resp.stdout.index("aaa_cfgtest/c00.npz@~1")
 
         imp_resp = cli2.dispatch(["impact", "submission/solve.py"])
         assert imp_resp.exit_code == 0
         assert "STALE ARTIFACTS (67):" in imp_resp.stdout
-        assert imp_resp.stdout.index("results/walk.npz@v1") < imp_resp.stdout.index("aaa_cfgtest/c00.npz@v1")
+        assert imp_resp.stdout.index("results/walk.npz@v1") < imp_resp.stdout.index("aaa_cfgtest/c00.npz@~1")
 
         # `--json`: full lossless 67 items, sorted with Tier A Rank 0 first and Tier B Rank 3 after.
         st_json = json.loads(cli2.dispatch(["status", "--json"]).stdout)
@@ -617,14 +617,14 @@ def test_real_fuse_transitive_staleness_through_private_tier_b_artifact(tmp_path
         st_default = cli.dispatch(["status"]).stdout
         assert "stale_artifacts: 1 (+1 local)" in st_default
         assert "STALE ARTIFACTS (1):" in st_default
-        assert "results/out.npz@v1 (via private_dir/tmp.npz; from src.py@v1, now @v2)" in st_default
+        assert "results/out.npz@v1 (via private_dir/tmp.npz; from src.py@v1, now @~1)" in st_default
         assert "+1 unpublished local stale artifact(s) outside trunk dirs (pf status --all)" in st_default
         assert _count_stale_mentions(st_default)[0] == 1
 
         # `pf status --all` lists both losslessly with Tier A first.
         st_all = cli.dispatch(["status", "--all"]).stdout
         assert "STALE ARTIFACTS (2):" in st_all
-        assert st_all.index("results/out.npz@v1") < st_all.index("private_dir/tmp.npz@v1")
+        assert st_all.index("results/out.npz@v1") < st_all.index("private_dir/tmp.npz@~1")
 
 
 # ---------------------------------------------------------------------------

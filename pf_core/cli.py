@@ -1087,7 +1087,7 @@ class PFCliDispatcher:
             pos.append(tok)
 
         q = self._queries()
-        if len(pos) == 2 and ("@v" in pos[0] or "@v" in pos[1]):
+        if len(pos) == 2 and ("@v" in pos[0] or "@v" in pos[1] or "@~" in pos[0] or "@~" in pos[1]):
             res = q.diff_versions(pos[0], pos[1], stat_only=stat_only, cwd=rel_cwd)
             if json_mode:
                 return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")

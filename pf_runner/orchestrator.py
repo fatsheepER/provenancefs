@@ -101,7 +101,7 @@ from pf_runner.free_board import (
     _format_event_oneliner,
     _format_status_text,
 )
-from pf_runner.git_runtime import GitRuntime
+from pf_runner.git_runtime import GitRuntime, _clean_git_env
 from pf_runner.host_archive import summarize_session_usage
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
@@ -234,8 +234,10 @@ def current_git_commit_short(repo_root: Path = REPO_ROOT) -> str:
     """Return the 7-char HEAD commit hash of `repo_root` (or `'unknown'` if unavailable)."""
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "--short=7", "HEAD"],
+            ["git", "-c", "safe.directory=*", "rev-parse", "--short=7", "HEAD"],
             cwd=str(repo_root),
+            env=_clean_git_env(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -254,8 +256,10 @@ def current_git_dirty(repo_root: Path = REPO_ROOT) -> bool:
     """Return True if `repo_root` has uncommitted or untracked changes (False if clean or unavailable)."""
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain"],
+            ["git", "-c", "safe.directory=*", "status", "--porcelain"],
             cwd=str(repo_root),
+            env=_clean_git_env(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -274,8 +278,10 @@ def collect_repo_metadata(repo_root: Path = REPO_ROOT) -> RepoMetadata:
     effective_root = str(resolved)
     try:
         top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+            ["git", "-c", "safe.directory=*", "rev-parse", "--show-toplevel"],
             cwd=str(resolved),
+            env=_clean_git_env(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -920,8 +926,16 @@ class _LivenessGuardedWorkspace:
         try:
             res = self._inner.call(name, arguments)
         except ToolCancelled:
+            if self._board is not None and self._worker_id and self._is_free_board:
+                assert isinstance(self._board, FreeCollabBoardService)
+                with contextlib.suppress(Exception):
+                    self._board.clear_staged_cli_deliveries(self._worker_id)
             raise
         except Exception as exc:
+            if self._board is not None and self._worker_id and self._is_free_board:
+                assert isinstance(self._board, FreeCollabBoardService)
+                with contextlib.suppress(Exception):
+                    self._board.clear_staged_cli_deliveries(self._worker_id)
             if not self._is_alive():
                 if self._stopping():
                     raise ToolCancelled(f"Worker container stopped during {name}") from exc
@@ -2324,8 +2338,10 @@ class MultiWorkerOrchestrator:
             unpublished: set[str] = set()
             with contextlib.suppress(Exception):
                 proc = subprocess.run(
-                    ["git", "status", "--porcelain"],
+                    ["git", "-c", "safe.directory=*", "status", "--porcelain"],
                     cwd=str(wt_dir),
+                    env=_clean_git_env(),
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=5.0,
@@ -2337,8 +2353,10 @@ class MultiWorkerOrchestrator:
                             unpublished.add(ln[3:].strip())
             with contextlib.suppress(Exception):
                 diff_proc = subprocess.run(
-                    ["git", "diff", "--name-only", "origin/main..HEAD"],
+                    ["git", "-c", "safe.directory=*", "diff", "--name-only", "origin/main..HEAD"],
                     cwd=str(wt_dir),
+                    env=_clean_git_env(),
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=5.0,

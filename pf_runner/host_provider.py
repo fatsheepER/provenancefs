@@ -64,6 +64,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         ),
         "properties": {
             "command": {"type": "string", "description": "Shell command to execute"},
+            "timeout_sec": {
+                "type": "integer",
+                "description": "Optional timeout in seconds (default 120, max 600)",
+            },
         },
         "required": ["command"],
     },

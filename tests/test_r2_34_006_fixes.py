@@ -311,7 +311,7 @@ def test_status_escapes_newlines_and_truncates_pathological_filenames(tmp_path: 
         disp_w1 = PFCliDispatcher(ValidationRunner(store, "w1", workspace_root=tmp_path, boundary=v1))
         txt = disp_w1.dispatch(["status"]).stdout
         # Every line inside DRAFTS / IN-FLIGHT must stay single-line and bounded.
-        assert "cli-probes/bad\\npath/file.txt@v1" in txt
+        assert "cli-probes/bad\\npath/file.txt@~1" in txt
         assert long_name not in txt
         assert "w3 creating " in txt
         for line in txt.splitlines():

@@ -37,6 +37,7 @@ from .contracts import (
     Tier,
     TraceEventFrame,
     TraceEventKind,
+    format_version_handle,
     normalize_relpath,
     validate_identifier,
 )
@@ -147,16 +148,18 @@ class ActivityFileRef:
     tier: Tier
     sha256: str | None = None
     causal_ts_ns: int | None = None
+    is_draft: bool = False
 
     @property
     def handle(self) -> str:
-        return f"{self.path}@v{self.version}"
+        return format_version_handle(self.path, self.version, is_draft=self.is_draft)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "path": self.path,
             "version_id": self.version_id,
             "version": self.version,
+            "is_draft": self.is_draft,
             "handle": self.handle,
             "tier": int(self.tier),
             "tier_label": self.tier.label,
@@ -528,11 +531,12 @@ class ActivityRecorder:
         ivid = int(version_id)
         if ivid in cache:
             return cache[ivid]
+        v_cols = self.store.version_handle_cols("v")
         row = self.store.db.execute(
-            """
-            SELECT path, id AS version_id, version, tier, mode, sha256, size, mtime_ns, previous
-            FROM versions
-            WHERE id = ?
+            f"""
+            SELECT v.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.mode, v.sha256, v.size, v.mtime_ns, v.previous
+            FROM versions v
+            WHERE v.id = ?
             """,
             (ivid,),
         ).fetchone()
@@ -810,10 +814,11 @@ class ActivityRecorder:
         # Detect any dual-parent merge versions created by `reconcile` in this session during `scope`.
         merge_by_path_peer: dict[tuple[str, int], dict[str, Any]] = {}
         all_mid_merges: list[dict[str, Any]] = []
+        v_cols = self.store.version_handle_cols("v")
         try:
             merge_rows = self.store.db.execute(
-                """
-                SELECT v.path, v.id AS version_id, v.version, v.tier, v.mode,
+                f"""
+                SELECT v.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.mode,
                        v.sha256, v.size, v.mtime_ns, v.previous, m.parent AS peer_vid
                 FROM pf_merge_parents m
                 JOIN versions v ON v.id = m.version
@@ -831,6 +836,8 @@ class ActivityRecorder:
                 "path": mpath,
                 "version_id": int(mr["version_id"]),
                 "version": int(mr["version"]),
+                "trunk_version": mr["trunk_version"],
+                "draft_seq": mr["draft_seq"],
                 "tier": int(mr["tier"]),
                 "mode": int(mr["mode"]),
                 "sha256": mr["sha256"],
@@ -861,8 +868,8 @@ class ActivityRecorder:
             if rp.to_basis <= rp.from_basis:
                 continue
             hist_rows = self.store.db.execute(
-                """
-                SELECT h.path, v.id AS version_id, v.version, v.tier, v.mode,
+                f"""
+                SELECT h.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.mode,
                        v.sha256, v.size, v.mtime_ns, v.previous
                 FROM (
                     SELECT path, MAX(publication) AS pub
@@ -1592,23 +1599,25 @@ class ActivityRecorder:
 
         # Prepare ALL write/read rows, prior-producer lookups, exact input groups, and test parsing
         # OUTSIDE `self.store.transaction()` so SQLite `BEGIN IMMEDIATE` holds the lock only for pure writes.
-        write_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
+        write_rows: list[tuple[str, int, int, bool, Tier, str | None, int | None]] = []
         for rel in sorted(write_candidates):
             post_node = post_snapshot[rel]
             vid = int(post_node["version_id"])
-            vnum = int(post_node["version"])
+            vnum, is_draft = self.store.resolve_row_display_version(post_node)
             tier = Tier(int(post_node["tier"]))
             sha = post_node["sha256"]
-            write_rows.append((rel, vid, vnum, tier, sha, effective_write_done_ns.get(rel)))
+            write_rows.append((rel, vid, vnum, is_draft, tier, sha, effective_write_done_ns.get(rel)))
 
-        sorted_read_items: list[tuple[str, int, int, Tier, str | None, int | None]] = []
+        sorted_read_items: list[tuple[str, int, int, bool, Tier, str | None, int | None]] = []
         for rel in sorted(resolved_reads):
             read_node, recorded_read_ns = resolved_reads[rel]
+            r_vnum, r_is_draft = self.store.resolve_row_display_version(read_node)
             sorted_read_items.append(
                 (
                     rel,
                     int(read_node["version_id"]),
-                    int(read_node["version"]),
+                    r_vnum,
+                    r_is_draft,
                     Tier(int(read_node["tier"])),
                     read_node["sha256"],
                     recorded_read_ns,
@@ -1617,22 +1626,36 @@ class ActivityRecorder:
 
         with self.store.read_transaction():
             prior_producers = self._find_prior_producer_acts_batch(
-                [(rel, vid) for rel, vid, _, _, _, _ in sorted_read_items],
+                [(rel, vid) for rel, vid, _, _, _, _, _ in sorted_read_items],
                 scope.act_id,
             )
+            promoted_trunk_by_vid: dict[int, int] = {}
+            if self.store.is_split_handle_mode:
+                draft_read_vids = sorted({vid for _, vid, _, is_draft, _, _, _ in sorted_read_items if is_draft})
+                for idx in range(0, len(draft_read_vids), _SQLITE_IN_CHUNK):
+                    chunk = draft_read_vids[idx : idx + _SQLITE_IN_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for row in self.store.db.execute(
+                        f"SELECT id, trunk_version FROM versions WHERE id IN ({placeholders}) AND trunk_version IS NOT NULL",
+                        chunk,
+                    ).fetchall():
+                        promoted_trunk_by_vid[int(row["id"])] = int(row["trunk_version"])
 
         linked_cross_command: list[str] = []
-        read_rows: list[tuple[str, int, int, Tier, str | None, int | None]] = []
+        read_rows: list[tuple[str, int, int, bool, Tier, str | None, int | None]] = []
         backfill_writes: list[tuple[str, str, int]] = []
-        for rel, vid, vnum, tier, sha, recorded_read_ns in sorted_read_items:
+        for rel, vid, vnum, is_draft, tier, sha, recorded_read_ns in sorted_read_items:
+            if is_draft and vid in promoted_trunk_by_vid:
+                vnum = promoted_trunk_by_vid[vid]
+                is_draft = False
             prior_act = prior_producers.get((rel, vid))
             if prior_act is not None:
                 backfill_writes.append((prior_act, rel, vid))
                 if tier == Tier.ARTIFACT and rel not in linked_cross_command:
                     linked_cross_command.append(rel)
-            read_rows.append((rel, vid, vnum, tier, sha, recorded_read_ns))
+            read_rows.append((rel, vid, vnum, is_draft, tier, sha, recorded_read_ns))
 
-        read_vid_by_path = {rel: vid for rel, vid, _, _, _, _ in read_rows}
+        read_vid_by_path = {rel: vid for rel, vid, _, _, _, _, _ in read_rows}
         resolved_dyn_cache: dict[tuple[str, int], int] = {}
 
         def _resolve_in_vid_at_ts(in_rel: str, eff_ts: int) -> int:
@@ -1695,7 +1718,7 @@ class ActivityRecorder:
         variant_cache: dict[tuple[str, tuple[tuple[str, int], ...]], str | None] = {}
         write_db_rows: list[tuple[str, str, int, int | None, int, str | None]] = []
 
-        for art_rel, art_vid, _, _, _, art_w_ns in write_rows:
+        for art_rel, art_vid, _, _, _, _, art_w_ns in write_rows:
             raw_gid = art_to_raw_gid.get(art_rel)
             if raw_gid is None:
                 write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 0, None))
@@ -1750,16 +1773,20 @@ class ActivityRecorder:
             for in_rel, in_vid in pairs
         ]
         read_db_rows: list[tuple[str, str, int, int | None]] = [
-            (scope.act_id, rel, vid, r_ns) for rel, vid, _, _, _, r_ns in read_rows
+            (scope.act_id, rel, vid, r_ns) for rel, vid, _, _, _, _, r_ns in read_rows
         ]
 
         read_refs: list[ActivityFileRef] = [
-            ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=r_ns)
-            for rel, vid, vnum, tier, sha, r_ns in read_rows
+            ActivityFileRef(
+                path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=r_ns, is_draft=is_draft
+            )
+            for rel, vid, vnum, is_draft, tier, sha, r_ns in read_rows
         ]
         write_refs: list[ActivityFileRef] = [
-            ActivityFileRef(path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=w_ns)
-            for rel, vid, vnum, tier, sha, w_ns in write_rows
+            ActivityFileRef(
+                path=rel, version_id=vid, version=vnum, tier=tier, sha256=sha, causal_ts_ns=w_ns, is_draft=is_draft
+            )
+            for rel, vid, vnum, is_draft, tier, sha, w_ns in write_rows
         ]
 
         # Optional TestParserPlugin refinement & test_input_rows preparation (pure Python, outside write lock).
@@ -1773,6 +1800,7 @@ class ActivityRecorder:
             extract_explicit_check_unit_ids(exec_units),
         )
         parse_extra.setdefault("workspace_root", workspace_root)
+        parse_extra.setdefault("resolved_read_map", resolved_read_map)
         parse_ctx = TestParseContext(
             act_id=scope.act_id,
             cmd=scope.cmd,
@@ -1942,9 +1970,10 @@ def _load_activity_edges(store: Store, table: str, act_id: str) -> tuple[Activit
         raise ValueError(f"invalid activity edge table: {table!r}")
     cols = {str(r["name"]) for r in store.db.execute(f"PRAGMA table_info({table})").fetchall()}
     ts_select = f"e.{ts_col} AS causal_ts_ns" if ts_col in cols else "NULL AS causal_ts_ns"
+    v_cols = store.version_handle_cols("v")
     rows = store.db.execute(
         f"""
-        SELECT e.path, v.id AS version_id, v.version, v.tier, v.sha256, {ts_select}
+        SELECT e.path, v.id AS version_id, v.version, {v_cols}, v.tier, v.sha256, {ts_select}
         FROM {table} e
         JOIN versions v ON v.id = e.version
         WHERE e.act_id = ?
@@ -1952,17 +1981,21 @@ def _load_activity_edges(store: Store, table: str, act_id: str) -> tuple[Activit
         """,
         (act_id,),
     ).fetchall()
-    return tuple(
-        ActivityFileRef(
-            path=str(r["path"]),
-            version_id=int(r["version_id"]),
-            version=int(r["version"]),
-            tier=Tier(int(r["tier"])),
-            sha256=r["sha256"],
-            causal_ts_ns=int(r["causal_ts_ns"]) if r["causal_ts_ns"] is not None else None,
+    refs: list[ActivityFileRef] = []
+    for r in rows:
+        disp_ver, is_draft = store.resolve_row_display_version(r)
+        refs.append(
+            ActivityFileRef(
+                path=str(r["path"]),
+                version_id=int(r["version_id"]),
+                version=disp_ver,
+                tier=Tier(int(r["tier"])),
+                sha256=r["sha256"],
+                causal_ts_ns=int(r["causal_ts_ns"]) if r["causal_ts_ns"] is not None else None,
+                is_draft=is_draft,
+            )
         )
-        for r in rows
-    )
+    return tuple(refs)
 
 
 def get_activity(store: Store, act_id: str) -> ActivityRecord | None:

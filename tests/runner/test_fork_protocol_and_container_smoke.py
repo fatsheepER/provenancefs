@@ -451,7 +451,7 @@ def test_track_b_silent_prefix_6_turns_and_symmetric_git_pf_resume(tmp_path: Pat
 
         pf_status_text = pf_ctx.format_pf_status()
         assert "session: prefix_s1" in pf_status_text
-        assert "calc.sh@v" in pf_status_text
+        assert "calc.sh@~" in pf_status_text
 
     # 5. Verify zero residual FUSE mounts after context managers exit!
     assert _list_fuse_mounts_under(tmp_path) == []

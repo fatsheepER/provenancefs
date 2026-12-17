@@ -95,10 +95,13 @@ def build_shared_collaboration_boundary(
         f"You are one of {peers_phrase}. Each has a private workspace at `{clean_workdir}`. "
         "Deliver one shared trunk. You may divide work, overlap, review, or wait. "
         "Keep deliverables in the workspace. Team messages carry text only.\n\n"
-        "- `board status` shows members, recent notes and review status. Use `--full` for full text.\n"
-        f'- `board note "<message>"` broadcasts a short text message (<= {DEFAULT_BOARD_NOTE_MAX_CHARS} chars; '
-        "same limit for `-m`).\n"
-        '- `board wait [-m "<reason>"]` pauses until a relevant event. Waiting does not declare readiness.\n'
+        "- `board status` shows members, full notes, key events, and review state.\n"
+        f'- `board note "<message>"` (or `board note -m "<message>"`) broadcasts a short text message '
+        f"(<= {DEFAULT_BOARD_NOTE_MAX_CHARS} chars; same limit for `-m`).\n"
+        '- `board wait [-m "<reason>"]` is a non-blocking state-transition command that returns immediately: '
+        "if unread events exist, it returns them and keeps you `working`; otherwise it switches you to `waiting` "
+        "and the host pauses your session until a new relevant event arrives (do not wrap with `timeout` or "
+        "write `sleep` polling loops). Waiting does not declare readiness.\n"
         '- `board ready [-m "<summary>"]` declares your intended changes published or set aside. '
         "Only you can declare yourself ready.\n"
         '- `board wake <worker|all> -m "<reason>"` requests help or rework and revokes the current review.\n'
@@ -173,7 +176,8 @@ def build_level1_workspace_reference(
             "Workspace Tool Reference (PF)\n"
             "Your workspace is mounted on ProvenanceFS with a private version history starting from the task seed. "
             "Delivery uses your active workspace directly, including unpublished drafts; publishing is optional. "
-            "PF records file versions, traced shell activity, and supported test results.\n\n"
+            "PF records file versions, traced shell activity, and supported test results. "
+            "Checkpoints use `path@vN`; local drafts use `path@~N`.\n\n"
             "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
             "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
             '- Record: `pf publish [paths...] -m "<message>"` saves a local checkpoint.\n'
@@ -189,7 +193,8 @@ def build_level1_workspace_reference(
     return (
         "Workspace Tool Reference (PF)\n"
         "Your private view is mounted on ProvenanceFS with a session baseline and a shared trunk. "
-        "Edits stay local until published. PF records file versions, traced shell activity, and supported test results.\n\n"
+        "Edits stay local until published. PF records file versions, traced shell activity, and supported test results. "
+        "Trunk versions use `path@vN`; private drafts use `path@~N`.\n\n"
         "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
         "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
         '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '

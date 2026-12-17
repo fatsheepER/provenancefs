@@ -281,7 +281,7 @@ def test_real_fuse_wal_style_pytest_impact_and_custom_script_fallback(
             imp_sim_res = _run_pf_cli(pf_bin, rpc_sock, ["impact", "run_sim.py"], cwd=mnt)
             assert imp_sim_res.returncode == 0
             imp_sim_text = imp_sim_res.stdout.decode()
-            assert "STALE ARTIFACTS: results/sim.npz@v1 (from run_sim.py@v1, now @v2)" in imp_sim_text
+            assert "STALE ARTIFACTS: results/sim.npz@~1 (from run_sim.py@v1, now @~1)" in imp_sim_text
             assert "STALE COMMANDS" not in imp_sim_text
             assert "STALE TESTS" not in imp_sim_text
 

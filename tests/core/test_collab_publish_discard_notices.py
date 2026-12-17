@@ -138,7 +138,7 @@ def test_atomic_publish_all_and_file_group_and_file_notes(tmp_path: Path) -> Non
         # Attach explicit file note before publish.
         q1 = FileQueries(store, "w1")
         note_res = q1.note("a.py", "Keep alpha deterministic for tests")
-        assert note_res["handle"] == "a.py@v2"
+        assert note_res["handle"] == "a.py@~1"
 
         # File-group atomic publish: only a.py + sub/new_mod.py (auto-includes new dir `sub`).
         res1 = publish(store, "w1", "Publish alpha and new_mod", ["a.py", "sub/new_mod.py"])
@@ -535,7 +535,7 @@ def test_unpublished_note_zero_leak_trunk_note_oneshot_and_new_file_discard(tmp_
         assert d_new.record is not None
         assert "exp_solver" in d_new.record.touched_symbols
         detail = get_dead_end(store, d_new.record.dead_end_id)
-        assert "+++ experimental.py@v1" in detail.diff_text
+        assert "+++ experimental.py@~1" in detail.diff_text
         assert "+def exp_solver():" in detail.diff_text
 
         # Cross-file bare symbol match MUST NOT trigger `experimental.py`'s dead-end on `solve.py`;

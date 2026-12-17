@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .contracts import Tier, normalize_relpath, validate_identifier
+from .contracts import Tier, format_version_handle, normalize_relpath, validate_identifier
 from .policy import REPO_POLICY_RELPATH, PolicyEngine
 from .reconcile import (
     MergeInputsChanged,
@@ -107,7 +107,7 @@ class PublishedChangeEntry:
 
     @property
     def handle(self) -> str:
-        return f"{self.path}@v{self.version}"
+        return format_version_handle(self.path, self.version)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -334,6 +334,8 @@ def _summarize_reconcile(
     old_basis: int,
     head: int,
     raw_summary: dict[str, Any],
+    *,
+    refresh_merged_handles: bool = False,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]]:
     pulled: list[dict[str, Any]] = []
     for item in raw_summary.get("pulled") or ():
@@ -370,13 +372,18 @@ def _summarize_reconcile(
         merged_v: VersionSnapshot = item["merged"]
         meta = _peer_pub_meta(store, path, peer_v, old_basis, head)
         sem = store.get_version_semantics([peer_v.id] if peer_v.id else []).get(peer_v.id or -1)
+        merged_handle = (
+            store.format_version_id_handle(merged_v.id)
+            if (refresh_merged_handles and merged_v.id is not None)
+            else merged_v.handle
+        )
         merged.append(
             {
                 "path": path,
                 "base": base_v.handle,
                 "draft": draft_v.handle,
                 "public": peer_v.handle,
-                "merged": merged_v.handle,
+                "merged": merged_handle,
                 "peer": meta["peer"],
                 "publication": meta["publication"],
                 "changed_lines": sem.changed_lines if sem is not None else None,
@@ -1000,6 +1007,7 @@ def _ensure_demote_ancestors_in_tx(
                 now_ns,
                 previous=prev_vid,
                 author=publisher_session,
+                is_trunk=True,
             )
             store.db.execute(
                 "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
@@ -1070,6 +1078,7 @@ def _ingest_demoted_files_in_tx(
                     size=put.size,
                     previous=prev_vid,
                     author=publisher_session,
+                    is_trunk=True,
                 )
             else:
                 raw_bytes = snap_path.read_bytes()
@@ -1081,13 +1090,16 @@ def _ingest_demoted_files_in_tx(
                     data=raw_bytes,
                     previous=prev_vid,
                     author=publisher_session,
+                    is_trunk=True,
                 )
 
+            v_cols = store.version_handle_cols("v")
             v_row = store.db.execute(
-                "SELECT id, version, tier, mode FROM versions WHERE id=?",
+                f"SELECT v.id, v.version, {v_cols}, v.tier, v.mode FROM versions v WHERE v.id=?",
                 (new_vid,),
             ).fetchone()
             assert v_row is not None
+            disp_ver, _ = store.resolve_row_display_version(v_row)
             store.db.execute(
                 "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
                 (pub_id, rel, new_vid),
@@ -1112,7 +1124,7 @@ def _ingest_demoted_files_in_tx(
                 PublishedChangeEntry(
                     path=rel,
                     version_id=new_vid,
-                    version=int(v_row["version"]),
+                    version=disp_ver,
                     tier=Tier(int(v_row["tier"])),
                     action=action,
                     note=None,
@@ -1226,9 +1238,8 @@ def publish(
                     publish=True,
                     summary=raw_summary,
                 )
-                pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
-
                 if conflicts:
+                    pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
                     _record_conflict_event_in_tx(
                         store,
                         session_id=sid,
@@ -1251,6 +1262,7 @@ def publish(
                     )
 
                 if not candidate:
+                    pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
                     return PublishResult(
                         state="no_changes",
                         session_id=sid,
@@ -1329,6 +1341,7 @@ def publish(
                     else:
                         store.set_file_note(vid, sid, file_note)
 
+                    trunk_ver = store.assign_trunk_version_in_tx(path, vid)
                     store.db.execute(
                         "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, ?)",
                         (pub_id, path, vid, file_note),
@@ -1349,7 +1362,7 @@ def publish(
                             PublishedChangeEntry(
                                 path=path,
                                 version_id=vid,
-                                version=int(v_row["version"]),
+                                version=trunk_ver,
                                 tier=Tier(int(v_row["tier"])),
                                 action=action,
                                 note=file_note,
@@ -1369,6 +1382,13 @@ def publish(
                         published_entries,
                     )
 
+                pulled, merged = _summarize_reconcile(
+                    store,
+                    old_basis,
+                    head,
+                    raw_summary,
+                    refresh_merged_handles=True,
+                )
                 store.db.execute("UPDATE sessions SET basis=? WHERE id=?", (pub_id, sid))
 
             # Post-commit: remove demoted files (+ WAL/SHM/journal companions) from `store.shared_dir`.
