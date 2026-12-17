@@ -28,9 +28,9 @@ static void print_free_top_help(void) {
         "usage: board [--json] <subcommand> [args...]\n"
         "description: Attachment-free peer communication and readiness board\n"
         "subcommands:\n"
-        "  status    Show team phase, member states, and recent notes (default with no args)\n"
-        "  note      Broadcast a short team message (max 1200 chars)\n"
-        "  wait      Pause until new team notes, trunk updates, or wake signals arrive\n"
+        "  status    Show team phase, member states, full notes, key events, and review state (default)\n"
+        "  note      Broadcast a short team message via arg or `-m` (max 1200 chars)\n"
+        "  wait      Non-blocking transition to `waiting` (returns immediately; host pauses until next event)\n"
         "  ready     Declare your deliverables are published or dropped\n"
         "  wake      Wake a peer (or `all`) back to working and revoke active acceptance\n"
         "  finalize  Confirm bound trunk snapshot for `--epoch <N>` and finish\n"
@@ -46,22 +46,34 @@ static void print_free_subcommand_help(const char *cmd) {
     if (strcmp(cmd, "status") == 0) {
         text =
             "usage: board [status] [--notes <N>] [--since <seq>] [--full] [--json]\n"
-            "description: Show collaboration phase, member states, acceptance epoch, and recent team notes.\n"
+            "description: Show collaboration phase, member states, full notes, key events, and review state.\n"
+            "flags:\n"
+            "  --notes <N>    Max notes to show (default 10)\n"
+            "  --since <seq>  Show notes and key events after event sequence <seq>\n"
+            "  --full         Keep full note bodies (default already shows valid notes in full)\n"
+            "  --json         Output structured JSON (always full)\n"
             "examples:\n"
             "  board\n"
-            "  board status --notes 20 --full\n"
+            "  board status --notes 20\n"
             "  board status --since 12 --json\n";
     } else if (strcmp(cmd, "note") == 0) {
         text =
             "usage: board note \"<message>\" [--json]\n"
+            "       board note -m \"<message>\" [--json]\n"
             "description: Broadcast a short attachment-free team note (max 1200 chars). Wakes WAITING peers.\n"
+            "flags:\n"
+            "  -m, --message <text>  Note message (alternative to positional argument)\n"
+            "  --json                Output structured JSON\n"
             "examples:\n"
             "  board note \"Parser API updated; unit tests green\"\n"
-            "  board note \"Investigating timeout in solver\" --json\n";
+            "  board note -m \"Investigating timeout in solver\" --json\n";
     } else if (strcmp(cmd, "wait") == 0) {
         text =
             "usage: board wait [-m \"<reason>\"] [--since <seq>] [--json]\n"
-            "description: Pause polling until a peer note, trunk publish, wake, or phase change arrives.\n"
+            "description: Non-blocking state-transition command that returns immediately (optional -m reason, max 1200 chars).\n"
+            "  If unread relevant events exist, returns them immediately while staying `working`.\n"
+            "  Otherwise switches to `waiting` and the host suspends the session until a new relevant event arrives\n"
+            "  (no need to wrap with `timeout` or write `sleep` polling loops).\n"
             "examples:\n"
             "  board wait -m \"waiting for peer trunk publish\"\n"
             "  board wait --since 10 --json\n";

@@ -640,12 +640,16 @@ def test_lost_wakeup_defenses_truncation_gaps_and_all_waiting_cap(tmp_path: Path
             body = long_body if idx == 11 else f"note-{idx}"
             seqs.append(board.post_note(body, worker_id="w1").event_seq)
 
-        # Default `board status` returns last 10 notes, truncates note #11, does NOT auto-ack `last_acked_seq`.
+        # Default `board status` returns oldest 10 unacked notes in ASC order without truncating
+        # valid notes (<= 1200 chars), and does NOT auto-ack `last_acked_seq`.
         st = board.status_snapshot(worker_id="w2")
         assert st["notes_shown"] == 10
         assert st["notes_total"] == 12
+        assert [n["seq"] for n in st["notes"]] == seqs[:10]
+        assert st["delivered_event_seqs"] == seqs[:10]
+        assert st["truncated_seqs"] == []
+        assert st["has_more_unread"] is True
         assert st["has_more"] is True
-        assert seqs[10] in st["truncated_seqs"]
         assert st["unread_count"] == 12
         assert st["earliest_unread_seq"] == seqs[0]
         assert board.get_member("w2").last_acked_seq == 0  # type: ignore[union-attr]

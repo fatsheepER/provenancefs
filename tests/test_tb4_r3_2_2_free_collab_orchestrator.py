@@ -762,9 +762,9 @@ def test_t04_t05_t06_t22_lost_wakeup_defenses_cursor_safety_truncation_and_crash
             posted_seqs.append(n.event_seq)
         long_seq = posted_seqs[4]
 
-        # Step A: w2 runs `board status` (default 10 notes -> omits first 2, truncates #5),
-        # then calls `board wait` -> Defense 1 MUST return ONLY the 2 omitted + full #5 (deduped!),
-        # and then a second `board wait` cleanly parks!
+        # Step A: w2 runs `board status` (returns oldest 10 unread notes including full 450-char #5,
+        # advancing `last_acked_seq` to posted_seqs[9]), then calls `board wait` -> Defense 1 MUST
+        # return ONLY the remaining 2 unread notes (#11, #12, deduped!), advancing cursor to posted_seqs[-1].
         t22_step = 0
         tool_receipts_seen: list[str] = []
 
@@ -778,9 +778,10 @@ def test_t04_t05_t06_t22_lost_wakeup_defenses_cursor_safety_truncation_and_crash
             if t22_step == 1:
                 return _tool_call_msg("t22-1", "bash", {"command": "board status"})
             if t22_step == 2:
-                # Verify last_acked_seq did NOT jump past the 2 omitted notes or truncated long note!
+                # Forward unread pagination strictly advances last_acked_seq to note #10 (no stall at 0,
+                # and never skips past remaining unread notes #11..#12).
                 m2 = board.get_member("w2")
-                assert m2 is not None and m2.last_acked_seq == 0
+                assert m2 is not None and m2.last_acked_seq == posted_seqs[9]
                 return _tool_call_msg("t22-2", "bash", {"command": "board wait -m 'check gaps'"})
             if t22_step == 3:
                 # Now all 12 events (including full long_seq) must be acked!
@@ -830,13 +831,20 @@ def test_t04_t05_t06_t22_lost_wakeup_defenses_cursor_safety_truncation_and_crash
             on_tool_recorded=on_tool_rec,
         )
         assert st["phase"] == "complete"
-        # Check receipt #2 (T-22 gap delivery): contains first 2 notes AND full long note tail, NOT already-acked msg-3!
+        # Check receipt #1 (`board status`): delivered oldest 10 notes in full (including 450-char #5)!
+        status_receipt = json.loads(tool_receipts_seen[0])
+        assert "msg-1 from w1" in status_receipt["output"]
+        assert "LONG_NOTE_TAIL" in status_receipt["output"]
+        assert "msg-10 from w1" in status_receipt["output"]
+        assert "has_more_unread: true" in status_receipt["output"]
+        # Check receipt #2 (T-22 remaining unread delivery): contains ONLY #11 and #12, NOT already-acked #1..#10!
         gap_receipt = json.loads(tool_receipts_seen[1])
         assert "immediate_wakeup" in gap_receipt["output"]
-        assert "msg-1 from w1" in gap_receipt["output"]
-        assert "msg-2 from w1" in gap_receipt["output"]
-        assert "LONG_NOTE_TAIL" in gap_receipt["output"]
+        assert "msg-11 from w1" in gap_receipt["output"]
+        assert "msg-12 from w1" in gap_receipt["output"]
+        assert "msg-1 from w1" not in gap_receipt["output"]
         assert "msg-3 from w1" not in gap_receipt["output"]
+        assert long_seq in posted_seqs
         # Check receipt #3 (invalid --since): exit 2!
         bad_since_receipt = json.loads(tool_receipts_seen[2])
         assert bad_since_receipt["exit_code"] == 2

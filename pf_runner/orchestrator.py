@@ -920,8 +920,16 @@ class _LivenessGuardedWorkspace:
         try:
             res = self._inner.call(name, arguments)
         except ToolCancelled:
+            if self._board is not None and self._worker_id and self._is_free_board:
+                assert isinstance(self._board, FreeCollabBoardService)
+                with contextlib.suppress(Exception):
+                    self._board.clear_staged_cli_deliveries(self._worker_id)
             raise
         except Exception as exc:
+            if self._board is not None and self._worker_id and self._is_free_board:
+                assert isinstance(self._board, FreeCollabBoardService)
+                with contextlib.suppress(Exception):
+                    self._board.clear_staged_cli_deliveries(self._worker_id)
             if not self._is_alive():
                 if self._stopping():
                     raise ToolCancelled(f"Worker container stopped during {name}") from exc
