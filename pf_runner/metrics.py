@@ -569,6 +569,15 @@ def _opt_int_field(cfg: dict[str, Any] | None, key: str) -> int | None:
     return None
 
 
+def _opt_bool_field(cfg: dict[str, Any] | None, key: str) -> bool | None:
+    if not isinstance(cfg, dict):
+        return None
+    val = cfg.get(key)
+    if isinstance(val, bool):
+        return val
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Public SummaryMetrics builder
 # ---------------------------------------------------------------------------
@@ -1320,6 +1329,11 @@ def collect_summary_metrics(
         },
     }
 
+    agent_allow_internet = _opt_bool_field(run_cfg, "agent_allow_internet")
+    if agent_allow_internet is None:
+        agent_allow_internet = _opt_bool_field(run_cfg, "allow_internet")
+    verifier_allow_internet = _opt_bool_field(run_cfg, "verifier_allow_internet")
+
     return SummaryMetrics(
         run_id=state.run_id,
         task_slug=state.task_slug,
@@ -1366,6 +1380,11 @@ def collect_summary_metrics(
         protocol=_opt_str_field(run_cfg, "protocol"),
         reasoning_effort=_opt_str_field(run_cfg, "reasoning_effort"),
         reasoning_summary=_opt_str_field(run_cfg, "reasoning_summary"),
+        network_policy=_opt_str_field(run_cfg, "network_policy"),
+        agent_network_mode=_opt_str_field(run_cfg, "agent_network_mode"),
+        verifier_network_mode=_opt_str_field(run_cfg, "verifier_network_mode"),
+        agent_allow_internet=agent_allow_internet,
+        verifier_allow_internet=verifier_allow_internet,
         observed_models=tuple(sorted(observed_models_set)),
         observed_system_fingerprints=tuple(sorted(observed_fps_set)),
         observed_service_tiers=tuple(sorted(observed_tiers_set)),

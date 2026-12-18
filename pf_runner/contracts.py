@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -74,6 +75,19 @@ RUN_CONFIG_WP6_FIELDS: tuple[str, ...] = (
     "repo_root",
     "git_commit_short",
     "git_dirty",
+)
+
+DEFAULT_RUNNER_NETWORK_POLICY = "task"
+VALID_RUNNER_NETWORK_POLICIES: tuple[str, ...] = ("none", "task", "public")
+
+RUN_CONFIG_NETWORK_FIELDS: tuple[str, ...] = (
+    "network_policy",
+    "allow_internet_override",
+    "verifier_allow_internet_override",
+    "agent_network_mode",
+    "verifier_network_mode",
+    "agent_allow_internet",
+    "verifier_allow_internet",
 )
 
 # Runtime process / container / systemd conventions (monitored by swe-watch)
@@ -425,6 +439,180 @@ class IntegrityWarning:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedNetworkConfig:
+    """Role-aware resolved container network policy persisted in `run_config.json` & `summary.json`."""
+
+    network_policy: str
+    allow_internet_override: bool | None
+    verifier_allow_internet_override: bool | None
+    agent_network_mode: str | None
+    verifier_network_mode: str | None
+    agent_allow_internet: bool
+    verifier_allow_internet: bool | None
+
+    def to_run_config_fields(self) -> dict[str, Any]:
+        return {
+            "allow_internet": self.agent_allow_internet,
+            "network_policy": self.network_policy,
+            "allow_internet_override": self.allow_internet_override,
+            "verifier_allow_internet_override": self.verifier_allow_internet_override,
+            "agent_network_mode": self.agent_network_mode,
+            "verifier_network_mode": self.verifier_network_mode,
+            "agent_allow_internet": self.agent_allow_internet,
+            "verifier_allow_internet": self.verifier_allow_internet,
+        }
+
+
+def resolve_runner_network(
+    spec: Any | None,
+    *,
+    network_policy: str = DEFAULT_RUNNER_NETWORK_POLICY,
+    allow_internet: bool | None = None,
+    verifier_allow_internet: bool | None = None,
+    include_verifier: bool = True,
+) -> ResolvedNetworkConfig:
+    """Resolve symmetric agent & verifier network booleans from `network_policy`, overrides, and `spec`.
+
+    Delegates role-aware Harbor task resolution to `pf_plugins.harbor.spec.resolve_spec_allow_internet`.
+    When `spec is None` (non-Harbor `--docker-image` Track B runs), fails closed (`False`) unless
+    explicitly overridden or `network_policy == "public"`.
+    """
+    from pf_plugins.harbor.spec import (
+        VALID_NETWORK_POLICIES,
+        resolve_spec_allow_internet,
+        resolve_spec_network_mode,
+    )
+
+    norm_policy = str(network_policy).strip().lower()
+    if norm_policy not in VALID_NETWORK_POLICIES:
+        raise ValueError(
+            f"unsupported network_policy: {network_policy!r} (expected one of {VALID_NETWORK_POLICIES})"
+        )
+
+    agent_override = bool(allow_internet) if allow_internet is not None else None
+    ver_override = bool(verifier_allow_internet) if verifier_allow_internet is not None else None
+
+    if spec is None:
+        agent_mode: str | None = None
+        verifier_mode: str | None = None
+        agent_allow = agent_override if agent_override is not None else (norm_policy == "public")
+        verifier_allow: bool | None = (
+            (ver_override if ver_override is not None else (norm_policy == "public"))
+            if include_verifier
+            else None
+        )
+    else:
+        agent_mode = resolve_spec_network_mode(spec, "agent")
+        verifier_mode = resolve_spec_network_mode(spec, "verifier") if include_verifier else None
+        agent_allow = bool(
+            resolve_spec_allow_internet(
+                spec,
+                "agent",
+                network_policy=norm_policy,
+                allow_internet=agent_override,
+            )
+        )
+        verifier_allow = (
+            bool(
+                resolve_spec_allow_internet(
+                    spec,
+                    "verifier",
+                    network_policy=norm_policy,
+                    allow_internet=ver_override,
+                )
+            )
+            if include_verifier
+            else None
+        )
+
+    return ResolvedNetworkConfig(
+        network_policy=norm_policy,
+        allow_internet_override=agent_override,
+        verifier_allow_internet_override=ver_override,
+        agent_network_mode=agent_mode,
+        verifier_network_mode=verifier_mode,
+        agent_allow_internet=agent_allow,
+        verifier_allow_internet=verifier_allow,
+    )
+
+
+def check_network_resume_drift(
+    saved_cfg: Mapping[str, Any] | None,
+    resolved: ResolvedNetworkConfig,
+) -> list[IntegrityWarning]:
+    """Return warn-only `IntegrityWarning` items when `--resume` changes persisted network settings."""
+    if not isinstance(saved_cfg, Mapping) or not saved_cfg:
+        return []
+    warnings: list[IntegrityWarning] = []
+    raw_saved_policy = saved_cfg.get("network_policy")
+    saved_policy = (
+        str(raw_saved_policy).strip().lower()
+        if isinstance(raw_saved_policy, str) and raw_saved_policy.strip()
+        else None
+    )
+    if saved_policy is not None and saved_policy != resolved.network_policy:
+        warnings.append(
+            IntegrityWarning(
+                code="network_policy_drift",
+                message=(
+                    "network_policy differs from saved run_config.json; "
+                    "allowing --resume under operator sovereignty."
+                ),
+                expected=saved_policy,
+                actual=resolved.network_policy,
+            )
+        )
+    elif saved_policy is None and "allow_internet" in saved_cfg and resolved.network_policy != "none":
+        warnings.append(
+            IntegrityWarning(
+                code="network_policy_drift",
+                message=(
+                    "Resuming legacy pre-policy run with explicit network_policy; "
+                    "allowing --resume under operator sovereignty."
+                ),
+                expected="none",
+                actual=resolved.network_policy,
+            )
+        )
+
+    saved_agent_allow = saved_cfg.get("agent_allow_internet")
+    if not isinstance(saved_agent_allow, bool):
+        raw_legacy_allow = saved_cfg.get("allow_internet")
+        saved_agent_allow = raw_legacy_allow if isinstance(raw_legacy_allow, bool) else None
+    if saved_agent_allow is not None and saved_agent_allow != resolved.agent_allow_internet:
+        warnings.append(
+            IntegrityWarning(
+                code="network_override_drift",
+                message=(
+                    "Resolved agent_allow_internet differs from saved run_config.json; "
+                    "allowing --resume under operator sovereignty."
+                ),
+                expected=str(saved_agent_allow).lower(),
+                actual=str(resolved.agent_allow_internet).lower(),
+            )
+        )
+
+    saved_ver_allow = saved_cfg.get("verifier_allow_internet")
+    if (
+        resolved.verifier_allow_internet is not None
+        and isinstance(saved_ver_allow, bool)
+        and saved_ver_allow != resolved.verifier_allow_internet
+    ):
+        warnings.append(
+            IntegrityWarning(
+                code="network_override_drift",
+                message=(
+                    "Resolved verifier_allow_internet differs from saved run_config.json; "
+                    "allowing --resume under operator sovereignty."
+                ),
+                expected=str(saved_ver_allow).lower(),
+                actual=str(resolved.verifier_allow_internet).lower(),
+            )
+        )
+    return warnings
+
+
 # ---------------------------------------------------------------------------
 # Run state contract (`run_state.json`)
 # ---------------------------------------------------------------------------
@@ -727,6 +915,12 @@ def _opt_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     return float(value)
+
+
+def _opt_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1129,6 +1323,11 @@ class SummaryMetrics:
     protocol: str | None = None
     reasoning_effort: str | None = None
     reasoning_summary: str | None = None
+    network_policy: str | None = None
+    agent_network_mode: str | None = None
+    verifier_network_mode: str | None = None
+    agent_allow_internet: bool | None = None
+    verifier_allow_internet: bool | None = None
     observed_models: tuple[str, ...] = ()
     observed_system_fingerprints: tuple[str, ...] = ()
     observed_service_tiers: tuple[str, ...] = ()
@@ -1183,6 +1382,11 @@ class SummaryMetrics:
             "protocol": self.protocol,
             "reasoning_effort": self.reasoning_effort,
             "reasoning_summary": self.reasoning_summary,
+            "network_policy": self.network_policy,
+            "agent_network_mode": self.agent_network_mode,
+            "verifier_network_mode": self.verifier_network_mode,
+            "agent_allow_internet": self.agent_allow_internet,
+            "verifier_allow_internet": self.verifier_allow_internet,
             "observed_models": list(self.observed_models),
             "observed_system_fingerprints": list(self.observed_system_fingerprints),
             "observed_service_tiers": list(self.observed_service_tiers),
@@ -1253,6 +1457,11 @@ class SummaryMetrics:
             protocol=data.get("protocol"),
             reasoning_effort=data.get("reasoning_effort"),
             reasoning_summary=data.get("reasoning_summary"),
+            network_policy=data.get("network_policy"),
+            agent_network_mode=data.get("agent_network_mode"),
+            verifier_network_mode=data.get("verifier_network_mode"),
+            agent_allow_internet=_opt_bool(data.get("agent_allow_internet")),
+            verifier_allow_internet=_opt_bool(data.get("verifier_allow_internet")),
             observed_models=tuple(str(m) for m in data.get("observed_models", ())),
             observed_system_fingerprints=tuple(str(f) for f in data.get("observed_system_fingerprints", ())),
             observed_service_tiers=tuple(str(t) for t in data.get("observed_service_tiers", ())),

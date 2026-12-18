@@ -71,6 +71,7 @@ from pf_runner.contracts import (
     DEFAULT_COMPACT_TAIL_TOKENS,
     DEFAULT_MAX_ALL_WAITING_NUDGES,
     DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_RUNNER_NETWORK_POLICY,
     DEFAULT_WALL_TIMEOUT_SEC,
     INTEGRATION_TASK_TAG,
     PF_STATE_DIRNAME,
@@ -86,13 +87,16 @@ from pf_runner.contracts import (
     IntegrityWarning,
     MemberLogicalState,
     PauseReason,
+    ResolvedNetworkConfig,
     RunMode,
     RunState,
     RunStatus,
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    check_network_resume_drift,
     is_standard_run_id,
+    resolve_runner_network,
     utc_now_iso,
     write_run_config,
 )
@@ -322,11 +326,33 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
+def _normalize_step_name(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def _resolve_step_name_from_spec(spec: Any, step_index: int | None) -> str | None:
+    if step_index is None:
+        return None
+    multi_step = getattr(spec, "multi_step", None)
+    if multi_step is None:
+        return None
+    for step in getattr(multi_step, "steps", ()):
+        if getattr(step, "index", None) == int(step_index):
+            resolved = _normalize_step_name(getattr(step, "name", None))
+            if resolved is not None:
+                return resolved
+    return None
+
+
 def _load_saved_verification(
     path: Path,
     *,
     expected_epoch: int | None = None,
     expected_step_index: int | None = None,
+    expected_step_name: str | None = None,
     expected_trunk_version: str | None = None,
     expected_export_digest: str | None = None,
     require_meta: bool = False,
@@ -355,6 +381,14 @@ def _load_saved_verification(
                 expected_export_digest
                 and str(meta.get("export_manifest_digest") or "") != str(expected_export_digest)
             ):
+                return None
+        norm_expected_step_name = _normalize_step_name(expected_step_name)
+        if norm_expected_step_name is not None:
+            saved_step_name = (
+                (_normalize_step_name(meta.get("step_name")) if isinstance(meta, dict) else None)
+                or _normalize_step_name(raw.get("step_name"))
+            )
+            if saved_step_name is not None and saved_step_name != norm_expected_step_name:
                 return None
         v = raw.get("verification")
         if not isinstance(v, dict):
@@ -1053,7 +1087,9 @@ class RunConfig:
     workers_count: int = 3
     wall_timeout_sec: int = DEFAULT_WALL_TIMEOUT_SEC
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
-    allow_internet: bool = False
+    network_policy: str = DEFAULT_RUNNER_NETWORK_POLICY
+    allow_internet: bool | None = None
+    verifier_allow_internet: bool | None = None
     host_user_fallback: bool | None = None
     host_task_policy_path: Path | None = None
     compact_threshold_tokens: int | None = None
@@ -1126,6 +1162,13 @@ class MultiWorkerOrchestrator:
         self.run_dir = Path(config.run_dir).resolve()
         self.adapter = adapter or HarborAdapter()
         self.spec: HarborTaskSpec = self.adapter.load_task(config.task_dir)
+        self._network: ResolvedNetworkConfig = resolve_runner_network(
+            self.spec,
+            network_policy=config.network_policy,
+            allow_internet=config.allow_internet,
+            verifier_allow_internet=config.verifier_allow_internet,
+            include_verifier=True,
+        )
         self.worker_ids: tuple[str, ...] = tuple(f"w{i}" for i in range(1, config.workers_count + 1))
         needs_meta = (
             config.repo_root is None
@@ -1192,6 +1235,9 @@ class MultiWorkerOrchestrator:
         self._board: BoardService | FreeCollabBoardService | None = None
         self._board_rpc: BoardRpcServer | PerWorkerBoardRpcPool | None = None
         self._cached_free_board_meta: dict[str, Any] | None = None
+        self._cached_free_board_step_name: str | None = None
+        self._resumed_step_index: int | None = None
+        self._resumed_step_name: str | None = None
         self._resume_saved_state: RunState | None = None
         self._started_at: str = utc_now_iso()
         self._accumulated_wall_ms: int = 0
@@ -1312,6 +1358,16 @@ class MultiWorkerOrchestrator:
                 raw_orig_wall = saved_cfg.get("wall_timeout_sec")
                 if isinstance(raw_orig_wall, int) and not isinstance(raw_orig_wall, bool) and raw_orig_wall > 0:
                     self._original_wall_timeout_sec = raw_orig_wall
+                raw_saved_step_name = _normalize_step_name(saved_cfg.get("step_name"))
+                if raw_saved_step_name is not None:
+                    self._resumed_step_name = raw_saved_step_name
+                raw_saved_step_index = saved_cfg.get("step_index")
+                if (
+                    isinstance(raw_saved_step_index, int)
+                    and not isinstance(raw_saved_step_index, bool)
+                    and raw_saved_step_index > 0
+                ):
+                    self._resumed_step_index = raw_saved_step_index
                 if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
                     self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
                 saved_repo_root = saved_cfg.get("repo_root")
@@ -1327,6 +1383,7 @@ class MultiWorkerOrchestrator:
                             actual=self.repo_root,
                         )
                     )
+                warnings.extend(check_network_resume_drift(saved_cfg, self._network))
 
             # Checksum verification on run_state.json (warn-only!).
             if saved_cfg is not None and saved_state_raw is not None:
@@ -1346,6 +1403,14 @@ class MultiWorkerOrchestrator:
                 self._started_at = saved_state.started_at
                 if self._original_wall_timeout_sec is None and saved_state.wall_timeout_sec > 0:
                     self._original_wall_timeout_sec = int(saved_state.wall_timeout_sec)
+                if self._resumed_step_name is None:
+                    self._resumed_step_name = _normalize_step_name(saved_state.step_name)
+                if (
+                    self._resumed_step_index is None
+                    and saved_state.step_index is not None
+                    and int(saved_state.step_index) > 0
+                ):
+                    self._resumed_step_index = int(saved_state.step_index)
                 # Preserve prior integrity warnings too.
                 self._merge_warnings(saved_state.warnings)
                 if saved_state.git_commit_short and saved_state.git_commit_short != self.git_commit_short:
@@ -1504,9 +1569,72 @@ class MultiWorkerOrchestrator:
                 }
                 with self._lock:
                     self._cached_free_board_meta = meta
+                    self._cached_free_board_step_name = _normalize_step_name(bs.step_name)
                 return meta
         with self._lock:
             return dict(self._cached_free_board_meta) if self._cached_free_board_meta is not None else None
+
+    def _resolve_active_step_name(
+        self,
+        *,
+        board_step_name: str | None = None,
+        step_index: int | None = None,
+    ) -> str | None:
+        from_arg = _normalize_step_name(board_step_name)
+        if from_arg is not None:
+            return from_arg
+        if isinstance(self._board, FreeCollabBoardService):
+            with contextlib.suppress(Exception):
+                bs = self._board.summary()
+                live_step_name = _normalize_step_name(bs.step_name)
+                if live_step_name is not None:
+                    return live_step_name
+        with self._lock:
+            cached_step_name = self._cached_free_board_step_name
+        if cached_step_name is not None:
+            return cached_step_name
+        from_cfg = _normalize_step_name(self.config.step_name)
+        if from_cfg is not None:
+            return from_cfg
+        if self._resumed_step_name is not None:
+            return self._resumed_step_name
+        if getattr(self.spec, "multi_step", None) is not None:
+            eff_index: int | None = None
+            if step_index is not None and (
+                int(step_index) > 1
+                or self.config.step_index is not None
+                or self._resumed_step_index is not None
+            ):
+                eff_index = int(step_index)
+            elif self.config.step_index is not None:
+                eff_index = int(self.config.step_index)
+            elif self._resumed_step_index is not None:
+                eff_index = int(self._resumed_step_index)
+            return _resolve_step_name_from_spec(self.spec, eff_index)
+        return None
+
+    def _call_verify_workspace(
+        self,
+        workspace_dir: Path,
+        *,
+        log_dir: Path,
+        step_name: str | None,
+    ) -> VerificationResult:
+        verify_kwargs: dict[str, Any] = {
+            "log_dir": log_dir,
+            "allow_internet": bool(self._network.verifier_allow_internet),
+            "run_id": self.config.run_id,
+            "arm": self.config.arm,
+        }
+        if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
+            verify_kwargs["network_policy"] = self._network.network_policy
+        if step_name is not None or _callable_accepts_kwarg(self.adapter.verify_workspace, "step_name"):
+            verify_kwargs["step_name"] = step_name
+        return self.adapter.verify_workspace(
+            self.spec,
+            workspace_dir,
+            **verify_kwargs,
+        )
 
     def _snapshot_run_state(
         self,
@@ -1524,11 +1652,12 @@ class MultiWorkerOrchestrator:
             workers = tuple(self._worker_snapshots[wid] for wid in self.worker_ids if wid in self._worker_snapshots)
             warnings = tuple(self._warnings)
         isolated_from_workers = tuple(sorted(w.worker_id for w in workers if w.status == WorkerStatus.ISOLATED))
+        eff_step_index = self.config.step_index if self.config.step_index is not None else self._resumed_step_index
         extra_kwargs: dict[str, Any] = {
             "degraded": bool(isolated_from_workers),
             "available_workers_count": max(0, self.config.workers_count - len(isolated_from_workers)),
             "isolated_workers": isolated_from_workers,
-            "step_index": self.config.step_index,
+            "step_index": eff_step_index,
         }
         if self._effective_protocol == BoardProtocol.FREE_COLLAB:
             extra_kwargs["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
@@ -1543,8 +1672,8 @@ class MultiWorkerOrchestrator:
                     int(free_meta.get("available_workers_count", self.config.workers_count)),
                     max(0, self.config.workers_count - len(merged_iso)),
                 )
-                if extra_kwargs.get("step_index") is None and self.config.step_index is not None:
-                    extra_kwargs["step_index"] = self.config.step_index
+                if extra_kwargs.get("step_index") is None and eff_step_index is not None:
+                    extra_kwargs["step_index"] = eff_step_index
         return RunState(
             run_id=self.config.run_id,
             task_slug=self.spec.slug,
@@ -1563,7 +1692,7 @@ class MultiWorkerOrchestrator:
             ended_at=ended_at,
             workers=workers,
             warnings=warnings,
-            step_name=self.config.step_name,
+            step_name=self._resolve_active_step_name(),
             comparison_unit_id=self.config.comparison_unit_id,
             model_batch_id=self.config.model_batch_id,
             order_seed=self.config.order_seed,
@@ -1608,9 +1737,11 @@ class MultiWorkerOrchestrator:
             "run_kind": normalize_run_kind(self.config.run_kind),
             "repeat_idx": self.config.repeat_idx,
             "parent_unit_id": self.config.parent_unit_id,
-            "step_index": self.config.step_index,
-            "step_name": self.config.step_name,
-            "allow_internet": self.config.allow_internet,
+            "step_index": (
+                self.config.step_index if self.config.step_index is not None else self._resumed_step_index
+            ),
+            "step_name": self._resolve_active_step_name(),
+            **self._network.to_run_config_fields(),
             "host_user_fallback": self.config.host_user_fallback,
             "policy_path": str(self.config.host_task_policy_path.resolve())
             if self.config.host_task_policy_path
@@ -3929,12 +4060,22 @@ class MultiWorkerOrchestrator:
 
             board_open_kwargs: dict[str, Any] = {}
             if self._effective_protocol == BoardProtocol.FREE_COLLAB:
+                init_step_name = self._resolve_active_step_name()
+                init_step_index = (
+                    self.config.step_index
+                    if self.config.step_index is not None
+                    else self._resumed_step_index
+                )
                 board_open_kwargs.update(
                     worker_ids=self.worker_ids,
                     run_id=self.config.run_id,
                     max_all_waiting_nudges=self.config.max_all_waiting_nudges,
                     get_trunk_version_fn=_get_runtime_trunk_version,
                 )
+                if init_step_name is not None:
+                    board_open_kwargs["step_name"] = init_step_name
+                if init_step_index is not None and init_step_index >= 1:
+                    board_open_kwargs["step_index"] = int(init_step_index)
             else:
                 board_open_kwargs["active_offboard_peers_fn"] = self._active_offboard_peers
 
@@ -4027,7 +4168,7 @@ class MultiWorkerOrchestrator:
                     adapter=self.adapter,
                     board=self._board,
                     board_rpc_dir=board_rpc_dir,
-                    allow_internet=self.config.allow_internet,
+                    allow_internet=self._network.agent_allow_internet,
                     host_user_fallback=self.config.host_user_fallback,
                     native_bin_dir=self.config.native_bin_dir,
                     bash_timeout_sec=self.config.bash_timeout_sec,
@@ -4041,7 +4182,7 @@ class MultiWorkerOrchestrator:
                     adapter=self.adapter,
                     board=self._board,
                     board_rpc_dir=board_rpc_dir,
-                    allow_internet=self.config.allow_internet,
+                    allow_internet=self._network.agent_allow_internet,
                     host_user_fallback=self.config.host_user_fallback,
                     host_task_policy_path=self.config.host_task_policy_path,
                     native_bin_dir=self.config.native_bin_dir,
@@ -4474,12 +4615,17 @@ class MultiWorkerOrchestrator:
                         if bs_fin.finalized_epoch > 0
                         else None
                     )
+                    active_step_name = self._resolve_active_step_name(
+                        board_step_name=bs_fin.step_name,
+                        step_index=(fin_ep.step_index if fin_ep is not None else bs_fin.step_index),
+                    )
                     reused_verification: VerificationResult | None = None
                     if fin_ep is not None and fin_ep.export_state == "verified":
                         reused_verification = _load_saved_verification(
                             ver_json_path,
                             expected_epoch=fin_ep.epoch,
                             expected_step_index=fin_ep.step_index,
+                            expected_step_name=active_step_name,
                             expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
                             require_meta=False,
                         )
@@ -4488,6 +4634,7 @@ class MultiWorkerOrchestrator:
                             ver_json_path,
                             expected_epoch=fin_ep.epoch,
                             expected_step_index=fin_ep.step_index,
+                            expected_step_name=active_step_name,
                             expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
                             expected_export_digest=fin_ep.export_manifest_digest or None,
                             require_meta=True,
@@ -4563,13 +4710,10 @@ class MultiWorkerOrchestrator:
                                     export_state="exported",
                                     export_manifest_digest=export_digest,
                                 )
-                            verification = self.adapter.verify_workspace(
-                                self.spec,
+                            verification = self._call_verify_workspace(
                                 trunk_export_dir,
                                 log_dir=verifier_logs_dir,
-                                allow_internet=self.config.allow_internet,
-                                run_id=self.config.run_id,
-                                arm=self.config.arm,
+                                step_name=active_step_name,
                             )
                             ver_payload: dict[str, Any] = {
                                 "verification": verification.to_dict(),
@@ -4577,13 +4721,18 @@ class MultiWorkerOrchestrator:
                                     cap_reached=False
                                 ).to_dict(),
                             }
+                            if active_step_name is not None:
+                                ver_payload["step_name"] = active_step_name
                             if fin_ep is not None:
-                                ver_payload["finalized_meta"] = {
+                                finalized_meta: dict[str, Any] = {
                                     "epoch": fin_ep.epoch,
                                     "step_index": fin_ep.step_index,
                                     "bound_trunk_version": fin_ep.bound_trunk_version or expected_ver,
                                     "export_manifest_digest": export_digest,
                                 }
+                                if active_step_name is not None:
+                                    finalized_meta["step_name"] = active_step_name
+                                ver_payload["finalized_meta"] = finalized_meta
                             _atomic_write_text(
                                 ver_json_path,
                                 json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
@@ -4595,14 +4744,12 @@ class MultiWorkerOrchestrator:
                                     export_manifest_digest=export_digest,
                                 )
                 else:
+                    active_step_name = self._resolve_active_step_name()
                     self._runtime.export_trunk(trunk_export_dir)
-                    verification = self.adapter.verify_workspace(
-                        self.spec,
+                    verification = self._call_verify_workspace(
                         trunk_export_dir,
                         log_dir=verifier_logs_dir,
-                        allow_internet=self.config.allow_internet,
-                        run_id=self.config.run_id,
-                        arm=self.config.arm,
+                        step_name=active_step_name,
                     )
                     ver_payload = {
                         "verification": verification.to_dict(),
@@ -4610,6 +4757,8 @@ class MultiWorkerOrchestrator:
                             cap_reached=(run_status == RunStatus.CAP_REACHED)
                         ).to_dict(),
                     }
+                    if active_step_name is not None:
+                        ver_payload["step_name"] = active_step_name
                     _atomic_write_text(
                         ver_json_path,
                         json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",

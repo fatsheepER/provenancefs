@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -80,7 +81,7 @@ from pf_core.validation import StatusReport, ValidationRunner, format_status_tex
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec
 from pf_plugins.harbor.results import VerificationResult
-from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_plugins.harbor.spec import DEFAULT_NETWORK_POLICY, VALID_NETWORK_POLICIES, HarborTaskSpec
 from pf_runner.compaction import (
     _COMPACTION_SUMMARY_HEADER,
     _WORKSPACE_SNAPSHOT_HEADER,
@@ -94,6 +95,7 @@ from pf_runner.compaction import (
 from pf_runner.contracts import (
     DEFAULT_COMPACT_TAIL_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_RUNNER_NETWORK_POLICY,
     DEFAULT_WALL_TIMEOUT_SEC,
     DOCKER_LABEL_ARM,
     DOCKER_LABEL_RUN_ID,
@@ -114,8 +116,10 @@ from pf_runner.contracts import (
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    check_network_resume_drift,
     collect_repo_git_metadata,
     load_run_config,
+    resolve_runner_network,
     utc_now_iso,
     write_run_config,
 )
@@ -1101,6 +1105,22 @@ def _resolve_silent_prefix_pause_status(
     return RunStatus.PAUSED, pr, WorkerStatus.HOLD
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _start_silent_prefix_container(
     *,
     image: str,
@@ -1111,6 +1131,7 @@ def _start_silent_prefix_container(
     run_id: str,
     session_id: str,
     user: str | None = None,
+    allow_internet: bool = False,
     workspace_bind_propagation: str | None = None,
     extra_mounts: Sequence[MountSpec] = (),
 ) -> str:
@@ -1141,6 +1162,8 @@ def _start_silent_prefix_container(
         "-w",
         workdir,
     ]
+    if not allow_internet:
+        cmd.extend(["--network", "none"])
     for mount in extra_mounts:
         mode = "ro" if mount.read_only else "rw"
         cmd.extend(["-v", f"{mount.source}:{mount.target}:{mode}"])
@@ -1201,7 +1224,8 @@ def run_silent_prefix(
     git_commit_short: str | None = None,
     run_id: str | None = None,
     allow_other: bool | None = None,
-    allow_internet: bool = False,
+    network_policy: str = DEFAULT_RUNNER_NETWORK_POLICY,
+    allow_internet: bool | None = None,
     host_user_fallback: bool | None = None,
     host_task_policy_path: str | Path | None = None,
     rebuild_image: bool = False,
@@ -1498,6 +1522,18 @@ def run_silent_prefix(
             else (not effective_allow_other)
         )
 
+        net_cfg = resolve_runner_network(
+            spec,
+            network_policy=network_policy,
+            allow_internet=allow_internet,
+            verifier_allow_internet=None,
+            include_verifier=False,
+        )
+        if resume:
+            for nw in check_network_resume_drift(saved_cfg, net_cfg):
+                logger.warning("[%s] %s", nw.code, nw.message)
+                warnings.append(nw)
+
         # Persist run_config.json and initial run_state.json for swe-watch & --resume.
         write_run_config(
             ckpt_dir,
@@ -1521,7 +1557,7 @@ def run_silent_prefix(
                 "compact_tail_tokens": compact_tail_tokens,
                 "wall_timeout_sec": wall_timeout_int,
                 "max_total_tokens": DEFAULT_MAX_TOTAL_TOKENS,
-                "allow_internet": allow_internet,
+                **net_cfg.to_run_config_fields(),
                 "host_user_fallback": effective_host_user_fallback,
                 "checkpoint_dir": str(ckpt_dir),
                 "fork_at_turns": fork_at_turns,
@@ -1657,43 +1693,53 @@ def run_silent_prefix(
             container_name_recorded = cname
             if effective_allow_other:
                 mounted.start()
+                prefix_ctr_kwargs: dict[str, Any] = {
+                    "container_name": cname,
+                    "allow_internet": net_cfg.agent_allow_internet,
+                    "host_user_fallback": False,
+                    "user_override": container_user,
+                    "run_id": effective_run_id,
+                    "arm": "silent-prefix",
+                    "session_id": session_id,
+                    "extra_mounts": prefix_extra_mounts + tuple(passthrough_mounts),
+                    "extra_env": prefix_extra_env,
+                    "protect_anti_cheat": bool(ac_mounts),
+                    "image": effective_image,
+                    "runtime_info": seed_info.runtime_info if seed_info is not None else None,
+                    "cap_add": ("SYS_PTRACE",),
+                    "security_opt": ("seccomp=unconfined",),
+                }
+                if _callable_accepts_kwarg(harbor.start_agent_container, "network_policy"):
+                    prefix_ctr_kwargs["network_policy"] = net_cfg.network_policy
                 harbor_ctr = harbor.start_agent_container(
                     spec,
                     mountpoint,
-                    container_name=cname,
-                    allow_internet=allow_internet,
-                    host_user_fallback=False,
-                    user_override=container_user,
-                    run_id=effective_run_id,
-                    arm="silent-prefix",
-                    session_id=session_id,
-                    extra_mounts=prefix_extra_mounts + tuple(passthrough_mounts),
-                    extra_env=prefix_extra_env,
-                    protect_anti_cheat=bool(ac_mounts),
-                    image=effective_image,
-                    runtime_info=seed_info.runtime_info if seed_info is not None else None,
-                    cap_add=("SYS_PTRACE",),
-                    security_opt=("seccomp=unconfined",),
+                    **prefix_ctr_kwargs,
                 )
             else:
+                prefix_ctr_kwargs = {
+                    "container_name": cname,
+                    "allow_internet": net_cfg.agent_allow_internet,
+                    "host_user_fallback": effective_host_user_fallback,
+                    "user_override": container_user,
+                    "run_id": effective_run_id,
+                    "arm": "silent-prefix",
+                    "session_id": session_id,
+                    "extra_mounts": prefix_extra_mounts,
+                    "extra_env": prefix_extra_env,
+                    "protect_anti_cheat": bool(ac_mounts),
+                    "image": effective_image,
+                    "runtime_info": seed_info.runtime_info if seed_info is not None else None,
+                    "cap_add": ("SYS_PTRACE",),
+                    "security_opt": ("seccomp=unconfined",),
+                    "workspace_bind_propagation": "rslave",
+                }
+                if _callable_accepts_kwarg(harbor.start_agent_container, "network_policy"):
+                    prefix_ctr_kwargs["network_policy"] = net_cfg.network_policy
                 harbor_ctr = harbor.start_agent_container(
                     spec,
                     mountpoint,
-                    container_name=cname,
-                    allow_internet=allow_internet,
-                    host_user_fallback=effective_host_user_fallback,
-                    user_override=container_user,
-                    run_id=effective_run_id,
-                    arm="silent-prefix",
-                    session_id=session_id,
-                    extra_mounts=prefix_extra_mounts,
-                    extra_env=prefix_extra_env,
-                    protect_anti_cheat=bool(ac_mounts),
-                    image=effective_image,
-                    runtime_info=seed_info.runtime_info if seed_info is not None else None,
-                    cap_add=("SYS_PTRACE",),
-                    security_opt=("seccomp=unconfined",),
-                    workspace_bind_propagation="rslave",
+                    **prefix_ctr_kwargs,
                 )
                 mounted.start()
             assert harbor_ctr.container_id is not None
@@ -1728,6 +1774,7 @@ def run_silent_prefix(
                     run_id=effective_run_id,
                     session_id=session_id,
                     user=effective_container_user,
+                    allow_internet=net_cfg.agent_allow_internet,
                     extra_mounts=tuple(passthrough_mounts),
                 )
             else:
@@ -1740,6 +1787,7 @@ def run_silent_prefix(
                     run_id=effective_run_id,
                     session_id=session_id,
                     user=effective_container_user,
+                    allow_internet=net_cfg.agent_allow_internet,
                     workspace_bind_propagation="rslave",
                 )
                 mounted.start()
@@ -2624,6 +2672,7 @@ def _start_plain_fork_container(
     session_id: str,
     extra_env: dict[str, str],
     user: str | None = None,
+    allow_internet: bool = False,
     trace_dir: Path | None = None,
     shared_dir: Path | None = None,
     workspace_bind_propagation: str | None = None,
@@ -2653,6 +2702,8 @@ def _start_plain_fork_container(
         "-w",
         workdir,
     ]
+    if not allow_internet:
+        cmd.extend(["--network", "none"])
     if arm == Arm.PF:
         cmd.extend(["--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined"])
     if trace_dir is not None:
@@ -2707,7 +2758,9 @@ def run_fork_arm(
     transport: Callable[..., dict[str, Any]] = send,
     wait: Callable[[float], None] = time.sleep,
     native_bin_dir: str | Path = DEFAULT_HOST_NATIVE_BIN_DIR,
-    allow_internet: bool = False,
+    network_policy: str = DEFAULT_RUNNER_NETWORK_POLICY,
+    allow_internet: bool | None = None,
+    verifier_allow_internet: bool | None = None,
     host_user_fallback: bool | None = None,
     host_task_policy_path: str | Path | None = None,
     compact_threshold_tokens: int | None = None,
@@ -2869,6 +2922,17 @@ def run_fork_arm(
     wall_timeout_int = max(1, int(wall_timeout_sec)) if wall_timeout_sec is not None else DEFAULT_WALL_TIMEOUT_SEC
     max_tokens_int = max(1, int(max_total_tokens)) if max_total_tokens is not None else DEFAULT_MAX_TOTAL_TOKENS
     user_policy_resolved = Path(host_task_policy_path).expanduser().resolve() if host_task_policy_path else None
+    net_cfg = resolve_runner_network(
+        spec,
+        network_policy=network_policy,
+        allow_internet=allow_internet,
+        verifier_allow_internet=verifier_allow_internet,
+        include_verifier=True,
+    )
+    if resume:
+        for nw in check_network_resume_drift(saved_cfg, net_cfg):
+            logger.warning("[%s] %s", nw.code, nw.message)
+            warnings.append(nw)
 
     def _persist_fork_run_config(accumulated_wall_ms: int = prev_wall_ms) -> None:
         write_run_config(
@@ -2892,7 +2956,7 @@ def run_fork_arm(
                 "compact_tail_tokens": compact_tail_tokens,
                 "wall_timeout_sec": wall_timeout_int,
                 "max_total_tokens": max_tokens_int,
-                "allow_internet": allow_internet,
+                **net_cfg.to_run_config_fields(),
                 "host_user_fallback": effective_host_user_fallback,
                 "checkpoint_dir": str(ckpt_dir),
                 "fork_at_turns": manifest.fork_at_turns,
@@ -3200,43 +3264,53 @@ def run_fork_arm(
                     container_name_recorded = cname
                     if effective_allow_other:
                         mounted.start()
+                        pf_fork_ctr_kwargs: dict[str, Any] = {
+                            "container_name": cname,
+                            "allow_internet": net_cfg.agent_allow_internet,
+                            "host_user_fallback": False,
+                            "run_id": effective_run_id,
+                            "arm": Arm.PF,
+                            "worker_id": worker_id,
+                            "session_id": session_id,
+                            "extra_mounts": extra_mounts + tuple(passthrough_mounts),
+                            "extra_env": extra_env,
+                            "protect_anti_cheat": bool(ac_mounts),
+                            "image": effective_image,
+                            "runtime_info": runtime_info,
+                            "cap_add": ("SYS_PTRACE",),
+                            "security_opt": ("seccomp=unconfined",),
+                        }
+                        if _callable_accepts_kwarg(harbor.start_agent_container, "network_policy"):
+                            pf_fork_ctr_kwargs["network_policy"] = net_cfg.network_policy
                         harbor_ctr = harbor.start_agent_container(
                             spec,
                             mountpoint,
-                            container_name=cname,
-                            allow_internet=allow_internet,
-                            host_user_fallback=False,
-                            run_id=effective_run_id,
-                            arm=Arm.PF,
-                            worker_id=worker_id,
-                            session_id=session_id,
-                            extra_mounts=extra_mounts + tuple(passthrough_mounts),
-                            extra_env=extra_env,
-                            protect_anti_cheat=bool(ac_mounts),
-                            image=effective_image,
-                            runtime_info=runtime_info,
-                            cap_add=("SYS_PTRACE",),
-                            security_opt=("seccomp=unconfined",),
+                            **pf_fork_ctr_kwargs,
                         )
                     else:
+                        pf_fork_ctr_kwargs = {
+                            "container_name": cname,
+                            "allow_internet": net_cfg.agent_allow_internet,
+                            "host_user_fallback": True,
+                            "run_id": effective_run_id,
+                            "arm": Arm.PF,
+                            "worker_id": worker_id,
+                            "session_id": session_id,
+                            "extra_mounts": extra_mounts,
+                            "extra_env": extra_env,
+                            "protect_anti_cheat": bool(ac_mounts),
+                            "image": effective_image,
+                            "runtime_info": runtime_info,
+                            "cap_add": ("SYS_PTRACE",),
+                            "security_opt": ("seccomp=unconfined",),
+                            "workspace_bind_propagation": "rslave",
+                        }
+                        if _callable_accepts_kwarg(harbor.start_agent_container, "network_policy"):
+                            pf_fork_ctr_kwargs["network_policy"] = net_cfg.network_policy
                         harbor_ctr = harbor.start_agent_container(
                             spec,
                             mountpoint,
-                            container_name=cname,
-                            allow_internet=allow_internet,
-                            host_user_fallback=True,
-                            run_id=effective_run_id,
-                            arm=Arm.PF,
-                            worker_id=worker_id,
-                            session_id=session_id,
-                            extra_mounts=extra_mounts,
-                            extra_env=extra_env,
-                            protect_anti_cheat=bool(ac_mounts),
-                            image=effective_image,
-                            runtime_info=runtime_info,
-                            cap_add=("SYS_PTRACE",),
-                            security_opt=("seccomp=unconfined",),
-                            workspace_bind_propagation="rslave",
+                            **pf_fork_ctr_kwargs,
                         )
                         mounted.start()
                     assert harbor_ctr.container_id is not None
@@ -3258,6 +3332,7 @@ def run_fork_arm(
                             session_id=session_id,
                             extra_env=extra_env,
                             user=effective_user,
+                            allow_internet=net_cfg.agent_allow_internet,
                             trace_dir=trace_dir,
                             shared_dir=shared_dir,
                             extra_mounts=tuple(passthrough_mounts),
@@ -3276,6 +3351,7 @@ def run_fork_arm(
                             session_id=session_id,
                             extra_env=extra_env,
                             user=effective_user,
+                            allow_internet=net_cfg.agent_allow_internet,
                             trace_dir=trace_dir,
                             shared_dir=shared_dir,
                             workspace_bind_propagation="rslave",
@@ -3323,7 +3399,7 @@ def run_fork_arm(
                     effective_user=effective_user,
                     effective_home=effective_home,
                     effective_allow_other=effective_allow_other,
-                    allow_internet=allow_internet,
+                    allow_internet=net_cfg.agent_allow_internet,
                     ac_mounts=ac_mounts,
                     on_container_created=_on_at_base_created,
                     on_container_removed=_on_at_base_removed,
@@ -3512,21 +3588,26 @@ def run_fork_arm(
                 if spec is not None and harbor is not None:
                     cname = _fork_container_name("git", effective_run_id, worker_id)
                     container_name_recorded = cname
+                    git_fork_ctr_kwargs: dict[str, Any] = {
+                        "container_name": cname,
+                        "allow_internet": net_cfg.agent_allow_internet,
+                        "host_user_fallback": effective_host_user_fallback,
+                        "run_id": effective_run_id,
+                        "arm": Arm.GIT,
+                        "worker_id": worker_id,
+                        "session_id": session_id,
+                        "extra_mounts": extra_mounts,
+                        "extra_env": extra_env,
+                        "protect_anti_cheat": bool(ac_mounts),
+                        "image": effective_image,
+                        "runtime_info": runtime_info,
+                    }
+                    if _callable_accepts_kwarg(harbor.start_agent_container, "network_policy"):
+                        git_fork_ctr_kwargs["network_policy"] = net_cfg.network_policy
                     harbor_ctr = harbor.start_agent_container(
                         spec,
                         wt_dir,
-                        container_name=cname,
-                        allow_internet=allow_internet,
-                        host_user_fallback=effective_host_user_fallback,
-                        run_id=effective_run_id,
-                        arm=Arm.GIT,
-                        worker_id=worker_id,
-                        session_id=session_id,
-                        extra_mounts=extra_mounts,
-                        extra_env=extra_env,
-                        protect_anti_cheat=bool(ac_mounts),
-                        image=effective_image,
-                        runtime_info=runtime_info,
+                        **git_fork_ctr_kwargs,
                     )
                     assert harbor_ctr.container_id is not None
                     active_cid = harbor_ctr.container_id
@@ -3554,6 +3635,7 @@ def run_fork_arm(
                         session_id=session_id,
                         extra_env=extra_env,
                         user=effective_user,
+                        allow_internet=net_cfg.agent_allow_internet,
                     )
                     active_cid = plain_container_id
 
@@ -3786,13 +3868,18 @@ def run_fork_arm(
                 )
         elif spec is not None and harbor is not None and spec.verifier_dockerfile is not None:
             ver_dir = out_dir / VERIFIER_DIRNAME
+            verify_kwargs: dict[str, Any] = {
+                "log_dir": ver_dir / "logs",
+                "allow_internet": bool(net_cfg.verifier_allow_internet),
+                "run_id": effective_run_id,
+                "arm": target_arm,
+            }
+            if _callable_accepts_kwarg(harbor.verify_workspace, "network_policy"):
+                verify_kwargs["network_policy"] = net_cfg.network_policy
             verification = harbor.verify_workspace(
                 spec,
                 final_ws_dir,
-                log_dir=ver_dir / "logs",
-                allow_internet=allow_internet,
-                run_id=effective_run_id,
-                arm=target_arm,
+                **verify_kwargs,
             )
             _atomic_write_text(
                 ver_dir / "verification.json",
@@ -3903,6 +3990,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--docker-image", default=None, help="Optional Docker image for container silent-prefix")
     parser.add_argument("--workdir", default="/workspace", help="Container workdir for Docker silent-prefix")
     parser.add_argument(
+        "--network-policy",
+        choices=VALID_NETWORK_POLICIES,
+        default=DEFAULT_NETWORK_POLICY,
+        help=f"Container network policy for silent-prefix (default: {DEFAULT_NETWORK_POLICY})",
+    )
+    parser.add_argument(
+        "--allow-internet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicit override to enable/disable agent container internet access",
+    )
+    parser.add_argument(
         "--resume-fork",
         default=None,
         help="Path to frozen <checkpoint_dir> to instantiate a Git or PF arm workspace",
@@ -3976,6 +4075,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             fork_at_turns=args.fork_at_turns,
             docker_image=args.docker_image,
             container_workdir=args.workdir,
+            network_policy=args.network_policy,
+            allow_internet=args.allow_internet,
         )
         print(encode(res.manifest.to_dict()))
         return 0

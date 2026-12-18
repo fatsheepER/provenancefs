@@ -11,6 +11,143 @@ from typing import Any
 
 DEFAULT_WORKDIR = "/app"
 DEFAULT_VERIFIER_MODE = "separate"
+VALID_NETWORK_MODES: tuple[str, ...] = ("no-network", "public", "allowlist")
+VALID_NETWORK_POLICIES: tuple[str, ...] = ("none", "task", "public")
+DEFAULT_NETWORK_POLICY = "task"
+
+
+def _normalize_network_mode(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower()
+    return cleaned or None
+
+
+def _network_mode_allows_internet(mode: str) -> bool:
+    """Map a normalized Harbor `network_mode` string to container internet access.
+
+    ProvenanceFS runs the LLM client on the host (not inside the container), so
+    `allowlist` (which in native Harbor exists solely to let an in-container harness
+    reach its inference API while blocking public internet) resolves to `False`.
+    """
+    return mode == "public"
+
+
+def resolve_spec_network_mode(spec: Any, role: str) -> str | None:
+    """Return declared effective `network_mode` for `role` on real or duck-typed specs."""
+    norm_role = role.strip().lower()
+    if norm_role not in ("agent", "verifier"):
+        raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
+
+    if isinstance(spec, HarborTaskSpec):
+        return spec.agent_network_mode if norm_role == "agent" else spec.verifier_network_mode
+
+    effective_fn = getattr(spec, "effective_network_mode", None)
+    if callable(effective_fn):
+        return _normalize_network_mode(effective_fn(norm_role))
+
+    env = getattr(spec, "environment", None)
+    env_mode = _normalize_network_mode(getattr(env, "network_mode", None)) if env is not None else None
+    if norm_role == "agent":
+        direct = _normalize_network_mode(getattr(spec, "agent_network_mode", None))
+        if direct is not None:
+            return direct
+        agent_cfg = getattr(spec, "agent", None)
+        agent_mode = _normalize_network_mode(getattr(agent_cfg, "network_mode", None)) if agent_cfg is not None else None
+        return agent_mode if agent_mode is not None else env_mode
+
+    direct = _normalize_network_mode(getattr(spec, "verifier_network_mode", None))
+    if direct is not None:
+        return direct
+    ver_cfg = getattr(spec, "verifier", None)
+    ver_env = getattr(ver_cfg, "environment", None) if ver_cfg is not None else None
+    ver_mode = _normalize_network_mode(getattr(ver_env, "network_mode", None)) if ver_env is not None else None
+    return ver_mode if ver_mode is not None else env_mode
+
+
+def resolve_spec_allow_internet(
+    spec: Any,
+    role: str,
+    *,
+    network_policy: str = DEFAULT_NETWORK_POLICY,
+    allow_internet: bool | None = None,
+) -> bool:
+    """Resolve effective Docker `allow_internet` boolean for `role` (`"agent"` or `"verifier"`).
+
+    Works identically on `HarborTaskSpec` and duck-typed `SimpleNamespace` test specs.
+
+    Contract:
+    - Explicit `allow_internet=True/False` always overrides `network_policy`.
+    - `network_policy="none"` keeps containers offline (`False`).
+    - `network_policy="public"` enables internet (`True`).
+    - `network_policy="task"` follows Harbor's native role-aware declarations with
+      `"public" -> True`, `"no-network" -> False`, `"allowlist" -> False`:
+      * `role == "agent"`: `[agent].network_mode` -> `[environment].network_mode`
+        -> `[environment].allow_internet` -> `True` (Harbor native default).
+      * `role == "verifier"`: `[verifier.environment].network_mode`
+        -> `[verifier.environment].allow_internet` -> `[environment].network_mode`
+        -> `[environment].allow_internet` -> `True` (Harbor native default).
+    """
+    norm_role = role.strip().lower()
+    if norm_role not in ("agent", "verifier"):
+        raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
+
+    norm_policy = network_policy.strip().lower()
+    if norm_policy not in VALID_NETWORK_POLICIES:
+        raise ValueError(
+            f"unsupported network_policy: {network_policy!r} (expected one of {VALID_NETWORK_POLICIES})"
+        )
+
+    if not isinstance(spec, HarborTaskSpec):
+        custom_resolver = getattr(spec, "resolve_allow_internet", None)
+        if callable(custom_resolver):
+            return bool(custom_resolver(norm_role, network_policy=norm_policy, allow_internet=allow_internet))
+
+    if allow_internet is not None:
+        return bool(allow_internet)
+    if norm_policy == "none":
+        return False
+    if norm_policy == "public":
+        return True
+
+    # network_policy == "task"
+    env = getattr(spec, "environment", None)
+    env_mode = _normalize_network_mode(getattr(env, "network_mode", None)) if env is not None else None
+    env_allow = getattr(env, "allow_internet", None) if env is not None else None
+
+    if norm_role == "agent":
+        agent_cfg = getattr(spec, "agent", None)
+        agent_mode = _normalize_network_mode(getattr(agent_cfg, "network_mode", None)) if agent_cfg is not None else None
+        if agent_mode is not None:
+            return _network_mode_allows_internet(agent_mode)
+        if not isinstance(spec, HarborTaskSpec):
+            direct_agent = _normalize_network_mode(getattr(spec, "agent_network_mode", None))
+            if direct_agent is not None:
+                return _network_mode_allows_internet(direct_agent)
+        if env_mode is not None:
+            return _network_mode_allows_internet(env_mode)
+        if env_allow is not None:
+            return bool(env_allow)
+        return True
+
+    # role == "verifier"
+    ver_cfg = getattr(spec, "verifier", None)
+    ver_env = getattr(ver_cfg, "environment", None) if ver_cfg is not None else None
+    ver_mode = _normalize_network_mode(getattr(ver_env, "network_mode", None)) if ver_env is not None else None
+    if ver_mode is not None:
+        return _network_mode_allows_internet(ver_mode)
+    ver_allow = getattr(ver_env, "allow_internet", None) if ver_env is not None else None
+    if ver_allow is not None:
+        return bool(ver_allow)
+    if not isinstance(spec, HarborTaskSpec):
+        direct_ver = _normalize_network_mode(getattr(spec, "verifier_network_mode", None))
+        if direct_ver is not None:
+            return _network_mode_allows_internet(direct_ver)
+    if env_mode is not None:
+        return _network_mode_allows_internet(env_mode)
+    if env_allow is not None:
+        return bool(env_allow)
+    return True
 
 _DOCKER_INSTRUCTION_RE = re.compile(r"^([A-Za-z]+)\s+(.*)$")
 _USERADD_UID_RE = re.compile(r"(?:--uid|-u)\s*=?\s*(\d+)")
@@ -146,7 +283,7 @@ class EnvironmentSpec:
         raw_allow = d.get("allow_internet")
         allow_internet = bool(raw_allow) if raw_allow is not None else None
         raw_net = d.get("network_mode")
-        network_mode = str(raw_net) if raw_net is not None else None
+        network_mode = _normalize_network_mode(raw_net)
         raw_workdir = d.get("workdir")
         workdir = _normalize_posix_abs(str(raw_workdir)) if raw_workdir else None
         raw_env = d.get("env") or {}
@@ -212,17 +349,24 @@ class VerifierSpec:
 
 @dataclass(frozen=True, slots=True)
 class AgentSpec:
-    """Agent timeout configuration from `[agent]`."""
+    """Agent runtime configuration from `[agent]`."""
 
     timeout_sec: float = 3600.0
+    network_mode: str | None = None
 
     @classmethod
     def from_toml(cls, data: dict[str, Any] | None) -> AgentSpec:
         d = dict(data or {})
-        return cls(timeout_sec=float(d.get("timeout_sec", 3600.0)))
+        return cls(
+            timeout_sec=float(d.get("timeout_sec", 3600.0)),
+            network_mode=_normalize_network_mode(d.get("network_mode")),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"timeout_sec": self.timeout_sec}
+        return {
+            "timeout_sec": self.timeout_sec,
+            "network_mode": self.network_mode,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +386,13 @@ class MultiStepSpec:
     min_reward: float | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def solution_script(self) -> Path | None:
+        if self.solution_dir is None:
+            return None
+        candidate = self.solution_dir / "solve.sh"
+        return candidate if candidate.is_file() else None
+
     def read_instruction(self) -> str:
         if self.instruction_path is not None and self.instruction_path.is_file():
             return self.instruction_path.read_text(encoding="utf-8")
@@ -256,11 +407,15 @@ class MultiStepSpec:
             "tests_dir": str(self.tests_dir) if self.tests_dir else None,
             "tests_dockerfile": str(self.tests_dockerfile) if self.tests_dockerfile else None,
             "solution_dir": str(self.solution_dir) if self.solution_dir else None,
+            "solution_script": str(self.solution_script) if self.solution_script else None,
             "workdir_dir": str(self.workdir_dir) if self.workdir_dir else None,
             "agent_timeout_sec": self.agent_timeout_sec,
             "verifier_timeout_sec": self.verifier_timeout_sec,
             "min_reward": self.min_reward,
         }
+
+
+HarborStepSpec = MultiStepSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,11 +425,49 @@ class MultiStepConfig:
     reward_strategy: str = "mean"
     steps: tuple[MultiStepSpec, ...] = ()
 
+    def __len__(self) -> int:
+        return len(self.steps)
+
+    @property
+    def step_names(self) -> tuple[str, ...]:
+        return tuple(step.name for step in self.steps)
+
     def get_step(self, name: str) -> MultiStepSpec:
         for step in self.steps:
             if step.name == name:
                 return step
         raise KeyError(f"step not found: {name!r}")
+
+    def get_step_by_index(self, step_index: int) -> MultiStepSpec:
+        """Return a step by its 1-based `index`."""
+        if isinstance(step_index, bool) or not isinstance(step_index, int):
+            raise TypeError(f"step_index must be an int, got {type(step_index).__name__}")
+        if step_index < 1 or step_index > len(self.steps):
+            raise IndexError(f"step_index out of range: {step_index} (valid: 1..{len(self.steps)})")
+        for step in self.steps:
+            if step.index == step_index:
+                return step
+        return self.steps[step_index - 1]
+
+    def resolve_step(
+        self,
+        *,
+        step_name: str | None = None,
+        step_index: int | None = None,
+    ) -> MultiStepSpec:
+        """Unambiguously resolve a step by `step_name` and/or 1-based `step_index`."""
+        if step_name is None and step_index is None:
+            raise ValueError("must provide at least one of step_name or step_index")
+        by_name = self.get_step(step_name) if step_name is not None else None
+        by_index = self.get_step_by_index(step_index) if step_index is not None else None
+        if by_name is not None and by_index is not None:
+            if by_name.name != by_index.name or by_name.index != by_index.index:
+                raise ValueError(
+                    f"ambiguous step lookup: step_name={step_name!r} (index {by_name.index}) "
+                    f"does not match step_index={step_index} ({by_index.name!r})"
+                )
+            return by_name
+        return by_name if by_name is not None else by_index  # type: ignore[return-value]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -466,6 +659,77 @@ class HarborTaskSpec:
     def effective_verifier_environment(self) -> EnvironmentSpec:
         return self.verifier.environment or self.environment
 
+    @property
+    def agent_network_mode(self) -> str | None:
+        """Declared effective network mode for the agent container.
+
+        Inherits `[environment].network_mode` when `[agent].network_mode` is omitted.
+        """
+        if self.agent.network_mode is not None:
+            return self.agent.network_mode
+        return self.environment.network_mode
+
+    @property
+    def verifier_network_mode(self) -> str | None:
+        """Declared effective network mode for the verifier container.
+
+        Inherits `[environment].network_mode` when `[verifier.environment].network_mode` is omitted.
+        """
+        if self.verifier.environment is not None and self.verifier.environment.network_mode is not None:
+            return self.verifier.environment.network_mode
+        return self.environment.network_mode
+
+    def effective_network_mode(self, role: str) -> str | None:
+        """Return declared effective `network_mode` for `role` (`"agent"` or `"verifier"`)."""
+        norm_role = role.strip().lower()
+        if norm_role == "agent":
+            return self.agent_network_mode
+        if norm_role == "verifier":
+            return self.verifier_network_mode
+        raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
+
+    def resolve_allow_internet(
+        self,
+        role: str,
+        *,
+        network_policy: str = DEFAULT_NETWORK_POLICY,
+        allow_internet: bool | None = None,
+    ) -> bool:
+        """Resolve effective Docker `allow_internet` boolean for `role` (`"agent"` or `"verifier"`).
+
+        Contract:
+        - Explicit `allow_internet=True/False` always overrides `network_policy`.
+        - `network_policy="none"` keeps containers offline (`False`), even on `"public"` tasks.
+        - `network_policy="public"` enables internet (`True`).
+        - Default `network_policy="task"` honors Harbor's native role-aware declarations:
+          `"public" -> True`, `"no-network" -> False`, `"allowlist" -> False` (host-driven LLM);
+          role-specific overrides take precedence over `[environment]`, and omitted fields default
+          to `True` (Harbor's native default).
+        """
+        return resolve_spec_allow_internet(
+            self,
+            role,
+            network_policy=network_policy,
+            allow_internet=allow_internet,
+        )
+
+    def get_step(
+        self,
+        step_name: str | None = None,
+        *,
+        step_index: int | None = None,
+    ) -> MultiStepSpec:
+        """Resolve a step on a multi-step task by `step_name` and/or 1-based `step_index`."""
+        if not self.is_multi_step or self.multi_step is None:
+            raise ValueError(f"task {self.slug!r} is not a multi-step task")
+        return self.multi_step.resolve_step(step_name=step_name, step_index=step_index)
+
+    def get_step_by_index(self, step_index: int) -> MultiStepSpec:
+        """Resolve a step on a multi-step task by its 1-based `step_index`."""
+        if not self.is_multi_step or self.multi_step is None:
+            raise ValueError(f"task {self.slug!r} is not a multi-step task")
+        return self.multi_step.get_step_by_index(step_index)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "task_dir": str(self.task_dir),
@@ -478,6 +742,8 @@ class HarborTaskSpec:
             "environment": self.environment.to_dict(),
             "verifier": self.verifier.to_dict(),
             "agent": self.agent.to_dict(),
+            "agent_network_mode": self.agent_network_mode,
+            "verifier_network_mode": self.verifier_network_mode,
             "metadata": dict(self.metadata),
             "agent_dockerfile": str(self.agent_dockerfile),
             "verifier_dockerfile": str(self.verifier_dockerfile) if self.verifier_dockerfile else None,

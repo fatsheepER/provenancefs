@@ -78,7 +78,11 @@ from pf_core.store import Store, _clone_entry_reflink
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, ContainerRunConfig, MountSpec
-from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_plugins.harbor.spec import (
+    DEFAULT_NETWORK_POLICY,
+    HarborTaskSpec,
+    resolve_spec_allow_internet,
+)
 from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board_cli
 from pf_runner.compaction import build_pf_workspace_snapshot, truncate_head_tail
 from pf_runner.contracts import (
@@ -1169,7 +1173,8 @@ class PFRuntime:
         adapter: HarborAdapter,
         board: BoardService | FreeCollabBoardService,
         board_rpc_dir: Path,
-        allow_internet: bool = False,
+        allow_internet: bool | None = None,
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         host_user_fallback: bool | None = None,
         host_task_policy_path: Path | str | None = None,
         native_bin_dir: Path = DEFAULT_HOST_NATIVE_BIN_DIR,
@@ -1184,7 +1189,15 @@ class PFRuntime:
         self.adapter = adapter
         self.board = board
         self.board_rpc_dir = Path(board_rpc_dir).resolve()
-        self.allow_internet = bool(allow_internet)
+        self.network_policy = network_policy
+        self.allow_internet = bool(
+            resolve_spec_allow_internet(
+                spec,
+                "agent",
+                network_policy=network_policy,
+                allow_internet=allow_internet,
+            )
+        )
         allow_other_avail = is_user_allow_other_enabled()
         self.host_user_fallback = (not allow_other_avail) if host_user_fallback is None else bool(host_user_fallback)
         self.effective_allow_other = allow_other_avail and (not self.host_user_fallback)

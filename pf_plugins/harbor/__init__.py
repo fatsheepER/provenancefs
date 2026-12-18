@@ -1,7 +1,24 @@
 """Self-contained Harbor benchmark adapter (TB 4.0 & Multi-step-SWE compatible)."""
 
-from pf_plugins.harbor.adapter import HarborAdapter, OracleRunResult, SeedWorkspaceInfo
-from pf_plugins.harbor.artifacts import ExtractedArtifact, build_artifacts_tar, extract_artifacts, is_excluded
+from pf_plugins.harbor.adapter import (
+    HarborAdapter,
+    MultiStepOracleResult,
+    OracleRunResult,
+    SeedWorkspaceInfo,
+    StepOracleResult,
+)
+from pf_plugins.harbor.artifacts import (
+    ExtractedArtifact,
+    StepWorkdirOverlayResult,
+    WorkspaceSnapshotResult,
+    build_artifacts_tar,
+    compute_workspace_manifest_digest,
+    extract_artifacts,
+    is_excluded,
+    overlay_step_workdir,
+    snapshot_workspace_clean,
+    validate_workdir_artifacts,
+)
 from pf_plugins.harbor.docker import (
     AgentContainer,
     ContainerRunConfig,
@@ -17,12 +34,16 @@ from pf_plugins.harbor.docker import (
     compute_build_context_hash,
     verifier_image_tag,
 )
-from pf_plugins.harbor.results import CtrfTestCase, VerificationResult, parse_verifier_logs
+from pf_plugins.harbor.results import CtrfTestCase, VerificationResult, parse_step_detail, parse_verifier_logs
 from pf_plugins.harbor.spec import (
+    DEFAULT_NETWORK_POLICY,
+    VALID_NETWORK_MODES,
+    VALID_NETWORK_POLICIES,
     AgentSpec,
     ArtifactSpec,
     DockerfileMeta,
     EnvironmentSpec,
+    HarborStepSpec,
     HarborTaskSpec,
     MultiStepConfig,
     MultiStepSpec,
@@ -30,9 +51,14 @@ from pf_plugins.harbor.spec import (
     load_task_spec,
     parse_dockerfile,
     parse_task_toml,
+    resolve_spec_allow_internet,
+    resolve_spec_network_mode,
 )
 
 __all__ = [
+    "DEFAULT_NETWORK_POLICY",
+    "VALID_NETWORK_MODES",
+    "VALID_NETWORK_POLICIES",
     "AgentContainer",
     "AgentSpec",
     "ArtifactSpec",
@@ -44,27 +70,39 @@ __all__ = [
     "ExecResult",
     "ExtractedArtifact",
     "HarborAdapter",
+    "HarborStepSpec",
     "HarborTaskSpec",
     "ImageRuntimeInfo",
     "MountSpec",
     "MultiStepConfig",
+    "MultiStepOracleResult",
     "MultiStepSpec",
     "OracleRunResult",
     "ProtectedPath",
     "SeedWorkspaceInfo",
+    "StepOracleResult",
+    "StepWorkdirOverlayResult",
     "VerificationResult",
     "VerifierSpec",
+    "WorkspaceSnapshotResult",
     "agent_image_tag",
     "build_artifacts_tar",
     "build_docker_labels",
     "build_docker_run_args",
     "classify_protected_entries",
     "compute_build_context_hash",
+    "compute_workspace_manifest_digest",
     "extract_artifacts",
     "is_excluded",
     "load_task_spec",
+    "overlay_step_workdir",
     "parse_dockerfile",
+    "parse_step_detail",
     "parse_task_toml",
     "parse_verifier_logs",
+    "resolve_spec_allow_internet",
+    "resolve_spec_network_mode",
+    "snapshot_workspace_clean",
+    "validate_workdir_artifacts",
     "verifier_image_tag",
 ]
