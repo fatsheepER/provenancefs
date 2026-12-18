@@ -82,6 +82,7 @@ from pf_runner.compaction import (
 from pf_runner.contracts import (
     DEFAULT_COMPACT_TAIL_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_RUNNER_NETWORK_POLICY,
     DEFAULT_WALL_TIMEOUT_SEC,
     PF_STATE_DIRNAME,
     RUN_CONFIG_FILENAME,
@@ -94,15 +95,18 @@ from pf_runner.contracts import (
     Arm,
     IntegrityWarning,
     PauseReason,
+    ResolvedNetworkConfig,
     RunMode,
     RunState,
     RunStatus,
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    check_network_resume_drift,
     container_prefix_for_run_id,
     is_standard_run_id,
     load_run_config,
+    resolve_runner_network,
     utc_now_iso,
     write_run_config,
 )
@@ -608,7 +612,9 @@ class SingleAgentConfig:
     provider: Provider
     wall_timeout_sec: float = float(DEFAULT_WALL_TIMEOUT_SEC)
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
-    allow_internet: bool = False
+    network_policy: str = DEFAULT_RUNNER_NETWORK_POLICY
+    allow_internet: bool | None = None
+    verifier_allow_internet: bool | None = None
     host_user_fallback: bool | None = None
     host_task_policy_path: Path | None = None
     compact_threshold_tokens: int | None = None
@@ -684,6 +690,13 @@ class _SingleAgentRunner:
         self.run_dir = Path(config.run_dir).expanduser().resolve()
         self.adapter = adapter or HarborAdapter()
         self.spec = spec if spec is not None else self.adapter.load_task(config.task_dir)
+        self._network: ResolvedNetworkConfig = resolve_runner_network(
+            self.spec,
+            network_policy=config.network_policy,
+            allow_internet=config.allow_internet,
+            verifier_allow_internet=config.verifier_allow_internet,
+            include_verifier=True,
+        )
         self._workspace_override = workspace_override
 
         repo_meta = collect_repo_metadata()
@@ -893,7 +906,7 @@ class _SingleAgentRunner:
             "compact_tail_tokens": self.config.compact_tail_tokens,
             "wall_timeout_sec": persisted_wall_timeout,
             "max_total_tokens": int(self.config.max_total_tokens),
-            "allow_internet": self.config.allow_internet,
+            **self._network.to_run_config_fields(),
             "host_user_fallback": self.config.host_user_fallback,
             "policy_path": str(self.config.host_task_policy_path.resolve())
             if self.config.host_task_policy_path
@@ -1071,6 +1084,7 @@ class _SingleAgentRunner:
                             actual=self.repo_root,
                         )
                     )
+                warnings.extend(check_network_resume_drift(saved_cfg, self._network))
                 saved_mode = saved_cfg.get("mode")
                 if isinstance(saved_mode, str) and saved_mode and saved_mode != RunMode.SINGLE.value:
                     warnings.append(
@@ -1726,43 +1740,53 @@ class _SingleAgentRunner:
 
                     if self.effective_allow_other:
                         mounted.start()
+                        agent_ctr_kwargs: dict[str, Any] = {
+                            "container_name": cname,
+                            "allow_internet": self._network.agent_allow_internet,
+                            "host_user_fallback": False,
+                            "run_id": self.config.run_id,
+                            "arm": Arm.PF,
+                            "worker_id": self.worker_id,
+                            "session_id": self.session_id,
+                            "extra_mounts": all_extra_mounts,
+                            "extra_env": extra_env,
+                            "protect_anti_cheat": bool(ac_mounts),
+                            "image": agent_image,
+                            "runtime_info": seed_info.runtime_info if seed_info is not None else None,
+                            "cap_add": ("SYS_PTRACE",),
+                            "security_opt": ("seccomp=unconfined",),
+                        }
+                        if _callable_accepts_kwarg(self.adapter.start_agent_container, "network_policy"):
+                            agent_ctr_kwargs["network_policy"] = self._network.network_policy
                         container = self.adapter.start_agent_container(
                             self.spec,
                             mountpoint,
-                            container_name=cname,
-                            allow_internet=self.config.allow_internet,
-                            host_user_fallback=False,
-                            run_id=self.config.run_id,
-                            arm=Arm.PF,
-                            worker_id=self.worker_id,
-                            session_id=self.session_id,
-                            extra_mounts=all_extra_mounts,
-                            extra_env=extra_env,
-                            protect_anti_cheat=bool(ac_mounts),
-                            image=agent_image,
-                            runtime_info=seed_info.runtime_info if seed_info is not None else None,
-                            cap_add=("SYS_PTRACE",),
-                            security_opt=("seccomp=unconfined",),
+                            **agent_ctr_kwargs,
                         )
                     else:
+                        agent_ctr_kwargs = {
+                            "container_name": cname,
+                            "allow_internet": self._network.agent_allow_internet,
+                            "host_user_fallback": True,
+                            "run_id": self.config.run_id,
+                            "arm": Arm.PF,
+                            "worker_id": self.worker_id,
+                            "session_id": self.session_id,
+                            "extra_mounts": base_extra_mounts,
+                            "extra_env": extra_env,
+                            "protect_anti_cheat": bool(ac_mounts),
+                            "image": agent_image,
+                            "runtime_info": seed_info.runtime_info if seed_info is not None else None,
+                            "cap_add": ("SYS_PTRACE",),
+                            "security_opt": ("seccomp=unconfined",),
+                            "workspace_bind_propagation": "rslave",
+                        }
+                        if _callable_accepts_kwarg(self.adapter.start_agent_container, "network_policy"):
+                            agent_ctr_kwargs["network_policy"] = self._network.network_policy
                         container = self.adapter.start_agent_container(
                             self.spec,
                             mountpoint,
-                            container_name=cname,
-                            allow_internet=self.config.allow_internet,
-                            host_user_fallback=True,
-                            run_id=self.config.run_id,
-                            arm=Arm.PF,
-                            worker_id=self.worker_id,
-                            session_id=self.session_id,
-                            extra_mounts=base_extra_mounts,
-                            extra_env=extra_env,
-                            protect_anti_cheat=bool(ac_mounts),
-                            image=agent_image,
-                            runtime_info=seed_info.runtime_info if seed_info is not None else None,
-                            cap_add=("SYS_PTRACE",),
-                            security_opt=("seccomp=unconfined",),
-                            workspace_bind_propagation="rslave",
+                            **agent_ctr_kwargs,
                         )
                         mounted.start()
 
@@ -1804,7 +1828,7 @@ class _SingleAgentRunner:
                         effective_user=effective_user,
                         effective_home=effective_home,
                         effective_allow_other=self.effective_allow_other,
-                        allow_internet=self.config.allow_internet,
+                        allow_internet=self._network.agent_allow_internet,
                         ac_mounts=ac_mounts,
                         on_container_created=_on_at_base_created,
                         on_container_before_remove=_record_container_cpu,
@@ -1993,21 +2017,26 @@ class _SingleAgentRunner:
                     cname = _build_single_container_name(Arm.GIT, self.config.run_id, self.worker_id)
                     container_name_recorded = cname
 
+                    git_ctr_kwargs: dict[str, Any] = {
+                        "container_name": cname,
+                        "allow_internet": self._network.agent_allow_internet,
+                        "host_user_fallback": self.host_user_fallback,
+                        "run_id": self.config.run_id,
+                        "arm": Arm.GIT,
+                        "worker_id": self.worker_id,
+                        "session_id": self.session_id,
+                        "extra_mounts": git_extra_mounts,
+                        "extra_env": git_extra_env,
+                        "protect_anti_cheat": bool(ac_mounts),
+                        "image": agent_image,
+                        "runtime_info": seed_info.runtime_info if seed_info is not None else None,
+                    }
+                    if _callable_accepts_kwarg(self.adapter.start_agent_container, "network_policy"):
+                        git_ctr_kwargs["network_policy"] = self._network.network_policy
                     container = self.adapter.start_agent_container(
                         self.spec,
                         wt_dir,
-                        container_name=cname,
-                        allow_internet=self.config.allow_internet,
-                        host_user_fallback=self.host_user_fallback,
-                        run_id=self.config.run_id,
-                        arm=Arm.GIT,
-                        worker_id=self.worker_id,
-                        session_id=self.session_id,
-                        extra_mounts=git_extra_mounts,
-                        extra_env=git_extra_env,
-                        protect_anti_cheat=bool(ac_mounts),
-                        image=agent_image,
-                        runtime_info=seed_info.runtime_info if seed_info is not None else None,
+                        **git_ctr_kwargs,
                     )
                     assert container.container_id is not None
 
@@ -2273,10 +2302,12 @@ class _SingleAgentRunner:
                 else:
                     verify_kwargs: dict[str, Any] = {
                         "log_dir": verifier_root / "logs",
-                        "allow_internet": self.config.allow_internet,
+                        "allow_internet": bool(self._network.verifier_allow_internet),
                         "run_id": self.config.run_id,
                         "arm": self.config.arm,
                     }
+                    if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
+                        verify_kwargs["network_policy"] = self._network.network_policy
                     if active_step_name is not None or _callable_accepts_kwarg(
                         self.adapter.verify_workspace, "step_name"
                     ):
@@ -2427,7 +2458,9 @@ def run_single_agent(
     wall_timeout_sec: float | None = None,
     max_total_tokens: int | None = None,
     max_request_seconds: float | None = None,
-    allow_internet: bool = False,
+    network_policy: str = DEFAULT_RUNNER_NETWORK_POLICY,
+    allow_internet: bool | None = None,
+    verifier_allow_internet: bool | None = None,
     host_user_fallback: bool | None = None,
     host_task_policy_path: Path | str | None = None,
     native_bin_dir: Path | str = DEFAULT_HOST_NATIVE_BIN_DIR,
@@ -2507,7 +2540,9 @@ def run_single_agent(
         provider=resolved_provider,
         wall_timeout_sec=resolved_wall,
         max_total_tokens=resolved_max_tokens,
-        allow_internet=bool(allow_internet),
+        network_policy=network_policy,
+        allow_internet=None if allow_internet is None else bool(allow_internet),
+        verifier_allow_internet=None if verifier_allow_internet is None else bool(verifier_allow_internet),
         host_user_fallback=host_user_fallback,
         host_task_policy_path=resolved_policy,
         compact_threshold_tokens=compact_threshold_tokens,

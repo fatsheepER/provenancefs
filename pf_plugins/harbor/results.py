@@ -55,6 +55,8 @@ class VerificationResult:
     duration_ms: int = 0
     artifacts_extracted: tuple[dict[str, Any], ...] = ()
     log_dir: Path | None = None
+    allow_internet: bool | None = None
+    network_policy: str | None = None
 
     def to_outcome_metrics(self, *, cap_reached: bool = False) -> OutcomeMetrics:
         """Convert to canonical Group 1 `OutcomeMetrics` for `summary.json`."""
@@ -87,6 +89,8 @@ class VerificationResult:
             "duration_ms": self.duration_ms,
             "artifacts_extracted": list(self.artifacts_extracted),
             "log_dir": str(self.log_dir) if self.log_dir else None,
+            "allow_internet": self.allow_internet,
+            "network_policy": self.network_policy,
         }
 
 
@@ -323,6 +327,8 @@ def parse_verifier_logs(
     duration_ms: int = 0,
     artifacts_extracted: Sequence[dict[str, Any]] = (),
     step_name: str | None = None,
+    allow_internet: bool | None = None,
+    network_policy: str | None = None,
 ) -> VerificationResult:
     """Parse `/logs/verifier/{reward.json,reward.txt,ctrf.json,reward-details.json,step*-detail.json}`."""
     reward_json_val, reward_json_dict = _parse_reward_json(log_dir / "reward.json")
@@ -373,4 +379,6 @@ def parse_verifier_logs(
         duration_ms=duration_ms,
         artifacts_extracted=tuple(dict(a) for a in artifacts_extracted),
         log_dir=log_dir,
+        allow_internet=allow_internet,
+        network_policy=network_policy,
     )

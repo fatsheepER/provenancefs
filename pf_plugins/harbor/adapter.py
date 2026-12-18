@@ -41,7 +41,14 @@ from pf_plugins.harbor.docker import (
     verifier_image_tag,
 )
 from pf_plugins.harbor.results import VerificationResult, parse_verifier_logs
-from pf_plugins.harbor.spec import VALID_NETWORK_POLICIES, HarborTaskSpec, MultiStepSpec, load_task_spec
+from pf_plugins.harbor.spec import (
+    DEFAULT_NETWORK_POLICY,
+    HarborTaskSpec,
+    MultiStepSpec,
+    load_task_spec,
+    resolve_spec_allow_internet,
+    resolve_spec_network_mode,
+)
 from pf_runner.contracts import Arm
 
 
@@ -69,7 +76,7 @@ class OracleRunResult:
     verification: VerificationResult
     trunk_dir: Path
     log_dir: Path
-    network_policy: str = "none"
+    network_policy: str = DEFAULT_NETWORK_POLICY
     agent_network_mode: str | None = None
     verifier_network_mode: str | None = None
     agent_allow_internet: bool = False
@@ -96,6 +103,13 @@ class OracleRunResult:
             "verifier_network_mode": self.verifier_network_mode,
             "agent_allow_internet": self.agent_allow_internet,
             "verifier_allow_internet": self.verifier_allow_internet,
+            "network": {
+                "policy": self.network_policy,
+                "agent_network_mode": self.agent_network_mode,
+                "verifier_network_mode": self.verifier_network_mode,
+                "agent_allow_internet": self.agent_allow_internet,
+                "verifier_allow_internet": self.verifier_allow_internet,
+            },
         }
 
 
@@ -221,81 +235,9 @@ class MultiStepOracleResult:
         }
 
 
-def _resolve_spec_network_mode(spec: Any, role: str) -> str | None:
-    """Safely read declared effective `network_mode` for `role` on real or duck-typed specs."""
-    norm_role = role.strip().lower()
-    if norm_role not in ("agent", "verifier"):
-        raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
-
-    effective_fn = getattr(spec, "effective_network_mode", None)
-    if callable(effective_fn):
-        return effective_fn(norm_role)
-
-    env = getattr(spec, "environment", None)
-    env_mode = getattr(env, "network_mode", None) if env is not None else None
-    if norm_role == "agent":
-        direct = getattr(spec, "agent_network_mode", None)
-        if direct is not None:
-            return str(direct)
-        agent_cfg = getattr(spec, "agent", None)
-        agent_mode = getattr(agent_cfg, "network_mode", None) if agent_cfg is not None else None
-        return str(agent_mode) if agent_mode is not None else (str(env_mode) if env_mode is not None else None)
-
-    direct = getattr(spec, "verifier_network_mode", None)
-    if direct is not None:
-        return str(direct)
-    ver_cfg = getattr(spec, "verifier", None)
-    ver_env = getattr(ver_cfg, "environment", None) if ver_cfg is not None else None
-    ver_mode = getattr(ver_env, "network_mode", None) if ver_env is not None else None
-    return str(ver_mode) if ver_mode is not None else (str(env_mode) if env_mode is not None else None)
-
-
-def _resolve_spec_allow_internet(
-    spec: Any,
-    role: str,
-    *,
-    network_policy: str = "none",
-    allow_internet: bool | None = None,
-) -> bool:
-    """Resolve `allow_internet` for `role`, supporting both `HarborTaskSpec` and duck-typed specs."""
-    resolver = getattr(spec, "resolve_allow_internet", None)
-    if callable(resolver):
-        return bool(resolver(role, network_policy=network_policy, allow_internet=allow_internet))
-
-    norm_role = role.strip().lower()
-    if norm_role not in ("agent", "verifier"):
-        raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
-
-    norm_policy = network_policy.strip().lower()
-    if norm_policy not in VALID_NETWORK_POLICIES:
-        raise ValueError(
-            f"unsupported network_policy: {network_policy!r} (expected one of {VALID_NETWORK_POLICIES})"
-        )
-
-    if allow_internet is not None:
-        return bool(allow_internet)
-    if norm_policy == "none":
-        return False
-    if norm_policy == "public":
-        return True
-
-    # network_policy == "task"
-    mode = _resolve_spec_network_mode(spec, norm_role)
-    if mode in ("public", "allowlist"):
-        return True
-    if mode == "no-network":
-        return False
-    if mode is None:
-        env = getattr(spec, "environment", None)
-        env_allow = getattr(env, "allow_internet", None) if env is not None else None
-        if norm_role == "verifier":
-            ver_cfg = getattr(spec, "verifier", None)
-            ver_env = getattr(ver_cfg, "environment", None) if ver_cfg is not None else None
-            ver_allow = getattr(ver_env, "allow_internet", None) if ver_env is not None else None
-            if ver_allow is not None:
-                return bool(ver_allow)
-        return bool(env_allow) if env_allow is not None else False
-    return False
+# Backward-compatible private aliases delegating to canonical `spec.py` helpers.
+_resolve_spec_network_mode = resolve_spec_network_mode
+_resolve_spec_allow_internet = resolve_spec_allow_internet
 
 
 def _resolve_remote_solution_dir(workdir: str, step: MultiStepSpec) -> str:
@@ -517,7 +459,7 @@ class HarborAdapter:
         image: str,
         container_name: str | None = None,
         allow_internet: bool | None = None,
-        network_policy: str = "none",
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         host_user_fallback: bool = False,
         user_override: str | None = None,
         run_id: str | None = None,
@@ -577,7 +519,7 @@ class HarborAdapter:
         *,
         container_name: str | None = None,
         allow_internet: bool | None = None,
-        network_policy: str = "none",
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         host_user_fallback: bool = False,
         user_override: str | None = None,
         run_id: str | None = None,
@@ -637,7 +579,7 @@ class HarborAdapter:
         log_dir: Path | None = None,
         staging_dir: Path | None = None,
         allow_internet: bool | None = None,
-        network_policy: str = "none",
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         timeout_sec: float | None = None,
         step_name: str | None = None,
         run_id: str | None = None,
@@ -735,6 +677,8 @@ class HarborAdapter:
                 duration_ms=duration_ms,
                 artifacts_extracted=[e.to_dict() for e in extracted],
                 step_name=step_name,
+                allow_internet=effective_allow_internet,
+                network_policy=network_policy,
             )
         finally:
             if owned_staging:
@@ -746,7 +690,9 @@ class HarborAdapter:
         *,
         work_dir: Path | None = None,
         allow_internet: bool | None = None,
-        network_policy: str = "none",
+        agent_allow_internet: bool | None = None,
+        verifier_allow_internet: bool | None = None,
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         host_user_fallback: bool = False,
         rebuild: bool = False,
         solve_timeout_sec: float | None = None,
@@ -760,17 +706,17 @@ class HarborAdapter:
         if spec.solution_script is None or not spec.solution_script.is_file():
             raise FileNotFoundError(f"official solution/solve.sh not found for task {spec.slug!r}")
 
-        agent_allow = _resolve_spec_allow_internet(
+        agent_allow = resolve_spec_allow_internet(
             spec,
             "agent",
             network_policy=network_policy,
-            allow_internet=allow_internet,
+            allow_internet=agent_allow_internet if agent_allow_internet is not None else allow_internet,
         )
-        verifier_allow = _resolve_spec_allow_internet(
+        verifier_allow = resolve_spec_allow_internet(
             spec,
             "verifier",
             network_policy=network_policy,
-            allow_internet=allow_internet,
+            allow_internet=verifier_allow_internet if verifier_allow_internet is not None else allow_internet,
         )
 
         base_dir = (work_dir or Path(tempfile.mkdtemp(prefix=f"pf-harbor-oracle-{spec.slug}-"))).resolve()
@@ -871,7 +817,7 @@ class HarborAdapter:
         *,
         output_dir: Path | None = None,
         work_dir: Path | None = None,
-        network_policy: str = "none",
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         allow_internet: bool | None = None,
         agent_allow_internet: bool | None = None,
         verifier_allow_internet: bool | None = None,

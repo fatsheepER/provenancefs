@@ -55,7 +55,11 @@ from pf_core.contracts import (
 from pf_core.mount import is_user_allow_other_enabled
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
-from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_plugins.harbor.spec import (
+    DEFAULT_NETWORK_POLICY,
+    HarborTaskSpec,
+    resolve_spec_allow_internet,
+)
 from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board_cli
 from pf_runner.compaction import build_git_workspace_snapshot, truncate_head_tail
 from pf_runner.contracts import (
@@ -1610,7 +1614,8 @@ class GitRuntime:
         adapter: HarborAdapter,
         board: BoardService | FreeCollabBoardService,
         board_rpc_dir: Path,
-        allow_internet: bool = False,
+        allow_internet: bool | None = None,
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         host_user_fallback: bool | None = None,
         native_bin_dir: Path = DEFAULT_HOST_NATIVE_BIN_DIR,
         bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
@@ -1623,7 +1628,15 @@ class GitRuntime:
         self.adapter = adapter
         self.board = board
         self.board_rpc_dir = Path(board_rpc_dir).resolve()
-        self.allow_internet = bool(allow_internet)
+        self.network_policy = network_policy
+        self.allow_internet = bool(
+            resolve_spec_allow_internet(
+                spec,
+                "agent",
+                network_policy=network_policy,
+                allow_internet=allow_internet,
+            )
+        )
         # Keep Git and PF user fallback symmetric when host lacks user_allow_other.
         self.host_user_fallback = (
             (not is_user_allow_other_enabled()) if host_user_fallback is None else bool(host_user_fallback)

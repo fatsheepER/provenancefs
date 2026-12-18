@@ -71,6 +71,7 @@ from pf_runner.contracts import (
     DEFAULT_COMPACT_TAIL_TOKENS,
     DEFAULT_MAX_ALL_WAITING_NUDGES,
     DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_RUNNER_NETWORK_POLICY,
     DEFAULT_WALL_TIMEOUT_SEC,
     INTEGRATION_TASK_TAG,
     PF_STATE_DIRNAME,
@@ -86,13 +87,16 @@ from pf_runner.contracts import (
     IntegrityWarning,
     MemberLogicalState,
     PauseReason,
+    ResolvedNetworkConfig,
     RunMode,
     RunState,
     RunStatus,
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    check_network_resume_drift,
     is_standard_run_id,
+    resolve_runner_network,
     utc_now_iso,
     write_run_config,
 )
@@ -1083,7 +1087,9 @@ class RunConfig:
     workers_count: int = 3
     wall_timeout_sec: int = DEFAULT_WALL_TIMEOUT_SEC
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
-    allow_internet: bool = False
+    network_policy: str = DEFAULT_RUNNER_NETWORK_POLICY
+    allow_internet: bool | None = None
+    verifier_allow_internet: bool | None = None
     host_user_fallback: bool | None = None
     host_task_policy_path: Path | None = None
     compact_threshold_tokens: int | None = None
@@ -1156,6 +1162,13 @@ class MultiWorkerOrchestrator:
         self.run_dir = Path(config.run_dir).resolve()
         self.adapter = adapter or HarborAdapter()
         self.spec: HarborTaskSpec = self.adapter.load_task(config.task_dir)
+        self._network: ResolvedNetworkConfig = resolve_runner_network(
+            self.spec,
+            network_policy=config.network_policy,
+            allow_internet=config.allow_internet,
+            verifier_allow_internet=config.verifier_allow_internet,
+            include_verifier=True,
+        )
         self.worker_ids: tuple[str, ...] = tuple(f"w{i}" for i in range(1, config.workers_count + 1))
         needs_meta = (
             config.repo_root is None
@@ -1370,6 +1383,7 @@ class MultiWorkerOrchestrator:
                             actual=self.repo_root,
                         )
                     )
+                warnings.extend(check_network_resume_drift(saved_cfg, self._network))
 
             # Checksum verification on run_state.json (warn-only!).
             if saved_cfg is not None and saved_state_raw is not None:
@@ -1608,10 +1622,12 @@ class MultiWorkerOrchestrator:
     ) -> VerificationResult:
         verify_kwargs: dict[str, Any] = {
             "log_dir": log_dir,
-            "allow_internet": self.config.allow_internet,
+            "allow_internet": bool(self._network.verifier_allow_internet),
             "run_id": self.config.run_id,
             "arm": self.config.arm,
         }
+        if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
+            verify_kwargs["network_policy"] = self._network.network_policy
         if step_name is not None or _callable_accepts_kwarg(self.adapter.verify_workspace, "step_name"):
             verify_kwargs["step_name"] = step_name
         return self.adapter.verify_workspace(
@@ -1725,7 +1741,7 @@ class MultiWorkerOrchestrator:
                 self.config.step_index if self.config.step_index is not None else self._resumed_step_index
             ),
             "step_name": self._resolve_active_step_name(),
-            "allow_internet": self.config.allow_internet,
+            **self._network.to_run_config_fields(),
             "host_user_fallback": self.config.host_user_fallback,
             "policy_path": str(self.config.host_task_policy_path.resolve())
             if self.config.host_task_policy_path
@@ -4152,7 +4168,7 @@ class MultiWorkerOrchestrator:
                     adapter=self.adapter,
                     board=self._board,
                     board_rpc_dir=board_rpc_dir,
-                    allow_internet=self.config.allow_internet,
+                    allow_internet=self._network.agent_allow_internet,
                     host_user_fallback=self.config.host_user_fallback,
                     native_bin_dir=self.config.native_bin_dir,
                     bash_timeout_sec=self.config.bash_timeout_sec,
@@ -4166,7 +4182,7 @@ class MultiWorkerOrchestrator:
                     adapter=self.adapter,
                     board=self._board,
                     board_rpc_dir=board_rpc_dir,
-                    allow_internet=self.config.allow_internet,
+                    allow_internet=self._network.agent_allow_internet,
                     host_user_fallback=self.config.host_user_fallback,
                     host_task_policy_path=self.config.host_task_policy_path,
                     native_bin_dir=self.config.native_bin_dir,

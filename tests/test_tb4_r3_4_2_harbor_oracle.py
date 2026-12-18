@@ -16,6 +16,7 @@ import pytest
 
 import pf_plugins.harbor.adapter as harbor_adapter_mod
 from pf_plugins.harbor import (
+    DEFAULT_NETWORK_POLICY,
     VALID_NETWORK_MODES,
     VALID_NETWORK_POLICIES,
     ContainerRunConfig,
@@ -31,6 +32,8 @@ from pf_plugins.harbor import (
     load_task_spec,
     overlay_step_workdir,
     parse_step_detail,
+    resolve_spec_allow_internet,
+    resolve_spec_network_mode,
     snapshot_workspace_clean,
 )
 from pf_plugins.harbor.cli import main as harbor_cli_main
@@ -770,10 +773,29 @@ def test_network_policy_default_none_task_and_override(
 
     adapter = HarborAdapter()
 
-    # 1. Default policy "none" keeps BOTH agent and verifier offline (--network=none) even on "public" tasks.
+    # 1. Default policy "task" honors task.toml ("public" -> True for both agent and verifier).
+    h_default = FakeDockerHarness(tmp_path / "h_default")
+    h_default.install(monkeypatch)
+    res_default = adapter.run_multi_step_oracle(adapter.load_task(public_task), output_dir=tmp_path / "out_default")
+    assert res_default.network_policy == "task"
+    assert res_default.agent_network_mode == "public"
+    assert res_default.verifier_network_mode == "public"
+    assert res_default.agent_allow_internet is True
+    assert res_default.verifier_allow_internet is True
+    for ctr in h_default.containers:
+        assert ctr.config.allow_internet is True
+        assert "--network=none" not in ctr.docker_run_args
+    assert all(s.verification.allow_internet is True for s in res_default.steps)
+    assert all(s.verification.network_policy == "task" for s in res_default.steps)
+
+    # 1b. Explicit policy "none" keeps BOTH agent and verifier offline (--network=none) even on "public" tasks.
     h_none = FakeDockerHarness(tmp_path / "h_none")
     h_none.install(monkeypatch)
-    res_none = adapter.run_multi_step_oracle(adapter.load_task(public_task), output_dir=tmp_path / "out_none")
+    res_none = adapter.run_multi_step_oracle(
+        adapter.load_task(public_task),
+        output_dir=tmp_path / "out_none",
+        network_policy="none",
+    )
     assert res_none.network_policy == "none"
     assert res_none.agent_network_mode == "public"
     assert res_none.verifier_network_mode == "public"
@@ -782,6 +804,8 @@ def test_network_policy_default_none_task_and_override(
     for ctr in h_none.containers:
         assert ctr.config.allow_internet is False
         assert "--network=none" in ctr.docker_run_args
+    assert all(s.verification.allow_internet is False for s in res_none.steps)
+    assert all(s.verification.network_policy == "none" for s in res_none.steps)
 
     # 2. network_policy="task" on mixed task: agent="no-network" -> False, verifier="public" -> True.
     h_mixed = FakeDockerHarness(tmp_path / "h_mixed")
@@ -800,7 +824,7 @@ def test_network_policy_default_none_task_and_override(
     assert "--network=none" in agent_ctr.docker_run_args
     assert all("--network=none" not in vc.docker_run_args for vc in ver_ctrs)
 
-    # 3. network_policy="task" on allowlist task: agent="allowlist" -> True, verifier="no-network" -> False.
+    # 3. network_policy="task" on allowlist task: agent="allowlist" -> False (host-side LLM), verifier="no-network" -> False.
     h_allow = FakeDockerHarness(tmp_path / "h_allow")
     h_allow.install(monkeypatch)
     res_allow = adapter.run_multi_step_oracle(
@@ -810,20 +834,39 @@ def test_network_policy_default_none_task_and_override(
     )
     assert res_allow.agent_network_mode == "allowlist"
     assert res_allow.verifier_network_mode == "no-network"
-    assert res_allow.agent_allow_internet is True
+    assert res_allow.agent_allow_internet is False
     assert res_allow.verifier_allow_internet is False
+    assert all("--network=none" in c.docker_run_args for c in h_allow.containers)
 
-    # 4. Explicit allow_internet=True overrides default network_policy="none".
+    # 4. Explicit allow_internet=True overrides network_policy="none"; per-role overrides beat allow_internet.
     h_override = FakeDockerHarness(tmp_path / "h_override")
     h_override.install(monkeypatch)
     res_override = adapter.run_multi_step_oracle(
         adapter.load_task(mixed_task),
         output_dir=tmp_path / "out_override",
+        network_policy="none",
         allow_internet=True,
     )
     assert res_override.agent_allow_internet is True
     assert res_override.verifier_allow_internet is True
     assert all("--network=none" not in c.docker_run_args for c in h_override.containers)
+
+    h_split = FakeDockerHarness(tmp_path / "h_split")
+    h_split.install(monkeypatch)
+    res_split = adapter.run_multi_step_oracle(
+        adapter.load_task(public_task),
+        output_dir=tmp_path / "out_split",
+        network_policy="task",
+        allow_internet=True,
+        agent_allow_internet=True,
+        verifier_allow_internet=False,
+    )
+    assert res_split.agent_allow_internet is True
+    assert res_split.verifier_allow_internet is False
+    split_agent = next(c for c in h_split.containers if not c.is_verifier)
+    split_vers = [c for c in h_split.containers if c.is_verifier]
+    assert "--network=none" not in split_agent.docker_run_args
+    assert all("--network=none" in vc.docker_run_args for vc in split_vers)
 
 
 # ---------------------------------------------------------------------------
@@ -902,7 +945,28 @@ def test_cli_inspect_oracle_and_verify_multi_step(
     assert max_payload["agent_allow_internet"] is True
     assert max_payload["verifier_allow_internet"] is True
 
-    # 3. `verify --step-name --network-policy` passes step_name and resolved allow_internet cleanly.
+    # 2c. Independent CLI role flags `--agent-allow-internet --no-verifier-allow-internet` work on `oracle`.
+    h_roles = FakeDockerHarness(tmp_path / "cli_oracle_roles")
+    h_roles.install(monkeypatch)
+    rc_roles = harbor_cli_main(
+        [
+            "oracle",
+            str(task_dir),
+            "--output-dir",
+            str(tmp_path / "cli_oracle_roles_out"),
+            "--max-steps",
+            "1",
+            "--agent-allow-internet",
+            "--no-verifier-allow-internet",
+        ]
+    )
+    assert rc_roles == 0
+    roles_payload = json.loads(capsys.readouterr().out)
+    assert roles_payload["agent_allow_internet"] is True
+    assert roles_payload["verifier_allow_internet"] is False
+    assert roles_payload["steps"][0]["verification"]["allow_internet"] is False
+
+    # 3. `verify` defaults to network_policy="task" (honors verifier_network_mode="public").
     h_ver = FakeDockerHarness(tmp_path / "cli_verify")
     h_ver.install(monkeypatch)
     step1_snap = out_dir / "steps" / "01-foundation" / "workspace"
@@ -913,8 +977,6 @@ def test_cli_inspect_oracle_and_verify_multi_step(
             str(step1_snap),
             "--step-name",
             "01-foundation",
-            "--network-policy",
-            "task",
             "--log-dir",
             str(tmp_path / "cli_verify_logs"),
         ]
@@ -923,10 +985,12 @@ def test_cli_inspect_oracle_and_verify_multi_step(
     ver_payload = json.loads(capsys.readouterr().out)
     assert ver_payload["verified"] is True
     assert ver_payload["reward"] == 1.0
+    assert ver_payload["allow_internet"] is True
+    assert ver_payload["network_policy"] == "task"
     assert h_ver.verifier_runs[0]["allow_internet"] is True
     assert "01-foundation" in h_ver.verifier_runs[0]["image"]
 
-    # Default `verify` without --network-policy stays offline (--network=none).
+    # `verify --network-policy none` and `verify --no-allow-internet` both force offline (--network=none).
     h_ver_off = FakeDockerHarness(tmp_path / "cli_verify_off")
     h_ver_off.install(monkeypatch)
     rc_ver_off = harbor_cli_main(
@@ -936,14 +1000,39 @@ def test_cli_inspect_oracle_and_verify_multi_step(
             str(step1_snap),
             "--step-name",
             "01-foundation",
+            "--network-policy",
+            "none",
             "--log-dir",
             str(tmp_path / "cli_verify_logs_off"),
         ]
     )
     assert rc_ver_off == 0
-    _ = capsys.readouterr()
+    ver_off_payload = json.loads(capsys.readouterr().out)
+    assert ver_off_payload["allow_internet"] is False
+    assert ver_off_payload["network_policy"] == "none"
     assert h_ver_off.verifier_runs[0]["allow_internet"] is False
     assert "--network=none" in h_ver_off.verifier_runs[0]["docker_run_args"]
+
+    h_ver_no = FakeDockerHarness(tmp_path / "cli_verify_no")
+    h_ver_no.install(monkeypatch)
+    rc_ver_no = harbor_cli_main(
+        [
+            "verify",
+            str(task_dir),
+            str(step1_snap),
+            "--step-name",
+            "01-foundation",
+            "--no-allow-internet",
+            "--log-dir",
+            str(tmp_path / "cli_verify_logs_no"),
+        ]
+    )
+    assert rc_ver_no == 0
+    ver_no_payload = json.loads(capsys.readouterr().out)
+    assert ver_no_payload["allow_internet"] is False
+    assert ver_no_payload["network_policy"] == "task"
+    assert h_ver_no.verifier_runs[0]["allow_internet"] is False
+    assert "--network=none" in h_ver_no.verifier_runs[0]["docker_run_args"]
 
 
 @pytest.mark.skipif(not MSS_TASKS_ROOT.is_dir(), reason="Multi-step-SWE repo not present")
@@ -1042,17 +1131,110 @@ def test_cli_oracle_failure_exit_code_and_single_step_compat(
             str(single_dir),
             "--work-dir",
             str(tmp_path / "single_out"),
-            "--network-policy",
-            "task",
+            "--no-verifier-allow-internet",
         ]
     )
     assert rc_single == 0
     single_payload = json.loads(capsys.readouterr().out)
     assert single_payload["task_slug"] == "single-task"
     assert single_payload["verification"]["reward"] == 1.0
+    assert single_payload["verification"]["allow_internet"] is False
+    assert single_payload["verification"]["network_policy"] == "task"
     assert single_payload["agent_network_mode"] == "public"
     assert single_payload["agent_allow_internet"] is True
-    assert single_payload["verifier_allow_internet"] is True
+    assert single_payload["verifier_allow_internet"] is False
+    assert single_payload["network"] == {
+        "policy": "task",
+        "agent_network_mode": "public",
+        "verifier_network_mode": "public",
+        "agent_allow_internet": True,
+        "verifier_allow_internet": False,
+    }
+
+
+def test_single_step_tb4_omitted_and_verifier_offline_oracle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TB4 tasks omit [environment].allow_internet (-> True) and may set [verifier.environment].allow_internet=false."""
+
+    def _make_tb4_task(root: Path, *, ver_allow_internet: bool | None) -> Path:
+        (root / "environment").mkdir(parents=True)
+        (root / "tests").mkdir(parents=True)
+        (root / "solution").mkdir(parents=True)
+        (root / "environment" / "Dockerfile").write_text("FROM alpine:3.20\nWORKDIR /app\n", encoding="utf-8")
+        (root / "tests" / "Dockerfile").write_text("FROM alpine:3.20\nCOPY . /tests\n", encoding="utf-8")
+        toml_lines = [
+            'schema_version = "1.2"',
+            'artifacts = ["/app/out.txt"]',
+            "[verifier]",
+            'environment_mode = "separate"',
+            "timeout_sec = 300.0",
+            "[agent]",
+            "timeout_sec = 600.0",
+            "[environment]",
+            "cpus = 2",
+            "memory_mb = 2048",
+        ]
+        if ver_allow_internet is not None:
+            toml_lines.extend(
+                [
+                    "[verifier.environment]",
+                    f"allow_internet = {'true' if ver_allow_internet else 'false'}",
+                ]
+            )
+        (root / "task.toml").write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
+        solve_sh = root / "solution" / "solve.sh"
+        solve_sh.write_text("#!/usr/bin/env bash\nprintf 'ok\\n' > out.txt\n", encoding="utf-8")
+        os.chmod(solve_sh, 0o755)
+        return root
+
+    def _install_with_mounts(h: FakeDockerHarness) -> None:
+        h.install(monkeypatch)
+        orig_start = h._FakeContainer.start
+
+        def start_with_mounts(self: Any) -> str:
+            cid = orig_start(self)
+            for m in self.config.extra_mounts:
+                if not m.is_volume and Path(m.source).is_dir():
+                    dst = self.rootfs / m.target.lstrip("/")
+                    shutil.copytree(Path(m.source), dst, dirs_exist_ok=True)
+            return cid
+
+        monkeypatch.setattr(h._FakeContainer, "start", start_with_mounts)
+
+    def _ok_grader(image: str, staged_app: Path, logs_dir: Path) -> tuple[int, bool]:
+        ok = (staged_app / "out.txt").is_file()
+        (logs_dir / "reward.json").write_text(json.dumps({"reward": 1.0 if ok else 0.0}), encoding="utf-8")
+        return (0 if ok else 1), False
+
+    adapter = HarborAdapter()
+
+    # 1. satb-audio-transcription pattern (all network fields omitted): default task policy -> agent=True, verifier=True
+    satb_dir = _make_tb4_task(tmp_path / "satb-like", ver_allow_internet=None)
+    h1 = FakeDockerHarness(tmp_path / "h_satb", verifier_grader=_ok_grader)
+    _install_with_mounts(h1)
+    res1 = adapter.run_oracle(adapter.load_task(satb_dir), work_dir=tmp_path / "out_satb")
+    assert res1.network_policy == "task"
+    assert res1.agent_allow_internet is True
+    assert res1.verifier_allow_internet is True
+    assert res1.verification.allow_internet is True
+    assert res1.verification.network_policy == "task"
+    assert all("--network=none" not in c.docker_run_args for c in h1.containers)
+
+    # 2. lake-temp-glm / batched-eval-parity pattern ([verifier.environment].allow_internet=false): agent=True, verifier=False
+    lake_dir = _make_tb4_task(tmp_path / "lake-like", ver_allow_internet=False)
+    h2 = FakeDockerHarness(tmp_path / "h_lake", verifier_grader=_ok_grader)
+    _install_with_mounts(h2)
+    res2 = adapter.run_oracle(adapter.load_task(lake_dir), work_dir=tmp_path / "out_lake")
+    assert res2.network_policy == "task"
+    assert res2.agent_allow_internet is True
+    assert res2.verifier_allow_internet is False
+    assert res2.verification.allow_internet is False
+    agent_c = next(c for c in h2.containers if not c.is_verifier)
+    ver_c = next(c for c in h2.containers if c.is_verifier)
+    assert "--network=none" not in agent_c.docker_run_args
+    assert "--network=none" in ver_c.docker_run_args
 
 
 def test_duck_typed_simplenamespace_spec_compatibility(
@@ -1079,18 +1261,18 @@ def test_duck_typed_simplenamespace_spec_compatibility(
 
     adapter = HarborAdapter()
 
-    # 1. Default offline even when duck_spec.environment.network_mode == "public"
+    # 1. Default policy "task" honors duck_spec.environment.network_mode == "public"
     cfg_default = adapter.build_agent_container_config(duck_spec, ws, image="img:1")  # type: ignore[arg-type]
-    assert cfg_default.allow_internet is False
+    assert cfg_default.allow_internet is True
 
-    # 2. network_policy="task" honors duck_spec.environment.network_mode
-    cfg_task = adapter.build_agent_container_config(
+    # 2. Explicit network_policy="none" keeps it offline even when network_mode == "public"
+    cfg_none = adapter.build_agent_container_config(
         duck_spec,
         ws,
         image="img:1",
-        network_policy="task",
+        network_policy="none",
     )  # type: ignore[arg-type]
-    assert cfg_task.allow_internet is True
+    assert cfg_none.allow_internet is False
 
     # 3. start_agent_container + verify_workspace work without AttributeError
     with adapter.start_agent_container(
@@ -1110,10 +1292,13 @@ def test_duck_typed_simplenamespace_spec_compatibility(
         network_policy="public",
     )
     assert ver_res.verified is True
+    assert ver_res.allow_internet is True
+    assert ver_res.network_policy == "public"
     assert harness.verifier_runs[-1]["allow_internet"] is True
 
 
 def test_public_exports_present() -> None:
+    assert DEFAULT_NETWORK_POLICY == "task"
     assert "none" in VALID_NETWORK_POLICIES
     assert "task" in VALID_NETWORK_POLICIES
     assert "public" in VALID_NETWORK_POLICIES
@@ -1122,5 +1307,7 @@ def test_public_exports_present() -> None:
     assert callable(overlay_step_workdir)
     assert callable(snapshot_workspace_clean)
     assert callable(parse_step_detail)
+    assert callable(resolve_spec_allow_internet)
+    assert callable(resolve_spec_network_mode)
     assert StepWorkdirOverlayResult is not None
     assert WorkspaceSnapshotResult is not None

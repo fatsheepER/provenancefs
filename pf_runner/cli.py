@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from pf_plugins.harbor.spec import DEFAULT_NETWORK_POLICY, VALID_NETWORK_POLICIES
 from pf_runner.board import detect_board_protocol
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
@@ -93,7 +94,9 @@ class _ResolvedCommonArgs:
 
     provider: Provider
     model_name: str | None
-    allow_internet: bool
+    network_policy: str
+    allow_internet: bool | None
+    verifier_allow_internet: bool | None
     host_user_fallback: bool | None
     policy_path: Path | None
     wall_timeout_sec: int | None
@@ -346,6 +349,37 @@ def _log_resume_drift_warnings(
             override_ckpt,
         )
 
+    saved_policy = _parse_optional_str(saved_cfg.get("network_policy"))
+    if args.network_policy is not None:
+        baseline_policy = saved_policy.lower() if saved_policy is not None else ("none" if "allow_internet" in saved_cfg else None)
+        if baseline_policy is not None and args.network_policy != baseline_policy:
+            logger.warning(
+                "--resume config override: network_policy saved=%s override=%s; continuing under operator sovereignty.",
+                baseline_policy,
+                args.network_policy,
+            )
+
+    if args.allow_internet is not None:
+        raw_saved_allow = saved_cfg.get("agent_allow_internet")
+        if not isinstance(raw_saved_allow, bool):
+            raw_saved_allow = saved_cfg.get("allow_internet")
+        if isinstance(raw_saved_allow, bool) and bool(args.allow_internet) != raw_saved_allow:
+            logger.warning(
+                "--resume config override: allow_internet saved=%s override=%s; continuing under operator sovereignty.",
+                raw_saved_allow,
+                bool(args.allow_internet),
+            )
+
+    if args.verifier_allow_internet is not None:
+        raw_saved_ver = saved_cfg.get("verifier_allow_internet")
+        if isinstance(raw_saved_ver, bool) and bool(args.verifier_allow_internet) != raw_saved_ver:
+            logger.warning(
+                "--resume config override: verifier_allow_internet saved=%s override=%s; "
+                "continuing under operator sovereignty.",
+                raw_saved_ver,
+                bool(args.verifier_allow_internet),
+            )
+
 
 def format_startup_repo_line(meta: RepoMetadata) -> str:
     """Format the single-line startup provenance banner."""
@@ -440,11 +474,52 @@ def _resolve_common_args(
 ) -> _ResolvedCommonArgs:
     """Resolve provider and shared runtime parameters with CLI overrides over saved metadata."""
     if is_resume:
-        allow_internet = (
-            bool(args.allow_internet)
-            if args.allow_internet is not None
-            else bool(saved_cfg.get("allow_internet", False))
-        )
+        raw_saved_policy = _parse_optional_str(saved_cfg.get("network_policy"))
+        if raw_saved_policy is not None:
+            lowered_policy = raw_saved_policy.lower()
+            if lowered_policy in VALID_NETWORK_POLICIES:
+                saved_policy = lowered_policy
+            else:
+                logger.warning(
+                    "Unrecognized saved network_policy %r; falling back to %r under operator sovereignty.",
+                    raw_saved_policy,
+                    DEFAULT_NETWORK_POLICY,
+                )
+                saved_policy = DEFAULT_NETWORK_POLICY
+            network_policy = args.network_policy if args.network_policy is not None else saved_policy
+            if args.allow_internet is not None:
+                allow_internet: bool | None = bool(args.allow_internet)
+            elif args.network_policy is not None:
+                allow_internet = None
+            else:
+                raw_agent_ov = saved_cfg.get("allow_internet_override")
+                allow_internet = raw_agent_ov if isinstance(raw_agent_ov, bool) else None
+
+            if args.verifier_allow_internet is not None:
+                verifier_allow_internet: bool | None = bool(args.verifier_allow_internet)
+            elif args.network_policy is not None:
+                verifier_allow_internet = None
+            else:
+                raw_ver_ov = saved_cfg.get("verifier_allow_internet_override")
+                verifier_allow_internet = raw_ver_ov if isinstance(raw_ver_ov, bool) else None
+        else:
+            # Legacy pre-policy run_config.json (only saved boolean `allow_internet` or omitted it).
+            if args.network_policy is not None:
+                network_policy = args.network_policy
+                allow_internet = bool(args.allow_internet) if args.allow_internet is not None else None
+                verifier_allow_internet = (
+                    bool(args.verifier_allow_internet) if args.verifier_allow_internet is not None else None
+                )
+            else:
+                network_policy = "none"
+                allow_internet = (
+                    bool(args.allow_internet)
+                    if args.allow_internet is not None
+                    else bool(saved_cfg.get("allow_internet", False))
+                )
+                verifier_allow_internet = (
+                    bool(args.verifier_allow_internet) if args.verifier_allow_internet is not None else None
+                )
         host_user_fallback = (
             args.host_user_fallback
             if args.host_user_fallback is not None
@@ -538,7 +613,11 @@ def _resolve_common_args(
             args.max_request_seconds if args.max_request_seconds is not None else saved_max_req
         )
     else:
-        allow_internet = bool(args.allow_internet) if args.allow_internet is not None else False
+        network_policy = args.network_policy if args.network_policy is not None else DEFAULT_NETWORK_POLICY
+        allow_internet = bool(args.allow_internet) if args.allow_internet is not None else None
+        verifier_allow_internet = (
+            bool(args.verifier_allow_internet) if args.verifier_allow_internet is not None else None
+        )
         host_user_fallback = args.host_user_fallback
         policy_path = Path(args.policy).expanduser().resolve() if args.policy else None
         model_name = args.model
@@ -572,7 +651,9 @@ def _resolve_common_args(
     return _ResolvedCommonArgs(
         provider=provider,
         model_name=model_name,
+        network_policy=network_policy,
         allow_internet=allow_internet,
+        verifier_allow_internet=verifier_allow_internet,
         host_user_fallback=host_user_fallback,
         policy_path=policy_path,
         wall_timeout_sec=wall_timeout_sec,
@@ -692,10 +773,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Existing run directory to resume under Operator Sovereignty (warn-only checks, never hard-blocks)",
     )
     parser.add_argument(
-        "--allow-internet",
-        action="store_true",
+        "--network-policy",
+        choices=VALID_NETWORK_POLICIES,
         default=None,
-        help="Allow container network access (default: offline --network=none)",
+        help=(
+            f"Role-aware container network policy: task (default={DEFAULT_NETWORK_POLICY}, honor Harbor task.toml), "
+            "none (all offline), or public (all online)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-internet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Explicit override to enable/disable agent container internet access "
+            "(overrides --network-policy for agent role only)"
+        ),
+    )
+    parser.add_argument(
+        "--verifier-allow-internet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Explicit override to enable/disable separate verifier container internet access "
+            "(overrides --network-policy for verifier role only)"
+        ),
     )
     parser.add_argument(
         "--host-user-fallback",
@@ -911,7 +1013,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "task_dir": fork_task_dir,
             "tasks_root": tasks_root,
             "native_bin_dir": native_bin_dir,
+            "network_policy": common.network_policy,
             "allow_internet": common.allow_internet,
+            "verifier_allow_internet": common.verifier_allow_internet,
             "host_user_fallback": common.host_user_fallback,
             "host_task_policy_path": common.policy_path,
             "compact_threshold_tokens": common.compact_threshold_tokens,
@@ -1046,6 +1150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "wall_timeout_sec": common.wall_timeout_sec,
             "run_id": run_id,
             "git_commit_short": repo_meta.git_commit_short,
+            "network_policy": common.network_policy,
             "allow_internet": common.allow_internet,
             "host_user_fallback": common.host_user_fallback,
             "host_task_policy_path": common.policy_path,
@@ -1161,7 +1266,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             wall_timeout_sec=common.wall_timeout_sec,
             max_total_tokens=common.max_total_tokens,
             max_request_seconds=common.provider.max_request_seconds,
+            network_policy=common.network_policy,
             allow_internet=common.allow_internet,
+            verifier_allow_internet=common.verifier_allow_internet,
             host_user_fallback=common.host_user_fallback,
             host_task_policy_path=common.policy_path,
             native_bin_dir=native_bin_dir,
@@ -1309,7 +1416,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         workers_count=workers_count,
         wall_timeout_sec=common.wall_timeout_sec,
         max_total_tokens=common.max_total_tokens,
+        network_policy=common.network_policy,
         allow_internet=common.allow_internet,
+        verifier_allow_internet=common.verifier_allow_internet,
         host_user_fallback=common.host_user_fallback,
         host_task_policy_path=common.policy_path,
         compact_threshold_tokens=common.compact_threshold_tokens,

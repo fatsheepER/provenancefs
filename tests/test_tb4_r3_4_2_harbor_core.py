@@ -30,13 +30,17 @@ from pf_plugins.harbor.artifacts import (
 )
 from pf_plugins.harbor.results import parse_step_detail, parse_verifier_logs
 from pf_plugins.harbor.spec import (
+    DEFAULT_NETWORK_POLICY,
     AgentSpec,
     ArtifactSpec,
     HarborStepSpec,
     MultiStepSpec,
     load_task_spec,
+    resolve_spec_allow_internet,
+    resolve_spec_network_mode,
 )
 
+TB4_TASKS_ROOT = Path("/home/feiyang/codes/terminal-bench/tasks")
 MSS_TASKS_ROOT = Path("/home/feiyang/codes/Multi-step-SWE/tasks")
 
 
@@ -136,6 +140,8 @@ def test_agent_spec_network_mode_and_backward_compat() -> None:
 
 
 def test_network_mode_inheritance_and_resolve_allow_internet(tmp_path: Path) -> None:
+    assert DEFAULT_NETWORK_POLICY == "task"
+
     # Case 1: agent omits network_mode -> inherits [environment].network_mode = "public"
     t_inherit = _make_synthetic_multistep_task(
         tmp_path / "c1",
@@ -152,21 +158,22 @@ def test_network_mode_inheritance_and_resolve_allow_internet(tmp_path: Path) -> 
     assert spec.to_dict()["agent_network_mode"] == "public"
     assert spec.to_dict()["verifier_network_mode"] == "public"
 
-    # Default policy "none" keeps containers offline even on "public" tasks.
-    assert spec.resolve_allow_internet("agent") is False
-    assert spec.resolve_allow_internet("verifier") is False
-    assert spec.resolve_allow_internet("agent", network_policy="none") is False
-
-    # Policy "task" enables internet for "public".
+    # Default policy is "task", which enables internet for "public".
+    assert spec.resolve_allow_internet("agent") is True
+    assert spec.resolve_allow_internet("verifier") is True
     assert spec.resolve_allow_internet("agent", network_policy="task") is True
     assert spec.resolve_allow_internet("verifier", network_policy="task") is True
+
+    # Explicit policy "none" keeps containers offline even on "public" tasks.
+    assert spec.resolve_allow_internet("agent", network_policy="none") is False
+    assert spec.resolve_allow_internet("verifier", network_policy="none") is False
 
     # Explicit allow_internet override always wins.
     assert spec.resolve_allow_internet("agent", network_policy="none", allow_internet=True) is True
     assert spec.resolve_allow_internet("agent", network_policy="public", allow_internet=False) is False
     assert spec.resolve_allow_internet("agent", network_policy="task", allow_internet=False) is False
 
-    # Case 2: agent declares "allowlist", verifier declares "no-network"
+    # Case 2: agent declares "allowlist" (host-driven LLM -> container offline), verifier declares "no-network"
     t_mixed = _make_synthetic_multistep_task(
         tmp_path / "c2",
         env_network_mode="public",
@@ -178,9 +185,11 @@ def test_network_mode_inheritance_and_resolve_allow_internet(tmp_path: Path) -> 
     assert spec_mixed.agent_network_mode == "allowlist"
     assert spec_mixed.verifier_network_mode == "no-network"
     assert spec_mixed.resolve_allow_internet("agent", network_policy="none") is False
-    assert spec_mixed.resolve_allow_internet("agent", network_policy="task") is True
+    assert spec_mixed.resolve_allow_internet("agent", network_policy="task") is False
     assert spec_mixed.resolve_allow_internet("verifier", network_policy="task") is False
+    assert spec_mixed.resolve_allow_internet("agent", network_policy="public") is True
     assert spec_mixed.resolve_allow_internet("verifier", network_policy="public") is True
+    assert spec_mixed.resolve_allow_internet("agent", network_policy="task", allow_internet=True) is True
 
     # Case 3: agent declares "no-network", verifier declares "public"
     t_nonet = _make_synthetic_multistep_task(
@@ -195,13 +204,41 @@ def test_network_mode_inheritance_and_resolve_allow_internet(tmp_path: Path) -> 
     assert spec_nonet.resolve_allow_internet("agent", network_policy="task") is False
     assert spec_nonet.resolve_allow_internet("verifier", network_policy="task") is True
 
-    # Case 4: undeclared network_mode falls back to EnvironmentSpec.allow_internet under policy="task"
-    t_fallback = _make_synthetic_multistep_task(
-        tmp_path / "c4",
+    # Case 4: undeclared network_mode falls back to EnvironmentSpec.allow_internet, then Harbor default True
+    t_omitted = _make_synthetic_multistep_task(
+        tmp_path / "c4_omitted",
         env_network_mode=None,
         agent_network_mode=None,
         verifier_network_mode=None,
-        env_allow_internet=True,
+        env_allow_internet=None,
+        verifier_allow_internet=None,
+    )
+    spec_omitted = load_task_spec(t_omitted)
+    assert spec_omitted.agent_network_mode is None
+    assert spec_omitted.verifier_network_mode is None
+    assert spec_omitted.resolve_allow_internet("agent", network_policy="task") is True
+    assert spec_omitted.resolve_allow_internet("verifier", network_policy="task") is True
+    assert spec_omitted.resolve_allow_internet("agent", network_policy="none") is False
+    assert spec_omitted.resolve_allow_internet("verifier", network_policy="none") is False
+
+    t_env_false = _make_synthetic_multistep_task(
+        tmp_path / "c4_env_false",
+        env_network_mode=None,
+        agent_network_mode=None,
+        verifier_network_mode=None,
+        env_allow_internet=False,
+        verifier_allow_internet=None,
+    )
+    spec_env_false = load_task_spec(t_env_false)
+    assert spec_env_false.resolve_allow_internet("agent", network_policy="task") is False
+    assert spec_env_false.resolve_allow_internet("verifier", network_policy="task") is False
+
+    t_fallback = _make_synthetic_multistep_task(
+        tmp_path / "c4_ver_false",
+        env_network_mode=None,
+        agent_network_mode=None,
+        verifier_network_mode=None,
+        env_allow_internet=None,
         verifier_allow_internet=False,
     )
     spec_fb = load_task_spec(t_fallback)
@@ -211,13 +248,66 @@ def test_network_mode_inheritance_and_resolve_allow_internet(tmp_path: Path) -> 
     assert spec_fb.resolve_allow_internet("agent", network_policy="task") is True
     assert spec_fb.resolve_allow_internet("verifier", network_policy="task") is False
 
-    # Case 5: invalid role or policy raises ValueError
+    # Case 5: Role-specific [verifier.environment].allow_internet MUST beat [environment].network_mode
+    t_ver_prec = _make_synthetic_multistep_task(
+        tmp_path / "c5_prec",
+        env_network_mode="public",
+        agent_network_mode=None,
+        verifier_network_mode=None,
+        env_allow_internet=None,
+        verifier_allow_internet=False,
+    )
+    spec_prec = load_task_spec(t_ver_prec)
+    assert spec_prec.resolve_allow_internet("agent", network_policy="task") is True
+    assert spec_prec.resolve_allow_internet("verifier", network_policy="task") is False
+
+    t_ver_prec_true = _make_synthetic_multistep_task(
+        tmp_path / "c5_prec_true",
+        env_network_mode="no-network",
+        agent_network_mode=None,
+        verifier_network_mode=None,
+        env_allow_internet=None,
+        verifier_allow_internet=True,
+    )
+    spec_prec_true = load_task_spec(t_ver_prec_true)
+    assert spec_prec_true.resolve_allow_internet("agent", network_policy="task") is False
+    assert spec_prec_true.resolve_allow_internet("verifier", network_policy="task") is True
+
+    # Case 6: Public duck-typed helpers match HarborTaskSpec directly
+    from types import SimpleNamespace
+
+    duck_omitted = SimpleNamespace(
+        environment=SimpleNamespace(network_mode=None, allow_internet=None),
+        agent=SimpleNamespace(network_mode=None),
+        verifier=SimpleNamespace(environment=SimpleNamespace(network_mode=None, allow_internet=False)),
+    )
+    assert resolve_spec_network_mode(duck_omitted, "agent") is None
+    assert resolve_spec_network_mode(duck_omitted, "verifier") is None
+    assert resolve_spec_allow_internet(duck_omitted, "agent") is True
+    assert resolve_spec_allow_internet(duck_omitted, "verifier") is False
+    assert resolve_spec_allow_internet(duck_omitted, "agent", network_policy="none") is False
+
+    duck_allowlist = SimpleNamespace(
+        environment=SimpleNamespace(network_mode="public"),
+        agent=SimpleNamespace(network_mode="allowlist"),
+        verifier=SimpleNamespace(environment=SimpleNamespace(network_mode="public")),
+    )
+    assert resolve_spec_network_mode(duck_allowlist, "agent") == "allowlist"
+    assert resolve_spec_network_mode(duck_allowlist, "verifier") == "public"
+    assert resolve_spec_allow_internet(duck_allowlist, "agent", network_policy="task") is False
+    assert resolve_spec_allow_internet(duck_allowlist, "verifier", network_policy="task") is True
+
+    # Case 7: invalid role or policy raises ValueError
     with pytest.raises(ValueError, match="unsupported role"):
         spec.effective_network_mode("worker")
     with pytest.raises(ValueError, match="unsupported role"):
         spec.resolve_allow_internet("worker")
     with pytest.raises(ValueError, match="unsupported network_policy"):
         spec.resolve_allow_internet("agent", network_policy="allowlist")
+    with pytest.raises(ValueError, match="unsupported role"):
+        resolve_spec_network_mode(duck_omitted, "worker")
+    with pytest.raises(ValueError, match="unsupported network_policy"):
+        resolve_spec_allow_internet(duck_omitted, "agent", network_policy="invalid")
 
 
 def test_step_lookup_helpers_ergonomic_and_unambiguous(tmp_path: Path) -> None:
@@ -279,14 +369,17 @@ def test_parse_all_69_multi_step_swe_tasks() -> None:
     assert py_pkg.agent.network_mode is None
     assert py_pkg.agent_network_mode == "public"
     assert py_pkg.verifier_network_mode == "public"
-    assert py_pkg.resolve_allow_internet("agent") is False
+    assert py_pkg.resolve_allow_internet("agent") is True
+    assert py_pkg.resolve_allow_internet("verifier") is True
+    assert py_pkg.resolve_allow_internet("agent", network_policy="none") is False
     assert py_pkg.resolve_allow_internet("agent", network_policy="task") is True
 
     arrow = parsed["arrow-parquet-column-simd"]
     assert arrow.agent.network_mode == "allowlist"
     assert arrow.agent_network_mode == "allowlist"
     assert arrow.verifier_network_mode == "public"
-    assert arrow.resolve_allow_internet("agent", network_policy="task") is True
+    assert arrow.resolve_allow_internet("agent", network_policy="task") is False
+    assert arrow.resolve_allow_internet("verifier", network_policy="task") is True
 
     css = parsed["css-layout-engine-chain"]
     assert css.agent.network_mode == "no-network"
@@ -300,6 +393,49 @@ def test_parse_all_69_multi_step_swe_tasks() -> None:
     assert go_chain.verifier_network_mode == "no-network"
     assert go_chain.resolve_allow_internet("agent", network_policy="task") is False
     assert go_chain.resolve_allow_internet("verifier", network_policy="task") is False
+
+    avisynth = parsed["avisynthplus-video-filters-simd"]
+    assert avisynth.agent_network_mode == "allowlist"
+    assert avisynth.verifier_network_mode == "no-network"
+    assert avisynth.resolve_allow_internet("agent", network_policy="task") is False
+    assert avisynth.resolve_allow_internet("verifier", network_policy="task") is False
+
+    # Aggregate distribution across all 69 Multi-step-SWE chains under default policy="task"
+    agent_true = sum(1 for s in parsed.values() if s.resolve_allow_internet("agent"))
+    ver_true = sum(1 for s in parsed.values() if s.resolve_allow_internet("verifier"))
+    assert agent_true == 13
+    assert ver_true == 63
+
+
+@pytest.mark.skipif(not TB4_TASKS_ROOT.is_dir(), reason="terminal-bench repo not present")
+def test_resolve_all_51_tb4_tasks_readonly() -> None:
+    task_dirs = sorted(p for p in TB4_TASKS_ROOT.iterdir() if p.is_dir() and (p / "task.toml").is_file())
+    assert len(task_dirs) == 51
+
+    parsed = {tdir.name: load_task_spec(tdir) for tdir in task_dirs}
+
+    # satb-audio-transcription omits network fields -> Harbor native default True for agent & verifier
+    satb = parsed["satb-audio-transcription"]
+    assert satb.agent_network_mode is None
+    assert satb.verifier_network_mode is None
+    assert satb.resolve_allow_internet("agent") is True
+    assert satb.resolve_allow_internet("verifier") is True
+    assert satb.resolve_allow_internet("agent", network_policy="none") is False
+    assert satb.resolve_allow_internet("verifier", allow_internet=False) is False
+
+    # lake-temp-glm & batched-eval-parity explicitly set [verifier.environment].allow_internet = false
+    for offline_ver_slug in ("lake-temp-glm", "batched-eval-parity"):
+        sp = parsed[offline_ver_slug]
+        assert sp.resolve_allow_internet("agent") is True
+        assert sp.resolve_allow_internet("verifier") is False
+        assert sp.resolve_allow_internet("verifier", allow_internet=True) is True
+
+    agent_true = sum(1 for s in parsed.values() if s.resolve_allow_internet("agent"))
+    ver_true = sum(1 for s in parsed.values() if s.resolve_allow_internet("verifier"))
+    ver_false = [slug for slug, s in sorted(parsed.items()) if not s.resolve_allow_internet("verifier")]
+    assert agent_true == 51
+    assert ver_true == 49
+    assert ver_false == ["batched-eval-parity", "lake-temp-glm"]
 
 
 # ---------------------------------------------------------------------------

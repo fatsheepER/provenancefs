@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from pf_plugins.harbor.adapter import HarborAdapter
-from pf_plugins.harbor.spec import VALID_NETWORK_POLICIES
+from pf_plugins.harbor.spec import DEFAULT_NETWORK_POLICY, VALID_NETWORK_POLICIES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,14 +36,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument(
         "--network-policy",
         choices=VALID_NETWORK_POLICIES,
-        default="none",
-        help="Container network policy: none (default offline), task (honor task.toml), or public.",
+        default=DEFAULT_NETWORK_POLICY,
+        help="Container network policy: task (default, honor task.toml), none (offline), or public.",
     )
     p_verify.add_argument(
         "--allow-internet",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Explicit override to enable container network access.",
+        help="Explicit override to enable (--allow-internet) or disable (--no-allow-internet) verifier network.",
     )
     p_verify.add_argument("--rebuild", action="store_true", help="Force rebuild of verifier image.")
 
@@ -64,14 +64,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_oracle.add_argument(
         "--network-policy",
         choices=VALID_NETWORK_POLICIES,
-        default="none",
-        help="Container network policy: none (default offline), task (honor task.toml), or public.",
+        default=DEFAULT_NETWORK_POLICY,
+        help="Container network policy: task (default, honor task.toml), none (offline), or public.",
     )
     p_oracle.add_argument(
         "--allow-internet",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
-        help="Explicit override to enable container network access.",
+        help="Explicit override to enable/disable network for BOTH agent and verifier containers.",
+    )
+    p_oracle.add_argument(
+        "--agent-allow-internet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicit override to enable/disable network for the agent container (wins over --allow-internet).",
+    )
+    p_oracle.add_argument(
+        "--verifier-allow-internet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicit override to enable/disable network for the verifier container (wins over --allow-internet).",
     )
     p_oracle.add_argument(
         "--max-steps",
@@ -115,6 +127,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 network_policy=args.network_policy,
                 allow_internet=args.allow_internet,
+                agent_allow_internet=args.agent_allow_internet,
+                verifier_allow_internet=args.verifier_allow_internet,
                 max_steps=args.max_steps,
                 rebuild=args.rebuild,
             )
@@ -139,6 +153,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_dir=args.output_dir,
             network_policy=args.network_policy,
             allow_internet=args.allow_internet,
+            agent_allow_internet=args.agent_allow_internet,
+            verifier_allow_internet=args.verifier_allow_internet,
             rebuild=args.rebuild,
         )
         payload = oracle_res.to_dict()

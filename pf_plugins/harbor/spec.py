@@ -13,6 +13,7 @@ DEFAULT_WORKDIR = "/app"
 DEFAULT_VERIFIER_MODE = "separate"
 VALID_NETWORK_MODES: tuple[str, ...] = ("no-network", "public", "allowlist")
 VALID_NETWORK_POLICIES: tuple[str, ...] = ("none", "task", "public")
+DEFAULT_NETWORK_POLICY = "task"
 
 
 def _normalize_network_mode(raw: Any) -> str | None:
@@ -20,6 +21,133 @@ def _normalize_network_mode(raw: Any) -> str | None:
         return None
     cleaned = str(raw).strip().lower()
     return cleaned or None
+
+
+def _network_mode_allows_internet(mode: str) -> bool:
+    """Map a normalized Harbor `network_mode` string to container internet access.
+
+    ProvenanceFS runs the LLM client on the host (not inside the container), so
+    `allowlist` (which in native Harbor exists solely to let an in-container harness
+    reach its inference API while blocking public internet) resolves to `False`.
+    """
+    return mode == "public"
+
+
+def resolve_spec_network_mode(spec: Any, role: str) -> str | None:
+    """Return declared effective `network_mode` for `role` on real or duck-typed specs."""
+    norm_role = role.strip().lower()
+    if norm_role not in ("agent", "verifier"):
+        raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
+
+    if isinstance(spec, HarborTaskSpec):
+        return spec.agent_network_mode if norm_role == "agent" else spec.verifier_network_mode
+
+    effective_fn = getattr(spec, "effective_network_mode", None)
+    if callable(effective_fn):
+        return _normalize_network_mode(effective_fn(norm_role))
+
+    env = getattr(spec, "environment", None)
+    env_mode = _normalize_network_mode(getattr(env, "network_mode", None)) if env is not None else None
+    if norm_role == "agent":
+        direct = _normalize_network_mode(getattr(spec, "agent_network_mode", None))
+        if direct is not None:
+            return direct
+        agent_cfg = getattr(spec, "agent", None)
+        agent_mode = _normalize_network_mode(getattr(agent_cfg, "network_mode", None)) if agent_cfg is not None else None
+        return agent_mode if agent_mode is not None else env_mode
+
+    direct = _normalize_network_mode(getattr(spec, "verifier_network_mode", None))
+    if direct is not None:
+        return direct
+    ver_cfg = getattr(spec, "verifier", None)
+    ver_env = getattr(ver_cfg, "environment", None) if ver_cfg is not None else None
+    ver_mode = _normalize_network_mode(getattr(ver_env, "network_mode", None)) if ver_env is not None else None
+    return ver_mode if ver_mode is not None else env_mode
+
+
+def resolve_spec_allow_internet(
+    spec: Any,
+    role: str,
+    *,
+    network_policy: str = DEFAULT_NETWORK_POLICY,
+    allow_internet: bool | None = None,
+) -> bool:
+    """Resolve effective Docker `allow_internet` boolean for `role` (`"agent"` or `"verifier"`).
+
+    Works identically on `HarborTaskSpec` and duck-typed `SimpleNamespace` test specs.
+
+    Contract:
+    - Explicit `allow_internet=True/False` always overrides `network_policy`.
+    - `network_policy="none"` keeps containers offline (`False`).
+    - `network_policy="public"` enables internet (`True`).
+    - `network_policy="task"` follows Harbor's native role-aware declarations with
+      `"public" -> True`, `"no-network" -> False`, `"allowlist" -> False`:
+      * `role == "agent"`: `[agent].network_mode` -> `[environment].network_mode`
+        -> `[environment].allow_internet` -> `True` (Harbor native default).
+      * `role == "verifier"`: `[verifier.environment].network_mode`
+        -> `[verifier.environment].allow_internet` -> `[environment].network_mode`
+        -> `[environment].allow_internet` -> `True` (Harbor native default).
+    """
+    norm_role = role.strip().lower()
+    if norm_role not in ("agent", "verifier"):
+        raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
+
+    norm_policy = network_policy.strip().lower()
+    if norm_policy not in VALID_NETWORK_POLICIES:
+        raise ValueError(
+            f"unsupported network_policy: {network_policy!r} (expected one of {VALID_NETWORK_POLICIES})"
+        )
+
+    if not isinstance(spec, HarborTaskSpec):
+        custom_resolver = getattr(spec, "resolve_allow_internet", None)
+        if callable(custom_resolver):
+            return bool(custom_resolver(norm_role, network_policy=norm_policy, allow_internet=allow_internet))
+
+    if allow_internet is not None:
+        return bool(allow_internet)
+    if norm_policy == "none":
+        return False
+    if norm_policy == "public":
+        return True
+
+    # network_policy == "task"
+    env = getattr(spec, "environment", None)
+    env_mode = _normalize_network_mode(getattr(env, "network_mode", None)) if env is not None else None
+    env_allow = getattr(env, "allow_internet", None) if env is not None else None
+
+    if norm_role == "agent":
+        agent_cfg = getattr(spec, "agent", None)
+        agent_mode = _normalize_network_mode(getattr(agent_cfg, "network_mode", None)) if agent_cfg is not None else None
+        if agent_mode is not None:
+            return _network_mode_allows_internet(agent_mode)
+        if not isinstance(spec, HarborTaskSpec):
+            direct_agent = _normalize_network_mode(getattr(spec, "agent_network_mode", None))
+            if direct_agent is not None:
+                return _network_mode_allows_internet(direct_agent)
+        if env_mode is not None:
+            return _network_mode_allows_internet(env_mode)
+        if env_allow is not None:
+            return bool(env_allow)
+        return True
+
+    # role == "verifier"
+    ver_cfg = getattr(spec, "verifier", None)
+    ver_env = getattr(ver_cfg, "environment", None) if ver_cfg is not None else None
+    ver_mode = _normalize_network_mode(getattr(ver_env, "network_mode", None)) if ver_env is not None else None
+    if ver_mode is not None:
+        return _network_mode_allows_internet(ver_mode)
+    ver_allow = getattr(ver_env, "allow_internet", None) if ver_env is not None else None
+    if ver_allow is not None:
+        return bool(ver_allow)
+    if not isinstance(spec, HarborTaskSpec):
+        direct_ver = _normalize_network_mode(getattr(spec, "verifier_network_mode", None))
+        if direct_ver is not None:
+            return _network_mode_allows_internet(direct_ver)
+    if env_mode is not None:
+        return _network_mode_allows_internet(env_mode)
+    if env_allow is not None:
+        return bool(env_allow)
+    return True
 
 _DOCKER_INSTRUCTION_RE = re.compile(r"^([A-Za-z]+)\s+(.*)$")
 _USERADD_UID_RE = re.compile(r"(?:--uid|-u)\s*=?\s*(\d+)")
@@ -564,50 +692,26 @@ class HarborTaskSpec:
         self,
         role: str,
         *,
-        network_policy: str = "none",
+        network_policy: str = DEFAULT_NETWORK_POLICY,
         allow_internet: bool | None = None,
     ) -> bool:
         """Resolve effective Docker `allow_internet` boolean for `role` (`"agent"` or `"verifier"`).
 
-        Safety contract:
+        Contract:
         - Explicit `allow_internet=True/False` always overrides `network_policy`.
-        - Default `network_policy="none"` keeps containers offline (`False`), even on `"public"` tasks.
+        - `network_policy="none"` keeps containers offline (`False`), even on `"public"` tasks.
         - `network_policy="public"` enables internet (`True`).
-        - `network_policy="task"` honors declared `network_mode`: `"public"` and `"allowlist"` -> `True`,
-          `"no-network"` -> `False`; if `network_mode` is undeclared, falls back to explicit
-          `allow_internet` on the role's `EnvironmentSpec` (or `False` when undeclared).
+        - Default `network_policy="task"` honors Harbor's native role-aware declarations:
+          `"public" -> True`, `"no-network" -> False`, `"allowlist" -> False` (host-driven LLM);
+          role-specific overrides take precedence over `[environment]`, and omitted fields default
+          to `True` (Harbor's native default).
         """
-        norm_role = role.strip().lower()
-        if norm_role not in ("agent", "verifier"):
-            raise ValueError(f"unsupported role for network resolution: {role!r} (expected 'agent' or 'verifier')")
-
-        norm_policy = network_policy.strip().lower()
-        if norm_policy not in VALID_NETWORK_POLICIES:
-            raise ValueError(
-                f"unsupported network_policy: {network_policy!r} (expected one of {VALID_NETWORK_POLICIES})"
-            )
-
-        if allow_internet is not None:
-            return bool(allow_internet)
-
-        if norm_policy == "none":
-            return False
-        if norm_policy == "public":
-            return True
-
-        # network_policy == "task"
-        mode = self.effective_network_mode(norm_role)
-        if mode in ("public", "allowlist"):
-            return True
-        if mode == "no-network":
-            return False
-        if mode is None:
-            if norm_role == "verifier":
-                if self.verifier.environment is not None and self.verifier.environment.allow_internet is not None:
-                    return bool(self.verifier.environment.allow_internet)
-                return bool(self.environment.allow_internet) if self.environment.allow_internet is not None else False
-            return bool(self.environment.allow_internet) if self.environment.allow_internet is not None else False
-        return False
+        return resolve_spec_allow_internet(
+            self,
+            role,
+            network_policy=network_policy,
+            allow_internet=allow_internet,
+        )
 
     def get_step(
         self,

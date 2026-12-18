@@ -36,6 +36,7 @@ from pf_plugins.harbor.docker import (
 )
 from pf_plugins.harbor.results import CtrfTestCase, VerificationResult, parse_step_detail, parse_verifier_logs
 from pf_plugins.harbor.spec import (
+    DEFAULT_NETWORK_POLICY,
     VALID_NETWORK_MODES,
     VALID_NETWORK_POLICIES,
     AgentSpec,
@@ -50,9 +51,12 @@ from pf_plugins.harbor.spec import (
     load_task_spec,
     parse_dockerfile,
     parse_task_toml,
+    resolve_spec_allow_internet,
+    resolve_spec_network_mode,
 )
 
 __all__ = [
+    "DEFAULT_NETWORK_POLICY",
     "VALID_NETWORK_MODES",
     "VALID_NETWORK_POLICIES",
     "AgentContainer",
@@ -96,6 +100,8 @@ __all__ = [
     "parse_step_detail",
     "parse_task_toml",
     "parse_verifier_logs",
+    "resolve_spec_allow_internet",
+    "resolve_spec_network_mode",
     "snapshot_workspace_clean",
     "validate_workdir_artifacts",
     "verifier_image_tag",
