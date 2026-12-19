@@ -518,6 +518,20 @@ class ChainStateStore:
         val = entry.get("agent_wall_clock_ms")
         return max(0, int(val)) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
 
+    def record_step_cli_archive_integrity(
+        self,
+        step_index: int,
+        integrity: Mapping[str, Any],
+        *,
+        step_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a compact per-step RPC archive integrity summary on `steps/chain_state.json`."""
+        return self.update_step(
+            step_index,
+            step_name=step_name,
+            cli_archive_integrity=dict(integrity),
+        )
+
 
 __all__ = [
     "ChainStateStore",

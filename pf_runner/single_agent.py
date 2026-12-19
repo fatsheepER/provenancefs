@@ -1158,6 +1158,13 @@ class _SingleAgentRunner:
         pause_reason: PauseReason | None = None,
         ended_at: str | None = None,
     ) -> RunState:
+        cli_archive_integrity = (
+            self._cli_recorder.integrity_summary() if self._cli_recorder is not None else None
+        )
+        if self._cli_recorder is not None:
+            rec_warns = self._cli_recorder.integrity_warnings()
+            if rec_warns:
+                self._merge_warnings(rec_warns)
         with self._lock:
             worker_snap = self._worker_snapshot
             warnings = tuple(self._warnings)
@@ -1199,6 +1206,7 @@ class _SingleAgentRunner:
             resumed=self._resume_count > 0,
             resume_count=self._resume_count,
             hold_count=self._hold_count,
+            cli_archive_integrity=cli_archive_integrity,
         )
 
     def _current_host_runner_cpu_ms(self) -> int:
@@ -1884,6 +1892,7 @@ class _SingleAgentRunner:
                 worker_ids=(self.worker_id,),
                 step_index=init_cli_step,
             )
+            self._merge_warnings(self._cli_recorder.resume_warnings())
         else:
             self._cli_recorder = None
         mounted: MountedSession | None = None
@@ -2920,7 +2929,8 @@ class _SingleAgentRunner:
                     git_rpc_server = None
                 if self._cli_recorder is not None:
                     with contextlib.suppress(Exception):
-                        self._cli_recorder.close()
+                        self._cli_recorder.close(reason=pf_freeze_reason)
+                    self._merge_warnings(self._cli_recorder.integrity_warnings())
 
                 _cleanup_at_base_containers()
                 _reclaim_and_remove_agent_container()
@@ -4000,7 +4010,8 @@ class _SingleAgentRunner:
                         verifier_dur_ms = int(step_ver.duration_ms) if step_ver is not None else 0
                         if self._cli_recorder is not None:
                             with contextlib.suppress(Exception):
-                                self._cli_recorder.flush()
+                                self._cli_recorder.close_window(reason="step_complete")
+                            self._merge_warnings(self._cli_recorder.integrity_warnings())
                         acc = collect_step_accounting(
                             self.run_dir,
                             arm=self.config.arm,
@@ -4013,6 +4024,21 @@ class _SingleAgentRunner:
                             watermarks_start=wm_start,
                             watermarks_end=wm_end,
                         )
+                        if self._chain_state is not None and isinstance(acc.get("cost_timing"), dict):
+                            step_cov = acc["cost_timing"].get("cli_coverage")
+                            if isinstance(step_cov, dict):
+                                self._chain_state.record_step_cli_archive_integrity(
+                                    step.index,
+                                    {
+                                        "integrity_status": step_cov.get("integrity_status"),
+                                        "archive_protocol": step_cov.get("archive_protocol"),
+                                        "legacy_pre_7_6": bool(step_cov.get("legacy_pre_7_6", False)),
+                                        "observed_count": step_cov.get("observed_count"),
+                                        "trusted_total": step_cov.get("trusted_total"),
+                                        "gaps_count": int(step_cov.get("gaps_count") or 0),
+                                    },
+                                    step_name=step.name,
+                                )
 
                         step_record: dict[str, Any] = {
                             "step_index": int(step.index),
@@ -4211,7 +4237,8 @@ class _SingleAgentRunner:
                     git_rpc_server = None
                 if self._cli_recorder is not None:
                     with contextlib.suppress(Exception):
-                        self._cli_recorder.close()
+                        self._cli_recorder.close(reason=pf_freeze_reason)
+                    self._merge_warnings(self._cli_recorder.integrity_warnings())
 
                 _cleanup_at_base_containers()
                 _reclaim_and_remove_agent_container()

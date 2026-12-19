@@ -2059,6 +2059,15 @@ class MultiWorkerOrchestrator:
                 )
                 if extra_kwargs.get("step_index") is None and eff_step_index is not None:
                     extra_kwargs["step_index"] = eff_step_index
+        cli_archive_integrity = (
+            self._cli_recorder.integrity_summary() if self._cli_recorder is not None else None
+        )
+        if self._cli_recorder is not None:
+            rec_warns = self._cli_recorder.integrity_warnings()
+            if rec_warns:
+                self._merge_warnings(rec_warns)
+                with self._lock:
+                    warnings = tuple(self._warnings)
         return RunState(
             run_id=self.config.run_id,
             task_slug=self.spec.slug,
@@ -2091,6 +2100,7 @@ class MultiWorkerOrchestrator:
             resumed=self._resume_count > 0,
             resume_count=self._resume_count,
             hold_count=self._hold_count,
+            cli_archive_integrity=cli_archive_integrity,
             **extra_kwargs,
         )
 
@@ -4726,7 +4736,8 @@ class MultiWorkerOrchestrator:
                 self._runtime.checkpoint_state()
         if self._cli_recorder is not None:
             with contextlib.suppress(Exception):
-                self._cli_recorder.close()
+                self._cli_recorder.close(reason=freeze_reason)
+            self._merge_warnings(self._cli_recorder.integrity_warnings())
         if self.config.arm == Arm.PF:
             _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
         for wid in self.worker_ids:
@@ -4971,7 +4982,8 @@ class MultiWorkerOrchestrator:
             wm_end = cs_entry.get("watermarks_end") if isinstance(cs_entry, dict) else None
             if self._cli_recorder is not None:
                 with contextlib.suppress(Exception):
-                    self._cli_recorder.flush()
+                    self._cli_recorder.close_window(reason="step_manifest_mismatch")
+                self._merge_warnings(self._cli_recorder.integrity_warnings())
             acc = collect_step_accounting(
                 self.run_dir,
                 arm=self.config.arm,
@@ -5064,7 +5076,8 @@ class MultiWorkerOrchestrator:
         verifier_dur_ms = int(verification.duration_ms) if verification is not None else 0
         if self._cli_recorder is not None:
             with contextlib.suppress(Exception):
-                self._cli_recorder.flush()
+                self._cli_recorder.close_window(reason="step_complete")
+            self._merge_warnings(self._cli_recorder.integrity_warnings())
         acc = collect_step_accounting(
             self.run_dir,
             arm=self.config.arm,
@@ -5077,6 +5090,21 @@ class MultiWorkerOrchestrator:
             watermarks_start=wm_start,
             watermarks_end=wm_end,
         )
+        if self._chain_state is not None and isinstance(acc.get("cost_timing"), dict):
+            step_cov = acc["cost_timing"].get("cli_coverage")
+            if isinstance(step_cov, dict):
+                self._chain_state.record_step_cli_archive_integrity(
+                    step.index,
+                    {
+                        "integrity_status": step_cov.get("integrity_status"),
+                        "archive_protocol": step_cov.get("archive_protocol"),
+                        "legacy_pre_7_6": bool(step_cov.get("legacy_pre_7_6", False)),
+                        "observed_count": step_cov.get("observed_count"),
+                        "trusted_total": step_cov.get("trusted_total"),
+                        "gaps_count": int(step_cov.get("gaps_count") or 0),
+                    },
+                    step_name=step.name,
+                )
 
         step_record: dict[str, Any] = {
             "step_index": step.index,
@@ -6724,6 +6752,7 @@ class MultiWorkerOrchestrator:
                 worker_ids=self.worker_ids,
                 step_index=cli_init_step,
             )
+            self._merge_warnings(self._cli_recorder.resume_warnings())
 
             if isinstance(self._board, FreeCollabBoardService):
                 self._effective_protocol = BoardProtocol.FREE_COLLAB
@@ -7321,7 +7350,8 @@ class MultiWorkerOrchestrator:
                 self._runtime.close()
             if self._cli_recorder is not None:
                 with contextlib.suppress(Exception):
-                    self._cli_recorder.close()
+                    self._cli_recorder.close(reason=freeze_reason)
+                self._merge_warnings(self._cli_recorder.integrity_warnings())
 
             # 6. Determine terminal/paused RunStatus and normalize worker snapshots (never leave "running").
             # Capture `agent_wall_clock_ms` right alongside `ended_at` BEFORE Harbor verifier runs

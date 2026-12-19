@@ -46,6 +46,13 @@ CLI_MEASUREMENT_SOURCE_HOST_RPC = "host_rpc_evidence"
 CLI_MEASUREMENT_SOURCE_LEGACY = "legacy_shell_receipt_heuristic"
 CLI_EXEC_EVENT_KIND = "cli_rpc_exec"
 CLI_EXEC_META_EVENT_KIND = "cli_exec_meta"
+CLI_EXEC_WINDOW_EVENT_KIND = "cli_exec_window"
+CLI_EXEC_GAP_EVENT_KIND = "cli_exec_gap"
+CLI_ARCHIVE_STATE_FILENAME = "cli_archive_state.json"
+CLI_ARCHIVE_SCHEMA_VERSION = "pf.cli_archive.v1"
+CLI_ARCHIVE_PROTOCOL_WINDOWED = "windowed.v1"
+CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED = "legacy_pre_7_6"
+CLI_ARCHIVE_PROTOCOL_LEGACY_HEURISTIC = "legacy_heuristic"
 CLI_EXEC_UNCOVERED_SCOPE: tuple[str, ...] = (
     "native_binary_bypassing_shim",
     "client_local_fast_path",
@@ -184,6 +191,14 @@ class CliExecResult(StrEnum):
     CANCELLED = "cancelled"
     ERROR = "error"
     NO_RESPONSE = "no_response"
+
+
+class CliArchiveIntegrityStatus(StrEnum):
+    """Integrity status for host RPC CLI execution archives (TB4-R3-7.6)."""
+
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+    UNKNOWN = "unknown"
 
 
 class RunMode(StrEnum):
@@ -792,6 +807,7 @@ class RunState:
     resumed: bool = False
     resume_count: int = 0
     hold_count: int = 0
+    cli_archive_integrity: dict[str, Any] | None = None
     schema_version: str = RUN_STATE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -881,6 +897,8 @@ class RunState:
             payload["resume_count"] = self.resume_count
         if self.hold_count > 0:
             payload["hold_count"] = self.hold_count
+        if isinstance(self.cli_archive_integrity, dict) and self.cli_archive_integrity:
+            payload["cli_archive_integrity"] = dict(self.cli_archive_integrity)
         return payload
 
     def to_json(self) -> str:
@@ -942,6 +960,11 @@ class RunState:
             resumed=bool(data.get("resumed", False)),
             resume_count=int(data.get("resume_count", 0)),
             hold_count=int(data.get("hold_count", 0)),
+            cli_archive_integrity=(
+                dict(data["cli_archive_integrity"])
+                if isinstance(data.get("cli_archive_integrity"), dict)
+                else None
+            ),
         )
 
     @classmethod

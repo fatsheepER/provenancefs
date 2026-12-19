@@ -29,9 +29,15 @@ from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
     BOARD_SCHEMA_VERSION_V2,
+    CLI_ARCHIVE_PROTOCOL_LEGACY_HEURISTIC,
+    CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED,
+    CLI_ARCHIVE_PROTOCOL_WINDOWED,
+    CLI_ARCHIVE_STATE_FILENAME,
     CLI_EXEC_EVENT_KIND,
+    CLI_EXEC_GAP_EVENT_KIND,
     CLI_EXEC_META_EVENT_KIND,
     CLI_EXEC_UNCOVERED_SCOPE,
+    CLI_EXEC_WINDOW_EVENT_KIND,
     CLI_LEGACY_HEURISTIC_FIELDS,
     CLI_MEASUREMENT_LEGACY_VERSION,
     CLI_MEASUREMENT_SCHEMA_VERSION,
@@ -42,6 +48,7 @@ from pf_runner.contracts import (
     WORKERS_DIRNAME,
     Arm,
     BoardProtocol,
+    CliArchiveIntegrityStatus,
     CliExecResult,
     IntegrityWarning,
     RunKind,
@@ -716,6 +723,12 @@ def deduplicate_cli_exec_events(
             "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
             "schema_version": str(raw.get("schema_version") or CLI_MEASUREMENT_SCHEMA_VERSION),
         }
+        raw_wid = raw.get("window_id")
+        if isinstance(raw_wid, str) and raw_wid.strip():
+            normalized["window_id"] = raw_wid.strip()
+        raw_seg = raw.get("segment_id")
+        if isinstance(raw_seg, str) and raw_seg.strip():
+            normalized["segment_id"] = raw_seg.strip()
 
         if inv_id not in by_id:
             ordered_ids.append(inv_id)
@@ -750,42 +763,87 @@ def deduplicate_cli_exec_events(
     return out
 
 
+def _load_archive_state_from_db_path(db_path: Path) -> dict[str, Any]:
+    """Best-effort read-only lookup of sibling `<run_dir>/cli_archive_state.json` from a worker DB path."""
+    with contextlib.suppress(OSError, ValueError):
+        if db_path.parent.parent.name == WORKERS_DIRNAME:
+            cand = db_path.parent.parent.parent / CLI_ARCHIVE_STATE_FILENAME
+            if cand.is_file():
+                parsed = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    return parsed
+    return {}
+
+
+def _merge_window_record(prev: Mapping[str, Any] | None, incoming: Mapping[str, Any]) -> dict[str, Any]:
+    merged = dict(prev) if isinstance(prev, Mapping) else {}
+    prev_state = str(merged.get("state") or "")
+    inc_state = str(incoming.get("state") or "")
+    if prev_state in ("closed", "closed_incomplete") and inc_state == "open":
+        for k, v in incoming.items():
+            merged.setdefault(k, v)
+    elif prev_state == "closed_incomplete" and inc_state == "closed":
+        # Never allow a later clean record to overwrite a recorded incomplete close.
+        for k, v in incoming.items():
+            merged.setdefault(k, v)
+    else:
+        merged.update(incoming)
+    return merged
+
+
 def collect_cli_execution_evidence(
     conn: sqlite3.Connection,
     *,
     worker_id: str,
     step_index: int | None = None,
+    archive_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Read real host RPC CLI execution evidence (`cli_rpc_exec` + `cli_exec_meta`) from `session.sqlite3`."""
+    """Read real host RPC CLI execution evidence (`cli_rpc_exec`, `cli_exec_window`, `cli_exec_gap`, `cli_exec_meta`)."""
     evidence: dict[str, Any] = {
         "has_real_evidence": False,
         "has_meta": False,
         "source": CLI_MEASUREMENT_SOURCE_LEGACY,
         "version": CLI_MEASUREMENT_LEGACY_VERSION,
         "legacy": True,
+        "legacy_pre_7_6": True,
+        "archive_protocol": CLI_ARCHIVE_PROTOCOL_LEGACY_HEURISTIC,
+        "integrity_status": str(CliArchiveIntegrityStatus.UNKNOWN),
         "invocations": [],
         "cli_calls_by_family": {},
         "cli_exec_ms_by_family": {},
+        "observed_calls_by_family": {},
+        "observed_exec_ms_by_family": {},
         "result_counts_by_family": {},
+        "observed_count": 0,
         "observed_total_count": 0,
+        "trusted_total": None,
         "expected_total_count": None,
         "write_failures": 0,
         "last_error": None,
+        "windows_total": 0,
+        "windows_closed": 0,
+        "windows_unclosed": 0,
+        "windows_incomplete": 0,
+        "gaps_count": 0,
+        "gaps": [],
         "coverage_complete": False,
         "warnings": [],
     }
-    if not _has_table(conn, "events"):
-        return evidence
-
-    ev_cols = _table_columns(conn, "events")
+    has_events_tbl = _has_table(conn, "events")
+    ev_cols = _table_columns(conn, "events") if has_events_tbl else set()
     has_step_col = "step_index" in ev_cols
     sel_step = "step_index" if has_step_col else "NULL AS step_index"
 
-    meta_rows = conn.execute(
-        f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
-        (CLI_EXEC_META_EVENT_KIND,),
-    ).fetchall()
+    meta_rows = (
+        conn.execute(
+            f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
+            (CLI_EXEC_META_EVENT_KIND,),
+        ).fetchall()
+        if has_events_tbl
+        else []
+    )
     has_meta = False
+    has_legacy_meta = False
     write_failures = 0
     expected_total_count: int | None = None
     last_error: str | None = None
@@ -799,6 +857,8 @@ def collect_cli_execution_evidence(
                 continue
             if d.get("source") == CLI_MEASUREMENT_SOURCE_HOST_RPC:
                 has_meta = True
+                if d.get("archive_protocol") != CLI_ARCHIVE_PROTOCOL_WINDOWED:
+                    has_legacy_meta = True
             wf = d.get("write_failures")
             if isinstance(wf, int) and not isinstance(wf, bool):
                 write_failures = max(write_failures, wf)
@@ -808,10 +868,80 @@ def collect_cli_execution_evidence(
             if isinstance(d.get("last_error"), str) and d["last_error"]:
                 last_error = d["last_error"]
 
-    exec_rows = conn.execute(
-        f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
-        (CLI_EXEC_EVENT_KIND,),
-    ).fetchall()
+    # Collect windowed markers from SQLite AND optional sibling `cli_archive_state.json`.
+    all_windows: dict[str, dict[str, Any]] = {}
+    if has_events_tbl:
+        win_rows = conn.execute(
+            f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
+            (CLI_EXEC_WINDOW_EVENT_KIND,),
+        ).fetchall()
+        for wr in win_rows:
+            raw_d = wr[0]
+            if not isinstance(raw_d, str) or not raw_d:
+                continue
+            with contextlib.suppress(ValueError):
+                wd = json.loads(raw_d)
+                if isinstance(wd, dict) and wd.get("window_id"):
+                    w_id = str(wd["window_id"])
+                    if wd.get("step_index") is None and wr[1] is not None:
+                        wd = {**wd, "step_index": int(wr[1])}
+                    all_windows[w_id] = _merge_window_record(all_windows.get(w_id), wd)
+
+    if isinstance(archive_state, Mapping) and isinstance(archive_state.get("windows"), Mapping):
+        for w_id, raw_w in archive_state["windows"].items():
+            if not isinstance(raw_w, Mapping):
+                continue
+            w_worker = str(raw_w.get("worker_id") or "")
+            if w_worker != worker_id:
+                continue
+            all_windows[str(w_id)] = _merge_window_record(all_windows.get(str(w_id)), raw_w)
+
+    # Collect persistent gaps from SQLite AND optional `cli_archive_state.json` (never dropped!).
+    all_gaps_by_id: dict[str, dict[str, Any]] = {}
+    anon_gaps: list[dict[str, Any]] = []
+    if has_events_tbl:
+        gap_rows = conn.execute(
+            f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
+            (CLI_EXEC_GAP_EVENT_KIND,),
+        ).fetchall()
+        for gr in gap_rows:
+            raw_d = gr[0]
+            if not isinstance(raw_d, str) or not raw_d:
+                continue
+            with contextlib.suppress(ValueError):
+                gd = json.loads(raw_d)
+                if isinstance(gd, dict) and gd.get("code"):
+                    if gd.get("step_index") is None and gr[1] is not None:
+                        gd = {**gd, "step_index": int(gr[1])}
+                    gid = str(gd.get("gap_id") or "")
+                    if gid:
+                        all_gaps_by_id.setdefault(gid, gd)
+                    else:
+                        anon_gaps.append(gd)
+
+    if isinstance(archive_state, Mapping) and isinstance(archive_state.get("gaps"), Sequence):
+        for raw_g in archive_state["gaps"]:
+            if not isinstance(raw_g, Mapping) or not raw_g.get("code"):
+                continue
+            g_worker = raw_g.get("worker_id")
+            if g_worker is not None and str(g_worker) != "" and str(g_worker) != worker_id:
+                continue
+            gd = dict(raw_g)
+            gid = str(gd.get("gap_id") or "")
+            if gid:
+                all_gaps_by_id.setdefault(gid, gd)
+            else:
+                anon_gaps.append(gd)
+    all_gaps = [*all_gaps_by_id.values(), *anon_gaps]
+
+    exec_rows = (
+        conn.execute(
+            f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
+            (CLI_EXEC_EVENT_KIND,),
+        ).fetchall()
+        if has_events_tbl
+        else []
+    )
     all_raw: list[dict[str, Any]] = []
     for er in exec_rows:
         raw_d = er[0]
@@ -828,19 +958,35 @@ def collect_cli_execution_evidence(
 
     all_dedup = deduplicate_cli_exec_events(all_raw)
     observed_total_count = len(all_dedup)
-    has_real = has_meta or observed_total_count > 0
+    has_any_windows = bool(all_windows)
+    has_real = bool(has_meta or observed_total_count > 0 or has_any_windows or all_gaps)
 
     if not has_real:
         return evidence
 
     if step_index is not None:
         scoped = [rec for rec in all_dedup if rec.get("step_index") == int(step_index)]
+        scoped_windows = [w for w in all_windows.values() if w.get("step_index") == int(step_index)]
+        scoped_gaps = [
+            g
+            for g in all_gaps
+            if g.get("step_index") == int(step_index)
+            or (g.get("step_index") is None and g.get("window_id") is None)
+        ]
     else:
         scoped = all_dedup
+        scoped_windows = list(all_windows.values())
+        scoped_gaps = list(all_gaps)
 
+    observed_count = len(scoped)
     calls_by_family: dict[str, int] = {}
     exec_ms_by_family: dict[str, int] = {}
     result_counts_by_family: dict[str, dict[str, int]] = {}
+    observed_by_window: dict[str, int] = {}
+    for rec in all_dedup:
+        rw = rec.get("window_id")
+        if isinstance(rw, str) and rw:
+            observed_by_window[rw] = observed_by_window.get(rw, 0) + 1
     for rec in scoped:
         fam = str(rec["family"])
         res = str(rec["result"])
@@ -850,33 +996,198 @@ def collect_cli_execution_evidence(
         fam_res[res] = fam_res.get(res, 0) + 1
 
     warnings: list[IntegrityWarning] = []
-    if write_failures > 0:
-        warnings.append(
-            IntegrityWarning(
-                code="cli_exec_recorder_write_failure",
-                message=(
-                    f"worker {worker_id}: host CLI execution recorder reported {write_failures} write failure(s) "
-                    f"({last_error or 'unknown'}); leaving uncovered CLI totals null."
-                ),
-                expected="0",
-                actual=str(write_failures),
-            )
-        )
-    mismatch = expected_total_count is not None and observed_total_count < expected_total_count
-    if mismatch:
-        warnings.append(
-            IntegrityWarning(
-                code="cli_exec_missing_records",
-                message=(
-                    f"worker {worker_id}: expected {expected_total_count} CLI RPC execution record(s) "
-                    f"but observed {observed_total_count}; leaving uncovered CLI totals null."
-                ),
-                expected=str(expected_total_count),
-                actual=str(observed_total_count),
-            )
+    seen_warn_keys: set[tuple[str, str]] = set()
+
+    def _add_warn(
+        code: str,
+        message: str,
+        expected: str | None = None,
+        actual: str | None = None,
+    ) -> None:
+        k = (code, message)
+        if k not in seen_warn_keys:
+            seen_warn_keys.add(k)
+            warnings.append(IntegrityWarning(code=code, message=message, expected=expected, actual=actual))
+
+    # Track `(code, window_id)` already covered by persisted gaps to avoid duplicate warnings.
+    persisted_gap_keys: set[tuple[str, str]] = set()
+    for g in scoped_gaps:
+        g_code = str(g.get("code") or "cli_exec_archive_gap")
+        g_wid = str(g.get("window_id") or "")
+        if g_wid:
+            persisted_gap_keys.add((g_code, g_wid))
+        _add_warn(
+            g_code,
+            str(g.get("message") or f"worker {worker_id}: persistent CLI archive gap recorded."),
+            expected=g.get("expected"),
+            actual=g.get("actual"),
         )
 
-    coverage_complete = write_failures == 0 and not mismatch
+    # Audit every window in scope.
+    windows_closed = 0
+    windows_unclosed = 0
+    windows_incomplete = 0
+    window_write_failures = 0
+    has_contradiction = False
+
+    for w in scoped_windows:
+        w_id = str(w.get("window_id") or "")
+        w_state = str(w.get("state") or "")
+        w_clean = bool(w.get("clean_close", False))
+        w_wf = int(w.get("write_failures") or 0)
+        w_timeout = bool(w.get("drain_timed_out", False))
+        w_inflight = int(w.get("in_flight_at_close") or 0)
+        window_write_failures += w_wf
+        if w_state == "open":
+            windows_unclosed += 1
+            if ("cli_exec_unclosed_window", w_id) not in persisted_gap_keys:
+                _add_warn(
+                    "cli_exec_unclosed_window",
+                    (
+                        f"worker {worker_id}: archive window {w_id} (step={w.get('step_index')}) was opened "
+                        f"and never closed cleanly; observed={observed_by_window.get(w_id, 0)}, trusted total null."
+                    ),
+                    expected="closed",
+                    actual="open",
+                )
+        elif w_state != "closed" or not w_clean or w_timeout or w_inflight > 0 or w_wf > 0:
+            windows_incomplete += 1
+            code = (
+                "cli_exec_drain_timeout"
+                if w_timeout
+                else ("cli_exec_recorder_write_failure" if w_wf > 0 else "cli_exec_incomplete_window")
+            )
+            if (code, w_id) not in persisted_gap_keys:
+                _add_warn(
+                    code,
+                    (
+                        f"worker {worker_id}: archive window {w_id} closed incompletely "
+                        f"(state={w_state}, write_failures={w_wf}, drain_timed_out={w_timeout}, "
+                        f"in_flight={w_inflight}); leaving trusted CLI total null."
+                    ),
+                    expected="clean_close",
+                    actual=w_state or "incomplete",
+                )
+        else:
+            windows_closed += 1
+            claimed_committed = int(w.get("committed_count") or 0)
+            w_obs = observed_by_window.get(w_id, 0)
+            if claimed_committed > 0 and w_obs < claimed_committed:
+                has_contradiction = True
+                if ("cli_exec_missing_records", w_id) not in persisted_gap_keys and (
+                    "cli_exec_consistency_contradiction",
+                    w_id,
+                ) not in persisted_gap_keys:
+                    _add_warn(
+                        "cli_exec_missing_records",
+                        (
+                            f"worker {worker_id}: closed window {w_id} committed {claimed_committed} RPC(s) "
+                            f"but SQLite contains only {w_obs}; leaving trusted CLI total null."
+                        ),
+                        expected=str(claimed_committed),
+                        actual=str(w_obs),
+                    )
+            elif w_obs > claimed_committed:
+                has_contradiction = True
+                if ("cli_exec_late_after_close", w_id) not in persisted_gap_keys:
+                    _add_warn(
+                        "cli_exec_late_after_close",
+                        (
+                            f"worker {worker_id}: closed window {w_id} committed {claimed_committed} RPC(s) "
+                            f"but SQLite contains {w_obs} (post-close write); leaving trusted CLI total null."
+                        ),
+                        expected=str(claimed_committed),
+                        actual=str(w_obs),
+                    )
+
+    # Check if any scoped RPC references an unknown window_id (contradiction).
+    for rec in scoped:
+        rw = rec.get("window_id")
+        if isinstance(rw, str) and rw and rw not in all_windows:
+            has_contradiction = True
+            if ("cli_exec_consistency_contradiction", rw) not in persisted_gap_keys:
+                _add_warn(
+                    "cli_exec_consistency_contradiction",
+                    (
+                        f"worker {worker_id}: CLI RPC {rec.get('invocation_id')} references unknown/unclosed "
+                        f"window_id={rw}; leaving trusted CLI total null."
+                    ),
+                    expected="closed_window_record",
+                    actual="missing_window_record",
+                )
+
+    eff_write_failures = max(write_failures, window_write_failures) if step_index is None else window_write_failures
+    if eff_write_failures > 0:
+        _add_warn(
+            "cli_exec_recorder_write_failure",
+            (
+                f"worker {worker_id}: host CLI execution recorder reported {eff_write_failures} write failure(s) "
+                f"({last_error or 'unknown'}); leaving uncovered CLI totals null."
+            ),
+            expected="0",
+            actual=str(eff_write_failures),
+        )
+
+    mismatch = (
+        step_index is None
+        and expected_total_count is not None
+        and observed_total_count < expected_total_count
+    )
+    if mismatch:
+        _add_warn(
+            "cli_exec_missing_records",
+            (
+                f"worker {worker_id}: expected {expected_total_count} CLI RPC execution record(s) "
+                f"but observed {observed_total_count}; leaving uncovered CLI totals null."
+            ),
+            expected=str(expected_total_count),
+            actual=str(observed_total_count),
+        )
+
+    archive_legacy_flag = bool(isinstance(archive_state, Mapping) and archive_state.get("legacy_pre_7_6"))
+    legacy_pre_7_6 = bool(
+        archive_legacy_flag or ((has_legacy_meta or has_meta or observed_total_count > 0) and not has_any_windows)
+    )
+    archive_protocol = (
+        CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED if legacy_pre_7_6 else CLI_ARCHIVE_PROTOCOL_WINDOWED
+    )
+
+    has_incomplete_reason = bool(
+        windows_unclosed > 0
+        or windows_incomplete > 0
+        or scoped_gaps
+        or eff_write_failures > 0
+        or mismatch
+        or has_contradiction
+    )
+    if has_incomplete_reason:
+        integrity_status = str(CliArchiveIntegrityStatus.INCOMPLETE)
+        trusted_total: int | None = None
+        coverage_complete = False
+    elif legacy_pre_7_6:
+        integrity_status = str(CliArchiveIntegrityStatus.UNKNOWN)
+        trusted_total = None
+        coverage_complete = False
+        _add_warn(
+            "cli_exec_legacy_pre_7_6_unwindowed",
+            (
+                f"worker {worker_id}: legacy pre-TB4-R3-7.6 host RPC archive lacks open/close window markers; "
+                f"preserving observed_count={observed_count} while leaving trusted_total null (integrity=unknown)."
+            ),
+            expected=CLI_ARCHIVE_PROTOCOL_WINDOWED,
+            actual=CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED,
+        )
+    elif windows_closed > 0:
+        integrity_status = str(CliArchiveIntegrityStatus.COMPLETE)
+        trusted_total = observed_count
+        coverage_complete = True
+    else:
+        integrity_status = str(CliArchiveIntegrityStatus.UNKNOWN)
+        trusted_total = None
+        coverage_complete = False
+
+    sorted_calls = dict(sorted(calls_by_family.items()))
+    sorted_ms = dict(sorted(exec_ms_by_family.items()))
     evidence.update(
         {
             "has_real_evidence": True,
@@ -884,16 +1195,29 @@ def collect_cli_execution_evidence(
             "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
             "version": CLI_MEASUREMENT_SCHEMA_VERSION,
             "legacy": False,
+            "legacy_pre_7_6": legacy_pre_7_6,
+            "archive_protocol": archive_protocol,
+            "integrity_status": integrity_status,
             "invocations": scoped,
-            "cli_calls_by_family": dict(sorted(calls_by_family.items())),
-            "cli_exec_ms_by_family": dict(sorted(exec_ms_by_family.items())),
+            "cli_calls_by_family": sorted_calls,
+            "cli_exec_ms_by_family": sorted_ms,
+            "observed_calls_by_family": sorted_calls,
+            "observed_exec_ms_by_family": sorted_ms,
             "result_counts_by_family": {
                 k: dict(sorted(v.items())) for k, v in sorted(result_counts_by_family.items())
             },
+            "observed_count": observed_count,
             "observed_total_count": observed_total_count,
+            "trusted_total": trusted_total,
             "expected_total_count": expected_total_count,
-            "write_failures": write_failures,
+            "write_failures": eff_write_failures,
             "last_error": last_error,
+            "windows_total": len(scoped_windows),
+            "windows_closed": windows_closed,
+            "windows_unclosed": windows_unclosed,
+            "windows_incomplete": windows_incomplete,
+            "gaps_count": len(scoped_gaps),
+            "gaps": [dict(g) for g in scoped_gaps],
             "coverage_complete": coverage_complete,
             "warnings": warnings,
         }
@@ -912,8 +1236,12 @@ def collect_session_traceability(
     worker_id: str,
     step_index: int | None = None,
     force_host_rpc_mode: bool = False,
+    archive_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Collect deterministic input, receipt, tool-timing, and CLI-invocation anchors for one worker."""
+    resolved_archive_state = (
+        archive_state if archive_state is not None else _load_archive_state_from_db_path(db_path)
+    )
     result: dict[str, Any] = {
         "worker_id": worker_id,
         "db_path": f"{WORKERS_DIRNAME}/{worker_id}/{db_path.name}",
@@ -946,6 +1274,17 @@ def collect_session_traceability(
         "cli_coverage": {
             "status": "missing" if force_host_rpc_mode else "legacy_heuristic",
             "complete": False,
+            "integrity_status": str(CliArchiveIntegrityStatus.UNKNOWN),
+            "archive_protocol": (
+                CLI_ARCHIVE_PROTOCOL_WINDOWED if force_host_rpc_mode else CLI_ARCHIVE_PROTOCOL_LEGACY_HEURISTIC
+            ),
+            "legacy_pre_7_6": not force_host_rpc_mode,
+            "observed_count": 0,
+            "observed_total_count": 0,
+            "trusted_total": None,
+            "total": None,
+            "observed_calls_by_family": {},
+            "observed_exec_ms_by_family": {},
             "source": (
                 CLI_MEASUREMENT_SOURCE_HOST_RPC if force_host_rpc_mode else CLI_MEASUREMENT_SOURCE_LEGACY
             ),
@@ -953,6 +1292,12 @@ def collect_session_traceability(
                 CLI_MEASUREMENT_SCHEMA_VERSION if force_host_rpc_mode else CLI_MEASUREMENT_LEGACY_VERSION
             ),
             "legacy": not force_host_rpc_mode,
+            "windows_total": 0,
+            "windows_closed": 0,
+            "windows_unclosed": 0,
+            "windows_incomplete": 0,
+            "gaps_count": 0,
+            "gaps": [],
             "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
             "result_counts_by_family": {},
         },
@@ -976,7 +1321,12 @@ def collect_session_traceability(
         return result
 
     try:
-        cli_ev = collect_cli_execution_evidence(conn, worker_id=worker_id, step_index=step_index)
+        cli_ev = collect_cli_execution_evidence(
+            conn,
+            worker_id=worker_id,
+            step_index=step_index,
+            archive_state=resolved_archive_state,
+        )
         use_host_rpc = bool(cli_ev["has_real_evidence"] or force_host_rpc_mode)
 
         logical_id_to_turn: dict[str, int] = {}
@@ -1248,18 +1598,41 @@ def collect_session_traceability(
             result["cli_coverage"] = {
                 "status": status_label,
                 "complete": coverage_ok,
+                "integrity_status": (
+                    cli_ev["integrity_status"]
+                    if cli_ev["has_real_evidence"]
+                    else str(CliArchiveIntegrityStatus.UNKNOWN)
+                ),
+                "archive_protocol": (
+                    cli_ev["archive_protocol"]
+                    if cli_ev["has_real_evidence"]
+                    else CLI_ARCHIVE_PROTOCOL_WINDOWED
+                ),
+                "legacy_pre_7_6": bool(cli_ev["legacy_pre_7_6"]) if cli_ev["has_real_evidence"] else False,
                 "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
                 "version": CLI_MEASUREMENT_SCHEMA_VERSION,
                 "legacy": False,
+                "observed_count": int(cli_ev["observed_count"]),
                 "observed_total_count": int(cli_ev["observed_total_count"]),
+                "trusted_total": cli_ev["trusted_total"] if coverage_ok else None,
+                "total": cli_ev["trusted_total"] if coverage_ok else None,
+                "observed_calls_by_family": dict(cli_ev["observed_calls_by_family"]),
+                "observed_exec_ms_by_family": dict(cli_ev["observed_exec_ms_by_family"]),
                 "expected_total_count": cli_ev["expected_total_count"],
                 "write_failures": int(cli_ev["write_failures"]),
                 "last_error": cli_ev["last_error"],
+                "windows_total": int(cli_ev["windows_total"]),
+                "windows_closed": int(cli_ev["windows_closed"]),
+                "windows_unclosed": int(cli_ev["windows_unclosed"]),
+                "windows_incomplete": int(cli_ev["windows_incomplete"]),
+                "gaps_count": int(cli_ev["gaps_count"]),
+                "gaps": list(cli_ev["gaps"]),
                 "result_counts_by_family": dict(cli_ev["result_counts_by_family"]),
                 "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
                 "subcommand_timing_excluded_from_tool_exec_ms_total": True,
             }
         else:
+            legacy_obs_count = len(result["cli_invocations"])
             result["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_LEGACY
             result["cli_measurement_version"] = CLI_MEASUREMENT_LEGACY_VERSION
             result["cli_measurement_legacy"] = True
@@ -1267,9 +1640,24 @@ def collect_session_traceability(
             result["cli_coverage"] = {
                 "status": "legacy_heuristic",
                 "complete": False,
+                "integrity_status": str(CliArchiveIntegrityStatus.UNKNOWN),
+                "archive_protocol": CLI_ARCHIVE_PROTOCOL_LEGACY_HEURISTIC,
+                "legacy_pre_7_6": True,
                 "source": CLI_MEASUREMENT_SOURCE_LEGACY,
                 "version": CLI_MEASUREMENT_LEGACY_VERSION,
                 "legacy": True,
+                "observed_count": legacy_obs_count,
+                "observed_total_count": legacy_obs_count,
+                "trusted_total": None,
+                "total": None,
+                "observed_calls_by_family": dict(result["cli_calls_by_family"] or {}),
+                "observed_exec_ms_by_family": dict(result["cli_exec_ms_by_family"] or {}),
+                "windows_total": 0,
+                "windows_closed": 0,
+                "windows_unclosed": 0,
+                "windows_incomplete": 0,
+                "gaps_count": 0,
+                "gaps": [],
                 "legacy_heuristic_fields": list(CLI_LEGACY_HEURISTIC_FIELDS),
                 "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
             }

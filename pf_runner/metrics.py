@@ -27,6 +27,9 @@ from pf_plugins.harbor.results import VerificationResult, parse_breakdown_json, 
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
     BOARD_SCHEMA_VERSION_V2,
+    CLI_ARCHIVE_PROTOCOL_LEGACY_HEURISTIC,
+    CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED,
+    CLI_ARCHIVE_PROTOCOL_WINDOWED,
     CLI_EXEC_UNCOVERED_SCOPE,
     CLI_LEGACY_HEURISTIC_FIELDS,
     CLI_MEASUREMENT_LEGACY_VERSION,
@@ -43,6 +46,7 @@ from pf_runner.contracts import (
     Arm,
     ArtifactFreshnessMetrics,
     BoardProtocol,
+    CliArchiveIntegrityStatus,
     CollaborationMetrics,
     CostTimingMetrics,
     IntegrityWarning,
@@ -57,7 +61,7 @@ from pf_runner.contracts import (
     load_run_config,
 )
 from pf_runner.git_runtime import GIT_EVENTS_FILENAME, GIT_STATE_DIRNAME
-from pf_runner.host_archive import SessionUsageSummary, summarize_session_usage
+from pf_runner.host_archive import SessionUsageSummary, load_cli_archive_state, summarize_session_usage
 from pf_runner.ledger import (
     collect_board_traceability,
     collect_pf_side_channel_evidence,
@@ -562,6 +566,7 @@ def _analyze_worker_session(
     worker_id: str = "",
     step_index: int | None = None,
     force_host_rpc_mode: bool = False,
+    archive_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {
         "usage": SessionUsageSummary(),
@@ -697,6 +702,7 @@ def _analyze_worker_session(
         worker_id=worker_id or db_path.parent.name,
         step_index=step_index,
         force_host_rpc_mode=force_host_rpc_mode,
+        archive_state=archive_state,
     )
     return stats
 
@@ -707,16 +713,21 @@ def _aggregate_team_cli_metrics(
     expected_worker_ids: Sequence[str],
     run_cfg: Mapping[str, Any] | None,
     step_index: int | None = None,
+    archive_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate team-level CLI execution counts/timings with coverage & legacy-mode separation.
+    """Aggregate team-level CLI execution counts/timings with windowed integrity & legacy separation.
 
-    - New runs (`host_rpc_evidence` / `pf.cli_exec.v1`): uses real host RPC execution events ONLY.
-      Missing sessions, recorder write failures, unattributed worker records, or expected/observed
-      mismatches emit structured `IntegrityWarning` items and leave uncovered totals `None`.
-    - Historical runs (`legacy_shell_receipt_heuristic` / `legacy.v0`): remains readable without
-      rewriting old runs, clearly tagged as legacy.
+    - Windowed 7.6+ runs (`host_rpc_evidence` / `windowed.v1`): distinguishes `observed_count` vs
+      `trusted_total` (`None` whenever unclosed windows, write failures, drain timeouts, contradictions,
+      or historical gaps exist).
+    - Legacy pre-7.6 host-RPC runs (`legacy_pre_7_6`): tagged separately with `observed_count`
+      preserved and `trusted_total=None` (`integrity_status="unknown"` unless concrete failures make
+      it `"incomplete"`).
+    - Pre-L1 runs (`legacy_shell_receipt_heuristic` / `legacy.v0`): remains readable without rewriting
+      old runs, clearly tagged as legacy.
     - Host RPC subcommand timings (`cli_exec_ms_by_family`) are NEVER added to `tool_exec_ms_total`.
     """
+    arch_state = archive_state if isinstance(archive_state, Mapping) else {}
     cfg_is_host_rpc = (
         isinstance(run_cfg, Mapping)
         and run_cfg.get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
@@ -725,29 +736,49 @@ def _aggregate_team_cli_metrics(
         (ws.get("traceability") or {}).get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
         for ws in worker_stats_by_id.values()
     )
-    is_host_rpc = cfg_is_host_rpc or any_worker_host_rpc
+    has_archive_state = bool(arch_state.get("windows") or arch_state.get("gaps") or arch_state.get("schema_version"))
+    is_host_rpc = cfg_is_host_rpc or any_worker_host_rpc or has_archive_state
 
     if not is_host_rpc:
         legacy_calls: dict[str, int] = {}
         legacy_ms: dict[str, int] = {}
+        legacy_obs = 0
         for ws in worker_stats_by_id.values():
             tr = ws.get("traceability") or {}
             for k, v in (tr.get("cli_calls_by_family") or {}).items():
                 legacy_calls[k] = legacy_calls.get(k, 0) + int(v)
+                legacy_obs += int(v)
             for k, v in (tr.get("cli_exec_ms_by_family") or {}).items():
                 legacy_ms[k] = legacy_ms.get(k, 0) + int(v)
+        sorted_leg_calls = dict(sorted(legacy_calls.items()))
+        sorted_leg_ms = dict(sorted(legacy_ms.items()))
         return {
-            "cli_calls_by_family": dict(sorted(legacy_calls.items())),
-            "cli_exec_ms_by_family": dict(sorted(legacy_ms.items())),
+            "cli_calls_by_family": sorted_leg_calls,
+            "cli_exec_ms_by_family": sorted_leg_ms,
             "cli_measurement_source": CLI_MEASUREMENT_SOURCE_LEGACY,
             "cli_measurement_version": CLI_MEASUREMENT_LEGACY_VERSION,
             "cli_measurement_legacy": True,
             "cli_coverage": {
                 "status": "legacy_heuristic",
                 "complete": False,
+                "integrity_status": str(CliArchiveIntegrityStatus.UNKNOWN),
+                "archive_protocol": CLI_ARCHIVE_PROTOCOL_LEGACY_HEURISTIC,
+                "legacy_pre_7_6": True,
                 "source": CLI_MEASUREMENT_SOURCE_LEGACY,
                 "version": CLI_MEASUREMENT_LEGACY_VERSION,
                 "legacy": True,
+                "observed_count": legacy_obs,
+                "observed_total_count": legacy_obs,
+                "trusted_total": None,
+                "total": None,
+                "observed_calls_by_family": sorted_leg_calls,
+                "observed_exec_ms_by_family": sorted_leg_ms,
+                "windows_total": 0,
+                "windows_closed": 0,
+                "windows_unclosed": 0,
+                "windows_incomplete": 0,
+                "gaps_count": 0,
+                "gaps": [],
                 "legacy_heuristic_fields": list(CLI_LEGACY_HEURISTIC_FIELDS),
                 "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
             },
@@ -755,14 +786,38 @@ def _aggregate_team_cli_metrics(
         }
 
     warnings: list[IntegrityWarning] = []
+    seen_warn_keys: set[tuple[str, str]] = set()
+
+    def _add_warn(w: IntegrityWarning) -> None:
+        k = (w.code, w.message)
+        if k not in seen_warn_keys:
+            seen_warn_keys.add(k)
+            warnings.append(w)
+
     covered_workers: list[str] = []
     missing_workers: list[str] = []
     degraded_workers: list[str] = []
     mismatched_workers: list[str] = []
-    calls_by_family: dict[str, int] = {}
-    exec_ms_by_family: dict[str, int] = {}
+    observed_calls_by_family: dict[str, int] = {}
+    observed_exec_ms_by_family: dict[str, int] = {}
     result_counts_by_family: dict[str, dict[str, int]] = {}
+    observed_count_total = 0
     total_write_failures = 0
+    windows_total = 0
+    windows_closed = 0
+    windows_unclosed = 0
+    windows_incomplete = 0
+    merged_gaps_by_id: dict[str, dict[str, Any]] = {}
+    anon_gaps: list[dict[str, Any]] = []
+    any_legacy_pre_7_6 = bool(arch_state.get("legacy_pre_7_6", False))
+
+    def _collect_gap(raw_g: Mapping[str, Any]) -> None:
+        gd = dict(raw_g)
+        gid = str(gd.get("gap_id") or "")
+        if gid:
+            merged_gaps_by_id.setdefault(gid, gd)
+        else:
+            anon_gaps.append(gd)
 
     all_expected = list(dict.fromkeys([*expected_worker_ids, *sorted(worker_stats_by_id.keys())]))
     cfg_cov = (
@@ -770,24 +825,129 @@ def _aggregate_team_cli_metrics(
         if isinstance(run_cfg, Mapping) and isinstance(run_cfg.get("cli_exec_coverage"), Mapping)
         else {}
     )
+    if bool(cfg_cov.get("legacy_pre_7_6", False)):
+        any_legacy_pre_7_6 = True
     cfg_workers = cfg_cov.get("workers") if isinstance(cfg_cov.get("workers"), Mapping) else {}
-    hub_write_failures = int(cfg_cov.get("write_failures") or 0)
-    hub_unattributed = int(cfg_cov.get("unattributed_worker_records") or 0)
+    hub_write_failures = int(cfg_cov.get("write_failures") or 0) if step_index is None else 0
+    hub_unattributed = max(
+        int(cfg_cov.get("unattributed_worker_records") or 0),
+        int(arch_state.get("unattributed_worker_records") or 0),
+    )
+
+    arch_windows = arch_state.get("windows") if isinstance(arch_state.get("windows"), Mapping) else {}
+    arch_gaps = arch_state.get("gaps") if isinstance(arch_state.get("gaps"), Sequence) else ()
+    cfg_gaps = cfg_cov.get("gaps") if isinstance(cfg_cov.get("gaps"), Sequence) else ()
+
+    # Collect run-level / step-matching persistent gaps from archive_state and run_config.
+    for raw_g in (*arch_gaps, *cfg_gaps):
+        if not isinstance(raw_g, Mapping) or not raw_g.get("code"):
+            continue
+        g_step = raw_g.get("step_index")
+        if step_index is not None:
+            if g_step is not None and g_step != int(step_index):
+                continue
+            if g_step is None and raw_g.get("window_id") is not None:
+                continue
+        _collect_gap(raw_g)
+        _add_warn(
+            IntegrityWarning(
+                code=str(raw_g["code"]),
+                message=str(raw_g.get("message") or f"CLI archive integrity gap ({raw_g['code']})."),
+                expected=raw_g.get("expected"),
+                actual=raw_g.get("actual"),
+            )
+        )
 
     for wid in all_expected:
         ws = worker_stats_by_id.get(wid)
         cfg_w = cfg_workers.get(wid) if isinstance(cfg_workers.get(wid), Mapping) else {}
         if ws is None:
-            cfg_w_expected = cfg_w.get("expected_total_count") if cfg_w else None
+            # Worker has no `session.sqlite3`: check `cli_archive_state.json` windows for this worker!
+            w_arch_wins = [
+                w
+                for w in arch_windows.values()
+                if isinstance(w, Mapping)
+                and str(w.get("worker_id") or "") == wid
+                and (step_index is None or w.get("step_index") == int(step_index))
+            ]
+            w_unclosed = 0
+            w_incomplete = 0
+            w_closed_clean = 0
+            w_claimed_committed = 0
+            w_wf = 0
+            for w in w_arch_wins:
+                windows_total += 1
+                w_st = str(w.get("state") or "")
+                w_clean = bool(w.get("clean_close", False))
+                w_wf += int(w.get("write_failures") or 0)
+                if w_st == "open":
+                    w_unclosed += 1
+                    windows_unclosed += 1
+                    _add_warn(
+                        IntegrityWarning(
+                            code="cli_exec_unclosed_window",
+                            message=(
+                                f"worker {wid}: archive window {w.get('window_id')} was opened and never closed "
+                                "(session.sqlite3 absent); leaving trusted CLI total null."
+                            ),
+                            expected="closed",
+                            actual="open",
+                        )
+                    )
+                elif w_st != "closed" or not w_clean or bool(w.get("drain_timed_out")) or int(w.get("in_flight_at_close") or 0) > 0:
+                    w_incomplete += 1
+                    windows_incomplete += 1
+                    _add_warn(
+                        IntegrityWarning(
+                            code="cli_exec_drain_timeout" if w.get("drain_timed_out") else "cli_exec_incomplete_window",
+                            message=(
+                                f"worker {wid}: archive window {w.get('window_id')} closed incompletely "
+                                "(session.sqlite3 absent); leaving trusted CLI total null."
+                            ),
+                            expected="clean_close",
+                            actual=w_st or "incomplete",
+                        )
+                    )
+                else:
+                    w_closed_clean += 1
+                    windows_closed += 1
+                    w_claimed_committed += int(w.get("committed_count") or 0)
+
             cfg_w_failures = int(cfg_w.get("write_failures") or 0) if cfg_w else 0
-            if cfg_w and cfg_w_expected == 0 and cfg_w_failures == 0:
-                # Worker never started a session DB and host RPC recorder observed 0 calls with 0 failures.
+            eff_w_fail = max(w_wf, cfg_w_failures)
+            total_write_failures += eff_w_fail
+
+            if w_unclosed > 0 or w_incomplete > 0 or eff_w_fail > 0:
+                if wid not in degraded_workers:
+                    degraded_workers.append(wid)
+                continue
+            if w_claimed_committed > 0:
+                mismatched_workers.append(wid)
+                _add_warn(
+                    IntegrityWarning(
+                        code="cli_exec_missing_records",
+                        message=(
+                            f"worker {wid}: closed archive window(s) claim {w_claimed_committed} committed RPC(s) "
+                            "but session.sqlite3 is missing; leaving trusted CLI total null."
+                        ),
+                        expected=str(w_claimed_committed),
+                        actual="0",
+                    )
+                )
+                continue
+            if w_closed_clean > 0:
+                # Clean empty window (0 calls, cleanly closed, zero failures) with lazy non-created DB.
                 covered_workers.append(wid)
                 continue
-            if cfg_w_failures > 0:
-                total_write_failures += cfg_w_failures
+            cfg_w_expected = cfg_w.get("expected_total_count") if cfg_w else None
+            if cfg_w and cfg_w_expected == 0 and cfg_w_failures == 0 and not arch_windows:
+                # Pre-7.6 unstarted worker with 0 expected calls in legacy run_config snapshot.
+                any_legacy_pre_7_6 = True
+                if wid not in degraded_workers:
+                    degraded_workers.append(wid)
+                continue
             missing_workers.append(wid)
-            warnings.append(
+            _add_warn(
                 IntegrityWarning(
                     code="cli_exec_missing_worker_session",
                     message=(
@@ -802,15 +962,46 @@ def _aggregate_team_cli_metrics(
 
         tr = ws.get("traceability") or {}
         w_cov = tr.get("cli_coverage") if isinstance(tr.get("cli_coverage"), Mapping) else {}
-        warnings.extend(tr.get("cli_integrity_warnings") or ())
+        for iw in tr.get("cli_integrity_warnings") or ():
+            _add_warn(iw)
+        for wg in w_cov.get("gaps") or ():
+            if isinstance(wg, Mapping):
+                _collect_gap(wg)
+
+        if bool(w_cov.get("legacy_pre_7_6", False)):
+            any_legacy_pre_7_6 = True
+        windows_total += int(w_cov.get("windows_total") or 0)
+        windows_closed += int(w_cov.get("windows_closed") or 0)
+        windows_unclosed += int(w_cov.get("windows_unclosed") or 0)
+        windows_incomplete += int(w_cov.get("windows_incomplete") or 0)
+
+        # Always accumulate observed counts & family breakdowns even when incomplete/unknown!
+        w_obs_count = int(w_cov.get("observed_count") or 0)
+        observed_count_total += w_obs_count
+        w_obs_calls = w_cov.get("observed_calls_by_family")
+        if not isinstance(w_obs_calls, Mapping):
+            w_obs_calls = tr.get("cli_calls_by_family") or {}
+        for k, v in w_obs_calls.items():
+            observed_calls_by_family[str(k)] = observed_calls_by_family.get(str(k), 0) + int(v)
+        w_obs_ms = w_cov.get("observed_exec_ms_by_family")
+        if not isinstance(w_obs_ms, Mapping):
+            w_obs_ms = tr.get("cli_exec_ms_by_family") or {}
+        for k, v in w_obs_ms.items():
+            observed_exec_ms_by_family[str(k)] = observed_exec_ms_by_family.get(str(k), 0) + int(v)
+        for fam, res_map in (w_cov.get("result_counts_by_family") or {}).items():
+            if isinstance(res_map, Mapping):
+                dst = result_counts_by_family.setdefault(str(fam), {})
+                for rk, rv in res_map.items():
+                    dst[str(rk)] = dst.get(str(rk), 0) + int(rv)
+
         w_failures = int(w_cov.get("write_failures") or 0)
         total_write_failures += w_failures
 
         # Cross-check against persisted hub coverage snapshot (catches total SQLite write failure!).
-        cfg_w_failures = int(cfg_w.get("write_failures") or 0)
+        cfg_w_failures = int(cfg_w.get("write_failures") or 0) if step_index is None else 0
         if cfg_w_failures > w_failures:
             total_write_failures += cfg_w_failures - w_failures
-            warnings.append(
+            _add_warn(
                 IntegrityWarning(
                     code="cli_exec_recorder_write_failure",
                     message=(
@@ -829,7 +1020,7 @@ def _aggregate_team_cli_metrics(
             db_observed = int(w_cov.get("observed_total_count") or 0)
             if db_observed < hub_expected:
                 mismatched_workers.append(wid)
-                warnings.append(
+                _add_warn(
                     IntegrityWarning(
                         code="cli_exec_missing_records",
                         message=(
@@ -853,19 +1044,9 @@ def _aggregate_team_cli_metrics(
         if wid not in degraded_workers and wid not in mismatched_workers:
             covered_workers.append(wid)
 
-        for k, v in (tr.get("cli_calls_by_family") or {}).items():
-            calls_by_family[k] = calls_by_family.get(k, 0) + int(v)
-        for k, v in (tr.get("cli_exec_ms_by_family") or {}).items():
-            exec_ms_by_family[k] = exec_ms_by_family.get(k, 0) + int(v)
-        for fam, res_map in (w_cov.get("result_counts_by_family") or {}).items():
-            if isinstance(res_map, Mapping):
-                dst = result_counts_by_family.setdefault(str(fam), {})
-                for rk, rv in res_map.items():
-                    dst[str(rk)] = dst.get(str(rk), 0) + int(rv)
-
     effective_write_failures = max(total_write_failures, hub_write_failures)
     if effective_write_failures > 0 and not any(w.code == "cli_exec_recorder_write_failure" for w in warnings):
-        warnings.append(
+        _add_warn(
             IntegrityWarning(
                 code="cli_exec_recorder_write_failure",
                 message=(
@@ -876,8 +1057,8 @@ def _aggregate_team_cli_metrics(
                 actual=str(effective_write_failures),
             )
         )
-    if hub_unattributed > 0:
-        warnings.append(
+    if hub_unattributed > 0 and not any(w.code == "cli_exec_unattributed_worker_records" for w in warnings):
+        _add_warn(
             IntegrityWarning(
                 code="cli_exec_unattributed_worker_records",
                 message=(
@@ -889,35 +1070,93 @@ def _aggregate_team_cli_metrics(
             )
         )
 
-    coverage_complete = (
-        not missing_workers
-        and not degraded_workers
-        and not mismatched_workers
-        and effective_write_failures == 0
-        and hub_unattributed == 0
+    all_gaps = [*merged_gaps_by_id.values(), *anon_gaps]
+    has_concrete_incompleteness = bool(
+        missing_workers
+        or mismatched_workers
+        or windows_unclosed > 0
+        or windows_incomplete > 0
+        or all_gaps
+        or effective_write_failures > 0
+        or hub_unattributed > 0
+        or any(
+            (worker_stats_by_id.get(wid, {}).get("traceability") or {})
+            .get("cli_coverage", {})
+            .get("integrity_status")
+            == str(CliArchiveIntegrityStatus.INCOMPLETE)
+            for wid in degraded_workers
+        )
     )
+
+    if has_concrete_incompleteness:
+        integrity_status = str(CliArchiveIntegrityStatus.INCOMPLETE)
+        coverage_complete = False
+    elif any_legacy_pre_7_6:
+        integrity_status = str(CliArchiveIntegrityStatus.UNKNOWN)
+        coverage_complete = False
+        if not any(w.code == "cli_exec_legacy_pre_7_6_unwindowed" for w in warnings):
+            _add_warn(
+                IntegrityWarning(
+                    code="cli_exec_legacy_pre_7_6_unwindowed",
+                    message=(
+                        "Legacy pre-TB4-R3-7.6 host RPC archive lacks open/close window markers; "
+                        f"preserving observed_count={observed_count_total} while leaving trusted_total null."
+                    ),
+                    expected=CLI_ARCHIVE_PROTOCOL_WINDOWED,
+                    actual=CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED,
+                )
+            )
+    elif not degraded_workers and (windows_closed > 0 or (len(all_expected) == 0)):
+        integrity_status = str(CliArchiveIntegrityStatus.COMPLETE)
+        coverage_complete = True
+    else:
+        integrity_status = str(CliArchiveIntegrityStatus.UNKNOWN)
+        coverage_complete = False
+
     status_label = (
         "covered"
         if coverage_complete
-        else ("missing" if (missing_workers and not covered_workers) else "degraded")
+        else ("missing" if (missing_workers and not covered_workers and observed_count_total == 0) else "degraded")
     )
+    archive_protocol = (
+        CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED if any_legacy_pre_7_6 else CLI_ARCHIVE_PROTOCOL_WINDOWED
+    )
+    sorted_obs_calls = dict(sorted(observed_calls_by_family.items()))
+    sorted_obs_ms = dict(sorted(observed_exec_ms_by_family.items()))
+    trusted_total: int | None = observed_count_total if coverage_complete else None
+
     return {
-        "cli_calls_by_family": dict(sorted(calls_by_family.items())) if coverage_complete else None,
-        "cli_exec_ms_by_family": dict(sorted(exec_ms_by_family.items())) if coverage_complete else None,
+        "cli_calls_by_family": sorted_obs_calls if coverage_complete else None,
+        "cli_exec_ms_by_family": sorted_obs_ms if coverage_complete else None,
         "cli_measurement_source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
         "cli_measurement_version": CLI_MEASUREMENT_SCHEMA_VERSION,
         "cli_measurement_legacy": False,
         "cli_coverage": {
             "status": status_label,
             "complete": coverage_complete,
+            "integrity_status": integrity_status,
+            "archive_protocol": archive_protocol,
+            "legacy_pre_7_6": any_legacy_pre_7_6,
             "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
             "version": CLI_MEASUREMENT_SCHEMA_VERSION,
             "legacy": False,
+            "observed_count": observed_count_total,
+            "observed_total_count": observed_count_total,
+            "trusted_total": trusted_total,
+            "total": trusted_total,
+            "observed_calls_by_family": sorted_obs_calls,
+            "observed_exec_ms_by_family": sorted_obs_ms,
             "expected_workers": sorted(set(expected_worker_ids)),
             "covered_workers": sorted(set(covered_workers)),
             "missing_workers": sorted(set(missing_workers)),
             "degraded_workers": sorted(set(degraded_workers)),
             "mismatched_workers": sorted(set(mismatched_workers)),
+            "windows_total": windows_total,
+            "windows_closed": windows_closed,
+            "windows_unclosed": windows_unclosed,
+            "windows_incomplete": windows_incomplete,
+            "gaps_count": len(all_gaps),
+            "gaps": all_gaps,
             "write_failures": effective_write_failures,
             "unattributed_worker_records": hub_unattributed,
             "result_counts_by_family": {
@@ -1060,10 +1299,11 @@ def collect_step_accounting(
     """
     root = Path(run_dir).resolve()
     run_cfg = load_run_config(root)
+    archive_state = load_cli_archive_state(root)
     cfg_is_host_rpc = (
         isinstance(run_cfg, dict)
         and run_cfg.get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
-    )
+    ) or bool(archive_state.get("windows") or archive_state.get("gaps") or archive_state.get("schema_version"))
     worker_sessions = _collect_worker_session_dirs(root)
     worker_stats_by_id: dict[str, dict[str, Any]] = {}
 
@@ -1122,6 +1362,7 @@ def collect_step_accounting(
             worker_id=wid,
             step_index=step_index,
             force_host_rpc_mode=cfg_is_host_rpc,
+            archive_state=archive_state,
         )
         worker_stats_by_id[wid] = ws
         u: SessionUsageSummary = ws["usage"]
@@ -1190,6 +1431,7 @@ def collect_step_accounting(
         expected_worker_ids=expected_worker_ids,
         run_cfg=run_cfg,
         step_index=step_index,
+        archive_state=archive_state,
     )
 
     present_worker_ids = set(worker_stats_by_id.keys())
@@ -1394,6 +1636,7 @@ def collect_step_accounting(
         "cost_timing": cost_timing_dict,
         "collaboration": collaboration_dict,
         "per_worker": per_worker_rows,
+        "cli_integrity_warnings": [w.to_dict() for w in step_cli["warnings"]],
     }
     if breakdown is not None:
         payload["breakdown"] = breakdown
@@ -1614,10 +1857,11 @@ def collect_summary_metrics(
     receipt_pf_context_index: dict[tuple[str, str, str], str] = {}
     session_archives_meta: list[dict[str, Any]] = []
 
+    archive_state = load_cli_archive_state(root)
     cfg_is_host_rpc = (
         isinstance(run_cfg, dict)
         and run_cfg.get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
-    )
+    ) or bool(archive_state.get("windows") or archive_state.get("gaps") or archive_state.get("schema_version"))
     worker_sessions = _collect_worker_session_dirs(root)
     worker_stats_by_id: dict[str, dict[str, Any]] = {}
     for wid, db_path in worker_sessions:
@@ -1626,6 +1870,7 @@ def collect_summary_metrics(
             arm=state.arm,
             worker_id=wid,
             force_host_rpc_mode=cfg_is_host_rpc,
+            archive_state=archive_state,
         )
         worker_stats_by_id[wid] = ws
         u: SessionUsageSummary = ws["usage"]
@@ -1747,6 +1992,7 @@ def collect_summary_metrics(
         expected_worker_ids=expected_worker_ids,
         run_cfg=run_cfg,
         step_index=None,
+        archive_state=archive_state,
     )
     worker_warnings.extend(team_cli["warnings"])
 
