@@ -41,6 +41,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from pf_core.cas import try_ficlone
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import format_cli_error, format_status_text
 from pf_core.contracts import (
@@ -1299,6 +1300,53 @@ def _validate_step_workdir_containment(step: MultiStepSpec) -> Path | None:
     return source_root
 
 
+_REFLINK_MIN_BYTES = 4096
+_SMALL_COPY_MAX_BYTES = 65536
+
+
+def copy_regular_file_reflink(
+    src: Path,
+    dst: Path,
+    *,
+    mode: int | None = None,
+    mtime_ns: int | None = None,
+    size_bytes: int | None = None,
+    prefer_reflink: bool = True,
+) -> bool:
+    """Copy a regular file using Btrfs `FICLONE` when beneficial (`>= 4 KiB`), else lossless copy.
+
+    Skips `FICLONE` on `< 4 KiB` files (Btrfs inline metadata extents cannot share physical
+    extents and incur ioctl overhead) and avoids 1 MiB buffer allocation for small files.
+    Never hardlinks mutable files. Returns `True` when `FICLONE` succeeded, `False` on copy.
+    """
+    sz = int(os.lstat(src).st_size) if size_bytes is None else int(size_bytes)
+    cloned = False
+    if sz == 0:
+        with dst.open("wb"):
+            pass
+    elif prefer_reflink and sz >= _REFLINK_MIN_BYTES:
+        with src.open("rb") as f_src, dst.open("wb") as f_dst:
+            if try_ficlone(f_src.fileno(), f_dst.fileno()):
+                cloned = True
+            elif sz <= _SMALL_COPY_MAX_BYTES:
+                f_dst.write(f_src.read())
+            else:
+                shutil.copyfileobj(f_src, f_dst, length=min(sz, 1024 * 1024))
+    else:
+        with src.open("rb") as f_src, dst.open("wb") as f_dst:
+            if sz <= _SMALL_COPY_MAX_BYTES:
+                f_dst.write(f_src.read())
+            else:
+                shutil.copyfileobj(f_src, f_dst, length=min(sz, 1024 * 1024))
+    if mode is not None:
+        with contextlib.suppress(OSError):
+            os.chmod(dst, mode)
+    if mtime_ns is not None:
+        with contextlib.suppress(OSError):
+            os.utime(dst, ns=(mtime_ns, mtime_ns))
+    return cloned
+
+
 def materialize_pf_session(
     store_db_path: Path,
     session_id: str,
@@ -1334,6 +1382,7 @@ def materialize_pf_session(
     with Store(store_db_path) as store:
         entries = store.snapshot(session_id)
         dir_modes: list[tuple[Path, int]] = []
+        tracked_non_dir_paths: set[str] = set()
         for entry in entries:
             rel = str(entry["path"]).lstrip("/")
             if not rel:
@@ -1347,6 +1396,7 @@ def materialize_pf_session(
                 dst.mkdir(parents=True, exist_ok=True)
                 dir_modes.append((dst, stat.S_IMODE(mode)))
             elif stat.S_ISLNK(mode):
+                tracked_non_dir_paths.add(rel)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 link_target = store.read_version_bytes(int(entry["version_id"])).decode(
                     "utf-8", errors="surrogateescape"
@@ -1355,6 +1405,7 @@ def materialize_pf_session(
                     dst.unlink()
                 os.symlink(link_target, dst)
             elif stat.S_ISREG(mode):
+                tracked_non_dir_paths.add(rel)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 store.copy_version_to_file(entry, dst, writable=True)
                 with contextlib.suppress(OSError):
@@ -1376,10 +1427,14 @@ def materialize_pf_session(
                     sub_path = cur_dir / dname
                     dst_sub = target / sub_rel
                     if sub_path.is_symlink():
+                        if sub_rel in tracked_non_dir_paths:
+                            continue
                         dst_sub.parent.mkdir(parents=True, exist_ok=True)
                         if dst_sub.exists() or dst_sub.is_symlink():
                             dst_sub.unlink()
                         os.symlink(os.readlink(sub_path), dst_sub)
+                        continue
+                    if sub_rel in tracked_non_dir_paths:
                         continue
                     dst_sub.mkdir(parents=True, exist_ok=True)
                     with contextlib.suppress(OSError):
@@ -1391,6 +1446,8 @@ def materialize_pf_session(
                     file_rel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
                     if exclude_top_level_git and not rel_dir_posix and fname == ".git":
                         excluded_git = True
+                        continue
+                    if file_rel in tracked_non_dir_paths:
                         continue
                     src_file = cur_dir / fname
                     dst_file = target / file_rel
@@ -1405,9 +1462,14 @@ def materialize_pf_session(
                             dst_file.parent.mkdir(parents=True, exist_ok=True)
                             if dst_file.is_symlink() or dst_file.is_file():
                                 dst_file.unlink()
-                            shutil.copy2(src_file, dst_file)
-                            with contextlib.suppress(OSError):
-                                os.chmod(dst_file, stat.S_IMODE(st.st_mode) | 0o400)
+                            copy_regular_file_reflink(
+                                src_file,
+                                dst_file,
+                                mode=stat.S_IMODE(st.st_mode) | 0o400,
+                                mtime_ns=st.st_mtime_ns,
+                                size_bytes=st.st_size,
+                                prefer_reflink=True,
+                            )
                         except PermissionError:
                             continue
 

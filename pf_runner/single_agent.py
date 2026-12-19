@@ -46,6 +46,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from pf_core.cas import try_ficlone
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import format_status_text
 from pf_core.contracts import (
@@ -70,6 +71,7 @@ from pf_core.mount import (
 from pf_core.rpc import PFRpcServer
 from pf_core.store import Store
 from pf_core.validation import ValidationRunner
+from pf_core.view import SCRATCH_INODE_BASE, SHARED_INODE_BASE
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.artifacts import (
     WorkspaceSnapshotResult,
@@ -176,6 +178,7 @@ from pf_runner.pf_runtime import (
     _short_control_sock_path,
     apply_single_pf_step_workdir,
     build_trace_skip_prefixes,
+    copy_regular_file_reflink,
     make_container_at_base_runner,
     materialize_pf_session,
     select_passthrough_dep_entries,
@@ -442,18 +445,111 @@ def _prepare_git_single_bin_dir(
                 old.unlink()
 
 
+def _try_verified_fuse_scratch_ficlone(
+    host_file: Path,
+    visible_st: os.stat_result,
+    dst: Path,
+    scratch_root_real: Path,
+) -> bool:
+    """Attempt Btrfs `FICLONE` from a verified host scratch file matching the visible FUSE object.
+
+    Verifies:
+    1. Visible FUSE inode lies in PF's Tier 3 scratch range (`[SCRATCH_INODE_BASE, SHARED_INODE_BASE)`).
+    2. `host_file` is a non-symlink regular file contained strictly inside `scratch_root_real`.
+    3. Host `(S_IMODE(st_mode), st_size, st_mtime_ns)` matches `visible_st` identically.
+    4. Kernel `ioctl(FICLONE)` succeeds.
+    Returns `False` (never raises) on any mismatch or reflink failure so callers copy from the
+    visible FUSE object instead.
+    """
+    ino = int(visible_st.st_ino)
+    if not (SCRATCH_INODE_BASE <= ino < SHARED_INODE_BASE):
+        return False
+    try:
+        host_st = os.lstat(host_file)
+    except OSError:
+        return False
+    if not stat.S_ISREG(host_st.st_mode):
+        return False
+    if (
+        stat.S_IMODE(host_st.st_mode) != stat.S_IMODE(visible_st.st_mode)
+        or int(host_st.st_size) != int(visible_st.st_size)
+        or int(host_st.st_mtime_ns) != int(visible_st.st_mtime_ns)
+    ):
+        return False
+    try:
+        resolved = host_file.resolve(strict=True)
+        if not resolved.is_relative_to(scratch_root_real):
+            return False
+        with host_file.open("rb") as f_src, dst.open("wb") as f_dst:
+            if not try_ficlone(f_src.fileno(), f_dst.fileno()):
+                return False
+    except OSError:
+        with contextlib.suppress(OSError):
+            dst.unlink(missing_ok=True)
+        return False
+    with contextlib.suppress(OSError):
+        os.chmod(dst, stat.S_IMODE(visible_st.st_mode))
+    return True
+
+
 def _copy_workspace_tree(
     src: Path,
     dst: Path,
     *,
     exclude_top_level_git: bool = False,
+    pf_scratch_root: Path | None = None,
+    prefer_reflink: bool = True,
 ) -> Path:
-    """Losslessly export a live workspace tree preserving files, symlinks, and permissions."""
+    """Losslessly export a live workspace tree preserving files, symlinks, and permissions.
+
+    Uses Btrfs `FICLONE` for provably same-origin regular files with lossless copy fallback
+    (never hardlinks mutable files). When `src` is a mounted PF FUSE view, verifies zero
+    intermediate symlinks and exact `(mode, size, mtime_ns)` parity against host scratch
+    before reflinking, otherwise copies directly from the visible workspace.
+    """
     src_root = Path(src).resolve()
     dst_root = Path(dst).resolve()
     if dst_root.exists():
         shutil.rmtree(dst_root)
     dst_root.mkdir(parents=True, exist_ok=True)
+
+    src_is_mount = os.path.ismount(src_root)
+    scratch_root_real: Path | None = None
+    if prefer_reflink and src_is_mount:
+        candidate = pf_scratch_root
+        if candidate is None and src_root.parent.name == "mounts":
+            sibling = src_root.parent.parent / "sessions" / src_root.name / "scratch"
+            if (
+                sibling.is_dir()
+                and not sibling.is_symlink()
+                and (src_root.parent.parent / STORE_DB_FILENAME).is_file()
+            ):
+                candidate = sibling
+        if candidate is not None and candidate.is_dir() and not candidate.is_symlink():
+            scratch_root_real = candidate.resolve()
+
+    verified_scratch_dirs: dict[Path, Path | None] = {}
+
+    def _resolve_safe_scratch_dir(rel_dir: Path) -> Path | None:
+        if scratch_root_real is None:
+            return None
+        if rel_dir in verified_scratch_dirs:
+            return verified_scratch_dirs[rel_dir]
+        cur_p = scratch_root_real
+        if rel_dir != Path("."):
+            for part in rel_dir.parts:
+                cur_p = cur_p / part
+                try:
+                    pst = os.lstat(cur_p)
+                except OSError:
+                    verified_scratch_dirs[rel_dir] = None
+                    return None
+                if not stat.S_ISDIR(pst.st_mode):
+                    # Reject symlinks or non-dirs along any intermediate component.
+                    verified_scratch_dirs[rel_dir] = None
+                    return None
+        verified_scratch_dirs[rel_dir] = cur_p
+        return cur_p
 
     dir_modes: list[tuple[Path, int]] = []
     for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
@@ -482,6 +578,7 @@ def _copy_workspace_tree(
                 kept_dirs.append(dname)
         dirnames[:] = kept_dirs
 
+        safe_scratch_dir = _resolve_safe_scratch_dir(rel_dir) if (src_is_mount and scratch_root_real is not None) else None
         for fname in filenames:
             sp = cur / fname
             dp = target_dir / fname
@@ -491,9 +588,27 @@ def _copy_workspace_tree(
                     dp.unlink()
                 os.symlink(os.readlink(sp), dp)
             elif stat.S_ISREG(st.st_mode):
-                shutil.copyfile(sp, dp)
-                with contextlib.suppress(OSError):
-                    os.chmod(dp, stat.S_IMODE(st.st_mode))
+                if src_is_mount:
+                    cloned = False
+                    if safe_scratch_dir is not None and scratch_root_real is not None:
+                        cloned = _try_verified_fuse_scratch_ficlone(
+                            safe_scratch_dir / fname,
+                            st,
+                            dp,
+                            scratch_root_real,
+                        )
+                    if not cloned:
+                        shutil.copyfile(sp, dp)
+                        with contextlib.suppress(OSError):
+                            os.chmod(dp, stat.S_IMODE(st.st_mode))
+                else:
+                    copy_regular_file_reflink(
+                        sp,
+                        dp,
+                        mode=stat.S_IMODE(st.st_mode),
+                        size_bytes=st.st_size,
+                        prefer_reflink=prefer_reflink,
+                    )
 
     # Apply directory permissions deepest-first so read-only directories do not block child writes.
     for dpath, dmode in sorted(dir_modes, key=lambda item: len(item[0].parts), reverse=True):
@@ -2712,7 +2827,19 @@ class _SingleAgentRunner:
                     if self.config.arm == Arm.PF:
                         if mounted is not None:
                             mounted.freeze()
-                        _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=False)
+                        if (
+                            pf_store_db_path is not None
+                            and pf_store_db_path.is_file()
+                            and os.path.ismount(active_export_root)
+                        ):
+                            materialize_pf_session(
+                                pf_store_db_path,
+                                self.session_id,
+                                final_ws_dir,
+                                exclude_top_level_git=False,
+                            )
+                        else:
+                            _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=False)
                     else:
                         _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=True)
                     final_ws_exported = True
