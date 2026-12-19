@@ -83,6 +83,8 @@ from pf_runner.orchestrator import MultiWorkerOrchestrator, RunConfig
 from pf_runner.pf_runtime import PFRuntime, _LockedDispatcher, materialize_pf_trunk
 from pf_runner.trunk_gate import InFlightWriteTracker, diff_workspace_manifests
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BOARD_BIN = REPO_ROOT / "native" / "build" / "board"
 PYTHONLESS_IMAGE = "swe-milestone-preflight/busybox:1.37.0"

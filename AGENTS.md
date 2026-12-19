@@ -42,7 +42,9 @@
 
 ## 开发、验收与 AXI 规范
 
-- **Python 环境与质量门禁**：使用 `uv` 管理虚拟环境（Python >= 3.11），合入前须保证 `uv run pytest` 与 `uv run ruff check .` 零报错。
+- **Python 环境与分层测试门禁**：使用 `uv` 管理虚拟环境（Python >= 3.11）。按从快到慢的顺序执行验证：先跑 `uv run ruff check . && git diff --check`，再跑本单元专项测试与 `uv run pytest -m "not real_stack" -x`（全仓纯单测，失败即停），最后合入前跑一次完整 `uv run pytest --ff` 零报错。计划跑全量 `uv run pytest` 时，直接由该次全量覆盖真实栈测试，跳过前序重复的慢速真实栈子集。
+- **真实栈测试标记与短路径 Socket**：依赖 Docker / FUSE / Btrfs / 宿主机检查或已编译 C11 二进制的测试文件在模块顶层标注 `pytestmark = pytest.mark.real_stack`；需要 `control_sock` / `rpc_sock` 等 `AF_UNIX` socket 的测试使用 [tests/conftest.py](tests/conftest.py) 提供的 `short_sock_dir` fixture。
+- **性能基准预检顺序**：运行多轮交替基准脚本（如 `scripts/bench_dynamic_scratch.py`）时按三步推进：修改脚本后先跑 `--pairs 1 --scale smoke` 校验端到端路径，修改优化代码后先跑 `--pairs 1 --scale full` 核验各子阶段无明显回退，全部过线后再跑 `--pairs 5 --scale full` 产出最终对比数据。
 - **C11 静态工具链门禁**：修改 `native/` 后须确保 `gcc -O2 -Wall -Wextra -Werror -static` 零警告编过，`file` 确认为 `statically linked` ELF，`ldd` 无动态库依赖，并在真实无 Python 容器中验证关键路径。
 - **宿主机环境校验**：宿主机依赖状态由 `scripts/check_host_env.py` 统一只读核验（Btrfs `FICLONE`、`gcc -static`、Docker、`fusermount3` 与 `/etc/fuse.conf` 的 `user_allow_other`），脚本绝不擅自改写系统文件。
 - **操作者最高控制权红线**：任何 checkpoint、代码短哈希变更、配置差异或账本完整性校验只能输出清晰 `Warning` 日志与元数据标记，**绝不得硬性阻断实验启动或 `--resume` 续跑**。墙钟触顶或 `HOLD` 退出前必须确保 SQLite / CAS / 工作区现场完整落盘。

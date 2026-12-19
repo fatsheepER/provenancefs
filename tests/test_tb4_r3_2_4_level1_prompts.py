@@ -125,6 +125,8 @@ from pf_runner.single_prompts import (
     build_single_agent_task_prompt,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BUILD_DIR = REPO_ROOT / "native" / "build"
 PYTHONLESS_IMAGE = "swe-milestone-preflight/busybox:1.37.0"

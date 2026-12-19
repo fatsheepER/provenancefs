@@ -28,6 +28,8 @@ from pf_core.observer import (
     run_observed_command,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
 PF_TRACE_BIN = NATIVE_DIR / "build" / "pf-trace"

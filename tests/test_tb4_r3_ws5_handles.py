@@ -47,6 +47,8 @@ from pf_core.view import View
 from pf_runner.contracts import Arm
 from pf_runner.level1_prompts import build_level1_workspace_reference
 
+pytestmark = pytest.mark.real_stack
+
 LEGACY_3_6_STORE_DIR = Path("/home/feiyang/codes/provenancefs/runs/TB4-R3-3.6-swd-n3-PF-001/pf-state")
 
 

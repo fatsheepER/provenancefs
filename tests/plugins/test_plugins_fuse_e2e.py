@@ -36,6 +36,8 @@ from pf_core.store import Store
 from pf_core.validation import PfCommandDispatcher, PfRpcServer, ValidationRunner
 from pf_plugins import build_default_registry
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_DIR = REPO_ROOT / "native"
 PF_BIN = NATIVE_DIR / "build" / "pf"

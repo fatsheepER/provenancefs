@@ -30,6 +30,8 @@ from pf_core.contracts import (
     parse_rpc_client_frame,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_DIR = REPO_ROOT / "native"
 BUILD_DIR = NATIVE_DIR / "build"
@@ -243,9 +245,10 @@ def built_binaries() -> dict[str, Path]:
 
 def test_clean_build_under_two_seconds_and_static_elf() -> None:
     subprocess.run(["make", "-C", str(NATIVE_DIR), "clean"], check=True, capture_output=True)
+    jobs = max(1, os.cpu_count() or 1)
     t0 = time.monotonic()
     proc = subprocess.run(
-        ["make", "-C", str(NATIVE_DIR), "all"],
+        ["make", "-C", str(NATIVE_DIR), f"-j{jobs}", "all"],
         capture_output=True,
         text=True,
         check=False,

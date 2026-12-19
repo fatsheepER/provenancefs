@@ -21,6 +21,8 @@ from pf_core.plugin_api import (
 from pf_plugins import build_default_registry
 from pf_plugins.test_parsers import StandaloneTestScriptPlugin, default_test_parsers
 
+pytestmark = pytest.mark.real_stack
+
 
 def _ev(
     kind: TraceEventKind,

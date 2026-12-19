@@ -610,6 +610,7 @@ def test_cli_dispatcher_forwards_attempt_id_to_validation_runner(
 
 
 @pytest.mark.skipif(not DEFAULT_PF_TRACE_HOST_BIN.is_file(), reason="native/build/pf-trace not built")
+@pytest.mark.real_stack
 def test_real_pf_trace_live_registry_visibility_and_cleanup(tmp_path: Path) -> None:
     """Real `pf-trace` integration: `rpc_runner` observes live entry while `_run_traced_shell` runs."""
     ws, db_path, tool_store, rpc_store, tool_runner, rpc_runner = _init_two_runner_store(tmp_path)

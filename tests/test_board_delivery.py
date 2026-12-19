@@ -11,6 +11,8 @@ from pf_core.contracts import BOARD_RPC_DIR, CONTAINER_BIN_DIR
 from pf_runner.board import PerWorkerBoardRpcPool
 from pf_runner.free_board import FreeCollabBoardService, render_team_updates
 
+pytestmark = pytest.mark.real_stack
+
 
 @pytest.fixture
 def board(tmp_path):

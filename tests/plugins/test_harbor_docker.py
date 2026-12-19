@@ -30,6 +30,7 @@ def _docker_available() -> bool:
 
 
 pytestmark = [
+    pytest.mark.real_stack,
     pytest.mark.skipif(not _docker_available(), reason="Docker daemon not available"),
     pytest.mark.skipif(not TB4_TASKS_ROOT.is_dir(), reason="terminal-bench repo not present"),
 ]

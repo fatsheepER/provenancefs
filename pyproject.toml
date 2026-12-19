@@ -30,6 +30,9 @@ packages = ["pf_core", "pf_plugins", "pf_runner"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+markers = [
+    "real_stack: requires Docker, FUSE, Btrfs, host checks, or compiled C11 binaries",
+]
 
 [tool.ruff]
 line-length = 120

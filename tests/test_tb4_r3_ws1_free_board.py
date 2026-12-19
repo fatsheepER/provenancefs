@@ -54,6 +54,8 @@ from pf_runner.level1_prompts import (
 )
 from pf_runner.orchestrator import _LivenessGuardedWorkspace
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
 BOARD_BIN = NATIVE_DIR / "build" / "board"

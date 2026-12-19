@@ -14,6 +14,8 @@ import pytest
 from pf_core.snapshot_view import EphemeralSnapshotView, MountedSnapshot
 from pf_core.store import Store, child_path
 
+pytestmark = pytest.mark.real_stack
+
 
 def _has_fuse3() -> bool:
     return bool(shutil.which("fusermount3")) and Path("/dev/fuse").exists()

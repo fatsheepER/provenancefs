@@ -41,6 +41,8 @@ from pf_runner.host_provider import (
     responses_tools,
 )
 
+pytestmark = pytest.mark.real_stack
+
 ZERO_PYTHON_IMAGE = "swe-milestone-preflight/busybox:1.37.0"
 
 

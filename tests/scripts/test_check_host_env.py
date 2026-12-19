@@ -7,7 +7,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts import check_host_env
+
+pytestmark = pytest.mark.real_stack
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

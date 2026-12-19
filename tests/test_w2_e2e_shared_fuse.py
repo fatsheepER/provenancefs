@@ -38,6 +38,8 @@ from pf_core.store import Store
 from pf_core.validation import ValidationRunner
 from pf_core.view import SHARED_CREATE_INODE_BASE, SHARED_INODE_BASE
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
 FSOP_BIN = NATIVE_DIR / "build" / "pf-fsop"

@@ -27,6 +27,8 @@ from pf_core.store import Store
 from pf_core.validation import ValidationRunner
 from pf_runner.host_loop import ContainerToolWorkspace, LocalToolWorkspace
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_DIR = REPO_ROOT / "native"
 PF_TRACE_BIN = NATIVE_DIR / "build" / "pf-trace"

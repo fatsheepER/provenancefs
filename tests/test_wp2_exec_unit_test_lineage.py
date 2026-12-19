@@ -50,6 +50,8 @@ from pf_plugins.test_parsers.go_test import GoTestParserPlugin
 from pf_plugins.test_parsers.js_tests import JestParserPlugin, VitestParserPlugin
 from pf_plugins.test_parsers.python_tests import PytestParserPlugin, UnittestParserPlugin
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
 PF_TRACE_BIN = NATIVE_DIR / "build" / "pf-trace"

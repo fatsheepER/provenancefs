@@ -110,6 +110,8 @@ from tests.test_tb4_r3_4_5_multistep_progression import (
     _tool_call_msg,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WATCH_REPO = REPO_ROOT.parent / "swe-milestone-watch"
 

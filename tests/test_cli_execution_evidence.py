@@ -116,6 +116,8 @@ from pf_runner.pf_runtime import (
     _prepare_pf_bin_dir,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BUILD_DIR = REPO_ROOT / "native" / "build"
 PF_BIN = NATIVE_BUILD_DIR / "pf"

@@ -47,6 +47,8 @@ from pf_core.store import Store
 from pf_core.validation import ValidationRunner
 from pf_core.view import View
 
+pytestmark = pytest.mark.real_stack
+
 
 def _make_store(tmp_path: Path, files: dict[str, bytes | str]) -> tuple[Store, Path]:
     seed = tmp_path / "seed"

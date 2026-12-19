@@ -64,6 +64,8 @@ from pf_runner.orchestrator import (
 )
 from pf_runner.pf_runtime import PFRuntime, PFWorkerHandle, build_pf_workspace_prompt
 
+pytestmark = pytest.mark.real_stack
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

@@ -55,6 +55,8 @@ from pf_runner.orchestrator import MultiWorkerOrchestrator, RunConfig, RunResult
 from pf_runner.pf_runtime import PFRuntime
 from pf_runner.single_agent import SingleAgentResult, run_single_agent
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WATCH_REPO = REPO_ROOT.parent / "swe-milestone-watch"
 

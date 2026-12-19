@@ -23,6 +23,8 @@ from tests.test_tb4_r3_2_7_stage2_acceptance import (
     _ValidatingHarborAdapter,
 )
 
+pytestmark = pytest.mark.real_stack
+
 
 @pytest.fixture
 def board(tmp_path):
