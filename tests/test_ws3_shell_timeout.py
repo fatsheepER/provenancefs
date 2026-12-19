@@ -27,6 +27,7 @@ from pf_runner.host_loop import (
     SYSTEM,
     ContainerToolWorkspace,
     LocalToolWorkspace,
+    ToolCancelled,
     _format_timeout_notice,
     _run_direct_shell,
     _run_traced_shell,
@@ -232,10 +233,10 @@ def test_ws3_local_workspace_timeout_selection_and_wall_clamping(
     ws.call("bash", {"command": "echo 6", "timeout_sec": 12})
     assert captured[-1] == pytest.approx(12.0)
 
-    # Past `wall_deadline` clamps to 1.0s floor.
+    # Past `wall_deadline` aborts before launching the shell (`ToolCancelled`, TB4-R3-7.1).
     ws.configure_cancellation(cancel_event=threading.Event(), wall_deadline=time.monotonic() - 5.0)
-    ws.call("bash", {"command": "echo 7", "timeout_sec": 120})
-    assert captured[-1] == pytest.approx(1.0)
+    with pytest.raises(ToolCancelled):
+        ws.call("bash", {"command": "echo 7", "timeout_sec": 120})
 
     # Invalid `timeout_sec` returns structured error without invoking shell.
     before_len = len(captured)
@@ -302,8 +303,8 @@ def test_ws3_container_workspace_timeout_selection_and_wall_clamping(
     assert 1.0 <= captured[-1] <= 7.5
 
     cws.configure_cancellation(cancel_event=threading.Event(), wall_deadline=time.monotonic() - 3.0)
-    cws.call("bash", {"command": "echo 6", "timeout_sec": 450})
-    assert captured[-1] == pytest.approx(1.0)
+    with pytest.raises(ToolCancelled):
+        cws.call("bash", {"command": "echo 6", "timeout_sec": 450})
 
 
 # ---------------------------------------------------------------------------

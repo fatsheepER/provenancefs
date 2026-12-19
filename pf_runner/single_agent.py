@@ -41,6 +41,7 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -145,6 +146,7 @@ from pf_runner.host_loop import (
     DEFAULT_HOST_NATIVE_BIN_DIR,
     ContainerToolWorkspace,
     LocalToolWorkspace,
+    close_pending_step_tools,
     run_session,
 )
 from pf_runner.host_provider import Provider, send
@@ -198,6 +200,18 @@ from pf_runner.single_prompts import (
     build_single_agent_step_prompt,
     build_single_agent_system_prompt,
     build_single_agent_task_prompt,
+)
+from pf_runner.step_budget import (
+    BudgetExpiryKind,
+    StepBudgetTracker,
+    resolve_step_agent_timeout,
+)
+from pf_runner.step_lifecycle import (
+    OFFICIAL_CLOSED_STEP_STATUSES,
+    StepClosureArbiter,
+    StepClosureKind,
+    closure_kind_for_pause_reason,
+    evaluate_harbor_step_progression,
 )
 
 logger = logging.getLogger(__name__)
@@ -887,6 +901,8 @@ class SingleAgentConfig:
     wait: Callable[[float], None] = time.sleep
     verifier_fn: Callable[..., VerificationResult | float | None] | None = None
     on_workspace_ready: Callable[[Any], None] | None = None
+    clock: Callable[[], float] = time.monotonic
+    utc_now_fn: Callable[[], str] = utc_now_iso
 
     def __post_init__(self) -> None:
         if self.wall_timeout_sec <= 0:
@@ -973,9 +989,14 @@ class _SingleAgentRunner:
 
         self._lock = threading.RLock()
         self._warnings: list[IntegrityWarning] = []
-        self._started_at: str = utc_now_iso()
-        self._segment_start_mono: float = time.monotonic()
+        self._clock: Callable[[], float] = config.clock
+        self._utc_now_fn: Callable[[], str] = config.utc_now_fn
+        self._started_at: str = self._utc_now_fn()
+        self._segment_start_mono: float = float(self._clock())
+        self._wall_clock_paused: bool = False
         self._accumulated_wall_ms: int = 0
+        self._active_budget: StepBudgetTracker | None = None
+        self._active_arbiter: StepClosureArbiter | None = None
         self._original_wall_timeout_sec: int | None = None
         self._last_resume_wall_timeout_sec: int | None = None
         self._segment_commits: list[str] = [self.git_commit_short] if self.git_commit_short else []
@@ -1031,8 +1052,10 @@ class _SingleAgentRunner:
                     seen.add(key)
 
     def _current_wall_ms(self) -> int:
+        if self._wall_clock_paused:
+            return self._accumulated_wall_ms
         return self._accumulated_wall_ms + max(
-            0, round((time.monotonic() - self._segment_start_mono) * 1000.0)
+            0, round((float(self._clock()) - self._segment_start_mono) * 1000.0)
         )
 
     def _persisted_wall_timeout_sec(self) -> int:
@@ -1713,6 +1736,8 @@ class _SingleAgentRunner:
         with self._lock:
             stop_reason = self._stop_reason
 
+        if pause == str(PauseReason.STEP_TIMEOUT) or stop_reason == PauseReason.STEP_TIMEOUT:
+            return RunStatus.CAP_REACHED, WorkerStatus.PAUSED, PauseReason.STEP_TIMEOUT
         if pause == str(PauseReason.WALL_TIMEOUT) or stop_reason == PauseReason.WALL_TIMEOUT:
             return RunStatus.CAP_REACHED, WorkerStatus.PAUSED, PauseReason.WALL_TIMEOUT
         if pause == str(PauseReason.USAGE_LIMIT) or stop_reason == PauseReason.USAGE_LIMIT:
@@ -2700,27 +2725,49 @@ class _SingleAgentRunner:
             )
             self._persist_state(status=RunStatus.RUNNING)
 
-            wall_start_mono = time.monotonic()
+            wall_start_mono = float(self._clock())
+            self._segment_start_mono = wall_start_mono
+            self._wall_clock_paused = False
             wall_deadline = wall_start_mono + float(self.config.wall_timeout_sec)
 
-            if callable(getattr(workspace, "configure_cancellation", None)):
-                workspace.configure_cancellation(
-                    cancel_event=self._cancel_event,
-                    wall_deadline=wall_deadline,
-                )
+            def _configure_ws_cancellation(deadline_val: float | None) -> None:
+                cfg_fn = getattr(workspace, "configure_cancellation", None)
+                if not callable(cfg_fn):
+                    return
+                cfg_kwargs: dict[str, Any] = {
+                    "cancel_event": self._cancel_event,
+                    "wall_deadline": deadline_val,
+                }
+                if _callable_accepts_kwarg(cfg_fn, "clock"):
+                    cfg_kwargs["clock"] = self._clock
+                cfg_fn(**cfg_kwargs)
+
+            _configure_ws_cancellation(wall_deadline)
 
             def _should_pause() -> bool:
-                return (
-                    self._signal_stop_requested
-                    or self._stop_event.is_set()
-                    or time.monotonic() >= wall_deadline
-                )
+                if self._signal_stop_requested or self._stop_event.is_set():
+                    return True
+                arb = self._active_arbiter
+                if arb is not None and arb.is_closed:
+                    return True
+                bud = self._active_budget
+                if bud is not None:
+                    return bud.check_deadline() != BudgetExpiryKind.NONE
+                return float(self._clock()) >= wall_deadline
 
             def _pause_reason() -> str | None:
+                arb = self._active_arbiter
+                if arb is not None and arb.decision is not None:
+                    return str(arb.decision.reason)
                 with self._lock:
                     if self._stop_reason is not None:
                         return str(self._stop_reason)
-                if time.monotonic() >= wall_deadline:
+                bud = self._active_budget
+                if bud is not None:
+                    bud_reason = bud.pause_reason_if_expired()
+                    if bud_reason is not None:
+                        return str(bud_reason)
+                if float(self._clock()) >= wall_deadline:
                     return str(PauseReason.WALL_TIMEOUT)
                 if self._signal_stop_requested:
                     return str(PauseReason.OPERATOR_STOP)
@@ -2728,6 +2775,25 @@ class _SingleAgentRunner:
 
             def _on_progress(turns_now: int, tokens_now: int) -> None:
                 self._update_worker_snapshot(turns=int(turns_now), total_tokens=int(tokens_now))
+                bud = self._active_budget
+                if bud is not None and bud.is_active:
+                    bud.heartbeat(persist=True)
+                    expiry = bud.check_deadline()
+                    if expiry != BudgetExpiryKind.NONE:
+                        arb = self._active_arbiter
+                        if arb is not None:
+                            kind = (
+                                StepClosureKind.STEP_TIMEOUT
+                                if expiry == BudgetExpiryKind.STEP_TIMEOUT
+                                else StepClosureKind.SEGMENT_WALL_TIMEOUT
+                            )
+                            arb.try_commit(kind, reason=str(expiry))
+                        self._cancel_event.set()
+                        if expiry == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT:
+                            with self._lock:
+                                if self._stop_reason is None:
+                                    self._stop_reason = PauseReason.WALL_TIMEOUT
+                            self._stop_event.set()
                 max_tokens = int(self.config.max_total_tokens)
                 if max_tokens > 0 and int(tokens_now) >= max_tokens and not self._stop_event.is_set():
                     with self._lock:
@@ -2767,33 +2833,101 @@ class _SingleAgentRunner:
                 has_saved_ckpt = self.config.resume and _has_saved_session_checkpoint(self.session_db)
                 session_task: str | None = None if has_saved_ckpt else task_prompt
 
-                remaining_wall = max(0.0, wall_deadline - time.monotonic())
+                step_timeout_res = resolve_step_agent_timeout(self.spec, step=pinned_step)
+                single_budget = StepBudgetTracker(
+                    step_index=int(active_step_idx or 1),
+                    step_name=str(active_step_nm or self.spec.slug),
+                    step_timeout_sec=step_timeout_res.timeout_sec,
+                    timeout_source=step_timeout_res.source,
+                    segment_wall_timeout_sec=float(self.config.wall_timeout_sec),
+                    chain_state=None,
+                    segment_id=f"seg-{self._resume_count + 1}-{uuid.uuid4().hex[:8]}",
+                    clock=self._clock,
+                    utc_now_fn=self._utc_now_fn,
+                )
+                if self.config.resume and self._accumulated_wall_ms > 0:
+                    single_budget._base_consumed_ms = int(self._accumulated_wall_ms)
+                    single_budget._budget_doc["consumed_ms"] = int(self._accumulated_wall_ms)
+                single_arbiter = StepClosureArbiter(
+                    step_index=int(active_step_idx or 1),
+                    step_name=str(active_step_nm or self.spec.slug),
+                )
+                self._active_budget = single_budget
+                self._active_arbiter = single_arbiter
+                single_budget.begin_segment()
+                eff_rem = single_budget.effective_remaining_sec()
+                eff_deadline = single_budget.effective_deadline_mono()
+                _configure_ws_cancellation(eff_deadline)
+
+                single_run_kwargs: dict[str, Any] = {
+                    "task": session_task,
+                    "transport": session_transport,
+                    "wait": self.config.wait,
+                    "system": system_prompt,
+                    "snapshot_callback": snapshot_cb,
+                    "compact_threshold_tokens": self.config.compact_threshold_tokens,
+                    "compact_tail_tokens": self.config.compact_tail_tokens,
+                    "wall_timeout_sec": (eff_rem if eff_rem is not None else max(0.0, wall_deadline - float(self._clock()))),
+                    "acknowledge_uncertain": self.config.acknowledge_uncertain,
+                    "renew_paused_fuse": self.config.resume,
+                    "pause_requested": _should_pause,
+                    "pause_reason_fn": _pause_reason,
+                    "on_progress": _on_progress,
+                    "git_commit_short": self.git_commit_short,
+                    "pinned_task_context": pinned_task_context,
+                }
+                if _callable_accepts_kwarg(run_session, "clock"):
+                    single_run_kwargs["clock"] = self._clock
                 session_state = run_session(
                     self.session_dir,
                     self.config.provider,
                     workspace,
-                    task=session_task,
-                    transport=session_transport,
-                    wait=self.config.wait,
-                    system=system_prompt,
-                    snapshot_callback=snapshot_cb,
-                    compact_threshold_tokens=self.config.compact_threshold_tokens,
-                    compact_tail_tokens=self.config.compact_tail_tokens,
-                    wall_timeout_sec=remaining_wall,
-                    acknowledge_uncertain=self.config.acknowledge_uncertain,
-                    renew_paused_fuse=self.config.resume,
-                    pause_requested=_should_pause,
-                    pause_reason_fn=_pause_reason,
-                    on_progress=_on_progress,
-                    git_commit_short=self.git_commit_short,
-                    pinned_task_context=pinned_task_context,
+                    **single_run_kwargs,
                 )
 
                 self._merge_warnings(session_state.get("warnings") or ())
                 final_turns = int(session_state.get("turns") or 0)
                 final_tokens = int(session_state.get("total_tokens") or 0)
 
-                run_status, worker_status, pause_reason = self._resolve_terminal_status(session_state)
+                expiry_after = single_budget.check_deadline()
+                raw_pause_s = str(session_state.get("pause") or "")
+                if raw_pause_s == str(PauseReason.STEP_TIMEOUT) or expiry_after == BudgetExpiryKind.STEP_TIMEOUT:
+                    _, single_win = single_arbiter.try_commit(
+                        StepClosureKind.STEP_TIMEOUT, reason=str(PauseReason.STEP_TIMEOUT)
+                    )
+                elif raw_pause_s == str(PauseReason.WALL_TIMEOUT) or expiry_after == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT:
+                    _, single_win = single_arbiter.try_commit(
+                        StepClosureKind.SEGMENT_WALL_TIMEOUT, reason=str(PauseReason.WALL_TIMEOUT)
+                    )
+                elif session_state.get("phase") == "complete" and not raw_pause_s:
+                    _, single_win = single_arbiter.try_commit(
+                        StepClosureKind.FINALIZED, reason=str(StepClosureKind.FINALIZED)
+                    )
+                else:
+                    _, single_win = single_arbiter.try_commit(
+                        closure_kind_for_pause_reason(raw_pause_s or self._stop_reason),
+                        reason=raw_pause_s or str(self._stop_reason or PauseReason.OPERATOR_STOP),
+                    )
+                delta_single_ms, _ = single_budget.settle_segment(stop_reason=single_win.reason)
+                self._accumulated_wall_ms += delta_single_ms
+                self._wall_clock_paused = True
+                self._active_budget = None
+                self._active_arbiter = None
+
+                if single_win.kind == StepClosureKind.STEP_TIMEOUT:
+                    run_status, worker_status, pause_reason = (
+                        RunStatus.CAP_REACHED,
+                        WorkerStatus.PAUSED,
+                        PauseReason.STEP_TIMEOUT,
+                    )
+                elif single_win.kind == StepClosureKind.SEGMENT_WALL_TIMEOUT:
+                    run_status, worker_status, pause_reason = (
+                        RunStatus.CAP_REACHED,
+                        WorkerStatus.PAUSED,
+                        PauseReason.WALL_TIMEOUT,
+                    )
+                else:
+                    run_status, worker_status, pause_reason = self._resolve_terminal_status(session_state)
                 self._update_worker_snapshot(
                     status=worker_status,
                     pause_reason=pause_reason,
@@ -2988,14 +3122,14 @@ class _SingleAgentRunner:
                     for rec in step_results
                     if isinstance(rec.get("step_index"), int)
                     and not isinstance(rec.get("step_index"), bool)
-                    and rec.get("status") in ("completed", "min_reward_failed")
+                    and rec.get("status") in OFFICIAL_CLOSED_STEP_STATUSES
                 }
                 prior_revealed_steps: list[tuple[int, str]] = [
                     (int(rec["step_index"]), str(rec.get("step_name") or ""))
                     for rec in step_results
                     if isinstance(rec.get("step_index"), int)
                     and not isinstance(rec.get("step_index"), bool)
-                    and rec.get("status") in ("completed", "min_reward_failed")
+                    and rec.get("status") in OFFICIAL_CLOSED_STEP_STATUSES
                 ]
 
                 last_exported_step_dir: Path | None = None
@@ -3031,6 +3165,8 @@ class _SingleAgentRunner:
                 stopped_by_min_reward = False
                 stop_reason: str | None = None
                 first_step_in_this_segment = True
+                segment_wall_remaining_sec = float(self.config.wall_timeout_sec)
+                self._wall_clock_paused = True
 
                 if already_stopped_by_min_reward is not None:
                     stopped_by_min_reward = True
@@ -3053,6 +3189,7 @@ class _SingleAgentRunner:
 
                         cs_step = self._chain_state.get_step(step.index)
                         saved_lifecycle = str(cs_step.get("lifecycle") or "")
+                        saved_closure_reason = str(cs_step.get("closure_reason") or "")
                         step_overlay_dict: dict[str, Any] | None = (
                             dict(cs_step["workdir_overlay"])
                             if isinstance(cs_step.get("workdir_overlay"), dict)
@@ -3164,31 +3301,69 @@ class _SingleAgentRunner:
                             and saved_ckpt_meta
                             and (saved_tid == step_task_id or (saved_tid is None and step.index == selected_steps[0].index))
                         )
-                        # Window 1-5 recovery: session already finished this step (`phase=="complete"`,
-                        # `pause is None`) before crash — skip `run_session` and go straight to verify/report!
+                        # Window 1-5 recovery: session already finished or closed by official
+                        # step_timeout before crash — skip `run_session` and go straight to verify/report!
+                        step_already_closed_by_timeout = bool(
+                            self.config.resume
+                            and saved_closure_reason == str(PauseReason.STEP_TIMEOUT)
+                            and saved_lifecycle in ("closing_timeout", "exporting", "exported", "verifying", "verified")
+                        )
                         step_already_completed_session = bool(
                             is_resuming_this_step
                             and saved_ckpt_meta.get("phase") == "complete"
                             and saved_ckpt_meta.get("pause") is None
                             and saved_lifecycle != "cap_reached_reported"
+                            and not step_already_closed_by_timeout
                         )
 
                         use_resume_flags = bool(self.config.resume and first_step_in_this_segment)
                         first_step_in_this_segment = False
 
-                        if step_already_completed_session:
+                        step_timeout_res = resolve_step_agent_timeout(self.spec, step=step)
+                        step_budget = StepBudgetTracker(
+                            step_index=step.index,
+                            step_name=step.name,
+                            step_timeout_sec=step_timeout_res.timeout_sec,
+                            timeout_source=step_timeout_res.source,
+                            segment_wall_timeout_sec=segment_wall_remaining_sec,
+                            chain_state=self._chain_state,
+                            segment_id=f"seg-{self._resume_count + 1}-s{step.index}-{uuid.uuid4().hex[:8]}",
+                            clock=self._clock,
+                            utc_now_fn=self._utc_now_fn,
+                        )
+                        self._merge_warnings(step_budget.warnings)
+                        step_arbiter = StepClosureArbiter(step_index=step.index, step_name=step.name)
+
+                        if step_already_closed_by_timeout:
+                            _, step_decision = step_arbiter.try_commit(
+                                StepClosureKind.STEP_TIMEOUT,
+                                reason=str(PauseReason.STEP_TIMEOUT),
+                            )
                             step_run_status = RunStatus.COMPLETED
                             step_worker_status = WorkerStatus.DONE
                             step_pause_reason = None
                             final_turns = int(saved_ckpt_meta.get("turns") or final_turns)
                             final_tokens = int(saved_ckpt_meta.get("total_tokens") or final_tokens)
-                            step_agent_wall_ms = self._chain_state.step_agent_wall_ms(step.index)
+                            step_agent_wall_ms = step_budget.consumed_ms()
+                        elif step_already_completed_session:
+                            _, step_decision = step_arbiter.try_commit(
+                                StepClosureKind.FINALIZED,
+                                reason=str(StepClosureKind.FINALIZED),
+                            )
+                            step_run_status = RunStatus.COMPLETED
+                            step_worker_status = WorkerStatus.DONE
+                            step_pause_reason = None
+                            final_turns = int(saved_ckpt_meta.get("turns") or final_turns)
+                            final_tokens = int(saved_ckpt_meta.get("total_tokens") or final_tokens)
+                            step_agent_wall_ms = step_budget.consumed_ms()
                         else:
                             session_task = None if is_resuming_this_step else step_prompt
+                            self._cancel_event.clear()
                             self._chain_state.update_step(
                                 step.index,
                                 step_name=step.name,
                                 lifecycle="running",
+                                closure_reason=None,
                             )
                             self._set_step_phase(
                                 StepPhase.RUNNING,
@@ -3197,48 +3372,132 @@ class _SingleAgentRunner:
                                 reset_timestamp=(not is_resuming_this_step),
                             )
 
-                            if callable(getattr(workspace, "configure_cancellation", None)):
-                                workspace.configure_cancellation(
-                                    cancel_event=self._cancel_event,
-                                    wall_deadline=wall_deadline,
-                                )
+                            self._active_budget = step_budget
+                            self._active_arbiter = step_arbiter
+                            step_budget.begin_segment()
+                            self._segment_start_mono = float(self._clock())
+                            self._wall_clock_paused = False
+                            eff_rem = step_budget.effective_remaining_sec()
+                            eff_deadline = step_budget.effective_deadline_mono()
+                            _configure_ws_cancellation(eff_deadline)
 
-                            step_agent_start_mono = time.monotonic()
-                            remaining_wall = max(0.0, wall_deadline - step_agent_start_mono)
-                            run_session_kwargs: dict[str, Any] = {
-                                "task": session_task,
-                                "task_id": step_task_id,
-                                "transport": session_transport,
-                                "wait": self.config.wait,
-                                "system": system_prompt,
-                                "snapshot_callback": snapshot_cb,
-                                "compact_threshold_tokens": self.config.compact_threshold_tokens,
-                                "compact_tail_tokens": self.config.compact_tail_tokens,
-                                "wall_timeout_sec": remaining_wall,
-                                "acknowledge_uncertain": (self.config.acknowledge_uncertain if use_resume_flags else False),
-                                "renew_paused_fuse": use_resume_flags,
-                                "pause_requested": _should_pause,
-                                "pause_reason_fn": _pause_reason,
-                                "on_progress": _on_progress,
-                                "git_commit_short": self.git_commit_short,
-                                "pinned_task_context": pinned_ctx,
-                            }
-                            if _callable_accepts_kwarg(run_session, "step_index"):
-                                run_session_kwargs["step_index"] = int(step.index)
-                            session_state = run_session(
-                                self.session_dir,
-                                self.config.provider,
-                                workspace,
-                                **run_session_kwargs,
-                            )
+                            pre_expiry = step_budget.check_deadline()
+                            if pre_expiry != BudgetExpiryKind.NONE:
+                                session_state = {
+                                    "phase": "paused",
+                                    "pause": str(pre_expiry),
+                                    "turns": final_turns,
+                                    "total_tokens": final_tokens,
+                                    "warnings": [],
+                                }
+                            else:
+                                run_session_kwargs: dict[str, Any] = {
+                                    "task": session_task,
+                                    "task_id": step_task_id,
+                                    "transport": session_transport,
+                                    "wait": self.config.wait,
+                                    "system": system_prompt,
+                                    "snapshot_callback": snapshot_cb,
+                                    "compact_threshold_tokens": self.config.compact_threshold_tokens,
+                                    "compact_tail_tokens": self.config.compact_tail_tokens,
+                                    "wall_timeout_sec": (
+                                        eff_rem if eff_rem is not None else segment_wall_remaining_sec
+                                    ),
+                                    "acknowledge_uncertain": (
+                                        self.config.acknowledge_uncertain if use_resume_flags else False
+                                    ),
+                                    "renew_paused_fuse": use_resume_flags,
+                                    "pause_requested": _should_pause,
+                                    "pause_reason_fn": _pause_reason,
+                                    "on_progress": _on_progress,
+                                    "git_commit_short": self.git_commit_short,
+                                    "pinned_task_context": pinned_ctx,
+                                }
+                                if _callable_accepts_kwarg(run_session, "step_index"):
+                                    run_session_kwargs["step_index"] = int(step.index)
+                                if _callable_accepts_kwarg(run_session, "clock"):
+                                    run_session_kwargs["clock"] = self._clock
+                                session_state = run_session(
+                                    self.session_dir,
+                                    self.config.provider,
+                                    workspace,
+                                    **run_session_kwargs,
+                                )
 
                             self._merge_warnings(session_state.get("warnings") or ())
                             final_turns = int(session_state.get("turns") or 0)
                             final_tokens = int(session_state.get("total_tokens") or 0)
 
-                            step_run_status, step_worker_status, step_pause_reason = self._resolve_terminal_status(
-                                session_state
+                            # Single-commit arbitration between completion, step_timeout, segment wall_timeout, and HOLD/pause.
+                            raw_pause = str(session_state.get("pause") or "")
+                            post_expiry = step_budget.check_deadline()
+                            if raw_pause == str(PauseReason.STEP_TIMEOUT) or post_expiry == BudgetExpiryKind.STEP_TIMEOUT:
+                                _, step_decision = step_arbiter.try_commit(
+                                    StepClosureKind.STEP_TIMEOUT,
+                                    reason=str(PauseReason.STEP_TIMEOUT),
+                                )
+                            elif raw_pause == str(PauseReason.WALL_TIMEOUT) or post_expiry == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT:
+                                _, step_decision = step_arbiter.try_commit(
+                                    StepClosureKind.SEGMENT_WALL_TIMEOUT,
+                                    reason=str(PauseReason.WALL_TIMEOUT),
+                                )
+                            elif raw_pause == str(PauseReason.USAGE_LIMIT) or self._stop_reason == PauseReason.USAGE_LIMIT:
+                                _, step_decision = step_arbiter.try_commit(
+                                    StepClosureKind.HOLD,
+                                    reason=str(PauseReason.USAGE_LIMIT),
+                                )
+                            elif session_state.get("phase") == "complete" and not raw_pause and not self._stop_event.is_set():
+                                _, step_decision = step_arbiter.try_commit(
+                                    StepClosureKind.FINALIZED,
+                                    reason=str(StepClosureKind.FINALIZED),
+                                )
+                            else:
+                                fallback_reason = raw_pause or str(self._stop_reason or PauseReason.OPERATOR_STOP)
+                                _, step_decision = step_arbiter.try_commit(
+                                    closure_kind_for_pause_reason(fallback_reason),
+                                    reason=fallback_reason,
+                                )
+
+                            delta_step_wall_ms, step_agent_wall_ms = step_budget.settle_segment(
+                                stop_reason=step_decision.reason
                             )
+                            self._accumulated_wall_ms += delta_step_wall_ms
+                            self._wall_clock_paused = True
+                            segment_wall_remaining_sec = max(
+                                0.0, segment_wall_remaining_sec - (delta_step_wall_ms / 1000.0)
+                            )
+                            self._active_budget = None
+                            self._active_arbiter = None
+
+                            if step_decision.kind == StepClosureKind.STEP_TIMEOUT:
+                                step_run_status = RunStatus.COMPLETED
+                                step_worker_status = WorkerStatus.DONE
+                                step_pause_reason = None
+                                self._chain_state.update_step(
+                                    step.index,
+                                    step_name=step.name,
+                                    lifecycle="closing_timeout",
+                                    closure_reason=str(PauseReason.STEP_TIMEOUT),
+                                )
+                            elif step_decision.kind == StepClosureKind.SEGMENT_WALL_TIMEOUT:
+                                step_run_status = RunStatus.CAP_REACHED
+                                step_worker_status = WorkerStatus.PAUSED
+                                step_pause_reason = PauseReason.WALL_TIMEOUT
+                                self._chain_state.update_step(
+                                    step.index,
+                                    step_name=step.name,
+                                    closure_reason=str(PauseReason.WALL_TIMEOUT),
+                                )
+                            else:
+                                step_run_status, step_worker_status, step_pause_reason = self._resolve_terminal_status(
+                                    session_state
+                                )
+                                self._chain_state.update_step(
+                                    step.index,
+                                    step_name=step.name,
+                                    closure_reason=step_decision.reason,
+                                )
+
                             self._update_worker_snapshot(
                                 status=step_worker_status,
                                 pause_reason=step_pause_reason,
@@ -3247,32 +3506,27 @@ class _SingleAgentRunner:
                                 total_tokens=final_tokens,
                             )
 
-                            # Bank active wall time BEFORE snapshot/verification (or early exit).
-                            verify_t0 = time.monotonic()
-                            delta_step_wall_ms = max(0, round((verify_t0 - step_agent_start_mono) * 1000.0))
-                            step_agent_wall_ms = self._chain_state.add_step_agent_wall_ms(
-                                step.index,
-                                delta_step_wall_ms,
-                                step_name=step.name,
-                            )
-                            self._accumulated_wall_ms = self._current_wall_ms()
-                            self._segment_start_mono = verify_t0
-
-                            if step_run_status in (RunStatus.HOLD, RunStatus.PAUSED, RunStatus.FAILED):
+                            if step_decision.kind in (
+                                StepClosureKind.HOLD,
+                                StepClosureKind.OPERATOR_STOP,
+                                StepClosureKind.TOKEN_FUSE,
+                                StepClosureKind.WORKER_ISOLATED,
+                                StepClosureKind.FAILED,
+                            ) or step_run_status in (RunStatus.HOLD, RunStatus.PAUSED, RunStatus.FAILED):
                                 run_status = step_run_status
                                 worker_status = step_worker_status
                                 pause_reason = step_pause_reason
                                 stopped_early = True
-                                stop_reason = str(step_pause_reason or step_run_status)
+                                stop_reason = str(step_pause_reason or step_decision.reason or step_run_status)
                                 break
 
-                        verify_t0 = time.monotonic()
-                        is_cap = bool(step_run_status == RunStatus.CAP_REACHED)
+                        is_cap = bool(step_decision.kind == StepClosureKind.SEGMENT_WALL_TIMEOUT)
+                        is_step_timeout = bool(step_decision.kind == StepClosureKind.STEP_TIMEOUT)
                         self._chain_state.record_watermarks_end(
                             step.index,
                             step_name=step.name,
                             arm=self.config.arm,
-                            overwrite=(not step_already_completed_session),
+                            overwrite=(not (step_already_completed_session or step_already_closed_by_timeout)),
                         )
                         self._set_step_phase(
                             StepPhase.VERIFYING,
@@ -3405,6 +3659,8 @@ class _SingleAgentRunner:
                                     step_ver_payload: dict[str, Any] = {
                                         "step_index": int(step.index),
                                         "step_name": step.name,
+                                        "closure_reason": step_decision.reason,
+                                        "step_timeout_reached": is_step_timeout,
                                         "manifest_digest": snap_digest,
                                         "export_dir": str(step_snapshot_dir),
                                         "verification": step_ver.to_dict(),
@@ -3426,11 +3682,6 @@ class _SingleAgentRunner:
                                     export_manifest_digest=snap_digest,
                                 )
 
-                        verify_t1 = time.monotonic()
-                        verify_elapsed_sec = max(0.0, verify_t1 - verify_t0)
-                        wall_deadline += verify_elapsed_sec
-                        self._segment_start_mono = verify_t1
-
                         step_reward = step_ver.reward if step_ver is not None else None
                         step_verified = bool(step_ver.verified) if step_ver is not None else False
                         step_passed = bool(
@@ -3438,16 +3689,18 @@ class _SingleAgentRunner:
                             and step_reward is not None
                             and float(step_reward) >= float(self.config.pass_threshold)
                         )
-                        min_reward_failed = bool(
-                            step.min_reward is not None
-                            and not self.config.skip_verifier
-                            and (
-                                step_ver is None
-                                or not step_ver.verified
-                                or step_ver.reward is None
-                                or float(step_ver.reward) < float(step.min_reward)
-                            )
+                        prog = evaluate_harbor_step_progression(
+                            closure_kind=step_decision.kind,
+                            step_index=step.index,
+                            step_name=step.name,
+                            min_reward=step.min_reward,
+                            skip_verifier=self.config.skip_verifier,
+                            verified=step_verified,
+                            reward=step_reward,
+                            has_next_step=(idx + 1 < len(selected_steps)),
+                            pause_reason=str(step_pause_reason) if step_pause_reason is not None else None,
                         )
+                        min_reward_failed = prog.min_reward_failed
 
                         cs_now = self._chain_state.get_step(step.index)
                         wm_start = cs_now.get("watermarks_start") if isinstance(cs_now, dict) else None
@@ -3469,19 +3722,16 @@ class _SingleAgentRunner:
                             watermarks_end=wm_end,
                         )
 
-                        step_status_str = (
-                            "cap_reached"
-                            if is_cap
-                            else ("min_reward_failed" if min_reward_failed else "completed")
-                        )
                         step_record: dict[str, Any] = {
                             "step_index": int(step.index),
                             "step_name": step.name,
-                            "status": step_status_str,
+                            "status": prog.step_status,
+                            "closure_reason": prog.closure_reason,
+                            "step_timeout_reached": prog.step_timeout_reached,
                             "reward": step_reward,
                             "verified": step_verified,
                             "passed": step_passed,
-                            "cap_reached": is_cap,
+                            "cap_reached": prog.cap_reached,
                             "min_reward": step.min_reward,
                             "min_reward_failed": min_reward_failed,
                             "manifest_digest": snap_digest,
@@ -3489,6 +3739,7 @@ class _SingleAgentRunner:
                             "verification_path": str(step_ver_path) if step_ver is not None else None,
                             "duration_ms": verifier_dur_ms,
                             "agent_wall_clock_ms": step_agent_wall_ms,
+                            "step_budget": step_budget.snapshot(),
                             "workdir_overlay": step_overlay_dict,
                             "reward_details": dict(step_ver.reward_details) if step_ver is not None else {},
                             "ctrf_passed": int(step_ver.ctrf_passed) if step_ver is not None else 0,
@@ -3505,22 +3756,28 @@ class _SingleAgentRunner:
                             step_record["breakdown"] = dict(step_ver.reward_details["breakdown"])
 
                         upsert_step_result(step_results, step_record)
-                        if not is_cap:
+                        if not prog.cap_reached:
                             completed_step_indices.add(step.index)
                             if (step.index, step.name) not in prior_revealed_steps:
                                 prior_revealed_steps.append((step.index, step.name))
                         self._completed_steps = len(step_results)
 
-                        if is_cap:
+                        if prog.cap_reached:
                             run_status = RunStatus.CAP_REACHED
                             worker_status = step_worker_status
                             pause_reason = step_pause_reason
                             stopped_early = len(step_results) < len(all_steps)
-                            stop_reason = str(step_pause_reason or PauseReason.WALL_TIMEOUT)
+                            stop_reason = prog.stop_reason or str(PauseReason.WALL_TIMEOUT)
                         elif min_reward_failed:
                             stopped_by_min_reward = True
                             stopped_early = True
                             stop_reason = f"step {step.index} ({step.name}) below min_reward {step.min_reward}"
+                            run_status = RunStatus.COMPLETED
+                            worker_status = WorkerStatus.DONE
+                            pause_reason = None
+                        elif prog.stop_reason is not None:
+                            stopped_early = len(step_results) < len(all_steps)
+                            stop_reason = prog.stop_reason
                             run_status = RunStatus.COMPLETED
                             worker_status = WorkerStatus.DONE
                             pause_reason = None
@@ -3542,11 +3799,22 @@ class _SingleAgentRunner:
                         self._chain_state.update_step(
                             step.index,
                             step_name=step.name,
-                            lifecycle=("cap_reached_reported" if is_cap else "reported"),
+                            lifecycle=("cap_reached_reported" if prog.cap_reached else "reported"),
+                            closure_reason=prog.closure_reason,
                         )
 
-                        if is_cap or min_reward_failed:
+                        if not prog.should_advance:
                             break
+
+                        # Cleanly close any interrupted tool calls before revealing Step k+1.
+                        if is_step_timeout:
+                            with contextlib.suppress(Exception):
+                                close_pending_step_tools(
+                                    self.session_dir,
+                                    reason=str(PauseReason.STEP_TIMEOUT),
+                                    step_index=step.index,
+                                )
+                        self._cancel_event.clear()
 
                         # Check chain-level budget/stop conditions before revealing Step k+1.
                         if idx + 1 < len(selected_steps):
@@ -3558,7 +3826,14 @@ class _SingleAgentRunner:
                                 stopped_early = True
                                 stop_reason = str(PauseReason.TOKEN_FUSE)
                                 break
-                            if _should_pause():
+                            if segment_wall_remaining_sec <= 0.0:
+                                run_status = RunStatus.CAP_REACHED
+                                worker_status = WorkerStatus.PAUSED
+                                pause_reason = PauseReason.WALL_TIMEOUT
+                                stopped_early = True
+                                stop_reason = str(PauseReason.WALL_TIMEOUT)
+                                break
+                            if self._signal_stop_requested or self._stop_event.is_set():
                                 pr_raw = _pause_reason()
                                 if pr_raw == str(PauseReason.WALL_TIMEOUT):
                                     run_status = RunStatus.CAP_REACHED

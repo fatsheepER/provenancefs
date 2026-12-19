@@ -837,6 +837,7 @@ class FreeCollabBoardService:
         self._prepare_review_view_fn = prepare_review_view_fn
         self._discard_review_view_fn = discard_review_view_fn
         self._verify_review_view_fn = verify_review_view_fn
+        self._before_finalize_commit_fn: Callable[[dict[str, Any]], tuple[bool, str]] | None = None
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -1427,6 +1428,7 @@ class FreeCollabBoardService:
         discard_review_view_fn: Callable[[int], None] | None = None,
         verify_review_view_fn: Callable[[int, str], tuple[bool, str]] | None = None,
         require_review_ready: bool | None = None,
+        before_finalize_commit_fn: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
     ) -> None:
         """Bind or update runtime write-gate and review-snapshot callbacks after runtime init."""
         with self._lock:
@@ -1450,6 +1452,8 @@ class FreeCollabBoardService:
                 self._verify_review_view_fn = verify_review_view_fn
             if require_review_ready is not None:
                 self.require_review_ready = bool(require_review_ready)
+            if before_finalize_commit_fn is not None:
+                self._before_finalize_commit_fn = before_finalize_commit_fn
 
     def register_shutdown_listener(self, callback: Callable[[FreeShutdownSignal], None]) -> None:
         with self._lock:
@@ -3970,6 +3974,27 @@ class FreeCollabBoardService:
                             exit_code=1,
                             extra={"bound_trunk_version": bound_trunk, "actual_trunk_version": actual_trunk},
                         )
+
+                    # Single-commit closure arbitration BEFORE mutating board finalized state!
+                    if self._before_finalize_commit_fn is not None:
+                        allowed, deny_reason = self._before_finalize_commit_fn(
+                            {
+                                "worker_id": clean_worker,
+                                "step_index": cur_step,
+                                "acceptance_epoch": expected_epoch,
+                                "trunk_version": actual_trunk,
+                                "summary": clean_summary,
+                            }
+                        )
+                        if not allowed:
+                            self._conn.execute("COMMIT")
+                            raise FreeBoardError(
+                                f"cannot finalize: step already closed ({deny_reason or 'closed'})",
+                                help_text="Step execution has already closed; stop working and wait for host transition",
+                                code="step_already_closed",
+                                exit_code=1,
+                                extra={"closure_reason": deny_reason or "closed"},
+                            )
 
                     # All checks passed -> atomically commit FINALIZED!
                     self._set_meta("global_phase", str(BoardGlobalPhase.FINALIZED))

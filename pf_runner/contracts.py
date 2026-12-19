@@ -276,6 +276,7 @@ class DuplicateRunnerError(RuntimeError):
 class PauseReason(StrEnum):
     """Canonical pause/hold reasons consumed by both runner and swe-watch."""
 
+    STEP_TIMEOUT = "step_timeout"
     WALL_TIMEOUT = "wall_timeout"
     TOKEN_FUSE = "token_fuse"
     USAGE_LIMIT = "usage_limit"

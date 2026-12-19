@@ -101,6 +101,7 @@ from pf_runner.host_provider import (
     reasoning_summary_unsupported_error,
     send,
 )
+from pf_runner.step_budget import cap_provider_timeouts, cap_tool_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -833,6 +834,7 @@ class ContainerToolWorkspace:
         self._expose_act_id = bool(expose_act_id)
         self._cancel_event: threading.Event | None = cancel_event
         self._wall_deadline: float | None = float(wall_deadline) if wall_deadline is not None else None
+        self._clock: Callable[[], float] = time.monotonic
 
         if self._trace_enabled and self._host_trace_dir is None:
             raise ValueError("host_trace_dir is required when trace_enabled=True")
@@ -869,16 +871,23 @@ class ContainerToolWorkspace:
         *,
         cancel_event: threading.Event | None = None,
         wall_deadline: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        """Bind or update cooperative cancellation event and monotonic wall deadline."""
+        """Bind or update cooperative cancellation event, monotonic deadline, and clock."""
         self._cancel_event = cancel_event
         self._wall_deadline = float(wall_deadline) if wall_deadline is not None else None
+        if clock is not None:
+            self._clock = clock
 
     def _effective_timeout(self, base_timeout_sec: float) -> float:
         if self._wall_deadline is None:
             return base_timeout_sec
-        remaining_wall = self._wall_deadline - time.monotonic()
-        return min(base_timeout_sec, max(1.0, remaining_wall))
+        clock_fn = getattr(self, "_clock", time.monotonic)
+        remaining_wall = self._wall_deadline - clock_fn()
+        capped = cap_tool_timeout(base_timeout_sec, remaining_wall)
+        if capped is None:
+            raise ToolCancelled("Deadline reached before tool execution")
+        return capped
 
     def _tokenized_exec(self) -> tuple[list[str], Callable[[], None]]:
         token = uuid.uuid4().hex
@@ -1053,6 +1062,7 @@ class LocalToolWorkspace:
         )
         self._cancel_event: threading.Event | None = cancel_event
         self._wall_deadline: float | None = float(wall_deadline) if wall_deadline is not None else None
+        self._clock: Callable[[], float] = time.monotonic
         self._shell_bin = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
         self.identity: dict[str, Any] = {
             "kind": "local_native",
@@ -1065,15 +1075,22 @@ class LocalToolWorkspace:
         *,
         cancel_event: threading.Event | None = None,
         wall_deadline: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._cancel_event = cancel_event
         self._wall_deadline = float(wall_deadline) if wall_deadline is not None else None
+        if clock is not None:
+            self._clock = clock
 
     def _effective_timeout(self, base_timeout_sec: float) -> float:
         if self._wall_deadline is None:
             return base_timeout_sec
-        remaining_wall = self._wall_deadline - time.monotonic()
-        return min(base_timeout_sec, max(1.0, remaining_wall))
+        clock_fn = getattr(self, "_clock", time.monotonic)
+        remaining_wall = self._wall_deadline - clock_fn()
+        capped = cap_tool_timeout(base_timeout_sec, remaining_wall)
+        if capped is None:
+            raise ToolCancelled("Deadline reached before tool execution")
+        return capped
 
     def compaction_status(self) -> str:
         if self._snapshot_callback is not None:
@@ -1571,14 +1588,16 @@ def _resolve_pause_reason(
     *,
     wall_deadline: float | None,
     pause_reason_fn: Callable[[], str | None] | None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> str:
-    """Resolve the canonical pause reason, giving `wall_deadline` precedence over `pause_reason_fn`."""
-    if wall_deadline is not None and time.monotonic() >= wall_deadline:
+    """Resolve canonical pause reason: deadline takes precedence while preserving `step_timeout`."""
+    resolved = str(pause_reason_fn()) if (pause_reason_fn is not None and pause_reason_fn()) else None
+    if wall_deadline is not None and clock() >= wall_deadline:
+        if resolved == str(PauseReason.STEP_TIMEOUT):
+            return str(PauseReason.STEP_TIMEOUT)
         return str(PauseReason.WALL_TIMEOUT)
-    if pause_reason_fn is not None:
-        resolved = pause_reason_fn()
-        if resolved:
-            return str(resolved)
+    if resolved:
+        return resolved
     return str(PauseReason.OPERATOR_STOP)
 
 
@@ -1589,24 +1608,53 @@ def _sleep_interruptible(
     wall_deadline: float | None,
     pause_requested: Callable[[], bool] | None,
     pause_reason_fn: Callable[[], str | None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> str | None:
-    """Sleep `delay` seconds while respecting wall timeout and pause_requested."""
+    """Sleep `delay` seconds while respecting step/wall deadlines and pause_requested."""
     if delay <= 0:
         return None
     if wait is not time.sleep:
-        if wall_deadline is not None and time.monotonic() >= wall_deadline:
-            return str(PauseReason.WALL_TIMEOUT)
+        if wall_deadline is not None and clock() >= wall_deadline:
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         if pause_requested is not None and pause_requested():
-            return _resolve_pause_reason(wall_deadline=wall_deadline, pause_reason_fn=pause_reason_fn)
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         wait(delay)
-        return None
-    end = time.monotonic() + delay
-    while True:
-        now = time.monotonic()
-        if wall_deadline is not None and now >= wall_deadline:
-            return str(PauseReason.WALL_TIMEOUT)
+        if wall_deadline is not None and clock() >= wall_deadline:
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         if pause_requested is not None and pause_requested():
-            return _resolve_pause_reason(wall_deadline=wall_deadline, pause_reason_fn=pause_reason_fn)
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
+        return None
+    end = clock() + delay
+    while True:
+        now = clock()
+        if wall_deadline is not None and now >= wall_deadline:
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
+        if pause_requested is not None and pause_requested():
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         rem = end - now
         if rem <= 0:
             return None
@@ -1614,6 +1662,94 @@ def _sleep_interruptible(
         if wall_deadline is not None:
             step = min(step, max(0.01, wall_deadline - now))
         wait(step)
+
+
+def close_pending_step_tools(
+    directory: str | Path,
+    *,
+    reason: str = "step_timeout",
+    step_index: int | None = None,
+) -> int:
+    """Close any interrupted tool calls in `session.sqlite3` before advancing to Step `k+1`.
+
+    Ensures the saved conversation ends cleanly (every assistant `tool_call` has a matching
+    `role="tool"` receipt) and clears `active_tool`, `queue`, and `step_timeout` pause state
+    so the next step can append its user prompt without hitting `uncertain_tool`.
+    """
+    session_dir = Path(directory)
+    db_path = session_dir / "session.sqlite3"
+    if not db_path.is_file():
+        return 0
+    with archive(session_dir) as db:
+        row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
+        if not row or not row[0]:
+            return 0
+        try:
+            state = json.loads(str(row[0]))
+        except ValueError:
+            return 0
+        if not isinstance(state, dict):
+            return 0
+        pending_queue = list(state.get("queue") or [])
+        active_tool = state.get("active_tool")
+        if active_tool and not any(
+            isinstance(c, dict) and c.get("id") == active_tool.get("id") for c in pending_queue
+        ):
+            pending_queue.insert(0, active_tool)
+
+        closed_count = 0
+        eff_step_idx = step_index if step_index is not None else _state_step_index(state)
+        group = str(state.get("logical_id") or "")
+        cancel_payload = encode(
+            {
+                "outcome": "cancelled",
+                "reason": str(reason),
+                "message": f"Tool call cancelled because step closed ({reason}).",
+            }
+        )
+        dirty = False
+        with db:
+            for call in pending_queue:
+                if not isinstance(call, dict):
+                    continue
+                call_id = str(call.get("id") or "")
+                fn_obj = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = str(fn_obj.get("name") or "")
+                raw_args = str(fn_obj.get("arguments") or "")
+                state.setdefault("messages", []).append(
+                    {"role": "tool", "tool_call_id": call_id, "content": cancel_payload}
+                )
+                if eff_step_idx is None:
+                    db.execute(
+                        "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
+                        (group, call_id, name, raw_args, cancel_payload),
+                    )
+                else:
+                    db.execute(
+                        "INSERT INTO receipts(logical_id, call_id, name, arguments, result, step_index) "
+                        "VALUES(?, ?, ?, ?, ?, ?)",
+                        (group, call_id, name, raw_args, cancel_payload, eff_step_idx),
+                    )
+                closed_count += 1
+                dirty = True
+
+            if state.get("active_tool") is not None or state.get("queue"):
+                state["active_tool"] = None
+                state["queue"] = []
+                dirty = True
+            if state.get("phase") != "complete" or state.get("pause") is not None:
+                state["phase"] = "complete"
+                state["pause"] = None
+                dirty = True
+            if dirty:
+                event(
+                    db,
+                    "step_closed_tools_flushed",
+                    {"reason": str(reason), "closed_tools": closed_count},
+                    step_index=eff_step_idx,
+                )
+                save(db, state)
+        return closed_count
 
 
 def _fork_trigger_reached(state: dict[str, Any], turns: int | None, tokens: int | None) -> bool:
@@ -1661,6 +1797,7 @@ def run_session(
     tools: list[dict[str, Any]] = TOOLS,
     pinned_task_context: str | None = None,
     step_index: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Run or resume a host-driven agent session against `workspace`.
 
@@ -1701,10 +1838,15 @@ def run_session(
             max(int(tier1_fold_min_chars), effective_tier1_trigger_tokens),
         )
     )
-    wall_deadline = (time.monotonic() + float(wall_timeout_sec)) if wall_timeout_sec is not None else None
+    wall_deadline = (clock() + float(wall_timeout_sec)) if wall_timeout_sec is not None else None
+
+    def _remaining_budget_sec() -> float | None:
+        if wall_deadline is None:
+            return None
+        return max(0.0, wall_deadline - clock())
 
     def _should_stop() -> bool:
-        if wall_deadline is not None and time.monotonic() >= wall_deadline:
+        if wall_deadline is not None and clock() >= wall_deadline:
             return True
         return pause_requested is not None and pause_requested()
 
@@ -1712,6 +1854,7 @@ def run_session(
         return _resolve_pause_reason(
             wall_deadline=wall_deadline,
             pause_reason_fn=pause_reason_fn,
+            clock=clock,
         )
 
     cleaned_pinned_arg = (
@@ -1983,9 +2126,12 @@ def run_session(
             state["phase"] = "tools" if state.get("queue") else "model"
 
         def _effective_provider() -> Provider:
-            if state.get("reasoning_summary_disabled") and provider.reasoning_summary is not None:
-                return replace(provider, reasoning_summary=None)
-            return provider
+            base = (
+                replace(provider, reasoning_summary=None)
+                if (state.get("reasoning_summary_disabled") and provider.reasoning_summary is not None)
+                else provider
+            )
+            return cap_provider_timeouts(base, _remaining_budget_sec())
 
         def _notify_progress() -> None:
             if on_progress is not None:
@@ -2065,14 +2211,20 @@ def run_session(
         incomplete_retries = 0
 
         while state["phase"] != "complete":
-            if wall_deadline is not None and time.monotonic() >= wall_deadline:
-                state["pause"] = str(PauseReason.WALL_TIMEOUT)
-                checkpoint(db, state, str(PauseReason.WALL_TIMEOUT), {"phase": state["phase"]})
+            if wall_deadline is not None and clock() >= wall_deadline:
+                stop_reason = _resolve_pause_reason(
+                    wall_deadline=wall_deadline,
+                    pause_reason_fn=pause_reason_fn,
+                    clock=clock,
+                )
+                state["pause"] = stop_reason
+                checkpoint(db, state, stop_reason, {"phase": state["phase"]})
                 return state
             if pause_requested is not None and pause_requested():
                 stop_reason = _resolve_pause_reason(
                     wall_deadline=wall_deadline,
                     pause_reason_fn=pause_reason_fn,
+                    clock=clock,
                 )
                 state["pause"] = stop_reason
                 checkpoint(db, state, stop_reason, {"phase": state["phase"]})
@@ -2225,16 +2377,22 @@ def run_session(
                 compacted = True
                 if not _run_tier2("tier2_threshold", portable=False):
                     return state
-                if wall_deadline is not None and time.monotonic() >= wall_deadline:
-                    state["pause"] = str(PauseReason.WALL_TIMEOUT)
+                if wall_deadline is not None and clock() >= wall_deadline:
+                    stop_reason = _resolve_pause_reason(
+                        wall_deadline=wall_deadline,
+                        pause_reason_fn=pause_reason_fn,
+                        clock=clock,
+                    )
+                    state["pause"] = stop_reason
                     checkpoint(
-                        db, state, str(PauseReason.WALL_TIMEOUT), {"phase": state["phase"], "after": "compaction"}
+                        db, state, stop_reason, {"phase": state["phase"], "after": "compaction"}
                     )
                     return state
                 if pause_requested is not None and pause_requested():
                     stop_reason = _resolve_pause_reason(
                         wall_deadline=wall_deadline,
                         pause_reason_fn=pause_reason_fn,
+                        clock=clock,
                     )
                     state["pause"] = stop_reason
                     checkpoint(db, state, stop_reason, {"phase": state["phase"], "after": "compaction"})
@@ -2248,6 +2406,12 @@ def run_session(
                     checkpoint(db, state, "token_fuse", {"tokens_for_fuse": charged, "limit": provider.token_fuse})
                     return state
 
+            # Pre-dispatch deadline & cancellation recheck right before invoking transport.
+            if _should_stop():
+                stop_reason = _cancellation_pause_reason()
+                state["pause"] = stop_reason
+                checkpoint(db, state, stop_reason, {"phase": state["phase"], "before": "model_request"})
+                return state
             effective_provider = _effective_provider()
             messages = state["messages"]
             if frozen:
@@ -2481,6 +2645,7 @@ def run_session(
                             wall_deadline=wall_deadline,
                             pause_requested=pause_requested,
                             pause_reason_fn=pause_reason_fn,
+                            clock=clock,
                         )
                     except KeyboardInterrupt:
                         actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
@@ -2541,6 +2706,7 @@ def run_session(
                             wall_deadline=wall_deadline,
                             pause_requested=pause_requested,
                             pause_reason_fn=pause_reason_fn,
+                            clock=clock,
                         )
                     except KeyboardInterrupt:
                         actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
@@ -2623,6 +2789,22 @@ def run_session(
                 turn_delivery.acknowledge(refs)
                 state.pop("last_delivery_event_id")
             _notify_progress()
+
+            # Post-return deadline & cancellation recheck: never allow a request that finished
+            # at or past the step/segment deadline to silently complete without recording pause.
+            # Preserve `phase="tools"` when tool calls remain queued so `--resume` resumes cleanly.
+            if _should_stop():
+                stop_reason = _cancellation_pause_reason()
+                if state["phase"] == "complete":
+                    state["phase"] = "paused"
+                state["pause"] = stop_reason
+                checkpoint(
+                    db,
+                    state,
+                    stop_reason,
+                    {"phase": state["phase"], "after": "model", "had_tool_calls": bool(state["queue"])},
+                )
+                return state
 
         return state
 

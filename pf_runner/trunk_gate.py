@@ -125,11 +125,25 @@ class InFlightWriteTracker:
 
         Returns `True` iff this completion drained the active-write set to 0.
         """
-        with self._lock:
+        with self._gate_cond:
             removed = self._active_writes.pop(op_id, None)
             if removed is None:
                 return False
-            return len(self._active_writes) == 0
+            drained = len(self._active_writes) == 0
+            if drained:
+                self._gate_cond.notify_all()
+            return drained
+
+    def wait_until_drained(self, timeout_sec: float = 5.0) -> bool:
+        """Wait until all already-admitted in-flight trunk writes finish (or timeout expires)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        with self._gate_cond:
+            while self._active_writes:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._gate_cond.wait(timeout=min(rem, 0.05))
+            return True
 
     def acquire_finalize_gate(
         self,

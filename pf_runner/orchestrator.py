@@ -124,6 +124,7 @@ from pf_runner.host_loop import (
     DEFAULT_HOST_NATIVE_BIN_DIR,
     SYSTEM,
     ToolCancelled,
+    close_pending_step_tools,
     run_session,
 )
 from pf_runner.host_provider import Provider, send
@@ -155,6 +156,19 @@ from pf_runner.run_lock import (
     cleanup_stale_export_staging,
     make_export_staging_dir,
     upsert_step_result,
+)
+from pf_runner.step_budget import (
+    BudgetExpiryKind,
+    StepBudgetTracker,
+    resolve_step_agent_timeout,
+)
+from pf_runner.step_lifecycle import (
+    OFFICIAL_CLOSED_STEP_STATUSES,
+    StepClosureArbiter,
+    StepClosureDecision,
+    StepClosureKind,
+    closure_kind_for_pause_reason,
+    evaluate_harbor_step_progression,
 )
 from pf_runner.trunk_gate import diff_workspace_manifests
 
@@ -1337,6 +1351,8 @@ class RunConfig:
     transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
     wait: Callable[[float], None] = time.sleep
     on_workers_ready: Callable[[dict[str, Any]], None] | None = None
+    clock: Callable[[], float] = time.monotonic
+    utc_now_fn: Callable[[], str] = utc_now_iso
 
     def __post_init__(self) -> None:
         if self.max_total_tokens < 0:
@@ -1409,7 +1425,13 @@ class MultiWorkerOrchestrator:
         self._worker_liveness_cache: dict[str, tuple[bool, float]] = {}
         self._stop_event: threading.Event = _SignalSafeEvent()
         self._step_finalized_event: threading.Event = _SignalSafeEvent()
+        self._step_timeout_event: threading.Event = _SignalSafeEvent()
         self._teardown_started = threading.Event()
+        self._clock: Callable[[], float] = config.clock
+        self._utc_now_fn: Callable[[], str] = config.utc_now_fn
+        self._active_budget: StepBudgetTracker | None = None
+        self._active_arbiter: StepClosureArbiter | None = None
+        self._active_freeze_trunk_fn: Callable[[str, str], None] | None = None
         self._signal_stop_requested = False
         self._stop_reason: PauseReason | None = None
         self._warnings: list[IntegrityWarning] = []
@@ -1465,9 +1487,9 @@ class MultiWorkerOrchestrator:
         self._step_phase_started_at: str | None = None
         self._chain_state: ChainStateStore | None = None
         self._pinned_single_step: MultiStepSpec | None = None
-        self._started_at: str = utc_now_iso()
+        self._started_at: str = self._utc_now_fn()
         self._accumulated_wall_ms: int = 0
-        self._segment_start_mono: float = time.monotonic()
+        self._segment_start_mono: float = float(self._clock())
         self._wall_clock_paused: bool = False
         self._run_start_mono: float | None = None
         self._original_wall_timeout_sec: int | None = None
@@ -1863,7 +1885,9 @@ class MultiWorkerOrchestrator:
     def _current_wall_ms(self) -> int:
         if self._wall_clock_paused:
             return self._accumulated_wall_ms
-        return self._accumulated_wall_ms + max(0, round((time.monotonic() - self._segment_start_mono) * 1000.0))
+        return self._accumulated_wall_ms + max(
+            0, round((float(self._clock()) - self._segment_start_mono) * 1000.0)
+        )
 
     def _persisted_wall_timeout_sec(self) -> int:
         if self.config.resume and self._original_wall_timeout_sec is not None:
@@ -2476,6 +2500,7 @@ class MultiWorkerOrchestrator:
             self._signal_stop_requested
             or self._stop_event.is_set()
             or self._step_finalized_event.is_set()
+            or self._step_timeout_event.is_set()
             or self._teardown_started.is_set()
             or (self._board is not None and self._board.is_finalized())
         )
@@ -2806,7 +2831,73 @@ class MultiWorkerOrchestrator:
         self._sync_runtime_idle(worker_id)
         return True
 
+    def _trigger_step_timeout(self, *, summary: str = "Official step agent timeout reached") -> tuple[bool, StepClosureDecision | None]:
+        """Atomically close the active step due to official per-step `agent_timeout_sec` expiry.
+
+        Arbitrates via `StepClosureArbiter` against concurrent `board finalize` or operator stop.
+        NEVER marks `board.finalized=1`, NEVER marks members READY, and NEVER merges drafts.
+        """
+        arb = self._active_arbiter
+        if arb is not None:
+            won, dec = arb.try_commit(
+                StepClosureKind.STEP_TIMEOUT,
+                reason=str(PauseReason.STEP_TIMEOUT),
+                detail=summary,
+            )
+            if not won:
+                return False, dec
+        else:
+            dec = None
+
+        self._step_timeout_event.set()
+        if not self._multi_step_chain_mode:
+            with self._lock:
+                if self._stop_reason is None:
+                    self._stop_reason = PauseReason.STEP_TIMEOUT
+                self._stop_event.set()
+        self._set_all_worker_cancel_events()
+
+        freeze_fn = self._active_freeze_trunk_fn
+        if freeze_fn is not None:
+            with contextlib.suppress(Exception):
+                freeze_fn(str(PauseReason.STEP_TIMEOUT), "")
+        elif self._runtime is not None and callable(getattr(self._runtime, "freeze_trunk", None)):
+            with contextlib.suppress(Exception):
+                self._runtime.freeze_trunk(str(PauseReason.STEP_TIMEOUT))
+
+        if self._board is not None:
+            with contextlib.suppress(Exception):
+                self._board.request_shutdown(
+                    reason=str(PauseReason.STEP_TIMEOUT),
+                    triggered_by="host",
+                    summary=summary,
+                )
+
+        if self._multi_step_chain_mode and self._chain_state is not None and self._multi_step_active_step is not None:
+            with contextlib.suppress(Exception):
+                self._chain_state.update_step(
+                    self._multi_step_active_step.index,
+                    step_name=self._multi_step_active_step.name,
+                    lifecycle="closing_timeout",
+                    closure_reason=str(PauseReason.STEP_TIMEOUT),
+                )
+        return True, dec
+
     def _trigger_team_stop(self, reason: PauseReason, *, summary: str = "") -> None:
+        if reason == PauseReason.STEP_TIMEOUT:
+            self._trigger_step_timeout(summary=summary or "Official step agent timeout reached")
+            return
+        arb = self._active_arbiter
+        if arb is not None:
+            won, dec = arb.try_commit(
+                closure_kind_for_pause_reason(reason),
+                reason=str(reason),
+                detail=summary,
+            )
+            if not won and dec.kind == StepClosureKind.FINALIZED and reason == PauseReason.WALL_TIMEOUT:
+                return
+            if not won and dec.kind == StepClosureKind.STEP_TIMEOUT and reason == PauseReason.WALL_TIMEOUT:
+                return
         with self._lock:
             if self._stop_reason is None:
                 self._stop_reason = reason
@@ -3190,20 +3281,34 @@ class MultiWorkerOrchestrator:
         consecutive_empty_replies = 0
 
         def _should_pause() -> bool:
+            bud = self._active_budget
+            budget_expired = bud is not None and bud.check_deadline() != BudgetExpiryKind.NONE
             return (
                 self._signal_stop_requested
                 or self._stop_event.is_set()
                 or self._step_finalized_event.is_set()
+                or self._step_timeout_event.is_set()
                 or board.is_finalized()
                 or iso_event.is_set()
-                or time.monotonic() >= wall_deadline
+                or budget_expired
+                or float(self._clock()) >= wall_deadline
             )
 
         def _pause_reason() -> str | None:
+            arb = self._active_arbiter
+            if arb is not None and arb.decision is not None:
+                return str(arb.decision.reason)
             with self._lock:
                 if self._stop_reason is not None:
                     return str(self._stop_reason)
-            if time.monotonic() >= wall_deadline:
+            if self._step_timeout_event.is_set():
+                return str(PauseReason.STEP_TIMEOUT)
+            bud = self._active_budget
+            if bud is not None:
+                bud_reason = bud.pause_reason_if_expired()
+                if bud_reason is not None:
+                    return str(bud_reason)
+            if float(self._clock()) >= wall_deadline:
                 return str(PauseReason.WALL_TIMEOUT)
             if self._signal_stop_requested:
                 return str(PauseReason.OPERATOR_STOP)
@@ -3265,10 +3370,16 @@ class MultiWorkerOrchestrator:
                 not self._signal_stop_requested
                 and not self._stop_event.is_set()
                 and not self._step_finalized_event.is_set()
+                and not self._step_timeout_event.is_set()
                 and not board.is_finalized()
                 and not iso_event.is_set()
             ):
-                if time.monotonic() >= wall_deadline:
+                bud_now = self._active_budget
+                expiry_now = bud_now.check_deadline() if bud_now is not None else BudgetExpiryKind.NONE
+                if expiry_now == BudgetExpiryKind.STEP_TIMEOUT:
+                    self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    break
+                if expiry_now == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT or float(self._clock()) >= wall_deadline:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
@@ -3310,8 +3421,17 @@ class MultiWorkerOrchestrator:
                             not self._is_stopping()
                             and not iso_event.is_set()
                         ):
-                            now_mono = time.monotonic()
-                            if now_mono >= wall_deadline:
+                            now_mono = float(self._clock())
+                            bud_park = self._active_budget
+                            park_exp = (
+                                bud_park.check_deadline(now_mono=now_mono)
+                                if bud_park is not None
+                                else BudgetExpiryKind.NONE
+                            )
+                            if park_exp == BudgetExpiryKind.STEP_TIMEOUT:
+                                self._trigger_step_timeout(summary="Official step agent timeout reached")
+                                break
+                            if park_exp == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT or now_mono >= wall_deadline:
                                 self._trigger_team_stop(
                                     PauseReason.WALL_TIMEOUT,
                                     summary="Wall-clock timeout reached",
@@ -3322,7 +3442,12 @@ class MultiWorkerOrchestrator:
                                     break
                                 self._isolate_worker(worker_id, reason_detail="container_not_running")
                                 return
-                            slice_rem = max(0.01, min(0.25, wall_deadline - now_mono))
+                            rem_park = (
+                                bud_park.effective_remaining_sec(now_mono=now_mono)
+                                if bud_park is not None
+                                else (wall_deadline - now_mono)
+                            )
+                            slice_rem = max(0.01, min(0.25, rem_park if rem_park is not None else 0.25))
                             wake = board.wait_for_member_wakeup(
                                 worker_id,
                                 timeout=slice_rem,
@@ -3532,9 +3657,25 @@ class MultiWorkerOrchestrator:
                         review_dir=review_dir,
                     )
 
-                remaining_wall = max(0.0, wall_deadline - time.monotonic())
-                if remaining_wall <= 0.0:
+                bud_turn = self._active_budget
+                turn_exp = bud_turn.check_deadline() if bud_turn is not None else BudgetExpiryKind.NONE
+                if turn_exp == BudgetExpiryKind.STEP_TIMEOUT:
+                    self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    break
+                if turn_exp == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    break
+                rem_turn = (
+                    bud_turn.effective_remaining_sec()
+                    if bud_turn is not None
+                    else max(0.0, wall_deadline - float(self._clock()))
+                )
+                remaining_wall = max(0.0, rem_turn if rem_turn is not None else (wall_deadline - float(self._clock())))
+                if remaining_wall <= 0.0:
+                    if bud_turn is not None and bud_turn.check_deadline() == BudgetExpiryKind.STEP_TIMEOUT:
+                        self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    else:
+                        self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
                 if self._is_stopping() or iso_event.is_set():
                     break
@@ -3658,6 +3799,8 @@ class MultiWorkerOrchestrator:
                     session_kwargs["on_task_persisted"] = _on_task_persisted
                 if _callable_accepts_kwarg(run_session, "on_tool_recorded"):
                     session_kwargs["on_tool_recorded"] = _on_tool_recorded
+                if _callable_accepts_kwarg(run_session, "clock"):
+                    session_kwargs["clock"] = self._clock
 
                 if delivery and _callable_accepts_kwarg(run_session, "turn_delivery"):
                     delivery.task_seqs = ack_event_seqs
@@ -3707,8 +3850,16 @@ class MultiWorkerOrchestrator:
                     self._trigger_team_stop(PauseReason.USAGE_LIMIT, summary=f"Usage limit hit on {worker_id}")
                     break
 
+                if pause == str(PauseReason.STEP_TIMEOUT):
+                    self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    break
+
                 if pause == str(PauseReason.WALL_TIMEOUT):
-                    self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    bud_after = self._active_budget
+                    if bud_after is not None and bud_after.check_deadline() == BudgetExpiryKind.STEP_TIMEOUT:
+                        self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    else:
+                        self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
                 if self._is_stopping():
@@ -4147,9 +4298,25 @@ class MultiWorkerOrchestrator:
                         '`board post "<title>" --desc "<scope & acceptance>"` and claim one to start.'
                     )
 
-                remaining_wall = max(0.0, wall_deadline - time.monotonic())
-                if remaining_wall <= 0.0:
+                bud_turn = self._active_budget
+                turn_exp = bud_turn.check_deadline() if bud_turn is not None else BudgetExpiryKind.NONE
+                if turn_exp == BudgetExpiryKind.STEP_TIMEOUT:
+                    self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    break
+                if turn_exp == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT:
                     self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    break
+                rem_turn = (
+                    bud_turn.effective_remaining_sec()
+                    if bud_turn is not None
+                    else max(0.0, wall_deadline - float(self._clock()))
+                )
+                remaining_wall = max(0.0, rem_turn if rem_turn is not None else (wall_deadline - float(self._clock())))
+                if remaining_wall <= 0.0:
+                    if bud_turn is not None and bud_turn.check_deadline() == BudgetExpiryKind.STEP_TIMEOUT:
+                        self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    else:
+                        self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
                 if self._is_stopping() or iso_event.is_set():
@@ -4207,8 +4374,16 @@ class MultiWorkerOrchestrator:
                     self._trigger_team_stop(PauseReason.USAGE_LIMIT, summary=f"Usage limit hit on {worker_id}")
                     break
 
+                if pause == str(PauseReason.STEP_TIMEOUT):
+                    self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    break
+
                 if pause == str(PauseReason.WALL_TIMEOUT):
-                    self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
+                    bud_after = self._active_budget
+                    if bud_after is not None and bud_after.check_deadline() == BudgetExpiryKind.STEP_TIMEOUT:
+                        self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    else:
+                        self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     break
 
                 if self._is_stopping():
@@ -4560,6 +4735,9 @@ class MultiWorkerOrchestrator:
         *,
         step_agent_wall_ms: int,
         cap_reached: bool = False,
+        step_timeout_reached: bool = False,
+        closure_reason: str | None = None,
+        step_budget_snapshot: dict[str, Any] | None = None,
         workdir_overlay: dict[str, Any] | None = None,
         is_finalized_normally: bool = True,
     ) -> tuple[dict[str, Any], VerificationResult | None, bool, Path | None, dict[str, Any] | None]:
@@ -4609,8 +4787,9 @@ class MultiWorkerOrchestrator:
             else (bs_fin.finalized_epoch if (is_finalized_normally and bs_fin.finalized_epoch > 0) else None)
         )
         finalized_by = (
-            (fin_ep.verifier_id if fin_ep is not None else None)
-            or (bs_fin.finalized_by or None)
+            ((fin_ep.verifier_id if fin_ep is not None else None) or (bs_fin.finalized_by or None))
+            if is_finalized_normally
+            else None
         )
 
         cs_entry = self._chain_state.get_step(step.index) if self._chain_state is not None else {}
@@ -4844,6 +5023,12 @@ class MultiWorkerOrchestrator:
                 ver_payload: dict[str, Any] = {
                     "step_index": step.index,
                     "step_name": step.name,
+                    "closure_reason": closure_reason or (
+                        str(PauseReason.STEP_TIMEOUT)
+                        if step_timeout_reached
+                        else (str(PauseReason.WALL_TIMEOUT) if cap_reached else str(StepClosureKind.FINALIZED))
+                    ),
+                    "step_timeout_reached": bool(step_timeout_reached),
                     "manifest_digest": export_digest,
                     "export_dir": str(step_export_dir),
                     "verification": verification.to_dict(),
@@ -4879,22 +5064,24 @@ class MultiWorkerOrchestrator:
             and reward is not None
             and float(reward) >= float(self.config.pass_threshold)
         )
-        min_reward_failed = bool(
-            step.min_reward is not None
-            and (not self.config.skip_verifier)
-            and (
-                verification is None
-                or not verified
-                or reward is None
-                or float(reward) < float(step.min_reward)
-            )
+        closure_kind = (
+            StepClosureKind.SEGMENT_WALL_TIMEOUT
+            if cap_reached
+            else (StepClosureKind.STEP_TIMEOUT if step_timeout_reached else StepClosureKind.FINALIZED)
         )
-        if cap_reached:
-            step_status = "cap_reached"
-        elif min_reward_failed:
-            step_status = "min_reward_failed"
-        else:
-            step_status = "completed"
+        prog = evaluate_harbor_step_progression(
+            closure_kind=closure_kind,
+            step_index=step.index,
+            step_name=step.name,
+            min_reward=step.min_reward,
+            skip_verifier=self.config.skip_verifier,
+            verified=verified,
+            reward=reward,
+            has_next_step=False,
+            pause_reason=closure_reason,
+        )
+        min_reward_failed = prog.min_reward_failed
+        step_status = prog.step_status
 
         cs_latest = self._chain_state.get_step(step.index) if self._chain_state is not None else {}
         wm_start = cs_latest.get("watermarks_start") if isinstance(cs_latest, dict) else None
@@ -4920,10 +5107,12 @@ class MultiWorkerOrchestrator:
             "step_index": step.index,
             "step_name": step.name,
             "status": step_status,
+            "closure_reason": prog.closure_reason,
+            "step_timeout_reached": prog.step_timeout_reached,
             "reward": reward,
             "verified": verified,
             "passed": passed,
-            "cap_reached": bool(cap_reached),
+            "cap_reached": bool(prog.cap_reached),
             "min_reward": step.min_reward,
             "min_reward_failed": min_reward_failed,
             "manifest_digest": export_digest,
@@ -4944,6 +5133,8 @@ class MultiWorkerOrchestrator:
             "collaboration": acc["collaboration"],
             "per_worker": acc["per_worker"],
         }
+        if step_budget_snapshot is not None:
+            step_record["step_budget"] = step_budget_snapshot
         if "breakdown" in acc:
             step_record["breakdown"] = acc["breakdown"]
         elif verification is not None and isinstance(verification.reward_details.get("breakdown"), Mapping):
@@ -4989,7 +5180,7 @@ class MultiWorkerOrchestrator:
             raw_idx = rec.get("step_index")
             if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 1:
                 saved_by_step_index[raw_idx] = rec
-                if rec.get("status") in ("completed", "min_reward_failed"):
+                if rec.get("status") in OFFICIAL_CLOSED_STEP_STATUSES:
                     completed_step_indices.add(raw_idx)
 
         revealed_steps: list[tuple[int, str]] = [
@@ -5000,6 +5191,8 @@ class MultiWorkerOrchestrator:
         stopped_by_min_reward = False
         stop_reason_str: str | None = None
         manifest_mismatch_failed = False
+        last_step_closed_officially = False
+        self._active_freeze_trunk_fn = freeze_runtime_trunk
         last_verification: VerificationResult | None = None
         last_export_dir: Path | None = None
         last_finalized_meta: dict[str, Any] | None = None
@@ -5118,233 +5311,352 @@ class MultiWorkerOrchestrator:
                     step_name=step.name,
                     arm=self.config.arm,
                 )
-                step_agent_wall_ms = self._chain_state.step_agent_wall_ms(step.index)
+                saved_cs_entry = self._chain_state.get_step(step.index)
+                saved_step_lifecycle = str(saved_cs_entry.get("lifecycle") or "")
+                saved_step_closure_reason = str(saved_cs_entry.get("closure_reason") or "")
+                is_resumed_timeout_closed_step = bool(
+                    self.config.resume
+                    and saved_step_closure_reason == str(PauseReason.STEP_TIMEOUT)
+                    and saved_step_lifecycle in ("closing_timeout", "exporting", "exported", "verifying", "verified")
+                )
+                already_verified_on_resume = bool(
+                    (is_resumed_finalized_step or is_resumed_timeout_closed_step)
+                    and step.index in completed_step_indices
+                )
+
+                step_timeout_res = resolve_step_agent_timeout(self.spec, step=step)
+                step_budget = StepBudgetTracker(
+                    step_index=step.index,
+                    step_name=step.name,
+                    step_timeout_sec=step_timeout_res.timeout_sec,
+                    timeout_source=step_timeout_res.source,
+                    segment_wall_timeout_sec=wall_budget_remaining_sec,
+                    chain_state=self._chain_state,
+                    segment_id=f"seg-{self._resume_count + 1}-s{step.index}-{uuid.uuid4().hex[:8]}",
+                    clock=self._clock,
+                    utc_now_fn=self._utc_now_fn,
+                )
+                self._merge_warnings(step_budget.warnings)
+                step_arbiter = StepClosureArbiter(step_index=step.index, step_name=step.name)
+                step_agent_wall_ms = step_budget.consumed_ms()
 
                 if is_resumed_finalized_step:
+                    _, step_decision = step_arbiter.try_commit(
+                        StepClosureKind.FINALIZED,
+                        reason=str(StepClosureKind.FINALIZED),
+                    )
+                    self._wall_clock_paused = True
+                elif is_resumed_timeout_closed_step:
+                    _, step_decision = step_arbiter.try_commit(
+                        StepClosureKind.STEP_TIMEOUT,
+                        reason=str(PauseReason.STEP_TIMEOUT),
+                    )
                     self._wall_clock_paused = True
                 else:
-                    if wall_budget_remaining_sec <= 0.0:
+                    self._step_timeout_event.clear()
+                    self._active_budget = step_budget
+                    self._active_arbiter = step_arbiter
+
+                    pre_expiry = step_budget.check_deadline()
+                    if pre_expiry == BudgetExpiryKind.STEP_TIMEOUT:
+                        step_budget.begin_segment()
+                        self._trigger_step_timeout(summary="Official step agent timeout already exhausted")
+                        _, step_decision = step_arbiter.try_commit(
+                            StepClosureKind.STEP_TIMEOUT,
+                            reason=str(PauseReason.STEP_TIMEOUT),
+                        )
+                        delta_step_wall_ms, step_agent_wall_ms = step_budget.settle_segment(
+                            stop_reason=step_decision.reason
+                        )
+                        self._accumulated_wall_ms += delta_step_wall_ms
+                        self._wall_clock_paused = True
+                        self._active_budget = None
+                        self._active_arbiter = None
+                    elif pre_expiry == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT or wall_budget_remaining_sec <= 0.0:
                         self._trigger_team_stop(
                             PauseReason.WALL_TIMEOUT,
                             summary="Wall-clock timeout reached",
                         )
+                        self._active_budget = None
+                        self._active_arbiter = None
                         stopped_early = True
                         stop_reason_str = str(PauseReason.WALL_TIMEOUT)
                         self._wall_clock_paused = True
                         break
+                    else:
+                        step_budget.begin_segment()
+                        step_wall_start = float(self._clock())
+                        self._run_start_mono = step_wall_start
+                        self._segment_start_mono = step_wall_start
+                        self._wall_clock_paused = False
+                        eff_deadline = step_budget.effective_deadline_mono()
+                        step_wall_deadline = (
+                            eff_deadline
+                            if eff_deadline is not None
+                            else (step_wall_start + wall_budget_remaining_sec)
+                        )
 
-                    step_wall_start = time.monotonic()
-                    self._run_start_mono = step_wall_start
-                    self._segment_start_mono = step_wall_start
-                    self._wall_clock_paused = False
-                    step_wall_deadline = step_wall_start + wall_budget_remaining_sec
+                        with self._lock:
+                            for wid, handle in self._handles.items():
+                                if self._worker_isolated_events[wid].is_set():
+                                    continue
+                                cfg_fn = getattr(handle.workspace, "configure_cancellation", None)
+                                if callable(cfg_fn):
+                                    cfg_kwargs: dict[str, Any] = {
+                                        "cancel_event": self._worker_cancel_events[wid],
+                                        "wall_deadline": step_wall_deadline,
+                                    }
+                                    if _callable_accepts_kwarg(cfg_fn, "clock"):
+                                        cfg_kwargs["clock"] = self._clock
+                                    cfg_fn(**cfg_kwargs)
 
-                    with self._lock:
-                        for wid, handle in self._handles.items():
+                        self._chain_state.update_step(
+                            step.index,
+                            step_name=step.name,
+                            lifecycle="running",
+                            closure_reason=None,
+                        )
+                        self._set_step_phase(
+                            StepPhase.RUNNING,
+                            step=step,
+                            persist_run_state=True,
+                            reset_timestamp=(not is_resuming_board_step),
+                        )
+
+                        worker_threads: dict[str, threading.Thread] = {}
+                        for idx, wid in enumerate(self.worker_ids, start=1):
                             if self._worker_isolated_events[wid].is_set():
                                 continue
-                            if callable(getattr(handle.workspace, "configure_cancellation", None)):
-                                handle.workspace.configure_cancellation(
-                                    cancel_event=self._worker_cancel_events[wid],
-                                    wall_deadline=step_wall_deadline,
+                            t = threading.Thread(
+                                target=self._run_worker_free_collab,
+                                args=(idx, wid, step_wall_deadline),
+                                kwargs={
+                                    "step_spec": step,
+                                    "is_continuation_step": is_continuation_step,
+                                    "resuming_active_step": is_resuming_board_step,
+                                    "step_opened_seq": current_step_opened_seq,
+                                    "prior_revealed_steps": prior_revealed,
+                                    "workdir_updated": current_step_workdir_updated,
+                                    "unsynced_trunk_notice": wid in current_step_unsynced_workers,
+                                },
+                                name=f"pf-worker-{wid}-s{step.index}",
+                                daemon=True,
+                            )
+                            worker_threads[wid] = t
+                            t.start()
+
+                        stop_triggered_at: float | None = None
+                        signal_stop_propagated = False
+                        containers_stopped_for_teardown = False
+                        last_state_flush = float(self._clock())
+
+                        while any(t.is_alive() for t in worker_threads.values()):
+                            now = float(self._clock())
+                            if self._signal_stop_requested and not signal_stop_propagated:
+                                signal_stop_propagated = True
+                                self._trigger_team_stop(
+                                    PauseReason.OPERATOR_STOP,
+                                    summary="Received termination signal",
+                                )
+                            wd_expiry = step_budget.check_deadline(now_mono=now)
+                            if (
+                                wd_expiry == BudgetExpiryKind.STEP_TIMEOUT
+                                and not self._stop_event.is_set()
+                                and not self._step_finalized_event.is_set()
+                                and not self._step_timeout_event.is_set()
+                            ):
+                                step_budget.heartbeat(persist=True)
+                                self._trigger_step_timeout(summary="Official step agent timeout reached")
+                            elif (
+                                (wd_expiry == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT or now >= step_wall_deadline)
+                                and not self._stop_event.is_set()
+                                and not self._step_finalized_event.is_set()
+                                and not self._step_timeout_event.is_set()
+                            ):
+                                step_budget.heartbeat(persist=True)
+                                self._trigger_team_stop(
+                                    PauseReason.WALL_TIMEOUT,
+                                    summary="Wall-clock timeout reached",
+                                )
+                            if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
+                                self._trigger_team_stop(
+                                    PauseReason.TOKEN_FUSE,
+                                    summary="Global token fuse reached",
                                 )
 
-                    self._chain_state.update_step(
-                        step.index,
-                        step_name=step.name,
-                        lifecycle="running",
-                    )
-                    self._set_step_phase(
-                        StepPhase.RUNNING,
-                        step=step,
-                        persist_run_state=True,
-                        reset_timestamp=(not is_resuming_board_step),
-                    )
-
-                    worker_threads: dict[str, threading.Thread] = {}
-                    for idx, wid in enumerate(self.worker_ids, start=1):
-                        if self._worker_isolated_events[wid].is_set():
-                            continue
-                        t = threading.Thread(
-                            target=self._run_worker_free_collab,
-                            args=(idx, wid, step_wall_deadline),
-                            kwargs={
-                                "step_spec": step,
-                                "is_continuation_step": is_continuation_step,
-                                "resuming_active_step": is_resuming_board_step,
-                                "step_opened_seq": current_step_opened_seq,
-                                "prior_revealed_steps": prior_revealed,
-                                "workdir_updated": current_step_workdir_updated,
-                                "unsynced_trunk_notice": wid in current_step_unsynced_workers,
-                            },
-                            name=f"pf-worker-{wid}-s{step.index}",
-                            daemon=True,
-                        )
-                        worker_threads[wid] = t
-                        t.start()
-
-                    stop_triggered_at: float | None = None
-                    signal_stop_propagated = False
-                    containers_stopped_for_teardown = False
-                    last_state_flush = time.monotonic()
-
-                    while any(t.is_alive() for t in worker_threads.values()):
-                        now = time.monotonic()
-                        if self._signal_stop_requested and not signal_stop_propagated:
-                            signal_stop_propagated = True
-                            self._trigger_team_stop(
-                                PauseReason.OPERATOR_STOP,
-                                summary="Received termination signal",
-                            )
-                        if now >= step_wall_deadline and not self._stop_event.is_set() and not self._step_finalized_event.is_set():
-                            self._trigger_team_stop(
-                                PauseReason.WALL_TIMEOUT,
-                                summary="Wall-clock timeout reached",
-                            )
-                        if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
-                            self._trigger_team_stop(
-                                PauseReason.TOKEN_FUSE,
-                                summary="Global token fuse reached",
-                            )
-
-                        if not self._is_stopping():
-                            with self._lock:
-                                active_handles = list(self._handles.items())
-                            for wid, handle in active_handles:
-                                if self._is_stopping():
-                                    break
-                                if (
-                                    not self._worker_isolated_events[wid].is_set()
-                                    and not self._is_worker_container_alive(wid, handle)
-                                    and not self._is_stopping()
-                                ):
-                                    self._isolate_worker(
-                                        wid,
-                                        reason_detail="container_killed_detected_by_watchdog",
-                                    )
-                            if not self._board.is_finalized() and not self._step_finalized_event.is_set():
-                                for wid, wthread in worker_threads.items():
+                            if not self._is_stopping():
+                                with self._lock:
+                                    active_handles = list(self._handles.items())
+                                for wid, handle in active_handles:
+                                    if self._is_stopping():
+                                        break
                                     if (
-                                        not wthread.is_alive()
-                                        and not self._worker_isolated_events[wid].is_set()
+                                        not self._worker_isolated_events[wid].is_set()
+                                        and not self._is_worker_container_alive(wid, handle)
                                         and not self._is_stopping()
                                     ):
-                                        cur_m = self._board.get_member(wid)
-                                        if cur_m is not None and cur_m.state != MemberLogicalState.ISOLATED:
-                                            self._isolate_worker(
-                                                wid,
-                                                reason_detail="watchdog_worker_thread_exited",
-                                            )
-                                with self._lock:
-                                    alive_avail = [
-                                        w
-                                        for w in self.worker_ids
-                                        if self._is_worker_healthy_locked(w)
-                                        and w in worker_threads
-                                        and worker_threads[w].is_alive()
-                                    ]
-                                    all_avail_parked = bool(alive_avail) and all(
-                                        w in self._parked_in_wakeup for w in alive_avail
-                                    )
-                                if all_avail_parked:
-                                    with contextlib.suppress(Exception):
-                                        brk = self._board.check_and_break_all_waiting()
-                                        if brk.get("deadlock_exceeded"):
-                                            self._trigger_all_waiting_deadlock_hold(
-                                                nudges=int(brk.get("all_waiting_nudges") or 0)
-                                            )
-
-                        if now - last_state_flush >= 1.0:
-                            if not supports_on_progress:
-                                self._refresh_worker_snapshots_from_db()
-                                if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
-                                    self._trigger_team_stop(
-                                        PauseReason.TOKEN_FUSE,
-                                        summary="Global token fuse reached",
-                                    )
-                            self._persist_state(status=RunStatus.RUNNING)
-                            last_state_flush = now
-
-                        if self._stop_event.is_set() or self._step_finalized_event.is_set():
-                            if stop_triggered_at is None:
-                                stop_triggered_at = now
-                            elapsed_stop = now - stop_triggered_at
-                            if elapsed_stop >= min(1.0, coop_grace_sec):
-                                self._set_all_worker_cancel_events()
-                            keep_containers_alive = (
-                                has_potential_next_step
-                                and self._step_finalized_event.is_set()
-                                and not self._stop_event.is_set()
-                            )
-                            if (
-                                (not keep_containers_alive)
-                                and (not containers_stopped_for_teardown)
-                                and elapsed_stop >= coop_grace_sec
-                            ):
-                                alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
-                                if alive_wids:
-                                    self._teardown_started.set()
-                                    containers_stopped_for_teardown = True
-                                    self._set_all_worker_cancel_events()
-                                    if callable(getattr(self._runtime, "stop_worker_containers", None)):
+                                        self._isolate_worker(
+                                            wid,
+                                            reason_detail="container_killed_detected_by_watchdog",
+                                        )
+                                if (
+                                    not self._board.is_finalized()
+                                    and not self._step_finalized_event.is_set()
+                                    and not self._step_timeout_event.is_set()
+                                ):
+                                    for wid, wthread in worker_threads.items():
+                                        if (
+                                            not wthread.is_alive()
+                                            and not self._worker_isolated_events[wid].is_set()
+                                            and not self._is_stopping()
+                                        ):
+                                            cur_m = self._board.get_member(wid)
+                                            if cur_m is not None and cur_m.state != MemberLogicalState.ISOLATED:
+                                                self._isolate_worker(
+                                                    wid,
+                                                    reason_detail="watchdog_worker_thread_exited",
+                                                )
+                                    with self._lock:
+                                        alive_avail = [
+                                            w
+                                            for w in self.worker_ids
+                                            if self._is_worker_healthy_locked(w)
+                                            and w in worker_threads
+                                            and worker_threads[w].is_alive()
+                                        ]
+                                        all_avail_parked = bool(alive_avail) and all(
+                                            w in self._parked_in_wakeup for w in alive_avail
+                                        )
+                                    if all_avail_parked:
                                         with contextlib.suppress(Exception):
-                                            self._runtime.stop_worker_containers(alive_wids)
-                            if elapsed_stop >= shutdown_grace_sec:
-                                alive_names = [t.name for t in worker_threads.values() if t.is_alive()]
-                                logger.warning(
-                                    "Step %s shutdown budget (%.1fs) elapsed with worker thread(s) still active: %s.",
-                                    step.name,
-                                    shutdown_grace_sec,
-                                    alive_names,
+                                            brk = self._board.check_and_break_all_waiting()
+                                            if brk.get("deadlock_exceeded"):
+                                                self._trigger_all_waiting_deadlock_hold(
+                                                    nudges=int(brk.get("all_waiting_nudges") or 0)
+                                                )
+
+                            if now - last_state_flush >= 1.0:
+                                step_budget.heartbeat(persist=True)
+                                if not supports_on_progress:
+                                    self._refresh_worker_snapshots_from_db()
+                                    if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
+                                        self._trigger_team_stop(
+                                            PauseReason.TOKEN_FUSE,
+                                            summary="Global token fuse reached",
+                                        )
+                                self._persist_state(status=RunStatus.RUNNING)
+                                last_state_flush = now
+
+                            if (
+                                self._stop_event.is_set()
+                                or self._step_finalized_event.is_set()
+                                or self._step_timeout_event.is_set()
+                            ):
+                                real_now = time.monotonic()
+                                if stop_triggered_at is None:
+                                    stop_triggered_at = real_now
+                                elapsed_stop = real_now - stop_triggered_at
+                                if elapsed_stop >= min(1.0, coop_grace_sec):
+                                    self._set_all_worker_cancel_events()
+                                keep_containers_alive = (
+                                    has_potential_next_step
+                                    and (self._step_finalized_event.is_set() or self._step_timeout_event.is_set())
+                                    and not self._stop_event.is_set()
                                 )
-                                break
+                                if (
+                                    (not keep_containers_alive)
+                                    and (not containers_stopped_for_teardown)
+                                    and elapsed_stop >= coop_grace_sec
+                                ):
+                                    alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
+                                    if alive_wids:
+                                        self._teardown_started.set()
+                                        containers_stopped_for_teardown = True
+                                        self._set_all_worker_cancel_events()
+                                        if callable(getattr(self._runtime, "stop_worker_containers", None)):
+                                            with contextlib.suppress(Exception):
+                                                self._runtime.stop_worker_containers(alive_wids)
+                                if elapsed_stop >= shutdown_grace_sec:
+                                    alive_names = [t.name for t in worker_threads.values() if t.is_alive()]
+                                    logger.warning(
+                                        "Step %s shutdown budget (%.1fs) elapsed with worker thread(s) still active: %s.",
+                                        step.name,
+                                        shutdown_grace_sec,
+                                        alive_names,
+                                    )
+                                    break
 
-                        time.sleep(self.config.watchdog_interval_sec)
+                            time.sleep(self.config.watchdog_interval_sec)
 
-                    # Join step worker threads cleanly; NEVER stop healthy containers between steps!
-                    keep_containers_alive = (
-                        has_potential_next_step
-                        and self._step_finalized_event.is_set()
-                        and not self._stop_event.is_set()
-                    )
-                    alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
-                    if alive_wids and not keep_containers_alive and not containers_stopped_for_teardown:
-                        self._teardown_started.set()
-                        containers_stopped_for_teardown = True
-                        self._set_all_worker_cancel_events()
-                        if callable(getattr(self._runtime, "stop_worker_containers", None)):
+                        # Join step worker threads cleanly; NEVER stop healthy containers between steps!
+                        keep_containers_alive = (
+                            has_potential_next_step
+                            and (self._step_finalized_event.is_set() or self._step_timeout_event.is_set())
+                            and not self._stop_event.is_set()
+                        )
+                        alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
+                        if alive_wids and not keep_containers_alive and not containers_stopped_for_teardown:
+                            self._teardown_started.set()
+                            containers_stopped_for_teardown = True
+                            self._set_all_worker_cancel_events()
+                            if callable(getattr(self._runtime, "stop_worker_containers", None)):
+                                with contextlib.suppress(Exception):
+                                    self._runtime.stop_worker_containers(alive_wids)
+
+                        join_deadline = (
+                            (stop_triggered_at + shutdown_grace_sec + 1.0)
+                            if stop_triggered_at is not None
+                            else (time.monotonic() + min(30.0, shutdown_grace_sec))
+                        )
+                        for t in worker_threads.values():
+                            rem_join = max(0.1, join_deadline - time.monotonic())
+                            t.join(timeout=rem_join)
+
+                        if keep_containers_alive:
+                            for wid, t in worker_threads.items():
+                                if t.is_alive():
+                                    self._isolate_worker(
+                                        wid,
+                                        reason_detail=f"step_shutdown_grace_exceeded:{step.name}",
+                                    )
+                                    t.join(timeout=2.0)
+
+                        # Ensure any already-admitted in-flight trunk writes drain cleanly before sealing.
+                        if callable(getattr(self._runtime, "wait_in_flight_writes_drained", None)):
                             with contextlib.suppress(Exception):
-                                self._runtime.stop_worker_containers(alive_wids)
+                                self._runtime.wait_in_flight_writes_drained(min(5.0, shutdown_grace_sec))
 
-                    join_deadline = (
-                        (stop_triggered_at + shutdown_grace_sec + 1.0)
-                        if stop_triggered_at is not None
-                        else (time.monotonic() + min(30.0, shutdown_grace_sec))
-                    )
-                    for t in worker_threads.values():
-                        rem_join = max(0.1, join_deadline - time.monotonic())
-                        t.join(timeout=rem_join)
+                        # Resolve single-commit winning closure decision.
+                        if step_arbiter.decision is not None:
+                            step_decision = step_arbiter.decision
+                        elif self._board.is_finalized():
+                            _, step_decision = step_arbiter.try_commit(
+                                StepClosureKind.FINALIZED,
+                                reason=str(StepClosureKind.FINALIZED),
+                            )
+                        elif self._step_timeout_event.is_set():
+                            _, step_decision = step_arbiter.try_commit(
+                                StepClosureKind.STEP_TIMEOUT,
+                                reason=str(PauseReason.STEP_TIMEOUT),
+                            )
+                        else:
+                            fb_reason = str(self._stop_reason or PauseReason.OPERATOR_STOP)
+                            _, step_decision = step_arbiter.try_commit(
+                                closure_kind_for_pause_reason(fb_reason),
+                                reason=fb_reason,
+                            )
 
-                    if keep_containers_alive:
-                        for wid, t in worker_threads.items():
-                            if t.is_alive():
-                                self._isolate_worker(
-                                    wid,
-                                    reason_detail=f"step_shutdown_grace_exceeded:{step.name}",
-                                )
-                                t.join(timeout=2.0)
-
-                    # Exclude verifier duration from active wall budget & agent_wall_clock_ms.
-                    step_elapsed_sec = max(0.0, time.monotonic() - step_wall_start)
-                    delta_step_wall_ms = round(step_elapsed_sec * 1000.0)
-                    self._accumulated_wall_ms += delta_step_wall_ms
-                    step_agent_wall_ms = self._chain_state.add_step_agent_wall_ms(
-                        step.index,
-                        delta_step_wall_ms,
-                        step_name=step.name,
-                    )
-                    self._wall_clock_paused = True
-                    wall_budget_remaining_sec = max(0.0, wall_budget_remaining_sec - step_elapsed_sec)
+                        # Exclude verifier duration from active wall budget & agent_wall_clock_ms.
+                        delta_step_wall_ms, step_agent_wall_ms = step_budget.settle_segment(
+                            stop_reason=step_decision.reason
+                        )
+                        self._accumulated_wall_ms += delta_step_wall_ms
+                        self._wall_clock_paused = True
+                        wall_budget_remaining_sec = max(
+                            0.0, wall_budget_remaining_sec - (delta_step_wall_ms / 1000.0)
+                        )
+                        self._active_budget = None
+                        self._active_arbiter = None
 
                 if (step.index, step.name) not in revealed_steps:
                     revealed_steps.append((step.index, step.name))
@@ -5352,6 +5664,7 @@ class MultiWorkerOrchestrator:
                 # Evaluate step outcome and run per-step export & verification.
                 if already_verified_on_resume and not self._stop_event.is_set():
                     saved_rec = saved_by_step_index.get(step.index) or {}
+                    last_step_closed_officially = True
                     if saved_rec.get("min_reward_failed"):
                         stopped_by_min_reward = True
                         stopped_early = True
@@ -5360,7 +5673,8 @@ class MultiWorkerOrchestrator:
                             f"reward={saved_rec.get('reward')}<min_reward={step.min_reward}"
                         )
                         break
-                elif self._board.is_finalized() and not self._stop_event.is_set():
+                elif step_decision.kind == StepClosureKind.FINALIZED and self._board.is_finalized() and not self._stop_event.is_set():
+                    last_step_closed_officially = True
                     self._chain_state.record_watermarks_end(
                         step.index,
                         step_name=step.name,
@@ -5383,6 +5697,9 @@ class MultiWorkerOrchestrator:
                         step,
                         step_agent_wall_ms=step_agent_wall_ms,
                         cap_reached=False,
+                        step_timeout_reached=False,
+                        closure_reason=str(StepClosureKind.FINALIZED),
+                        step_budget_snapshot=step_budget.snapshot(),
                         workdir_overlay=current_step_overlay_dict,
                         is_finalized_normally=True,
                     )
@@ -5433,6 +5750,7 @@ class MultiWorkerOrchestrator:
                             step.index,
                             step_name=step.name,
                             lifecycle="reported",
+                            closure_reason=str(StepClosureKind.FINALIZED),
                         )
                         break
 
@@ -5449,7 +5767,99 @@ class MultiWorkerOrchestrator:
                         step.index,
                         step_name=step.name,
                         lifecycle="reported",
+                        closure_reason=str(StepClosureKind.FINALIZED),
                     )
+                elif step_decision.kind == StepClosureKind.STEP_TIMEOUT and not self._stop_event.is_set():
+                    last_step_closed_officially = True
+                    # Official Harbor step timeout: seal last confirmed shared trunk (NO auto-finalize,
+                    # NO auto-ready, NO private drafts), run official verifier, evaluate min_reward,
+                    # and advance to Step k+1 with a fresh step budget if permitted.
+                    freeze_runtime_trunk(str(PauseReason.STEP_TIMEOUT), "")
+                    if callable(getattr(self._runtime, "wait_in_flight_writes_drained", None)):
+                        with contextlib.suppress(Exception):
+                            self._runtime.wait_in_flight_writes_drained(min(5.0, shutdown_grace_sec))
+                    self._chain_state.record_watermarks_end(
+                        step.index,
+                        step_name=step.name,
+                        arm=self.config.arm,
+                        overwrite=(not is_resumed_timeout_closed_step),
+                    )
+                    self._set_step_phase(
+                        StepPhase.VERIFYING,
+                        step=step,
+                        persist_run_state=True,
+                        reset_timestamp=True,
+                    )
+                    (
+                        step_rec,
+                        step_ver,
+                        _mm,
+                        step_export_dir,
+                        _fm,
+                    ) = self._export_and_verify_step(
+                        step,
+                        step_agent_wall_ms=step_agent_wall_ms,
+                        cap_reached=False,
+                        step_timeout_reached=True,
+                        closure_reason=str(PauseReason.STEP_TIMEOUT),
+                        step_budget_snapshot=step_budget.snapshot(),
+                        workdir_overlay=current_step_overlay_dict,
+                        is_finalized_normally=False,
+                    )
+                    upsert_step_result(step_results, step_rec)
+                    self._multi_step_completed_steps = len(step_results)
+                    if step_ver is not None:
+                        last_verification = step_ver
+                    if step_export_dir is not None and step_export_dir.is_dir():
+                        last_export_dir = step_export_dir
+                    last_step_name = step.name
+
+                    prog_to = evaluate_harbor_step_progression(
+                        closure_kind=StepClosureKind.STEP_TIMEOUT,
+                        step_index=step.index,
+                        step_name=step.name,
+                        min_reward=step.min_reward,
+                        skip_verifier=self.config.skip_verifier,
+                        verified=bool(step_rec.get("verified")),
+                        reward=step_rec.get("reward"),
+                        has_next_step=has_potential_next_step,
+                        pause_reason=str(PauseReason.STEP_TIMEOUT),
+                    )
+                    if prog_to.min_reward_failed:
+                        stopped_by_min_reward = True
+                        stopped_early = True
+                        stop_reason_str = prog_to.stop_reason
+                    elif prog_to.stop_reason is not None:
+                        stopped_early = len(step_results) < len(all_steps)
+                        stop_reason_str = prog_to.stop_reason
+
+                    self._write_chain_report(
+                        step_results,
+                        total_steps=len(all_steps),
+                        selected_steps=len(selected_steps),
+                        reward_strategy=reward_strategy,
+                        stopped_early=stopped_early,
+                        stopped_by_min_reward=stopped_by_min_reward,
+                        stop_reason=stop_reason_str,
+                    )
+                    self._chain_state.update_step(
+                        step.index,
+                        step_name=step.name,
+                        lifecycle="reported",
+                        closure_reason=str(PauseReason.STEP_TIMEOUT),
+                    )
+                    if not prog_to.should_advance:
+                        break
+                    # Close any interrupted tool calls cleanly on healthy workers before Step k+1.
+                    for wid in self.worker_ids:
+                        if self._worker_isolated_events[wid].is_set():
+                            continue
+                        with contextlib.suppress(Exception):
+                            close_pending_step_tools(
+                                self.run_dir / WORKERS_DIRNAME / wid,
+                                reason=str(PauseReason.STEP_TIMEOUT),
+                                step_index=step.index,
+                            )
                 elif self._stop_event.is_set():
                     stopped_early = True
                     stop_reason_str = (
@@ -5483,6 +5893,9 @@ class MultiWorkerOrchestrator:
                             step,
                             step_agent_wall_ms=step_agent_wall_ms,
                             cap_reached=True,
+                            step_timeout_reached=False,
+                            closure_reason=str(PauseReason.WALL_TIMEOUT),
+                            step_budget_snapshot=step_budget.snapshot(),
                             workdir_overlay=current_step_overlay_dict,
                             is_finalized_normally=False,
                         )
@@ -5506,8 +5919,10 @@ class MultiWorkerOrchestrator:
                             step.index,
                             step_name=step.name,
                             lifecycle="cap_reached_reported",
+                            closure_reason=str(PauseReason.WALL_TIMEOUT),
                         )
                     elif self._board.is_finalized():
+                        last_step_closed_officially = True
                         self._chain_state.record_watermarks_end(
                             step.index,
                             step_name=step.name,
@@ -5530,6 +5945,9 @@ class MultiWorkerOrchestrator:
                             step,
                             step_agent_wall_ms=step_agent_wall_ms,
                             cap_reached=False,
+                            step_timeout_reached=False,
+                            closure_reason=str(StepClosureKind.FINALIZED),
+                            step_budget_snapshot=step_budget.snapshot(),
                             workdir_overlay=current_step_overlay_dict,
                             is_finalized_normally=True,
                         )
@@ -5560,6 +5978,7 @@ class MultiWorkerOrchestrator:
                                 step.index,
                                 step_name=step.name,
                                 lifecycle="reported",
+                                closure_reason=str(StepClosureKind.FINALIZED),
                             )
                     break
                 else:
@@ -5673,6 +6092,7 @@ class MultiWorkerOrchestrator:
 
                 # Reset orchestrator per-step state ONLY (preserve cumulative turns, tokens, container_name, isolated workers).
                 self._step_finalized_event.clear()
+                self._step_timeout_event.clear()
                 with self._lock:
                     self._idle_parked_workers.clear()
                     self._idle_parked_since.clear()
@@ -5690,7 +6110,7 @@ class MultiWorkerOrchestrator:
                 self._multi_step_active_step = next_step
                 if self._cli_recorder is not None:
                     self._cli_recorder.set_step_index(next_step.index)
-                self._segment_start_mono = time.monotonic()
+                self._segment_start_mono = float(self._clock())
                 self._set_step_phase(
                     StepPhase.RUNNING,
                     step=next_step,
@@ -5702,7 +6122,11 @@ class MultiWorkerOrchestrator:
         freeze_reason = (
             "board_finalized"
             if (self._board.is_finalized() and not self._stop_event.is_set())
-            else (str(self._stop_reason) if self._stop_reason is not None else "run_teardown")
+            else (
+                str(PauseReason.STEP_TIMEOUT)
+                if (self._step_timeout_event.is_set() and not self._stop_event.is_set())
+                else (str(self._stop_reason) if self._stop_reason is not None else "run_teardown")
+            )
         )
         if not quiescence_done:
             self._hard_quiescence_barrier(
@@ -5710,13 +6134,15 @@ class MultiWorkerOrchestrator:
                 freeze_runtime_trunk=freeze_runtime_trunk,
             )
 
-        ended_at = utc_now_iso()
+        ended_at = self._utc_now_fn()
         agent_wall_clock_ms = self._current_wall_ms()
 
         if manifest_mismatch_failed:
             run_status = RunStatus.FAILED
             pause_reason: PauseReason | None = PauseReason.WORKSPACE_ERROR
-        elif (not self._stop_event.is_set()) and (stopped_by_min_reward or self._board.is_finalized()):
+        elif (not self._stop_event.is_set()) and (
+            stopped_by_min_reward or self._board.is_finalized() or last_step_closed_officially
+        ):
             run_status = RunStatus.COMPLETED
             pause_reason = None
             self._set_step_phase(
@@ -5954,7 +6380,7 @@ class MultiWorkerOrchestrator:
                         for r in saved_chain_steps
                         if isinstance(r.get("step_index"), int)
                         and not isinstance(r.get("step_index"), bool)
-                        and r.get("status") in ("completed", "min_reward_failed")
+                        and r.get("status") in OFFICIAL_CLOSED_STEP_STATUSES
                     }
                     for st in selected_steps:
                         if st.index not in saved_done_indices:
@@ -6234,6 +6660,25 @@ class MultiWorkerOrchestrator:
             if isinstance(self._board, FreeCollabBoardService):
                 rt = self._runtime
                 has_prepare_review = callable(getattr(rt, "prepare_review_view", None))
+                def _before_finalize_commit(meta: dict[str, Any]) -> tuple[bool, str]:
+                    arb = self._active_arbiter
+                    if arb is None:
+                        return True, ""
+                    won, dec = arb.try_commit(
+                        StepClosureKind.FINALIZED,
+                        reason=str(StepClosureKind.FINALIZED),
+                        trunk_version=str(meta.get("trunk_version") or ""),
+                        acceptance_epoch=(
+                            int(meta["acceptance_epoch"])
+                            if meta.get("acceptance_epoch") is not None
+                            else None
+                        ),
+                        finalized_by=str(meta.get("worker_id") or "") or None,
+                    )
+                    if won or dec.kind == StepClosureKind.FINALIZED:
+                        return True, ""
+                    return False, dec.reason
+
                 self._board.configure_runtime_hooks(
                     get_trunk_version_fn=_get_runtime_trunk_version,
                     get_in_flight_writes_fn=(
@@ -6271,6 +6716,7 @@ class MultiWorkerOrchestrator:
                         else None
                     ),
                     require_review_ready=has_prepare_review,
+                    before_finalize_commit_fn=_before_finalize_commit,
                 )
 
             def _sync_free_member_snapshots() -> None:
@@ -6410,8 +6856,64 @@ class MultiWorkerOrchestrator:
                 if self.config.on_workers_ready is not None:
                     self.config.on_workers_ready(dict(self._handles))
 
-                self._run_start_mono = time.monotonic()
-                wall_deadline = self._run_start_mono + float(self.config.wall_timeout_sec)
+                self._active_freeze_trunk_fn = _freeze_runtime_trunk
+                single_step_timeout_res = resolve_step_agent_timeout(
+                    self.spec, step=self._pinned_single_step
+                )
+                single_step_idx = int(
+                    self._pinned_single_step.index
+                    if self._pinned_single_step is not None
+                    else (self.config.step_index or self._resumed_step_index or 1)
+                )
+                single_step_name = str(
+                    self._pinned_single_step.name
+                    if self._pinned_single_step is not None
+                    else (self.config.step_name or self._resumed_step_name or self.spec.slug)
+                )
+                single_budget = StepBudgetTracker(
+                    step_index=single_step_idx,
+                    step_name=single_step_name,
+                    step_timeout_sec=single_step_timeout_res.timeout_sec,
+                    timeout_source=single_step_timeout_res.source,
+                    segment_wall_timeout_sec=float(self.config.wall_timeout_sec),
+                    chain_state=None,
+                    segment_id=f"seg-{self._resume_count + 1}-{uuid.uuid4().hex[:8]}",
+                    clock=self._clock,
+                    utc_now_fn=self._utc_now_fn,
+                )
+                if self.config.resume and self._accumulated_wall_ms > 0:
+                    single_budget._base_consumed_ms = int(self._accumulated_wall_ms)
+                    single_budget._budget_doc["consumed_ms"] = int(self._accumulated_wall_ms)
+                single_arbiter = StepClosureArbiter(
+                    step_index=single_step_idx,
+                    step_name=single_step_name,
+                )
+                self._active_budget = single_budget
+                self._active_arbiter = single_arbiter
+                single_budget.begin_segment()
+
+                self._run_start_mono = float(self._clock())
+                self._segment_start_mono = self._run_start_mono
+                self._wall_clock_paused = False
+                eff_single_deadline = single_budget.effective_deadline_mono()
+                wall_deadline = (
+                    eff_single_deadline
+                    if eff_single_deadline is not None
+                    else (self._run_start_mono + float(self.config.wall_timeout_sec))
+                )
+                with self._lock:
+                    for wid, handle in self._handles.items():
+                        if self._worker_isolated_events[wid].is_set():
+                            continue
+                        cfg_fn = getattr(handle.workspace, "configure_cancellation", None)
+                        if callable(cfg_fn):
+                            cfg_kwargs: dict[str, Any] = {
+                                "cancel_event": self._worker_cancel_events[wid],
+                                "wall_deadline": wall_deadline,
+                            }
+                            if _callable_accepts_kwarg(cfg_fn, "clock"):
+                                cfg_kwargs["clock"] = self._clock
+                            cfg_fn(**cfg_kwargs)
                 self._persist_state(status=RunStatus.RUNNING)
 
                 # 4. Launch N worker threads + supervise via host watchdog loop.
@@ -6432,14 +6934,17 @@ class MultiWorkerOrchestrator:
                 stop_triggered_at = None
                 signal_stop_propagated = False
                 containers_stopped_for_teardown = False
-                last_state_flush = time.monotonic()
+                last_state_flush = float(self._clock())
 
                 while any(t.is_alive() for t in worker_threads.values()):
-                    now = time.monotonic()
+                    now = float(self._clock())
                     if self._signal_stop_requested and not signal_stop_propagated:
                         signal_stop_propagated = True
                         self._trigger_team_stop(PauseReason.OPERATOR_STOP, summary="Received termination signal")
-                    if now >= wall_deadline and not self._stop_event.is_set():
+                    single_exp = single_budget.check_deadline(now_mono=now)
+                    if single_exp == BudgetExpiryKind.STEP_TIMEOUT and not self._stop_event.is_set():
+                        self._trigger_step_timeout(summary="Official step agent timeout reached")
+                    elif (single_exp == BudgetExpiryKind.SEGMENT_WALL_TIMEOUT or now >= wall_deadline) and not self._stop_event.is_set():
                         self._trigger_team_stop(PauseReason.WALL_TIMEOUT, summary="Wall-clock timeout reached")
                     if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
                         self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
@@ -6551,9 +7056,10 @@ class MultiWorkerOrchestrator:
                         last_state_flush = now
 
                     if self._stop_event.is_set():
+                        real_now = time.monotonic()
                         if stop_triggered_at is None:
-                            stop_triggered_at = now
-                        elapsed_stop = now - stop_triggered_at
+                            stop_triggered_at = real_now
+                        elapsed_stop = real_now - stop_triggered_at
                         if elapsed_stop >= min(1.0, coop_grace_sec):
                             self._set_all_worker_cancel_events()
                         if (not containers_stopped_for_teardown) and elapsed_stop >= coop_grace_sec:
@@ -6596,6 +7102,18 @@ class MultiWorkerOrchestrator:
                 rem_join = max(0.1, join_deadline - time.monotonic())
                 t.join(timeout=rem_join)
 
+            if self._active_budget is not None:
+                stop_r = (
+                    "finalized"
+                    if self._board.is_finalized()
+                    else str(self._stop_reason or PauseReason.OPERATOR_STOP)
+                )
+                delta_s_ms, _ = self._active_budget.settle_segment(stop_reason=stop_r)
+                self._accumulated_wall_ms += delta_s_ms
+                self._wall_clock_paused = True
+                self._active_budget = None
+                self._active_arbiter = None
+
             # 5. Hard quiescence barrier: freeze trunk, close board RPC, and idempotently close runtime
             # (stopping RPC servers + draining in-flight connections, force-removing all worker containers,
             # unmounting FUSE, closing stores) unconditionally for ALL terminal states BEFORE status
@@ -6626,6 +7144,9 @@ class MultiWorkerOrchestrator:
             if self._board.is_finalized():
                 run_status = RunStatus.COMPLETED
                 pause_reason = None
+            elif self._stop_reason == PauseReason.STEP_TIMEOUT or self._step_timeout_event.is_set():
+                run_status = RunStatus.CAP_REACHED
+                pause_reason = PauseReason.STEP_TIMEOUT
             elif self._stop_reason == PauseReason.WALL_TIMEOUT:
                 run_status = RunStatus.CAP_REACHED
                 pause_reason = PauseReason.WALL_TIMEOUT

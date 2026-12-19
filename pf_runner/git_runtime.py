@@ -1722,10 +1722,14 @@ class GitContextToolWorkspace:
         *,
         cancel_event: threading.Event | None = None,
         wall_deadline: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         cfg = getattr(self._inner, "configure_cancellation", None)
         if callable(cfg):
-            cfg(cancel_event=cancel_event, wall_deadline=wall_deadline)
+            try:
+                cfg(cancel_event=cancel_event, wall_deadline=wall_deadline, clock=clock)
+            except TypeError:
+                cfg(cancel_event=cancel_event, wall_deadline=wall_deadline)
 
     def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         recorder = self._cli_recorder
@@ -2047,6 +2051,10 @@ class GitRuntime:
     def in_flight_trunk_writes(self) -> tuple[dict[str, Any], ...]:
         """Return currently active trunk-mutating Git RPC writes."""
         return self._write_tracker.active_writes()
+
+    def wait_in_flight_writes_drained(self, timeout_sec: float = 5.0) -> bool:
+        """Wait for all already-admitted in-flight Git trunk writes to drain."""
+        return self._write_tracker.wait_until_drained(timeout_sec)
 
     def acquire_finalize_gate(self) -> FinalizeGateResult:
         """Atomically block new Git trunk writes and read `bare.git` `refs/heads/main` if 0 writes are in flight."""
