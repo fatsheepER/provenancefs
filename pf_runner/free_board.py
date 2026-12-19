@@ -823,6 +823,7 @@ class FreeCollabBoardService:
                 self._ensure_meta("global_phase", str(BoardGlobalPhase.RUNNING))
                 self._ensure_meta("step_index", str(step_index))
                 self._ensure_meta("step_name", step_name)
+                self._ensure_meta("step_start_seq", "0")
                 self._ensure_meta("verifier_id", "")
                 self._ensure_meta("acceptance_epoch", "0")
                 self._ensure_meta("bound_trunk_version", "")
@@ -1086,6 +1087,15 @@ class FreeCollabBoardService:
                 continue
             out.append(ev)
         return out
+
+    @staticmethod
+    def _exclude_prior_step_finalized(events: Sequence[FreeBoardEvent], cur_step: int) -> list[FreeBoardEvent]:
+        """Drop prior-step `FINALIZED` events so step k+1 waits/wakeups never bounce on step k's finalize."""
+        return [
+            ev
+            for ev in events
+            if not (ev.action == str(FreeBoardEventAction.FINALIZED) and ev.step_index < cur_step)
+        ]
 
     def _undelivered_notices_in_tx(self, worker_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -1412,6 +1422,35 @@ class FreeCollabBoardService:
         with self._lock:
             row = self._conn.execute("SELECT * FROM acceptance_epochs WHERE epoch = ?", (epoch,)).fetchone()
             return _row_to_epoch(row) if row is not None else None
+
+    def get_step_start_seq(self) -> int:
+        """Return the `STEP_OPENED` event seq for the active step (`0` for step 1)."""
+        with self._lock:
+            raw = self._get_meta("step_start_seq")
+            return int(raw) if raw and raw.isdigit() else 0
+
+    def has_acked_event(self, worker_id: str, event_seq: int) -> bool:
+        """Return True iff `worker_id` has durably acked `event_seq`."""
+        clean_worker = self._validate_worker(worker_id)
+        seq = int(event_seq)
+        if seq <= 0:
+            return False
+        with self._lock:
+            member_row = self._conn.execute(
+                "SELECT last_acked_seq FROM members WHERE worker_id = ?",
+                (clean_worker,),
+            ).fetchone()
+            if member_row is not None and int(member_row["last_acked_seq"] or 0) >= seq:
+                return True
+            row = self._conn.execute(
+                """
+                SELECT 1
+                FROM event_deliveries
+                WHERE worker_id = ? AND event_seq = ? AND status = 'acked' AND truncated = 0
+                """,
+                (clean_worker, seq),
+            ).fetchone()
+            return row is not None
 
     def max_event_id(self, worker_id: str | None = None) -> int:
         with self._lock:
@@ -2232,21 +2271,28 @@ class FreeCollabBoardService:
 
                 # Always include unacked gaps after `check_cursor`, plus any lookback range
                 # `[since_seq + 1 .. last_acked_seq]` if explicit lookback was requested.
-                unacked_events = [
-                    ev
-                    for ev in self._relevant_events_in_tx(
-                        clean_worker,
-                        after_seq=check_cursor,
-                        only_unacked=True,
-                    )
-                    if ev.id not in staged_delivered_seqs
-                ]
+                cur_step = int(self._get_meta("step_index") or "1")
+                unacked_events = self._exclude_prior_step_finalized(
+                    [
+                        ev
+                        for ev in self._relevant_events_in_tx(
+                            clean_worker,
+                            after_seq=check_cursor,
+                            only_unacked=True,
+                        )
+                        if ev.id not in staged_delivered_seqs
+                    ],
+                    cur_step,
+                )
                 lookback_events: list[FreeBoardEvent] = []
                 if since_seq is not None and since_seq < member.last_acked_seq:
-                    all_since = self._relevant_events_in_tx(
-                        clean_worker,
-                        after_seq=since_seq,
-                        only_unacked=False,
+                    all_since = self._exclude_prior_step_finalized(
+                        self._relevant_events_in_tx(
+                            clean_worker,
+                            after_seq=since_seq,
+                            only_unacked=False,
+                        ),
+                        cur_step,
                     )
                     unacked_ids = {e.id for e in unacked_events}
                     for ev in all_since:
@@ -3814,6 +3860,7 @@ class FreeCollabBoardService:
         *,
         step_name: str = "",
         trunk_version: str = "",
+        advance_cursors: bool = False,
     ) -> dict[str, Any]:
         """Atomically transition B-line Multi-step-SWE to `step_index`, invalidating all prior epochs."""
         if step_index < 1:
@@ -3834,6 +3881,7 @@ class FreeCollabBoardService:
                         "step_index": cur_step,
                         "step_name": self._get_meta("step_name") or "",
                         "already_open": True,
+                        "step_start_seq": int(self._get_meta("step_start_seq") or "0"),
                         "acceptance_epoch_floor": int(self._get_meta("acceptance_epoch") or "0"),
                     }
 
@@ -3870,15 +3918,22 @@ class FreeCollabBoardService:
                 if trunk_version:
                     self._set_meta("current_trunk_version", trunk_version)
 
-                # Reset all non-isolated members to WORKING; isolated members remain isolated.
+                # Reset all non-isolated members to WORKING and clear prior-step cursors;
+                # isolated members remain isolated.
                 self._conn.execute(
                     """
                     UPDATE members
-                    SET state = ?, wait_reason = '', ready_note = '',
-                        ready_trunk_version = '', updated_at = ?
+                    SET state = ?, wait_reason = '', wait_since_seq = 0,
+                        ready_note = '', ready_trunk_version = '', ready_seq = 0,
+                        last_deadlock_nudge_seq = 0, updated_at = ?
                     WHERE state != ?
                     """,
                     (str(MemberLogicalState.WORKING), now, str(MemberLogicalState.ISOLATED)),
+                )
+                # Retire all undelivered prior-step worker notices so they cannot bounce step k+1 waits.
+                self._conn.execute(
+                    "UPDATE worker_notices SET delivered_at = ? WHERE delivered_at IS NULL",
+                    (now,),
                 )
                 cur_trunk = self._get_meta("current_trunk_version") or ""
                 ev_seq = self._record_event(
@@ -3890,10 +3945,32 @@ class FreeCollabBoardService:
                     acceptance_epoch=new_floor,
                     detail={"step_index": step_index, "step_name": step_name},
                 )
+                self._set_meta("step_start_seq", str(ev_seq))
+                if advance_cursors:
+                    cursor_floor = max(0, ev_seq - 1)
+                    self._conn.execute(
+                        """
+                        UPDATE members
+                        SET last_acked_seq = CASE WHEN last_acked_seq < ? THEN ? ELSE last_acked_seq END,
+                            updated_at = ?
+                        WHERE state != ?
+                        """,
+                        (cursor_floor, cursor_floor, now, str(MemberLogicalState.ISOLATED)),
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE event_deliveries
+                        SET status = 'acked', truncated = 0, acked_at = ?
+                        WHERE event_seq < ?
+                          AND worker_id IN (SELECT worker_id FROM members WHERE state != ?)
+                        """,
+                        (now, ev_seq, str(MemberLogicalState.ISOLATED)),
+                    )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._rollback_quietly()
                 raise
+            self._staged_cli_deliveries.clear()
             self._shutdown_signal = None
             self._shutdown_event.clear()
             if self._unfreeze_trunk_fn is not None:
@@ -3905,6 +3982,7 @@ class FreeCollabBoardService:
                 "step_name": step_name,
                 "already_open": False,
                 "event_seq": ev_seq,
+                "step_start_seq": ev_seq,
                 "acceptance_epoch_floor": new_floor,
             }
 
@@ -4040,11 +4118,16 @@ class FreeCollabBoardService:
                 if member.state == MemberLogicalState.ISOLATED:
                     return FreeWakeupResult(woken=False, reason="isolated", waited_ms=(time.monotonic() - start) * 1000.0)
 
+                cur_step = int(self._get_meta("step_index") or "1")
+
                 if member.state == MemberLogicalState.VERIFYING:
-                    unacked = self._relevant_events_in_tx(
-                        clean_worker,
-                        after_seq=member.last_acked_seq,
-                        only_unacked=True,
+                    unacked = self._exclude_prior_step_finalized(
+                        self._relevant_events_in_tx(
+                            clean_worker,
+                            after_seq=member.last_acked_seq,
+                            only_unacked=True,
+                        ),
+                        cur_step,
                     )
                     batch = unacked[:batch_limit]
                     has_more = len(unacked) > len(batch)
@@ -4065,10 +4148,13 @@ class FreeCollabBoardService:
                     )
 
                 if member.state == MemberLogicalState.WORKING:
-                    unacked = self._relevant_events_in_tx(
-                        clean_worker,
-                        after_seq=member.last_acked_seq,
-                        only_unacked=True,
+                    unacked = self._exclude_prior_step_finalized(
+                        self._relevant_events_in_tx(
+                            clean_worker,
+                            after_seq=member.last_acked_seq,
+                            only_unacked=True,
+                        ),
+                        cur_step,
                     )
                     batch = unacked[:batch_limit]
                     has_more = len(unacked) > len(batch)
@@ -4082,6 +4168,7 @@ class FreeCollabBoardService:
                                 for idx, e in enumerate(batch)
                                 if e.action == str(FreeBoardEventAction.ALL_WAITING_BREAK)
                                 and e.target_worker_id == clean_worker
+                                and e.step_index == cur_step
                             ),
                             default=-1,
                         )
@@ -4105,10 +4192,13 @@ class FreeCollabBoardService:
 
                 if member.state == MemberLogicalState.WAITING:
                     # Defense 2 (inside lock): re-check for any event committed after wait registration!
-                    unacked = self._relevant_events_in_tx(
-                        clean_worker,
-                        after_seq=min(member.wait_since_seq, member.last_acked_seq),
-                        only_unacked=True,
+                    unacked = self._exclude_prior_step_finalized(
+                        self._relevant_events_in_tx(
+                            clean_worker,
+                            after_seq=min(member.wait_since_seq, member.last_acked_seq),
+                            only_unacked=True,
+                        ),
+                        cur_step,
                     )
                     notices = self._undelivered_notices_in_tx(clean_worker)
                     if unacked or notices:
@@ -4186,12 +4276,16 @@ class FreeCollabBoardService:
                     has_more = False
                     next_seq: int | None = None
                     with self._lock:
+                        cur_step = int(self._get_meta("step_index") or "1")
                         member_now = self.get_member(clean_worker)
                         after_seq = member_now.last_acked_seq if member_now is not None else 0
-                        unacked = self._relevant_events_in_tx(
-                            clean_worker,
-                            after_seq=after_seq,
-                            only_unacked=True,
+                        unacked = self._exclude_prior_step_finalized(
+                            self._relevant_events_in_tx(
+                                clean_worker,
+                                after_seq=after_seq,
+                                only_unacked=True,
+                            ),
+                            cur_step,
                         )
                         if unacked:
                             batch = unacked[:batch_limit]

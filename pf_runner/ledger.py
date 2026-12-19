@@ -901,6 +901,7 @@ def collect_board_traceability(board_conn: sqlite3.Connection | None) -> dict[st
         "member_states": {},
         "final_acceptance_epoch": None,
         "latest_acceptance_epoch": None,
+        "finalized_epochs_by_step": {},
     }
     if board_conn is None:
         return out
@@ -1018,10 +1019,79 @@ def collect_board_traceability(board_conn: sqlite3.Connection | None) -> dict[st
             }
             out["latest_acceptance_epoch"] = rec
             if rec["status"] == "finalized":
-                out["final_acceptance_epoch"] = rec
-                out["finalized"] = True
+                out["finalized_epochs_by_step"][str(rec["step_index"])] = rec
+                if out["step_index"] is None or rec["step_index"] == out["step_index"]:
+                    out["final_acceptance_epoch"] = rec
+                    out["finalized"] = True
 
     return out
+
+
+def _resolve_multistep_export_fallback(root: Path) -> tuple[Path | None, str | None]:
+    """Fallback export directory resolution for Multi-step-SWE runs when top-level export is absent."""
+    # 1. Check persisted `chain_report.json` or `verifier/verification.json["multi_step"]` last step export_dir.
+    report_sources: list[dict[str, Any]] = []
+    for candidate in (
+        root / "steps" / "chain_report.json",
+        root / VERIFIER_DIRNAME / "steps" / "chain_report.json",
+    ):
+        if candidate.is_file():
+            with contextlib.suppress(ValueError, OSError):
+                parsed = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    report_sources.append(parsed)
+
+    ver_json = root / VERIFIER_DIRNAME / "verification.json"
+    if ver_json.is_file():
+        with contextlib.suppress(ValueError, OSError):
+            parsed = json.loads(ver_json.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("multi_step"), dict):
+                report_sources.append(parsed["multi_step"])
+
+    for report in report_sources:
+        raw_steps = report.get("steps")
+        if isinstance(raw_steps, list):
+            for step_rec in reversed(raw_steps):
+                if not isinstance(step_rec, Mapping):
+                    continue
+                for key in ("export_dir", "snapshot_dir", "workspace_dir"):
+                    raw_dir = step_rec.get(key)
+                    if not isinstance(raw_dir, str) or not raw_dir.strip():
+                        continue
+                    cand = Path(raw_dir)
+                    cand = (root / cand).resolve() if not cand.is_absolute() else cand.resolve()
+                    if cand.is_dir():
+                        try:
+                            rel = cand.relative_to(root).as_posix()
+                        except ValueError:
+                            rel = str(cand)
+                        return cand, rel
+
+    # 2. Fallback to latest `steps/*/workspace` directory.
+    steps_root = root / "steps"
+    if steps_root.is_dir():
+        step_dirs = sorted(
+            (p for p in steps_root.iterdir() if p.is_dir() and (p / "workspace").is_dir()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        if step_dirs:
+            ws_dir = step_dirs[0] / "workspace"
+            return ws_dir, ws_dir.relative_to(root).as_posix()
+
+    # 3. Fallback to latest `verifier/steps/*/trunk-export` directory.
+    ver_steps_root = root / VERIFIER_DIRNAME / "steps"
+    if ver_steps_root.is_dir():
+        ver_step_dirs = sorted(
+            (p for p in ver_steps_root.iterdir() if p.is_dir() and (p / "trunk-export").is_dir()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        if ver_step_dirs:
+            exp_dir = ver_step_dirs[0] / "trunk-export"
+            return exp_dir, exp_dir.relative_to(root).as_posix()
+
+    return None, None
 
 
 def _git_rev_parse(git_dir: Path, ref: str = "HEAD") -> str | None:
@@ -1061,13 +1131,17 @@ def collect_trunk_provenance(
     is_single = mode == RunMode.SINGLE or run_state.workers_count == 1
     delivery_mode = "direct_workspace" if is_single else "shared_trunk"
 
+    board_step = board_trace.get("step_index")
     final_ep = board_trace.get("final_acceptance_epoch")
     latest_ep = board_trace.get("latest_acceptance_epoch")
-    latest_is_revoked = isinstance(latest_ep, dict) and latest_ep.get("status") == "revoked"
+    latest_matches_step = isinstance(latest_ep, dict) and (
+        board_step is None or latest_ep.get("step_index") == board_step
+    )
+    latest_is_revoked = latest_matches_step and latest_ep.get("status") == "revoked"
     active_ep = (
         final_ep
         if isinstance(final_ep, dict)
-        else (latest_ep if isinstance(latest_ep, dict) and not latest_is_revoked else None)
+        else (latest_ep if latest_matches_step and not latest_is_revoked else None)
     )
 
     if isinstance(active_ep, dict):
@@ -1096,6 +1170,12 @@ def collect_trunk_provenance(
         finalized = bool(board_trace.get("finalized"))
         export_candidate = root / VERIFIER_DIRNAME / "trunk-export"
         export_dir = f"{VERIFIER_DIRNAME}/trunk-export" if export_candidate.is_dir() else None
+
+    if export_dir is None:
+        fallback_path, fallback_rel = _resolve_multistep_export_fallback(root)
+        if fallback_path is not None and fallback_rel is not None:
+            export_candidate = fallback_path
+            export_dir = fallback_rel
 
     if export_manifest_digest is None and export_dir is not None:
         export_manifest_digest = compute_workspace_manifest_digest(export_candidate)

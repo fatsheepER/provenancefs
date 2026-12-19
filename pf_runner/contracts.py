@@ -16,7 +16,7 @@ import os
 import re
 import subprocess
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -705,6 +705,8 @@ class RunState:
     isolated_workers: tuple[str, ...] = ()
     step_index: int | None = None
     step_name: str | None = None
+    total_steps: int | None = None
+    completed_steps: int | None = None
     comparison_unit_id: str | None = None
     model_batch_id: str | None = None
     order_seed: str | None = None
@@ -771,6 +773,10 @@ class RunState:
             payload["step_index"] = self.step_index
         if self.step_name is not None:
             payload["step_name"] = self.step_name
+        if self.total_steps is not None:
+            payload["total_steps"] = self.total_steps
+        if self.completed_steps is not None:
+            payload["completed_steps"] = self.completed_steps
         if self.comparison_unit_id is not None:
             payload["comparison_unit_id"] = self.comparison_unit_id
         if self.model_batch_id is not None:
@@ -840,6 +846,8 @@ class RunState:
             isolated_workers=tuple(str(w) for w in data.get("isolated_workers", ())),
             step_index=int(raw_step) if raw_step is not None else None,
             step_name=data.get("step_name"),
+            total_steps=_opt_int(data.get("total_steps")),
+            completed_steps=_opt_int(data.get("completed_steps")),
             comparison_unit_id=data.get("comparison_unit_id"),
             model_batch_id=data.get("model_batch_id"),
             order_seed=data.get("order_seed"),
@@ -1338,6 +1346,8 @@ class SummaryMetrics:
     traceability: dict[str, Any] = field(default_factory=dict)
     # PF-only objective side-channel evidence (strictly None for Git arm)
     pf_evidence: dict[str, Any] | None = None
+    # Multi-step chain summary (omitted from JSON when None to preserve single-step schema)
+    multi_step: dict[str, Any] | None = None
     schema_version: str = SUMMARY_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -1345,7 +1355,7 @@ class SummaryMetrics:
         validate_identifier(self.task_slug, field_name="task_slug")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "run_id": self.run_id,
             "task_slug": self.task_slug,
@@ -1403,6 +1413,9 @@ class SummaryMetrics:
             "pf_evidence": dict(self.pf_evidence) if isinstance(self.pf_evidence, dict) else None,
             "integrity_warnings": [w.to_dict() for w in self.integrity_warnings],
         }
+        if isinstance(self.multi_step, dict):
+            payload["multi_step"] = dict(self.multi_step)
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
@@ -1410,6 +1423,7 @@ class SummaryMetrics:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SummaryMetrics:
         raw_pf_ev = data.get("pf_evidence")
+        raw_multi_step = data.get("multi_step")
         raw_host_start = data.get("host_load_start")
         raw_host_end = data.get("host_load_end")
         return cls(
@@ -1471,11 +1485,82 @@ class SummaryMetrics:
             trunk_provenance=dict(data.get("trunk_provenance") or {}),
             traceability=dict(data.get("traceability") or {}),
             pf_evidence=dict(raw_pf_ev) if isinstance(raw_pf_ev, dict) else None,
+            multi_step=dict(raw_multi_step) if isinstance(raw_multi_step, dict) else None,
         )
 
     @classmethod
     def from_json(cls, raw: str) -> SummaryMetrics:
         return cls.from_dict(json.loads(raw))
+
+
+def build_multi_step_summary(
+    step_results: Sequence[Mapping[str, Any]],
+    *,
+    total_steps: int,
+    selected_steps: int | None = None,
+    reward_strategy: str = "mean",
+    pass_threshold: float = 1.0,
+    stopped_early: bool = False,
+    stopped_by_min_reward: bool = False,
+    stop_reason: str | None = None,
+) -> dict[str, Any]:
+    """Build the canonical Multi-step-SWE chain summary shared across N=1 and N=3 (TB4-R3-4.1 §5.2)."""
+    steps_list = [dict(r) for r in step_results]
+    total = max(0, int(total_steps))
+    selected = max(0, int(selected_steps)) if selected_steps is not None else total
+    completed_steps = len(steps_list)
+
+    verified_rewards: list[float] = []
+    passed_steps = 0
+    for rec in steps_list:
+        is_verified = bool(rec.get("verified"))
+        raw_reward = rec.get("reward")
+        has_numeric_reward = isinstance(raw_reward, (int, float)) and not isinstance(raw_reward, bool)
+        reward_val = float(raw_reward) if has_numeric_reward else None
+        if is_verified and reward_val is not None:
+            verified_rewards.append(reward_val)
+
+        raw_passed = rec.get("passed")
+        if isinstance(raw_passed, bool):
+            step_passed = raw_passed
+        else:
+            step_passed = bool(is_verified and reward_val is not None and reward_val >= pass_threshold)
+        if step_passed:
+            passed_steps += 1
+
+    verified_steps = len(verified_rewards)
+    if completed_steps == total and total > 0:
+        full_chain_pass: bool | None = passed_steps == total
+    elif stopped_by_min_reward:
+        full_chain_pass = False
+    else:
+        full_chain_pass = None
+
+    if completed_steps == total and total > 0 and verified_steps == total:
+        chain_mean_reward: float | None = sum(verified_rewards) / total
+    else:
+        chain_mean_reward = None
+
+    partial_mean_reward: float | None = (
+        (sum(verified_rewards) / verified_steps) if verified_steps > 0 else None
+    )
+
+    return {
+        "reward_strategy": str(reward_strategy or "mean"),
+        "pass_threshold": float(pass_threshold),
+        "total_steps": total,
+        "selected_steps": selected,
+        "completed_steps": completed_steps,
+        "verified_steps": verified_steps,
+        "passed_steps": passed_steps,
+        "full_chain_pass": full_chain_pass,
+        "chain_mean_reward": chain_mean_reward,
+        "partial_mean_reward": partial_mean_reward,
+        "stopped_early": bool(stopped_early or stopped_by_min_reward),
+        "stopped_by_min_reward": bool(stopped_by_min_reward),
+        "stop_reason": stop_reason,
+        "steps": steps_list,
+    }
 
 
 # ---------------------------------------------------------------------------

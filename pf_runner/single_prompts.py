@@ -13,6 +13,7 @@ preserves direct active-workspace delivery with ZERO board/multiplayer ceremony:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from pf_runner.contracts import Arm
@@ -22,6 +23,8 @@ from pf_runner.level1_prompts import (
     ORIGINAL_TASK_HEADER,
     build_level1_system_prompt,
     build_level1_workspace_reference,
+    build_pinned_step_context,
+    build_single_step_prompt,
     build_single_task_prompt,
     coerce_arm,
 )
@@ -37,9 +40,51 @@ def _coerce_arm(arm: Arm | str) -> Arm:
     return coerce_arm(arm)
 
 
-def build_single_agent_task_prompt(spec: HarborTaskSpec | Any) -> str:
+def build_single_agent_task_prompt(
+    spec: HarborTaskSpec | Any,
+    *,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
+) -> str:
     """Build the single-agent task prompt (byte-for-byte identical for Git and PF arms)."""
-    return build_single_task_prompt(spec)
+    return build_single_task_prompt(
+        spec,
+        step_index=step_index,
+        step_name=step_name,
+        instruction_text=instruction_text,
+    )
+
+
+def build_single_agent_step_prompt(
+    *,
+    slug: str,
+    workdir: str,
+    deliverables_block: str,
+    step_index: int,
+    step_name: str = "",
+    instruction_text: str = "",
+    workdir_updated: bool = False,
+) -> str:
+    """Build the N=1 continuation prompt for Multi-step-SWE step k >= 2 (byte-for-byte identical across arms)."""
+    return build_single_step_prompt(
+        slug=slug,
+        workdir=workdir,
+        deliverables_block=deliverables_block,
+        step_index=step_index,
+        step_name=step_name,
+        instruction_text=instruction_text,
+        workdir_updated=workdir_updated,
+    )
+
+
+def build_single_agent_pinned_context(
+    step_prompt: str,
+    *,
+    prior_steps: Sequence[tuple[int, str]] = (),
+) -> str:
+    """Pin ONLY the active step prompt plus already-disclosed prior step titles for Tier-2 compaction."""
+    return build_pinned_step_context(step_prompt, prior_steps=prior_steps)
 
 
 def build_single_agent_workspace_prompt(arm: Arm | str) -> str:

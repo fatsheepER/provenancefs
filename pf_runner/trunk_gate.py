@@ -22,11 +22,44 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from pf_runner.contracts import utc_now_iso
 from pf_runner.free_board import FinalizeGateResult
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeStepOverlayResult:
+    """Symmetric result of applying a Multi-step-SWE step's `workdir/` overlay to Git or PF runtime."""
+
+    step_index: int
+    step_name: str
+    applied: bool
+    applied_files: tuple[str, ...] = ()
+    overwritten_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    trunk_version_before: str | None = None
+    trunk_version_after: str | None = None
+    trunk_advanced: bool = False
+    synced_workers: tuple[str, ...] = ()
+    unsynced_workers: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_index": int(self.step_index),
+            "step_name": self.step_name,
+            "applied": bool(self.applied),
+            "applied_files": list(self.applied_files),
+            "overwritten_files": list(self.overwritten_files),
+            "skipped_files": list(self.skipped_files),
+            "trunk_version_before": self.trunk_version_before,
+            "trunk_version_after": self.trunk_version_after,
+            "trunk_advanced": bool(self.trunk_advanced),
+            "synced_workers": list(self.synced_workers),
+            "unsynced_workers": list(self.unsynced_workers),
+        }
 
 
 class InFlightWriteTracker:

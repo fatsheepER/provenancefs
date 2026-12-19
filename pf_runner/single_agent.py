@@ -71,9 +71,14 @@ from pf_core.rpc import PFRpcServer
 from pf_core.store import Store
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
+from pf_plugins.harbor.artifacts import (
+    WorkspaceSnapshotResult,
+    overlay_step_workdir,
+    snapshot_workspace_clean,
+)
 from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
 from pf_plugins.harbor.results import VerificationResult
-from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_plugins.harbor.spec import HarborTaskSpec, MultiStepSpec
 from pf_runner.compaction import (
     build_git_workspace_snapshot,
     build_pf_workspace_snapshot,
@@ -102,6 +107,7 @@ from pf_runner.contracts import (
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    build_multi_step_summary,
     check_network_resume_drift,
     container_prefix_for_run_id,
     is_standard_run_id,
@@ -123,6 +129,7 @@ from pf_runner.git_runtime import (
     _copy_seed_without_git,
     _run_host_git,
     _worker_git_env,
+    apply_single_git_step_workdir,
     inspect_image_default_path,
 )
 from pf_runner.host_archive import summarize_session_usage
@@ -160,13 +167,17 @@ from pf_runner.pf_runtime import (
     _chown_root_owned_best_effort,
     _LockedDispatcher,
     _short_control_sock_path,
+    apply_single_pf_step_workdir,
     build_trace_skip_prefixes,
     make_container_at_base_runner,
+    materialize_pf_session,
     select_passthrough_dep_entries,
 )
 from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME, write_effective_policy
 from pf_runner.single_prompts import (
     ORIGINAL_TASK_HEADER,
+    build_single_agent_pinned_context,
+    build_single_agent_step_prompt,
     build_single_agent_system_prompt,
     build_single_agent_task_prompt,
 )
@@ -206,6 +217,79 @@ def _resolve_step_name_from_spec(spec: Any, step_index: int | None) -> str | Non
             if resolved is not None:
                 return resolved
     return None
+
+
+def _resolve_pinned_step_spec(
+    spec: Any,
+    *,
+    step_index: int | None,
+    step_name: str | None,
+) -> MultiStepSpec | None:
+    multi_step = getattr(spec, "multi_step", None)
+    steps: tuple[MultiStepSpec, ...] = tuple(getattr(multi_step, "steps", ()) or ())
+    if not steps:
+        return None
+    clean_name = _normalize_step_name(step_name)
+    if clean_name is not None:
+        for st in steps:
+            if st.name == clean_name:
+                return st
+    if step_index is not None:
+        for st in steps:
+            if st.index == int(step_index):
+                return st
+    return None
+
+
+def _spec_deliverables_block(spec: Any) -> str:
+    workdir = str(getattr(spec, "workdir", "") or "/app").strip() or "/app"
+    raw_artifacts = getattr(spec, "artifacts", None) or ()
+    artifact_sources: list[str] = []
+    for item in raw_artifacts:
+        src = getattr(item, "source", None)
+        if isinstance(src, str) and src.strip():
+            artifact_sources.append(src.strip())
+        elif isinstance(item, str) and item.strip():
+            artifact_sources.append(item.strip())
+    return ", ".join(artifact_sources) if artifact_sources else workdir
+
+
+def _read_saved_session_task_id(session_db: Path) -> str | None:
+    if not session_db.is_file() or session_db.stat().st_size == 0:
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{session_db.resolve()}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT state FROM checkpoint WHERE id = 1").fetchone()
+        if row and row[0]:
+            st = json.loads(str(row[0]))
+            if isinstance(st, dict):
+                raw = st.get("task_id")
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        return None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    finally:
+        conn.close()
+
+
+def _load_saved_chain_step_results(run_dir: Path) -> list[dict[str, Any]]:
+    report_path = run_dir / "steps" / "chain_report.json"
+    if not report_path.is_file():
+        return []
+    try:
+        parsed = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    raw_steps = parsed.get("steps")
+    if not isinstance(raw_steps, list):
+        return []
+    return [dict(item) for item in raw_steps if isinstance(item, dict)]
 
 
 def _coerce_arm(arm: Arm | str) -> Arm:
@@ -637,11 +721,13 @@ class SingleAgentConfig:
     parent_unit_id: str | None = None
     step_index: int | None = None
     step_name: str | None = None
+    max_steps: int | None = None
+    pass_threshold: float = 1.0
     use_local_workspace: bool = False
     seed_dir_override: Path | None = None
     transport: Callable[..., dict[str, Any]] = send
     wait: Callable[[float], None] = time.sleep
-    verifier_fn: Callable[[Path], VerificationResult | float | None] | None = None
+    verifier_fn: Callable[..., VerificationResult | float | None] | None = None
     on_workspace_ready: Callable[[Any], None] | None = None
 
     def __post_init__(self) -> None:
@@ -649,6 +735,8 @@ class SingleAgentConfig:
             raise ValueError(f"wall_timeout_sec must be > 0: {self.wall_timeout_sec}")
         if self.max_total_tokens < 0:
             raise ValueError(f"max_total_tokens must be >= 0: {self.max_total_tokens}")
+        if self.max_steps is not None and (isinstance(self.max_steps, bool) or int(self.max_steps) < 1):
+            raise ValueError(f"max_steps must be >= 1: {self.max_steps}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -668,6 +756,8 @@ class SingleAgentResult:
     turns: int
     total_tokens: int
     wall_clock_ms: int
+    step_results: tuple[dict[str, Any], ...] = ()
+    multi_step_summary: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -743,6 +833,14 @@ class _SingleAgentRunner:
         self._hold_counted_this_segment: bool = False
         self._resumed_step_index: int | None = None
         self._resumed_step_name: str | None = None
+        self._active_step_index: int | None = None
+        self._active_step_name: str | None = None
+        self._is_multi_step_chain: bool = False
+        self._total_steps: int | None = None
+        self._completed_steps: int | None = None
+        self._resumed_multi_step_chain: bool = False
+        self._resumed_max_steps: int | None = None
+        self._applied_workdir_steps: set[int] = set()
 
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
@@ -780,17 +878,52 @@ class _SingleAgentRunner:
         return max(1, int(math.ceil(float(self.config.wall_timeout_sec))))
 
     def _resolve_active_step_index(self) -> int | None:
+        if self._active_step_index is not None:
+            return int(self._active_step_index)
         if self.config.step_index is not None:
             return int(self.config.step_index)
         return self._resumed_step_index
 
     def _resolve_active_step_name(self) -> str | None:
+        if self._active_step_name is not None:
+            return self._active_step_name
         direct = _normalize_step_name(self.config.step_name)
         if direct is not None:
             return direct
         if self._resumed_step_name is not None:
             return self._resumed_step_name
         return _resolve_step_name_from_spec(self.spec, self._resolve_active_step_index())
+
+    def _resolve_multi_step_plan(self) -> tuple[tuple[MultiStepSpec, ...], tuple[MultiStepSpec, ...], str]:
+        """Resolve `(all_steps, selected_steps, reward_strategy)` and multi-step activation."""
+        multi_step = getattr(self.spec, "multi_step", None)
+        all_steps: tuple[MultiStepSpec, ...] = tuple(getattr(multi_step, "steps", ()) or ())
+        reward_strategy = str(getattr(multi_step, "reward_strategy", "mean") or "mean")
+
+        explicit_pin = (
+            self.config.step_index is not None
+            or _normalize_step_name(self.config.step_name) is not None
+        )
+        resumed_pin = (
+            self.config.resume
+            and (not self._resumed_multi_step_chain)
+            and (self._resumed_step_index is not None or self._resumed_step_name is not None)
+        )
+
+        if not all_steps or explicit_pin or resumed_pin:
+            self._is_multi_step_chain = False
+            self._total_steps = None
+            self._completed_steps = None
+            return all_steps, (), reward_strategy
+
+        self._is_multi_step_chain = True
+        self._total_steps = len(all_steps)
+        effective_max = self.config.max_steps
+        if effective_max is None and self.config.resume:
+            effective_max = self._resumed_max_steps
+        selected = all_steps[: int(effective_max)] if effective_max is not None else all_steps
+        self._completed_steps = 0
+        return all_steps, selected, reward_strategy
 
     def _update_worker_snapshot(
         self,
@@ -847,6 +980,8 @@ class _SingleAgentRunner:
             warnings=warnings,
             step_index=self._resolve_active_step_index(),
             step_name=self._resolve_active_step_name(),
+            total_steps=self._total_steps,
+            completed_steps=self._completed_steps,
             comparison_unit_id=self.config.comparison_unit_id,
             model_batch_id=self.config.model_batch_id,
             order_seed=self.config.order_seed,
@@ -894,6 +1029,23 @@ class _SingleAgentRunner:
             "parent_unit_id": self.config.parent_unit_id,
             "step_index": self._resolve_active_step_index(),
             "step_name": self._resolve_active_step_name(),
+            **(
+                {
+                    "multi_step_chain": True,
+                    "max_steps": self.config.max_steps
+                    if self.config.max_steps is not None
+                    else self._resumed_max_steps,
+                    "total_steps": self._total_steps,
+                    "completed_steps": self._completed_steps,
+                    "applied_workdir_steps": sorted(self._applied_workdir_steps),
+                }
+                if self._is_multi_step_chain
+                else (
+                    {"max_steps": self.config.max_steps}
+                    if self.config.max_steps is not None
+                    else {}
+                )
+            ),
             "model": self.config.provider.model,
             "provider": self.config.provider.provider,
             "endpoint": self.config.provider.endpoint,
@@ -1069,6 +1221,27 @@ class _SingleAgentRunner:
                     and raw_saved_step_index > 0
                 ):
                     self._resumed_step_index = raw_saved_step_index
+                if saved_cfg.get("multi_step_chain") is True:
+                    self._resumed_multi_step_chain = True
+                raw_saved_total_steps = saved_cfg.get("total_steps")
+                if (
+                    isinstance(raw_saved_total_steps, int)
+                    and not isinstance(raw_saved_total_steps, bool)
+                    and raw_saved_total_steps > 0
+                ):
+                    self._resumed_multi_step_chain = True
+                raw_saved_max_steps = saved_cfg.get("max_steps")
+                if (
+                    isinstance(raw_saved_max_steps, int)
+                    and not isinstance(raw_saved_max_steps, bool)
+                    and raw_saved_max_steps > 0
+                ):
+                    self._resumed_max_steps = raw_saved_max_steps
+                raw_applied_steps = saved_cfg.get("applied_workdir_steps")
+                if isinstance(raw_applied_steps, list):
+                    for item in raw_applied_steps:
+                        if isinstance(item, int) and not isinstance(item, bool) and item > 0:
+                            self._applied_workdir_steps.add(int(item))
                 if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
                     self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
                 saved_repo_root = saved_cfg.get("repo_root")
@@ -1175,6 +1348,8 @@ class _SingleAgentRunner:
                     and int(saved_state.step_index) > 0
                 ):
                     self._resumed_step_index = int(saved_state.step_index)
+                if saved_state.total_steps is not None and int(saved_state.total_steps) > 0:
+                    self._resumed_multi_step_chain = True
                 self._merge_warnings(saved_state.warnings)
                 if saved_state.git_commit_short and saved_state.git_commit_short != self.git_commit_short:
                     warnings.append(
@@ -1398,6 +1573,13 @@ class _SingleAgentRunner:
         # 1. Warn-only launch / resume integrity audit (NEVER hard-blocks).
         self._audit_launch_and_resume()
 
+        all_steps, selected_steps, reward_strategy = self._resolve_multi_step_plan()
+        step_results: list[dict[str, Any]] = []
+        multi_step_summary: dict[str, Any] | None = None
+        if self._is_multi_step_chain and self.config.resume:
+            step_results = _load_saved_chain_step_results(self.run_dir)
+            self._completed_steps = len(step_results)
+
         if self.config.resume and self.session_db.is_file():
             saved_turns, saved_tokens = _read_saved_session_counters(self.session_db)
             self._update_worker_snapshot(turns=saved_turns, total_tokens=saved_tokens)
@@ -1541,6 +1723,16 @@ class _SingleAgentRunner:
             snapshot_cb: Callable[[], str]
             workspace: Any
             container_name_recorded: str | None = None
+            pf_store_db_path: Path | None = None
+            pf_active_policy_path: Path | None = None
+            pf_mountpoint: Path | None = None
+            pf_rpc_lock: Any = None
+            pf_reload_policy_cb: Callable[[], None] | None = None
+            git_bare_repo_dir: Path | None = None
+            git_wt_dir: Path | None = None
+            git_reclaim_cb: Callable[[Sequence[str]], bool] | None = None
+            git_grant_cb: Callable[[], bool] | None = None
+            step1_seed_overlay: dict[str, Any] | None = None
 
             if self.config.arm == Arm.PF:
                 pf_state_dir = self.run_dir / PF_STATE_DIRNAME
@@ -1549,10 +1741,36 @@ class _SingleAgentRunner:
                 mounts_dir = pf_state_dir / "mounts"
                 effective_policy_path = self.run_dir / EFFECTIVE_POLICY_FILENAME
 
+                pf_is_fresh = not store_db_path.is_file()
                 agent_image, image_path, seed_info = self._prepare_seed_workspace(
                     seed_dir,
-                    existing_state=store_db_path.is_file(),
+                    existing_state=not pf_is_fresh,
                 )
+                if (
+                    self._is_multi_step_chain
+                    and selected_steps
+                    and pf_is_fresh
+                    and selected_steps[0].index not in self._applied_workdir_steps
+                ):
+                    step1 = selected_steps[0]
+                    if step1.workdir_dir is not None and (
+                        step1.workdir_dir.exists() or step1.workdir_dir.is_symlink()
+                    ):
+                        ov = overlay_step_workdir(step1, seed_dir, skip_git=True)
+                        step1_seed_overlay = {
+                            "step_index": step1.index,
+                            "step_name": step1.name,
+                            "applied": bool(ov.applied_files),
+                            "applied_files": list(ov.applied_files),
+                            "overwritten_files": list(ov.overwritten_files),
+                            "skipped_files": list(ov.skipped_files),
+                            "trunk_version_before": None,
+                            "trunk_version_after": "pub:1",
+                            "trunk_advanced": False,
+                            "synced_workers": [self.session_id] if ov.applied_files else [],
+                            "unsynced_workers": [],
+                        }
+                        self._applied_workdir_steps.add(step1.index)
                 store_db_path, active_policy_path = _init_pf_single_store(
                     pf_state_dir,
                     effective_policy_path,
@@ -1562,6 +1780,8 @@ class _SingleAgentRunner:
                     session_id=self.session_id,
                     worker_id=self.worker_id,
                 )
+                pf_store_db_path = store_db_path
+                pf_active_policy_path = active_policy_path
 
                 _prepare_pf_single_bin_dir(bin_dir, native_bin_dir)
 
@@ -1636,6 +1856,9 @@ class _SingleAgentRunner:
                         with contextlib.suppress(OSError, ValueError, RuntimeError):
                             send_control_request(mounted.control_sock, {"op": "reload_policy"}, timeout=2.0)
 
+                pf_mountpoint = mountpoint
+                pf_reload_policy_cb = _reload_policy_cb
+
                 # Open dedicated tool_store first to inspect seed_scratch entries for WP-4 passthrough & skip prefixes.
                 tool_store = Store(store_db_path, host_task_policy=active_policy_path)
                 seed_scratch_entries = tool_store.seed_scratch_entries()
@@ -1644,6 +1867,13 @@ class _SingleAgentRunner:
 
                 if self.config.use_local_workspace:
                     mounted.start()
+                    if (
+                        step1_seed_overlay is not None
+                        and step1_seed_overlay.get("applied")
+                        and mountpoint.is_dir()
+                        and not os.path.ismount(mountpoint)
+                    ):
+                        overlay_step_workdir(selected_steps[0], mountpoint, skip_git=True)
                     rpc_store = Store(store_db_path, host_task_policy=active_policy_path)
                     rpc_runner = ValidationRunner(
                         rpc_store,
@@ -1668,6 +1898,7 @@ class _SingleAgentRunner:
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                     )
+                    pf_rpc_lock = dispatcher.lock
                     pf_rpc_server.register_session(self.session_id, dispatcher)
 
                     def _pf_snap_local() -> str:
@@ -1867,6 +2098,7 @@ class _SingleAgentRunner:
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                     )
+                    pf_rpc_lock = dispatcher.lock
                     pf_rpc_server.register_session(self.session_id, dispatcher)
 
                     def _pf_snap_docker() -> str:
@@ -1913,16 +2145,44 @@ class _SingleAgentRunner:
                 seed_dir = git_state_dir / "seed"
                 events_log_path = git_state_dir / GIT_EVENTS_FILENAME
 
+                git_is_fresh = not bare_repo_dir.exists()
                 agent_image, image_path, seed_info = self._prepare_seed_workspace(
                     seed_dir,
-                    existing_state=bare_repo_dir.exists(),
+                    existing_state=not git_is_fresh,
                 )
+                if (
+                    self._is_multi_step_chain
+                    and selected_steps
+                    and git_is_fresh
+                    and selected_steps[0].index not in self._applied_workdir_steps
+                ):
+                    step1 = selected_steps[0]
+                    if step1.workdir_dir is not None and (
+                        step1.workdir_dir.exists() or step1.workdir_dir.is_symlink()
+                    ):
+                        ov = overlay_step_workdir(step1, seed_dir, skip_git=True)
+                        step1_seed_overlay = {
+                            "step_index": step1.index,
+                            "step_name": step1.name,
+                            "applied": bool(ov.applied_files),
+                            "applied_files": list(ov.applied_files),
+                            "overwritten_files": list(ov.overwritten_files),
+                            "skipped_files": list(ov.skipped_files),
+                            "trunk_version_before": None,
+                            "trunk_version_after": None,
+                            "trunk_advanced": False,
+                            "synced_workers": [self.worker_id] if ov.applied_files else [],
+                            "unsynced_workers": [],
+                        }
+                        self._applied_workdir_steps.add(step1.index)
                 bare_repo_dir, worktrees_repo_dir, wt_dir = _init_git_single_workspace(
                     git_state_dir,
                     seed_dir,
                     slug=self.spec.slug,
                     worker_id=self.worker_id,
                 )
+                git_bare_repo_dir = bare_repo_dir
+                git_wt_dir = wt_dir
                 _prepare_git_single_bin_dir(
                     bin_dir,
                     native_bin_dir,
@@ -2122,6 +2382,8 @@ class _SingleAgentRunner:
                             grant_ownership=grant_cb,
                             exclude_relpaths=ac_relpaths,
                         )
+                    git_reclaim_cb = reclaim_cb
+                    git_grant_cb = grant_cb
 
                     if self._workspace_override is not None:
                         workspace = self._workspace_override
@@ -2192,143 +2454,664 @@ class _SingleAgentRunner:
 
             # Symmetric neutral prompts with pinned original task context across Tier-2 compactions.
             system_prompt = build_single_agent_system_prompt(self.config.arm)
-            task_prompt = build_single_agent_task_prompt(self.spec)
-            pinned_task_context = f"{ORIGINAL_TASK_HEADER}\n\n{task_prompt}"
 
-            has_saved_ckpt = self.config.resume and _has_saved_session_checkpoint(self.session_db)
-            session_task: str | None = None if has_saved_ckpt else task_prompt
-
-            remaining_wall = max(0.0, wall_deadline - time.monotonic())
-            session_state = run_session(
-                self.session_dir,
-                self.config.provider,
-                workspace,
-                task=session_task,
-                transport=session_transport,
-                wait=self.config.wait,
-                system=system_prompt,
-                snapshot_callback=snapshot_cb,
-                compact_threshold_tokens=self.config.compact_threshold_tokens,
-                compact_tail_tokens=self.config.compact_tail_tokens,
-                wall_timeout_sec=remaining_wall,
-                acknowledge_uncertain=self.config.acknowledge_uncertain,
-                renew_paused_fuse=self.config.resume,
-                pause_requested=_should_pause,
-                pause_reason_fn=_pause_reason,
-                on_progress=_on_progress,
-                git_commit_short=self.git_commit_short,
-                pinned_task_context=pinned_task_context,
-            )
-
-            self._merge_warnings(session_state.get("warnings") or ())
-            final_turns = int(session_state.get("turns") or 0)
-            final_tokens = int(session_state.get("total_tokens") or 0)
-
-            run_status, worker_status, pause_reason = self._resolve_terminal_status(session_state)
-            self._update_worker_snapshot(
-                status=worker_status,
-                pause_reason=pause_reason,
-                clear_pause=(pause_reason is None),
-                turns=final_turns,
-                total_tokens=final_tokens,
-            )
-
-            # Quiescence: freeze & stop RPC servers, clean up at_base & agent containers FIRST.
-            pf_freeze_reason = str(pause_reason or run_status)
-            pf_trunk_frozen.set()
-            if pf_rpc_server is not None:
-                with contextlib.suppress(Exception):
-                    pf_rpc_server.stop()
-                pf_rpc_server = None
-            if git_rpc_server is not None:
-                with contextlib.suppress(Exception):
-                    git_rpc_server.freeze_trunk(pf_freeze_reason)
-                with contextlib.suppress(Exception):
-                    git_rpc_server.close()
-                git_rpc_server = None
-
-            _cleanup_at_base_containers()
-            _reclaim_and_remove_agent_container()
-
-            # Direct live-workspace final export (NO forced git commit or pf publish required!).
-            if run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) and active_export_root is not None:
-                if self.config.arm == Arm.PF:
-                    if mounted is not None:
-                        mounted.freeze()
-                    _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=False)
-                else:
-                    _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=True)
-                final_ws_exported = True
-
-            # Unmount FUSE & close stores cleanly before WAL checkpoint and verification.
-            if mounted is not None:
-                with contextlib.suppress(Exception):
-                    mounted.stop()
-                mounted = None
-            if tool_store is not None:
-                with contextlib.suppress(Exception):
-                    tool_store.close()
-                tool_store = None
-            if rpc_store is not None:
-                with contextlib.suppress(Exception):
-                    rpc_store.close()
-                rpc_store = None
-
-            if self.config.arm == Arm.PF:
-                _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
-            _checkpoint_sqlite_wal(self.session_db)
-
-            # Freeze active wall clock and ended_at BEFORE separate Harbor verification so live
-            # summary.json, run_config.json["accumulated_wall_ms"], calendar_span_ms, and offline
-            # recomputation match identically (verifier runtime stays in verification.duration_ms).
-            ended_at = utc_now_iso()
-            wall_clock_ms = self._current_wall_ms()
-
-            # Run clean separate Harbor verifier (or injected verifier_fn) on live exported workspace.
-            if final_ws_exported and not self.config.skip_verifier:
-                verifier_root = self.run_dir / VERIFIER_DIRNAME
-                active_step_name = self._resolve_active_step_name()
-                if self.config.verifier_fn is not None:
-                    raw_ver = self.config.verifier_fn(final_ws_dir)
-                    if isinstance(raw_ver, VerificationResult):
-                        verification = raw_ver
-                    elif raw_ver is not None:
-                        reward_val = float(raw_ver)
-                        verification = VerificationResult(
-                            reward=reward_val,
-                            verified=True,
-                            exit_code=0 if reward_val > 0.0 else 1,
-                        )
-                else:
-                    verify_kwargs: dict[str, Any] = {
-                        "log_dir": verifier_root / "logs",
-                        "allow_internet": bool(self._network.verifier_allow_internet),
-                        "run_id": self.config.run_id,
-                        "arm": self.config.arm,
-                    }
-                    if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
-                        verify_kwargs["network_policy"] = self._network.network_policy
-                    if active_step_name is not None or _callable_accepts_kwarg(
-                        self.adapter.verify_workspace, "step_name"
-                    ):
-                        verify_kwargs["step_name"] = active_step_name
-                    verification = self.adapter.verify_workspace(
+            if not self._is_multi_step_chain:
+                active_step_idx = self._resolve_active_step_index()
+                active_step_nm = self._resolve_active_step_name()
+                pinned_step = _resolve_pinned_step_spec(
+                    self.spec,
+                    step_index=active_step_idx,
+                    step_name=active_step_nm,
+                )
+                if (
+                    pinned_step is not None
+                    and not (getattr(self.spec, "instruction_text", "") or "").strip()
+                ):
+                    task_prompt = build_single_agent_task_prompt(
                         self.spec,
-                        final_ws_dir,
-                        **verify_kwargs,
+                        step_index=pinned_step.index,
+                        step_name=pinned_step.name,
+                        instruction_text=pinned_step.read_instruction(),
                     )
-                if verification is not None:
-                    ver_payload: dict[str, Any] = {
-                        "verification": verification.to_dict(),
-                        "outcome_metrics": verification.to_outcome_metrics(
-                            cap_reached=(run_status == RunStatus.CAP_REACHED)
-                        ).to_dict(),
+                else:
+                    task_prompt = build_single_agent_task_prompt(self.spec)
+                pinned_task_context = f"{ORIGINAL_TASK_HEADER}\n\n{task_prompt}"
+
+                has_saved_ckpt = self.config.resume and _has_saved_session_checkpoint(self.session_db)
+                session_task: str | None = None if has_saved_ckpt else task_prompt
+
+                remaining_wall = max(0.0, wall_deadline - time.monotonic())
+                session_state = run_session(
+                    self.session_dir,
+                    self.config.provider,
+                    workspace,
+                    task=session_task,
+                    transport=session_transport,
+                    wait=self.config.wait,
+                    system=system_prompt,
+                    snapshot_callback=snapshot_cb,
+                    compact_threshold_tokens=self.config.compact_threshold_tokens,
+                    compact_tail_tokens=self.config.compact_tail_tokens,
+                    wall_timeout_sec=remaining_wall,
+                    acknowledge_uncertain=self.config.acknowledge_uncertain,
+                    renew_paused_fuse=self.config.resume,
+                    pause_requested=_should_pause,
+                    pause_reason_fn=_pause_reason,
+                    on_progress=_on_progress,
+                    git_commit_short=self.git_commit_short,
+                    pinned_task_context=pinned_task_context,
+                )
+
+                self._merge_warnings(session_state.get("warnings") or ())
+                final_turns = int(session_state.get("turns") or 0)
+                final_tokens = int(session_state.get("total_tokens") or 0)
+
+                run_status, worker_status, pause_reason = self._resolve_terminal_status(session_state)
+                self._update_worker_snapshot(
+                    status=worker_status,
+                    pause_reason=pause_reason,
+                    clear_pause=(pause_reason is None),
+                    turns=final_turns,
+                    total_tokens=final_tokens,
+                )
+
+                # Quiescence: freeze & stop RPC servers, clean up at_base & agent containers FIRST.
+                pf_freeze_reason = str(pause_reason or run_status)
+                pf_trunk_frozen.set()
+                if pf_rpc_server is not None:
+                    with contextlib.suppress(Exception):
+                        pf_rpc_server.stop()
+                    pf_rpc_server = None
+                if git_rpc_server is not None:
+                    with contextlib.suppress(Exception):
+                        git_rpc_server.freeze_trunk(pf_freeze_reason)
+                    with contextlib.suppress(Exception):
+                        git_rpc_server.close()
+                    git_rpc_server = None
+
+                _cleanup_at_base_containers()
+                _reclaim_and_remove_agent_container()
+
+                # Direct live-workspace final export (NO forced git commit or pf publish required!).
+                if run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) and active_export_root is not None:
+                    if self.config.arm == Arm.PF:
+                        if mounted is not None:
+                            mounted.freeze()
+                        _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=False)
+                    else:
+                        _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=True)
+                    final_ws_exported = True
+
+                # Unmount FUSE & close stores cleanly before WAL checkpoint and verification.
+                if mounted is not None:
+                    with contextlib.suppress(Exception):
+                        mounted.stop()
+                    mounted = None
+                if tool_store is not None:
+                    with contextlib.suppress(Exception):
+                        tool_store.close()
+                    tool_store = None
+                if rpc_store is not None:
+                    with contextlib.suppress(Exception):
+                        rpc_store.close()
+                    rpc_store = None
+
+                if self.config.arm == Arm.PF:
+                    _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+                _checkpoint_sqlite_wal(self.session_db)
+
+                # Freeze active wall clock and ended_at BEFORE separate Harbor verification so live
+                # summary.json, run_config.json["accumulated_wall_ms"], calendar_span_ms, and offline
+                # recomputation match identically (verifier runtime stays in verification.duration_ms).
+                ended_at = utc_now_iso()
+                wall_clock_ms = self._current_wall_ms()
+
+                # Run clean separate Harbor verifier (or injected verifier_fn) on live exported workspace.
+                if final_ws_exported and not self.config.skip_verifier:
+                    verifier_root = self.run_dir / VERIFIER_DIRNAME
+                    active_step_name = self._resolve_active_step_name()
+                    if self.config.verifier_fn is not None:
+                        raw_ver = self.config.verifier_fn(final_ws_dir)
+                        if isinstance(raw_ver, VerificationResult):
+                            verification = raw_ver
+                        elif raw_ver is not None:
+                            reward_val = float(raw_ver)
+                            verification = VerificationResult(
+                                reward=reward_val,
+                                verified=True,
+                                exit_code=0 if reward_val > 0.0 else 1,
+                            )
+                    else:
+                        verify_kwargs: dict[str, Any] = {
+                            "log_dir": verifier_root / "logs",
+                            "allow_internet": bool(self._network.verifier_allow_internet),
+                            "run_id": self.config.run_id,
+                            "arm": self.config.arm,
+                        }
+                        if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
+                            verify_kwargs["network_policy"] = self._network.network_policy
+                        if active_step_name is not None or _callable_accepts_kwarg(
+                            self.adapter.verify_workspace, "step_name"
+                        ):
+                            verify_kwargs["step_name"] = active_step_name
+                        verification = self.adapter.verify_workspace(
+                            self.spec,
+                            final_ws_dir,
+                            **verify_kwargs,
+                        )
+                    if verification is not None:
+                        ver_payload: dict[str, Any] = {
+                            "verification": verification.to_dict(),
+                            "outcome_metrics": verification.to_outcome_metrics(
+                                cap_reached=(run_status == RunStatus.CAP_REACHED)
+                            ).to_dict(),
+                        }
+                        if active_step_name is not None:
+                            ver_payload["step_name"] = active_step_name
+                        _atomic_write_text(
+                            verifier_root / "verification.json",
+                            json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                        )
+            else:
+                # ------------------------------------------------------------------
+                # Multi-step chain progression (keep container, FUSE, RPC, stores,
+                # workspace, and session.sqlite3 ALIVE across steps 1..K).
+                # ------------------------------------------------------------------
+                def _snapshot_active_step_workspace(step_snapshot_dir: Path) -> WorkspaceSnapshotResult:
+                    if self.config.arm == Arm.PF:
+                        lock_ctx: Any = pf_rpc_lock if pf_rpc_lock is not None else contextlib.nullcontext()
+                        with lock_ctx:
+                            if mounted is not None:
+                                mounted.freeze()
+                            if pf_mountpoint is not None and os.path.ismount(pf_mountpoint):
+                                assert pf_store_db_path is not None
+                                return materialize_pf_session(
+                                    pf_store_db_path,
+                                    self.session_id,
+                                    step_snapshot_dir,
+                                    exclude_top_level_git=True,
+                                )
+                            if (
+                                pf_mountpoint is not None
+                                and pf_mountpoint.is_dir()
+                                and any(pf_mountpoint.iterdir())
+                            ):
+                                return snapshot_workspace_clean(
+                                    pf_mountpoint,
+                                    step_snapshot_dir,
+                                    exclude_top_level_git=True,
+                                )
+                            if pf_store_db_path is not None and pf_store_db_path.is_file():
+                                return materialize_pf_session(
+                                    pf_store_db_path,
+                                    self.session_id,
+                                    step_snapshot_dir,
+                                    exclude_top_level_git=True,
+                                )
+                            assert pf_mountpoint is not None
+                            return snapshot_workspace_clean(
+                                pf_mountpoint,
+                                step_snapshot_dir,
+                                exclude_top_level_git=True,
+                            )
+
+                    assert git_wt_dir is not None
+                    try:
+                        if git_reclaim_cb is not None:
+                            with contextlib.suppress(Exception):
+                                git_reclaim_cb((self.spec.workdir,))
+                        return snapshot_workspace_clean(
+                            git_wt_dir,
+                            step_snapshot_dir,
+                            exclude_top_level_git=True,
+                        )
+                    finally:
+                        if git_grant_cb is not None:
+                            with contextlib.suppress(Exception):
+                                git_grant_cb()
+
+                deliverables_block = _spec_deliverables_block(self.spec)
+                steps_root_dir = self.run_dir / "steps"
+                chain_report_path = steps_root_dir / "chain_report.json"
+
+                completed_step_indices: set[int] = {
+                    int(rec["step_index"])
+                    for rec in step_results
+                    if isinstance(rec.get("step_index"), int) and not isinstance(rec.get("step_index"), bool)
+                }
+                prior_revealed_steps: list[tuple[int, str]] = [
+                    (int(rec["step_index"]), str(rec.get("step_name") or ""))
+                    for rec in step_results
+                    if isinstance(rec.get("step_index"), int) and not isinstance(rec.get("step_index"), bool)
+                ]
+
+                last_exported_step_dir: Path | None = None
+                last_step_verification: VerificationResult | None = None
+                last_step_name: str | None = None
+                if step_results:
+                    prev_last = step_results[-1]
+                    raw_prev_dir = prev_last.get("export_dir")
+                    if isinstance(raw_prev_dir, str) and raw_prev_dir.strip():
+                        cand_prev = Path(raw_prev_dir)
+                        if cand_prev.is_dir():
+                            last_exported_step_dir = cand_prev
+                    last_step_name = _normalize_step_name(prev_last.get("step_name"))
+
+                run_status = RunStatus.COMPLETED
+                worker_status = WorkerStatus.DONE
+                pause_reason = None
+                final_turns = int(self._worker_snapshot.turns)
+                final_tokens = int(self._worker_snapshot.total_tokens)
+                stopped_early = False
+                stopped_by_min_reward = False
+                stop_reason: str | None = None
+                first_step_in_this_segment = True
+
+                for idx, step in enumerate(selected_steps):
+                    if step.index in completed_step_indices:
+                        continue
+
+                    self._active_step_index = step.index
+                    self._active_step_name = step.name
+                    self._completed_steps = len(step_results)
+                    self._persist_state(status=RunStatus.RUNNING)
+
+                    step_overlay_dict: dict[str, Any] | None = None
+                    workdir_updated = False
+                    if step.index == selected_steps[0].index and step1_seed_overlay is not None:
+                        step_overlay_dict = step1_seed_overlay
+                        workdir_updated = bool(step1_seed_overlay.get("applied"))
+                    elif step.index > selected_steps[0].index and step.index not in self._applied_workdir_steps:
+                        if self.config.arm == Arm.PF:
+                            assert pf_store_db_path is not None
+                            ov_res = apply_single_pf_step_workdir(
+                                step,
+                                store_db_path=pf_store_db_path,
+                                session_id=self.session_id,
+                                mountpoint=pf_mountpoint,
+                                mounted=mounted,
+                                rpc_lock=pf_rpc_lock,
+                                reload_policy_cb=pf_reload_policy_cb,
+                                host_task_policy_path=pf_active_policy_path,
+                            )
+                        else:
+                            assert git_wt_dir is not None
+                            ov_res = apply_single_git_step_workdir(
+                                step,
+                                git_wt_dir,
+                                reclaim_cb=git_reclaim_cb,
+                                grant_cb=git_grant_cb,
+                                container_workdir=self.spec.workdir,
+                                bare_repo_dir=git_bare_repo_dir,
+                                worker_id=self.worker_id,
+                            )
+                        step_overlay_dict = ov_res.to_dict()
+                        workdir_updated = bool(ov_res.applied)
+                        self._applied_workdir_steps.add(step.index)
+                        self._persist_state(status=RunStatus.RUNNING)
+
+                    step_instruction = step.read_instruction()
+                    if step.index == selected_steps[0].index:
+                        step_prompt = build_single_agent_task_prompt(
+                            self.spec,
+                            step_index=step.index,
+                            step_name=step.name,
+                            instruction_text=step_instruction,
+                        )
+                    else:
+                        step_prompt = build_single_agent_step_prompt(
+                            slug=self.spec.slug,
+                            workdir=self.spec.workdir,
+                            deliverables_block=deliverables_block,
+                            step_index=step.index,
+                            step_name=step.name,
+                            instruction_text=step_instruction,
+                            workdir_updated=workdir_updated,
+                        )
+                    pinned_ctx = build_single_agent_pinned_context(
+                        step_prompt,
+                        prior_steps=prior_revealed_steps,
+                    )
+
+                    step_task_id = f"step:{step.index}:{step.name}"
+                    is_resuming_this_step = False
+                    if self.config.resume and first_step_in_this_segment and _has_saved_session_checkpoint(self.session_db):
+                        saved_tid = _read_saved_session_task_id(self.session_db)
+                        if saved_tid == step_task_id or (saved_tid is None and step.index == selected_steps[0].index):
+                            is_resuming_this_step = True
+
+                    session_task = None if is_resuming_this_step else step_prompt
+                    use_resume_flags = bool(self.config.resume and first_step_in_this_segment)
+                    first_step_in_this_segment = False
+
+                    if callable(getattr(workspace, "configure_cancellation", None)):
+                        workspace.configure_cancellation(
+                            cancel_event=self._cancel_event,
+                            wall_deadline=wall_deadline,
+                        )
+
+                    step_agent_start_mono = time.monotonic()
+                    remaining_wall = max(0.0, wall_deadline - step_agent_start_mono)
+                    session_state = run_session(
+                        self.session_dir,
+                        self.config.provider,
+                        workspace,
+                        task=session_task,
+                        task_id=step_task_id,
+                        transport=session_transport,
+                        wait=self.config.wait,
+                        system=system_prompt,
+                        snapshot_callback=snapshot_cb,
+                        compact_threshold_tokens=self.config.compact_threshold_tokens,
+                        compact_tail_tokens=self.config.compact_tail_tokens,
+                        wall_timeout_sec=remaining_wall,
+                        acknowledge_uncertain=(self.config.acknowledge_uncertain if use_resume_flags else False),
+                        renew_paused_fuse=use_resume_flags,
+                        pause_requested=_should_pause,
+                        pause_reason_fn=_pause_reason,
+                        on_progress=_on_progress,
+                        git_commit_short=self.git_commit_short,
+                        pinned_task_context=pinned_ctx,
+                    )
+
+                    self._merge_warnings(session_state.get("warnings") or ())
+                    final_turns = int(session_state.get("turns") or 0)
+                    final_tokens = int(session_state.get("total_tokens") or 0)
+
+                    step_run_status, step_worker_status, step_pause_reason = self._resolve_terminal_status(
+                        session_state
+                    )
+                    self._update_worker_snapshot(
+                        status=step_worker_status,
+                        pause_reason=step_pause_reason,
+                        clear_pause=(step_pause_reason is None),
+                        turns=final_turns,
+                        total_tokens=final_tokens,
+                    )
+
+                    if step_run_status in (RunStatus.HOLD, RunStatus.PAUSED, RunStatus.FAILED):
+                        run_status = step_run_status
+                        worker_status = step_worker_status
+                        pause_reason = step_pause_reason
+                        stopped_early = True
+                        stop_reason = str(step_pause_reason or step_run_status)
+                        break
+
+                    # Bank active wall time BEFORE snapshot & verification so verifier duration
+                    # never consumes active wall budget or inflates agent_wall_clock_ms.
+                    verify_t0 = time.monotonic()
+                    step_agent_wall_ms = max(0, round((verify_t0 - step_agent_start_mono) * 1000.0))
+                    self._accumulated_wall_ms = self._current_wall_ms()
+                    self._segment_start_mono = verify_t0
+
+                    step_dir_root = steps_root_dir / step.name
+                    step_snapshot_dir = step_dir_root / "workspace"
+                    step_verifier_root = step_dir_root / VERIFIER_DIRNAME
+                    step_ver_path = step_verifier_root / "verification.json"
+
+                    snap_result = _snapshot_active_step_workspace(step_snapshot_dir)
+                    last_exported_step_dir = step_snapshot_dir
+                    last_step_name = step.name
+
+                    step_ver: VerificationResult | None = None
+                    if not self.config.skip_verifier:
+                        if self.config.verifier_fn is not None:
+                            fn_kwargs: dict[str, Any] = {}
+                            if _callable_accepts_kwarg(self.config.verifier_fn, "step_name"):
+                                fn_kwargs["step_name"] = step.name
+                            if _callable_accepts_kwarg(self.config.verifier_fn, "step_index"):
+                                fn_kwargs["step_index"] = step.index
+                            raw_ver = self.config.verifier_fn(step_snapshot_dir, **fn_kwargs)
+                            if isinstance(raw_ver, VerificationResult):
+                                step_ver = raw_ver
+                            elif raw_ver is not None:
+                                reward_val = float(raw_ver)
+                                step_ver = VerificationResult(
+                                    reward=reward_val,
+                                    verified=True,
+                                    exit_code=0 if reward_val > 0.0 else 1,
+                                )
+                        else:
+                            step_verify_kwargs: dict[str, Any] = {
+                                "log_dir": step_verifier_root / "logs",
+                                "allow_internet": bool(self._network.verifier_allow_internet),
+                                "run_id": self.config.run_id,
+                                "arm": self.config.arm,
+                                "step_name": step.name,
+                            }
+                            if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
+                                step_verify_kwargs["network_policy"] = self._network.network_policy
+                            step_ver = self.adapter.verify_workspace(
+                                self.spec,
+                                step_snapshot_dir,
+                                **step_verify_kwargs,
+                            )
+                        if step_ver is not None:
+                            last_step_verification = step_ver
+                            step_ver_payload: dict[str, Any] = {
+                                "step_index": int(step.index),
+                                "step_name": step.name,
+                                "manifest_digest": snap_result.manifest_digest,
+                                "export_dir": str(step_snapshot_dir),
+                                "verification": step_ver.to_dict(),
+                                "outcome_metrics": step_ver.to_outcome_metrics(
+                                    cap_reached=(step_run_status == RunStatus.CAP_REACHED)
+                                ).to_dict(),
+                            }
+                            _atomic_write_text(
+                                step_ver_path,
+                                json.dumps(step_ver_payload, indent=2, ensure_ascii=False) + "\n",
+                            )
+
+                    verify_t1 = time.monotonic()
+                    verify_elapsed_sec = max(0.0, verify_t1 - verify_t0)
+                    wall_deadline += verify_elapsed_sec
+                    self._segment_start_mono = verify_t1
+
+                    step_reward = step_ver.reward if step_ver is not None else None
+                    step_verified = bool(step_ver.verified) if step_ver is not None else False
+                    step_passed = bool(
+                        step_verified
+                        and step_reward is not None
+                        and float(step_reward) >= float(self.config.pass_threshold)
+                    )
+                    min_reward_failed = bool(
+                        step.min_reward is not None
+                        and not self.config.skip_verifier
+                        and (
+                            step_ver is None
+                            or not step_ver.verified
+                            or step_ver.reward is None
+                            or float(step_ver.reward) < float(step.min_reward)
+                        )
+                    )
+
+                    step_record: dict[str, Any] = {
+                        "step_index": int(step.index),
+                        "step_name": step.name,
+                        "status": str(step_run_status),
+                        "reward": step_reward,
+                        "verified": step_verified,
+                        "passed": step_passed,
+                        "cap_reached": bool(step_run_status == RunStatus.CAP_REACHED),
+                        "min_reward": step.min_reward,
+                        "min_reward_failed": min_reward_failed,
+                        "manifest_digest": snap_result.manifest_digest,
+                        "export_dir": str(step_snapshot_dir),
+                        "verification_path": str(step_ver_path) if step_ver is not None else None,
+                        "duration_ms": int(step_ver.duration_ms) if step_ver is not None else 0,
+                        "agent_wall_clock_ms": step_agent_wall_ms,
+                        "workdir_overlay": step_overlay_dict,
+                        "reward_details": dict(step_ver.reward_details) if step_ver is not None else {},
+                        "ctrf_passed": int(step_ver.ctrf_passed) if step_ver is not None else 0,
+                        "ctrf_failed": int(step_ver.ctrf_failed) if step_ver is not None else 0,
+                        "ctrf_skipped": int(step_ver.ctrf_skipped) if step_ver is not None else 0,
+                        "ctrf_total": int(step_ver.ctrf_total) if step_ver is not None else 0,
                     }
-                    if active_step_name is not None:
-                        ver_payload["step_name"] = active_step_name
+                    step_results.append(step_record)
+                    completed_step_indices.add(step.index)
+                    prior_revealed_steps.append((step.index, step.name))
+                    self._completed_steps = len(step_results)
+
+                    if step_run_status == RunStatus.CAP_REACHED:
+                        run_status = RunStatus.CAP_REACHED
+                        worker_status = step_worker_status
+                        pause_reason = step_pause_reason
+                        stopped_early = len(step_results) < len(all_steps)
+                        stop_reason = str(step_pause_reason or PauseReason.WALL_TIMEOUT)
+                    elif min_reward_failed:
+                        stopped_by_min_reward = True
+                        stopped_early = True
+                        stop_reason = f"step {step.index} ({step.name}) below min_reward {step.min_reward}"
+                        run_status = RunStatus.COMPLETED
+                        worker_status = WorkerStatus.DONE
+                        pause_reason = None
+
+                    incremental_summary = build_multi_step_summary(
+                        step_results,
+                        total_steps=len(all_steps),
+                        selected_steps=len(selected_steps),
+                        reward_strategy=reward_strategy,
+                        pass_threshold=self.config.pass_threshold,
+                        stopped_early=stopped_early,
+                        stopped_by_min_reward=stopped_by_min_reward,
+                        stop_reason=stop_reason,
+                    )
+                    _atomic_write_text(
+                        chain_report_path,
+                        json.dumps(incremental_summary, indent=2, ensure_ascii=False) + "\n",
+                    )
+
+                    if step_run_status == RunStatus.CAP_REACHED or min_reward_failed:
+                        break
+
+                    # Check chain-level budget/stop conditions before revealing Step k+1.
+                    if idx + 1 < len(selected_steps):
+                        max_tokens = int(self.config.max_total_tokens)
+                        if max_tokens > 0 and final_tokens >= max_tokens:
+                            run_status = RunStatus.PAUSED
+                            worker_status = WorkerStatus.PAUSED
+                            pause_reason = PauseReason.TOKEN_FUSE
+                            stopped_early = True
+                            stop_reason = str(PauseReason.TOKEN_FUSE)
+                            break
+                        if _should_pause():
+                            pr_raw = _pause_reason()
+                            if pr_raw == str(PauseReason.WALL_TIMEOUT):
+                                run_status = RunStatus.CAP_REACHED
+                                worker_status = WorkerStatus.PAUSED
+                                pause_reason = PauseReason.WALL_TIMEOUT
+                            elif pr_raw == str(PauseReason.USAGE_LIMIT):
+                                run_status = RunStatus.HOLD
+                                worker_status = WorkerStatus.HOLD
+                                pause_reason = PauseReason.USAGE_LIMIT
+                            else:
+                                run_status = RunStatus.PAUSED
+                                worker_status = WorkerStatus.PAUSED
+                                pause_reason = (
+                                    PauseReason(pr_raw)
+                                    if pr_raw in {str(r) for r in PauseReason}
+                                    else PauseReason.OPERATOR_STOP
+                                )
+                            stopped_early = True
+                            stop_reason = str(pause_reason)
+                            break
+
+                self._update_worker_snapshot(
+                    status=worker_status,
+                    pause_reason=pause_reason,
+                    clear_pause=(pause_reason is None),
+                    turns=final_turns,
+                    total_tokens=final_tokens,
+                )
+
+                # Normal teardown after step loop completes (or stops early).
+                pf_freeze_reason = str(pause_reason or run_status)
+                pf_trunk_frozen.set()
+                if pf_rpc_server is not None:
+                    with contextlib.suppress(Exception):
+                        pf_rpc_server.stop()
+                    pf_rpc_server = None
+                if git_rpc_server is not None:
+                    with contextlib.suppress(Exception):
+                        git_rpc_server.freeze_trunk(pf_freeze_reason)
+                    with contextlib.suppress(Exception):
+                        git_rpc_server.close()
+                    git_rpc_server = None
+
+                _cleanup_at_base_containers()
+                _reclaim_and_remove_agent_container()
+
+                if mounted is not None:
+                    with contextlib.suppress(Exception):
+                        mounted.stop()
+                    mounted = None
+                if tool_store is not None:
+                    with contextlib.suppress(Exception):
+                        tool_store.close()
+                    tool_store = None
+                if rpc_store is not None:
+                    with contextlib.suppress(Exception):
+                        rpc_store.close()
+                    rpc_store = None
+
+                if self.config.arm == Arm.PF:
+                    _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+                _checkpoint_sqlite_wal(self.session_db)
+
+                if last_exported_step_dir is not None and last_exported_step_dir.is_dir():
+                    _copy_workspace_tree(
+                        last_exported_step_dir,
+                        final_ws_dir,
+                        exclude_top_level_git=True,
+                    )
+                    final_ws_exported = True
+
+                ended_at = utc_now_iso()
+                wall_clock_ms = self._current_wall_ms()
+
+                multi_step_summary = build_multi_step_summary(
+                    step_results,
+                    total_steps=len(all_steps),
+                    selected_steps=len(selected_steps),
+                    reward_strategy=reward_strategy,
+                    pass_threshold=self.config.pass_threshold,
+                    stopped_early=stopped_early,
+                    stopped_by_min_reward=stopped_by_min_reward,
+                    stop_reason=stop_reason,
+                )
+                _atomic_write_text(
+                    chain_report_path,
+                    json.dumps(multi_step_summary, indent=2, ensure_ascii=False) + "\n",
+                )
+
+                verification = last_step_verification
+                if step_results:
+                    verifier_root = self.run_dir / VERIFIER_DIRNAME
+                    top_ver_payload: dict[str, Any] = {
+                        "total_steps": multi_step_summary["total_steps"],
+                        "selected_steps": multi_step_summary["selected_steps"],
+                        "completed_steps": multi_step_summary["completed_steps"],
+                        "verified_steps": multi_step_summary["verified_steps"],
+                        "passed_steps": multi_step_summary["passed_steps"],
+                        "full_chain_pass": multi_step_summary["full_chain_pass"],
+                        "chain_mean_reward": multi_step_summary["chain_mean_reward"],
+                        "partial_mean_reward": multi_step_summary["partial_mean_reward"],
+                        "stopped_early": multi_step_summary["stopped_early"],
+                        "stopped_by_min_reward": multi_step_summary["stopped_by_min_reward"],
+                        "stop_reason": multi_step_summary["stop_reason"],
+                        "multi_step": multi_step_summary,
+                    }
+                    if last_step_name is not None:
+                        top_ver_payload["step_name"] = last_step_name
+                    if last_step_verification is not None:
+                        top_ver_payload["verification"] = last_step_verification.to_dict()
+                        top_ver_payload["outcome_metrics"] = last_step_verification.to_outcome_metrics(
+                            cap_reached=(run_status == RunStatus.CAP_REACHED)
+                        ).to_dict()
                     _atomic_write_text(
                         verifier_root / "verification.json",
-                        json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                        json.dumps(top_ver_payload, indent=2, ensure_ascii=False) + "\n",
                     )
 
             if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
@@ -2361,6 +3144,7 @@ class _SingleAgentRunner:
                 run_state=pending_final_state,
                 verification=verification,
                 wall_clock_ms=wall_clock_ms,
+                multi_step_summary=multi_step_summary,
             )
             final_state = self._persist_run_state_snapshot(
                 pending_final_state,
@@ -2433,6 +3217,8 @@ class _SingleAgentRunner:
             turns=int(final_state.workers[0].turns) if final_state.workers else 0,
             total_tokens=int(final_state.workers[0].total_tokens) if final_state.workers else 0,
             wall_clock_ms=int(summary.cost_timing.wall_clock_ms),
+            step_results=tuple(step_results),
+            multi_step_summary=multi_step_summary,
         )
 
 
@@ -2482,6 +3268,8 @@ def run_single_agent(
     parent_unit_id: str | None = None,
     step_index: int | None = None,
     step_name: str | None = None,
+    max_steps: int | None = None,
+    pass_threshold: float = 1.0,
     transport: Callable[..., dict[str, Any]] = send,
     wait: Callable[[float], None] = time.sleep,
     adapter: HarborAdapter | None = None,
@@ -2489,7 +3277,7 @@ def run_single_agent(
     workspace_override: Any = None,
     use_local_workspace: bool = False,
     seed_dir_override: Path | str | None = None,
-    verifier_fn: Callable[[Path], VerificationResult | float | None] | None = None,
+    verifier_fn: Callable[..., VerificationResult | float | None] | None = None,
     on_workspace_ready: Callable[[Any], None] | None = None,
 ) -> SingleAgentResult:
     """Execute or resume a strictly symmetric single-agent (`--mode single`) run."""
@@ -2565,6 +3353,8 @@ def run_single_agent(
         parent_unit_id=parent_unit_id,
         step_index=step_index,
         step_name=step_name,
+        max_steps=max_steps,
+        pass_threshold=float(pass_threshold),
         use_local_workspace=bool(use_local_workspace),
         seed_dir_override=resolved_seed_override,
         transport=transport,

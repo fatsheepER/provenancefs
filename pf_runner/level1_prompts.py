@@ -232,14 +232,28 @@ def build_level1_system_prompt(
 # ---------------------------------------------------------------------------
 
 
-def build_single_task_prompt(spec: Any) -> str:
+def build_single_task_prompt(
+    spec: Any,
+    *,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
+) -> str:
     """Build the N=1 single-agent task prompt (byte-for-byte identical across Git and PF)."""
-    slug, workdir, instruction, deliverables_block = _extract_spec_fields(spec)
+    slug, workdir, spec_instruction, deliverables_block = _extract_spec_fields(spec)
     boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=1)
+    effective_instruction = instruction_text.strip() if instruction_text is not None else spec_instruction
 
-    sections = [f"# Task: {slug}"]
-    if instruction:
-        sections.append(instruction)
+    if step_index is not None:
+        clean_step_name = (step_name or "").strip()
+        step_suffix = f" — Step {int(step_index)}: {clean_step_name}" if clean_step_name else f" — Step {int(step_index)}"
+        heading = f"# Task: {slug}{step_suffix}"
+    else:
+        heading = f"# Task: {slug}"
+
+    sections = [heading]
+    if effective_instruction:
+        sections.append(effective_instruction)
     sections.append(
         "## Expected Deliverables\n"
         f"Deliverables are verified directly from the active workspace upon completion: `{deliverables_block}` "
@@ -252,20 +266,70 @@ def build_single_task_prompt(spec: Any) -> str:
     return "\n\n".join(sections) + "\n"
 
 
+def build_single_step_prompt(
+    *,
+    slug: str,
+    workdir: str,
+    deliverables_block: str,
+    step_index: int,
+    step_name: str = "",
+    instruction_text: str = "",
+    workdir_updated: bool = False,
+) -> str:
+    """Build the N=1 continuation prompt for Multi-step-SWE step k >= 2 (arm-identical, zero board copy)."""
+    clean_slug = (slug or "task").strip()
+    clean_workdir = (workdir or "/app").strip() or "/app"
+    clean_deliverables = (deliverables_block or clean_workdir).strip() or clean_workdir
+    clean_step_name = (step_name or "").strip()
+    heading = f"# Task: {clean_slug} — Step {int(step_index)}" + (
+        f": {clean_step_name}" if clean_step_name else ""
+    )
+
+    sections = [heading]
+    clean_instr = (instruction_text or "").strip()
+    if clean_instr:
+        sections.append(clean_instr)
+
+    carry_lines = [
+        f"Your active workspace (`{clean_workdir}`), version history, and session context carry forward from prior steps.",
+        f"Evaluation for this step uses your active workspace directly upon completion (expected deliverables: `{clean_deliverables}`).",
+    ]
+    if workdir_updated:
+        carry_lines.append("Additional starter files for this step have been added to your workspace.")
+    sections.append(" ".join(carry_lines))
+    return "\n\n".join(sections) + "\n"
+
+
 def build_free_collab_task_prompt(
     spec: Any,
     *,
     workers_count: int = 3,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
 ) -> str:
     """Build the N>1 free-collaboration task prompt (byte-for-byte identical across Git and PF)."""
     if int(workers_count) <= 1:
-        return build_single_task_prompt(spec)
-    slug, workdir, instruction, deliverables_block = _extract_spec_fields(spec)
+        return build_single_task_prompt(
+            spec,
+            step_index=step_index,
+            step_name=step_name,
+            instruction_text=instruction_text,
+        )
+    slug, workdir, spec_instruction, deliverables_block = _extract_spec_fields(spec)
     boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=workers_count)
+    effective_instruction = instruction_text.strip() if instruction_text is not None else spec_instruction
 
-    sections = [f"# Task: {slug}"]
-    if instruction:
-        sections.append(instruction)
+    if step_index is not None:
+        clean_step_name = (step_name or "").strip()
+        step_suffix = f" — Step {int(step_index)}: {clean_step_name}" if clean_step_name else f" — Step {int(step_index)}"
+        heading = f"# Task: {slug}{step_suffix}"
+    else:
+        heading = f"# Task: {slug}"
+
+    sections = [heading]
+    if effective_instruction:
+        sections.append(effective_instruction)
     sections.append(
         "## Expected Deliverables\n"
         f"Deliverables are verified from the confirmed shared trunk upon completion: `{deliverables_block}` "
@@ -286,6 +350,27 @@ def build_pinned_task_context(task_prompt: str) -> str:
     if cleaned.startswith(ORIGINAL_TASK_HEADER):
         return cleaned
     return f"{ORIGINAL_TASK_HEADER}\n\n{cleaned}"
+
+
+def build_pinned_step_context(
+    step_prompt: str,
+    *,
+    prior_steps: Sequence[tuple[int, str]] = (),
+) -> str:
+    """Pin ONLY the active step prompt plus a 1-line list of already-disclosed prior step titles."""
+    cleaned = (step_prompt or "").strip()
+    if not cleaned:
+        return ""
+    body = cleaned[len(ORIGINAL_TASK_HEADER) :].strip() if cleaned.startswith(ORIGINAL_TASK_HEADER) else cleaned
+    prior_labels: list[str] = []
+    for idx, name in prior_steps:
+        clean_name = str(name or "").strip()
+        label = f"Step {int(idx)}: {clean_name}" if clean_name else f"Step {int(idx)}"
+        prior_labels.append(label)
+    if prior_labels:
+        prior_line = "Previously disclosed steps: " + "; ".join(prior_labels) + "."
+        return f"{ORIGINAL_TASK_HEADER}\n\n{prior_line}\n\n{body}"
+    return f"{ORIGINAL_TASK_HEADER}\n\n{body}"
 
 
 def assemble_group_initial_messages(
@@ -428,6 +513,8 @@ def build_free_collab_step_prompt(
     step_name: str = "",
     instruction_text: str = "",
     board_snapshot: str = "",
+    workdir_updated: bool = False,
+    unsynced_trunk_notice: bool = False,
 ) -> str:
     """Build the sequential-step disclosure prompt for Multi-step-SWE continuous collaboration."""
     heading = f"# Step {int(step_index)}" + (f": {step_name.strip()}" if step_name.strip() else "")
@@ -435,8 +522,16 @@ def build_free_collab_step_prompt(
     clean_instr = (instruction_text or "").strip()
     if clean_instr:
         sections.append(clean_instr)
-    sections.append(
+    carry_sentences = [
         "Previous readiness and acceptance states have been cleared for this step. "
         "Your workspace, version history, and session context carry forward from prior steps."
-    )
+    ]
+    if workdir_updated:
+        carry_sentences.append("Additional starter files for this step have been added to the shared trunk.")
+    if unsynced_trunk_notice:
+        carry_sentences.append(
+            "Your private workspace has local edits overlapping the updated trunk files, "
+            "so those files were not automatically merged into your view."
+        )
+    sections.append(" ".join(carry_sentences))
     return "\n\n".join(sections) + _format_board_status_block(board_snapshot)

@@ -240,12 +240,15 @@ def overlay_step_workdir(
     target_workspace: Path,
     *,
     skip_gitkeep: bool = True,
+    skip_git: bool = True,
 ) -> StepWorkdirOverlayResult:
     """Overlay ONLY `step.workdir_dir` onto `target_workspace` (MT-01).
 
     Preserves unrelated existing files, overwrites colliding files, creates parent
     directories, preserves executable permissions, and rejects path traversal or
-    symlinks escaping `step.workdir_dir` or `target_workspace`.
+    symlinks escaping `step.workdir_dir` or `target_workspace`. When `skip_git=True`,
+    any top-level `.git` entry inside `step.workdir_dir` is skipped so a Git
+    worktree's `.git` file or repository metadata can never be clobbered.
     """
     raw_workdir = step.workdir_dir
     if raw_workdir is None or not (raw_workdir.exists() or raw_workdir.is_symlink()):
@@ -273,6 +276,9 @@ def overlay_step_workdir(
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
             sub_rel = f"{rel_dir_posix}/{dname}" if rel_dir_posix else dname
+            if skip_git and not rel_dir_posix and dname == ".git":
+                skipped.append(sub_rel)
+                continue
             sub_path = cur_dir / dname
             if sub_path.is_symlink():
                 link_target = os.readlink(sub_path)
@@ -307,6 +313,9 @@ def overlay_step_workdir(
             file_rel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
             src_file = cur_dir / fname
 
+            if skip_git and not rel_dir_posix and fname == ".git":
+                skipped.append(file_rel)
+                continue
             if skip_gitkeep and fname == ".gitkeep":
                 skipped.append(file_rel)
                 continue

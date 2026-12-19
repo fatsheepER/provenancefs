@@ -19,6 +19,7 @@ Implements the Git control arm with strict physical and protocol symmetry to
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -54,10 +55,12 @@ from pf_core.contracts import (
 )
 from pf_core.mount import is_user_allow_other_enabled
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
+from pf_plugins.harbor.artifacts import overlay_step_workdir
 from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
 from pf_plugins.harbor.spec import (
     DEFAULT_NETWORK_POLICY,
     HarborTaskSpec,
+    MultiStepSpec,
     resolve_spec_allow_internet,
 )
 from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board_cli
@@ -80,6 +83,7 @@ from pf_runner.host_loop import (
 from pf_runner.level1_prompts import build_level1_workspace_reference
 from pf_runner.trunk_gate import (
     InFlightWriteTracker,
+    RuntimeStepOverlayResult,
     compute_workspace_manifest_digest,
     ensure_tree_readable,
 )
@@ -1561,9 +1565,94 @@ class GitWorkerHandle:
     runs_as_root: bool = False
     container_uid: int | None = None
     reclaim_exclude_paths: tuple[str, ...] = ()
+    reclaim_cb: Callable[[Sequence[str]], bool] | None = None
+    grant_cb: Callable[[], bool] | None = None
 
     def is_container_alive(self) -> bool:
         return is_container_running(self.container.container_id or self.container_name, docker_bin=self.docker_bin)
+
+
+def _invoke_reclaim_cb(
+    reclaim_cb: Callable[..., Any] | None,
+    *,
+    container_workdir: str | None = None,
+) -> None:
+    """Invoke a 0-arg or 1-arg `(container_paths)` ownership-reclaim callback best-effort."""
+    if reclaim_cb is None:
+        return
+    if container_workdir is not None:
+        try:
+            sig = inspect.signature(reclaim_cb)
+            positional = [
+                p
+                for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if positional or has_varargs:
+                reclaim_cb((container_workdir,))
+                return
+        except (TypeError, ValueError):
+            reclaim_cb((container_workdir,))
+            return
+    reclaim_cb()
+
+
+def apply_single_git_step_workdir(
+    step: MultiStepSpec,
+    wt_dir: Path,
+    *,
+    reclaim_cb: Callable[..., Any] | None = None,
+    grant_cb: Callable[[], Any] | None = None,
+    container_workdir: str | None = None,
+    bare_repo_dir: Path | None = None,
+    worker_id: str = "w1",
+) -> RuntimeStepOverlayResult:
+    """Apply a Multi-step-SWE step's `workdir/` directly onto an N=1 Git worktree (MT-01).
+
+    Reclaims container UID ownership before overlaying (`skip_git=True`) and restores
+    ownership afterward, preserving `.git`, local/bare commit history, and unrelated drafts.
+    """
+    trunk_ver = (
+        (_rev_parse_bare_ref(bare_repo_dir, "refs/heads/main") or None)
+        if (bare_repo_dir is not None and bare_repo_dir.is_dir())
+        else None
+    )
+    raw_workdir = step.workdir_dir
+    if raw_workdir is None or not (raw_workdir.exists() or raw_workdir.is_symlink()):
+        return RuntimeStepOverlayResult(
+            step_index=step.index,
+            step_name=step.name,
+            applied=False,
+            trunk_version_before=trunk_ver,
+            trunk_version_after=trunk_ver,
+            trunk_advanced=False,
+        )
+
+    try:
+        if reclaim_cb is not None:
+            with contextlib.suppress(Exception):
+                _invoke_reclaim_cb(reclaim_cb, container_workdir=container_workdir)
+        overlay = overlay_step_workdir(step, wt_dir, skip_git=True)
+    finally:
+        if grant_cb is not None:
+            with contextlib.suppress(Exception):
+                grant_cb()
+
+    applied = bool(overlay.applied_files)
+    return RuntimeStepOverlayResult(
+        step_index=step.index,
+        step_name=step.name,
+        applied=applied,
+        applied_files=overlay.applied_files,
+        overwritten_files=overlay.overwritten_files,
+        skipped_files=overlay.skipped_files,
+        trunk_version_before=trunk_ver,
+        trunk_version_after=trunk_ver,
+        trunk_advanced=False,
+        synced_workers=((worker_id,) if applied else ()),
+        unsynced_workers=(),
+    )
 
 
 def _prepare_git_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
@@ -1878,6 +1967,169 @@ class GitRuntime:
             return ""
         return _rev_parse_bare_ref(self.bare_repo_dir, "refs/heads/main") or ""
 
+    def apply_step_workdir(self, step: MultiStepSpec) -> RuntimeStepOverlayResult:
+        """Overlay a Multi-step-SWE step's `workdir/` onto Git trunk and cleanly sync worker worktrees.
+
+        - No-op (zero noise commits) when `step.workdir_dir` is absent or yields 0 applicable files.
+        - Bypasses `GitRpcServer` so host-side step transitions never pollute `git-state/events.jsonl`.
+        - For each worker worktree, attempts fast-forward or clean merge while preserving unrelated
+          dirty WIP and `.git` history; rolls back cleanly via `git merge --abort` on collision/conflict
+          and reports that worker in `unsynced_workers`.
+        """
+        trunk_before_fast = self.current_trunk_version() or None
+        raw_workdir = step.workdir_dir
+        if raw_workdir is None or not (raw_workdir.exists() or raw_workdir.is_symlink()):
+            return RuntimeStepOverlayResult(
+                step_index=step.index,
+                step_name=step.name,
+                applied=False,
+                trunk_version_before=trunk_before_fast,
+                trunk_version_after=trunk_before_fast,
+                trunk_advanced=False,
+            )
+
+        with self._lock:
+            rpc_srv = self._rpc_server
+            repo_lock: Any = rpc_srv._git_repo_lock if rpc_srv is not None else contextlib.nullcontext()
+            with repo_lock:
+                trunk_before = self.current_trunk_version() or None
+                if not self.bare_repo_dir.is_dir():
+                    raise RuntimeError(f"Git bare repository not initialized at {self.bare_repo_dir}")
+
+                trunk_advanced = False
+                with tempfile.TemporaryDirectory(prefix="pf-git-step-overlay-", dir=self.git_state_dir) as tmp:
+                    tmp_parent = Path(tmp)
+                    tmp_dir = tmp_parent / "repo"
+                    _run_host_git(
+                        ["clone", "--quiet", "--branch", "main", str(self.bare_repo_dir), str(tmp_dir)],
+                        cwd=tmp_parent,
+                    )
+                    overlay = overlay_step_workdir(step, tmp_dir, skip_git=True)
+                    if not overlay.applied_files:
+                        return RuntimeStepOverlayResult(
+                            step_index=step.index,
+                            step_name=step.name,
+                            applied=False,
+                            applied_files=(),
+                            overwritten_files=(),
+                            skipped_files=overlay.skipped_files,
+                            trunk_version_before=trunk_before,
+                            trunk_version_after=trunk_before,
+                            trunk_advanced=False,
+                        )
+
+                    status_proc = _run_host_git(["status", "--porcelain"], cwd=tmp_dir)
+                    if status_proc.stdout.strip():
+                        step_env = _worker_git_env("harbor-step")
+                        _run_host_git(["add", "-A"], cwd=tmp_dir, env=step_env)
+                        _run_host_git(
+                            [
+                                "commit",
+                                "--quiet",
+                                "-m",
+                                f"step({step.index}): overlay workdir for {step.name}",
+                            ],
+                            cwd=tmp_dir,
+                            env=step_env,
+                        )
+                        _run_host_git(["push", "--quiet", "origin", "main"], cwd=tmp_dir, env=step_env)
+                        trunk_advanced = True
+
+                trunk_after = self.current_trunk_version() or trunk_before
+                if trunk_after != trunk_before:
+                    trunk_advanced = True
+
+                synced: list[str] = []
+                unsynced: list[str] = []
+                if trunk_advanced and self.worktrees_repo_dir.is_dir():
+                    _run_host_git(["fetch", "--quiet", "origin"], cwd=self.worktrees_repo_dir)
+
+                    worker_wt_map: dict[str, Path] = {}
+                    if self.worktrees_root.is_dir():
+                        for entry in sorted(self.worktrees_root.iterdir()):
+                            if entry.is_dir() and (entry / ".git").exists():
+                                worker_wt_map[entry.name] = entry
+                    if rpc_srv is not None:
+                        with rpc_srv._registry_lock:
+                            for wid, wt_path in rpc_srv._worktrees.items():
+                                if wt_path.is_dir() and (wt_path / ".git").exists():
+                                    worker_wt_map[wid] = wt_path
+                    for wid, handle in self._workers.items():
+                        if handle.worktree_dir.is_dir() and (handle.worktree_dir / ".git").exists():
+                            worker_wt_map[wid] = handle.worktree_dir
+
+                    for wid in sorted(worker_wt_map):
+                        wt_dir = worker_wt_map[wid]
+                        handle = self._workers.get(wid)
+                        reclaim_cb = handle.reclaim_cb if handle is not None else None
+                        grant_cb = handle.grant_cb if handle is not None else None
+                        if rpc_srv is not None and (reclaim_cb is None or grant_cb is None):
+                            with rpc_srv._registry_lock:
+                                if reclaim_cb is None:
+                                    reclaim_cb = rpc_srv._reclaim_callbacks.get(wid)
+                                if grant_cb is None:
+                                    grant_cb = rpc_srv._grant_callbacks.get(wid)
+
+                        worker_env = _worker_git_env(wid)
+                        try:
+                            if reclaim_cb is not None:
+                                with contextlib.suppress(Exception):
+                                    reclaim_cb((self.spec.workdir,))
+
+                            ff = _run_host_git(
+                                ["merge", "--ff-only", "--quiet", "origin/main"],
+                                cwd=wt_dir,
+                                env=worker_env,
+                                check=False,
+                            )
+                            if ff.returncode == 0:
+                                synced.append(wid)
+                                continue
+
+                            mg = _run_host_git(
+                                ["merge", "--no-edit", "--quiet", "origin/main"],
+                                cwd=wt_dir,
+                                env=worker_env,
+                                check=False,
+                            )
+                            if mg.returncode == 0:
+                                synced.append(wid)
+                            else:
+                                has_merge_head = (
+                                    _run_host_git(
+                                        ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+                                        cwd=wt_dir,
+                                        check=False,
+                                    ).returncode
+                                    == 0
+                                )
+                                if has_merge_head:
+                                    _run_host_git(
+                                        ["merge", "--abort"],
+                                        cwd=wt_dir,
+                                        env=worker_env,
+                                        check=False,
+                                    )
+                                unsynced.append(wid)
+                        finally:
+                            if grant_cb is not None:
+                                with contextlib.suppress(Exception):
+                                    grant_cb()
+
+                return RuntimeStepOverlayResult(
+                    step_index=step.index,
+                    step_name=step.name,
+                    applied=True,
+                    applied_files=overlay.applied_files,
+                    overwritten_files=overlay.overwritten_files,
+                    skipped_files=overlay.skipped_files,
+                    trunk_version_before=trunk_before,
+                    trunk_version_after=trunk_after,
+                    trunk_advanced=trunk_advanced,
+                    synced_workers=tuple(synced),
+                    unsynced_workers=tuple(unsynced),
+                )
+
     def _on_trunk_publish(self, worker_id: str, trunk_version: str, summary: str) -> None:
         if isinstance(self.board, FreeCollabBoardService):
             self.board.record_trunk_publish(worker_id, trunk_version, summary=summary)
@@ -2147,6 +2399,8 @@ class GitRuntime:
                 runs_as_root=runs_as_root,
                 container_uid=container_uid,
                 reclaim_exclude_paths=ac_targets,
+                reclaim_cb=reclaim_cb,
+                grant_cb=grant_cb,
             )
             self._workers[worker_id] = handle
             return handle

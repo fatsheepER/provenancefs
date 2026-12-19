@@ -71,16 +71,25 @@ from pf_core.mount import (
 )
 from pf_core.observer import MAX_PF_TRACE_SKIP_PREFIXES
 from pf_core.policy import PolicySource, load_pf_toml_file
+from pf_core.publication import sync_session_overlay
 from pf_core.queries import FileQueries
 from pf_core.rpc import PFRpcServer
 from pf_core.snapshot_view import MountedSnapshot
 from pf_core.store import Store, _clone_entry_reflink
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
+from pf_plugins.harbor.artifacts import (
+    WorkspaceSnapshotResult,
+    overlay_step_workdir,
+)
+from pf_plugins.harbor.artifacts import (
+    compute_workspace_manifest_digest as compute_harbor_manifest_digest,
+)
 from pf_plugins.harbor.docker import AgentContainer, ContainerRunConfig, MountSpec
 from pf_plugins.harbor.spec import (
     DEFAULT_NETWORK_POLICY,
     HarborTaskSpec,
+    MultiStepSpec,
     resolve_spec_allow_internet,
 )
 from pf_runner.board import BoardService, FreeCollabBoardService, dispatch_board_cli
@@ -112,6 +121,7 @@ from pf_runner.level1_prompts import build_level1_workspace_reference
 from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME, write_effective_policy
 from pf_runner.trunk_gate import (
     InFlightWriteTracker,
+    RuntimeStepOverlayResult,
     compute_workspace_manifest_digest,
     ensure_tree_readable,
 )
@@ -1159,6 +1169,282 @@ def materialize_pf_trunk(
     return target
 
 
+def _query_pf_trunk_version(store_db_path: Path) -> str | None:
+    """Best-effort read-only lookup of latest `pub:<id>` from `store.sqlite3`."""
+    if not store_db_path.is_file():
+        return None
+    with contextlib.suppress(sqlite3.Error):
+        conn = sqlite3.connect(f"file:{store_db_path.resolve()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT MAX(id) FROM publications").fetchone()
+            if row is not None and row[0] is not None:
+                return f"pub:{int(row[0])}"
+        finally:
+            conn.close()
+    return None
+
+
+def _validate_step_workdir_containment(step: MultiStepSpec) -> Path | None:
+    """Validate `step.workdir_dir` exists and does not escape `step.step_dir`."""
+    raw_workdir = step.workdir_dir
+    if raw_workdir is None or not (raw_workdir.exists() or raw_workdir.is_symlink()):
+        return None
+    step_root = step.step_dir.resolve()
+    source_root = raw_workdir.resolve()
+    if source_root != step_root and step_root not in source_root.parents:
+        raise ValueError(f"step workdir {raw_workdir!r} escapes step directory {step_root!r}")
+    if not source_root.is_dir():
+        raise ValueError(f"step workdir is not a directory: {raw_workdir!r}")
+    return source_root
+
+
+def materialize_pf_session(
+    store_db_path: Path,
+    session_id: str,
+    dest_dir: Path,
+    *,
+    exclude_top_level_git: bool = True,
+) -> WorkspaceSnapshotResult:
+    """Materialize a live PF session snapshot (Tier 1/2 + Tier 3 scratch) without reading via FUSE.
+
+    Reading directly from `Store` avoids host-side `EACCES` on container-owned `0600`/`0700`
+    files under `allow_other=True` FUSE mounts while producing a deterministic
+    `WorkspaceSnapshotResult` compatible with `snapshot_workspace_clean`.
+    """
+    target = Path(dest_dir).resolve()
+    if target.exists() or target.is_symlink():
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+    target.mkdir(parents=True, exist_ok=True)
+
+    if not store_db_path.is_file():
+        digest = compute_harbor_manifest_digest(target, exclude_top_level_git=exclude_top_level_git)
+        return WorkspaceSnapshotResult(
+            snapshot_dir=target,
+            file_count=0,
+            total_bytes=0,
+            manifest_digest=digest,
+            excluded_top_level_git=False,
+        )
+
+    excluded_git = False
+    with Store(store_db_path) as store:
+        entries = store.snapshot(session_id)
+        dir_modes: list[tuple[Path, int]] = []
+        for entry in entries:
+            rel = str(entry["path"]).lstrip("/")
+            if not rel:
+                continue
+            if exclude_top_level_git and (rel == ".git" or rel.startswith(".git/")):
+                excluded_git = True
+                continue
+            dst = target / rel
+            mode = int(entry["mode"])
+            if stat.S_ISDIR(mode):
+                dst.mkdir(parents=True, exist_ok=True)
+                dir_modes.append((dst, stat.S_IMODE(mode)))
+            elif stat.S_ISLNK(mode):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                link_target = store.read_version_bytes(int(entry["version_id"])).decode(
+                    "utf-8", errors="surrogateescape"
+                )
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                os.symlink(link_target, dst)
+            elif stat.S_ISREG(mode):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                store.copy_version_to_file(entry, dst, writable=True)
+                with contextlib.suppress(OSError):
+                    os.chmod(dst, stat.S_IMODE(mode) | 0o400)
+
+        scratch_root = store.session_scratch_dir(session_id)
+        if scratch_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(scratch_root, followlinks=False):
+                cur_dir = Path(dirpath)
+                rel_dir = cur_dir.relative_to(scratch_root)
+                rel_dir_posix = "" if str(rel_dir) == "." else rel_dir.as_posix()
+
+                kept_dirs: list[str] = []
+                for dname in sorted(dirnames):
+                    sub_rel = f"{rel_dir_posix}/{dname}" if rel_dir_posix else dname
+                    if exclude_top_level_git and not rel_dir_posix and dname == ".git":
+                        excluded_git = True
+                        continue
+                    sub_path = cur_dir / dname
+                    dst_sub = target / sub_rel
+                    if sub_path.is_symlink():
+                        dst_sub.parent.mkdir(parents=True, exist_ok=True)
+                        if dst_sub.exists() or dst_sub.is_symlink():
+                            dst_sub.unlink()
+                        os.symlink(os.readlink(sub_path), dst_sub)
+                        continue
+                    dst_sub.mkdir(parents=True, exist_ok=True)
+                    with contextlib.suppress(OSError):
+                        os.chmod(dst_sub, (os.lstat(sub_path).st_mode & 0o7777) | 0o700)
+                    kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+
+                for fname in sorted(filenames):
+                    file_rel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+                    if exclude_top_level_git and not rel_dir_posix and fname == ".git":
+                        excluded_git = True
+                        continue
+                    src_file = cur_dir / fname
+                    dst_file = target / file_rel
+                    st = os.lstat(src_file)
+                    if stat.S_ISLNK(st.st_mode):
+                        dst_file.parent.mkdir(parents=True, exist_ok=True)
+                        if dst_file.exists() or dst_file.is_symlink():
+                            dst_file.unlink()
+                        os.symlink(os.readlink(src_file), dst_file)
+                    elif stat.S_ISREG(st.st_mode):
+                        try:
+                            dst_file.parent.mkdir(parents=True, exist_ok=True)
+                            if dst_file.is_symlink() or dst_file.is_file():
+                                dst_file.unlink()
+                            shutil.copy2(src_file, dst_file)
+                            with contextlib.suppress(OSError):
+                                os.chmod(dst_file, stat.S_IMODE(st.st_mode) | 0o400)
+                        except PermissionError:
+                            continue
+
+        for dpath, dmode in sorted(dir_modes, key=lambda item: len(item[0].parts), reverse=True):
+            with contextlib.suppress(OSError):
+                os.chmod(dpath, dmode | 0o700)
+
+    file_count = 0
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            sub_path = cur_dir / dname
+            if sub_path.is_symlink():
+                file_count += 1
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fpath = cur_dir / fname
+            st = os.lstat(fpath)
+            if stat.S_ISLNK(st.st_mode):
+                file_count += 1
+            elif stat.S_ISREG(st.st_mode):
+                file_count += 1
+                total_bytes += int(st.st_size)
+
+    digest = compute_harbor_manifest_digest(target, exclude_top_level_git=exclude_top_level_git)
+    return WorkspaceSnapshotResult(
+        snapshot_dir=target,
+        file_count=file_count,
+        total_bytes=total_bytes,
+        manifest_digest=digest,
+        excluded_top_level_git=excluded_git,
+    )
+
+
+def apply_single_pf_step_workdir(
+    step: MultiStepSpec,
+    *,
+    store_db_path: Path,
+    session_id: str,
+    mountpoint: Path | None = None,
+    mounted: Any = None,
+    rpc_lock: Any = None,
+    reload_policy_cb: Callable[[], Any] | None = None,
+    host_task_policy_path: Path | str | None = None,
+) -> RuntimeStepOverlayResult:
+    """Apply a Multi-step-SWE step's `workdir/` onto an N=1 PF store and active session (MT-01).
+
+    Commits tracked files via `Store.commit_trunk_overlay()` (`session=NULL`) and force-syncs
+    the overlaid paths into `session_id` via `sync_session_overlay(..., force_paths=overlay.tracked_paths)`
+    while preserving all unrelated unpublished drafts and full PF history. Live FUSE mounts refresh
+    automatically via `PRAGMA data_version`; only non-mounted stub directories mirror `overlay_step_workdir`.
+    """
+    trunk_before = _query_pf_trunk_version(store_db_path)
+    source_root = _validate_step_workdir_containment(step)
+    if source_root is None:
+        return RuntimeStepOverlayResult(
+            step_index=step.index,
+            step_name=step.name,
+            applied=False,
+            trunk_version_before=trunk_before,
+            trunk_version_after=trunk_before,
+            trunk_advanced=False,
+        )
+
+    lock_ctx: Any = rpc_lock if rpc_lock is not None else contextlib.nullcontext()
+    with lock_ctx:
+        if mounted is not None and callable(getattr(mounted, "freeze", None)):
+            with contextlib.suppress(Exception):
+                mounted.freeze()
+
+        with Store(store_db_path, host_task_policy=host_task_policy_path) as store:
+            overlay = store.commit_trunk_overlay(
+                source_root,
+                reason=f"step({step.index}): overlay workdir for {step.name}",
+                origin="step_workdir_overlay",
+                skip_gitkeep=True,
+                skip_git=True,
+            )
+            pub_before = (
+                f"pub:{overlay.publication_before}"
+                if overlay.publication_before is not None
+                else trunk_before
+            )
+            pub_after = (
+                f"pub:{overlay.publication_after}"
+                if overlay.publication_after is not None
+                else pub_before
+            )
+            if not overlay.applied:
+                return RuntimeStepOverlayResult(
+                    step_index=step.index,
+                    step_name=step.name,
+                    applied=False,
+                    applied_files=(),
+                    overwritten_files=(),
+                    skipped_files=overlay.skipped_files,
+                    trunk_version_before=pub_before,
+                    trunk_version_after=pub_after,
+                    trunk_advanced=overlay.trunk_advanced,
+                )
+
+            sync_session_overlay(
+                store,
+                session_id,
+                force_paths=overlay.tracked_paths,
+                boundary=None,
+            )
+
+        if mountpoint is not None and mountpoint.is_dir() and not os.path.ismount(mountpoint):
+            overlay_step_workdir(step, mountpoint, skip_git=True)
+
+        if overlay.policy_changed:
+            if reload_policy_cb is not None:
+                with contextlib.suppress(Exception):
+                    reload_policy_cb()
+            elif mounted is not None and getattr(mounted, "control_sock", None) is not None:
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    send_control_request(mounted.control_sock, {"op": "reload_policy"}, timeout=2.0)
+
+    return RuntimeStepOverlayResult(
+        step_index=step.index,
+        step_name=step.name,
+        applied=True,
+        applied_files=overlay.applied_files,
+        overwritten_files=overlay.overwritten_files,
+        skipped_files=overlay.skipped_files,
+        trunk_version_before=pub_before,
+        trunk_version_after=pub_after,
+        trunk_advanced=overlay.trunk_advanced,
+        synced_workers=(session_id,),
+        unsynced_workers=(),
+    )
+
+
 class PFRuntime:
     """Symmetric ProvenanceFS v2 arm runtime managing Store, FUSE views, containers, and PFRpcServer."""
 
@@ -1469,6 +1755,113 @@ class PFRuntime:
             finally:
                 conn.close()
         return ""
+
+    def apply_step_workdir(self, step: MultiStepSpec) -> RuntimeStepOverlayResult:
+        """Overlay a Multi-step-SWE step's `workdir/` onto PF trunk and cleanly sync worker sessions.
+
+        Symmetric mirror of `GitRuntime.apply_step_workdir()`:
+        - No-op when `step.workdir_dir` is absent or yields 0 applicable files.
+        - Freezes active worker FUSE views, commits tracked entries as a system (`session=NULL`)
+          publication via `Store.commit_trunk_overlay()`, and syncs each active session via
+          `sync_session_overlay()` (rolling back cleanly on colliding private drafts ->
+          `unsynced_workers`, never writing to `pf_sync_events`).
+        - Broadcasts `reload_policy` to live FUSE views if `pf.toml` changed.
+        """
+        trunk_before_fast = self.current_trunk_version() or None
+        source_root = _validate_step_workdir_containment(step)
+        if source_root is None:
+            return RuntimeStepOverlayResult(
+                step_index=step.index,
+                step_name=step.name,
+                applied=False,
+                trunk_version_before=trunk_before_fast,
+                trunk_version_after=trunk_before_fast,
+                trunk_advanced=False,
+            )
+
+        with self._lock, self._publish_order_lock:
+            trunk_before = self.current_trunk_version() or None
+            if not self.store_db_path.is_file():
+                raise RuntimeError(f"PF store not initialized at {self.store_db_path}")
+
+            for handle in self._workers.values():
+                with handle.rpc_lock:
+                    mounted = getattr(handle, "mounted", None)
+                    if mounted is not None and callable(getattr(mounted, "freeze", None)):
+                        with contextlib.suppress(Exception):
+                            mounted.freeze()
+
+            synced: list[str] = []
+            unsynced: list[str] = []
+            with Store(self.store_db_path, host_task_policy=self._active_policy_path) as store:
+                overlay = store.commit_trunk_overlay(
+                    source_root,
+                    reason=f"step({step.index}): overlay workdir for {step.name}",
+                    origin="step_workdir_overlay",
+                    skip_gitkeep=True,
+                    skip_git=True,
+                )
+                pub_before = (
+                    f"pub:{overlay.publication_before}"
+                    if overlay.publication_before is not None
+                    else trunk_before
+                )
+                pub_after = (
+                    f"pub:{overlay.publication_after}"
+                    if overlay.publication_after is not None
+                    else pub_before
+                )
+                if not overlay.applied:
+                    return RuntimeStepOverlayResult(
+                        step_index=step.index,
+                        step_name=step.name,
+                        applied=False,
+                        applied_files=(),
+                        overwritten_files=(),
+                        skipped_files=overlay.skipped_files,
+                        trunk_version_before=pub_before,
+                        trunk_version_after=pub_after,
+                        trunk_advanced=overlay.trunk_advanced,
+                    )
+
+                if overlay.trunk_advanced:
+                    active_sessions = [
+                        str(r[0])
+                        for r in store.db.execute(
+                            "SELECT id FROM sessions WHERE status = 'active' ORDER BY id ASC"
+                        ).fetchall()
+                    ]
+                    for sid in active_sessions:
+                        handle = self._workers.get(sid)
+                        lock_ctx: Any = handle.rpc_lock if handle is not None else contextlib.nullcontext()
+                        with lock_ctx:
+                            sync_res = sync_session_overlay(
+                                store,
+                                sid,
+                                force_paths=(),
+                                boundary=None,
+                            )
+                        if sync_res.state == "synced" and not sync_res.conflicts:
+                            synced.append(sid)
+                        else:
+                            unsynced.append(sid)
+
+            if overlay.policy_changed:
+                self._broadcast_reload_policy()
+
+            return RuntimeStepOverlayResult(
+                step_index=step.index,
+                step_name=step.name,
+                applied=True,
+                applied_files=overlay.applied_files,
+                overwritten_files=overlay.overwritten_files,
+                skipped_files=overlay.skipped_files,
+                trunk_version_before=pub_before,
+                trunk_version_after=pub_after,
+                trunk_advanced=overlay.trunk_advanced,
+                synced_workers=tuple(synced),
+                unsynced_workers=tuple(unsynced),
+            )
 
     def _on_trunk_publish(self, worker_id: str, trunk_version: str, summary: str) -> None:
         if isinstance(self.board, FreeCollabBoardService):

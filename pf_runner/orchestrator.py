@@ -27,6 +27,7 @@ import inspect
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -46,7 +47,7 @@ from pf_core.contracts import (
 )
 from pf_plugins.harbor.adapter import HarborAdapter
 from pf_plugins.harbor.results import CtrfTestCase, VerificationResult
-from pf_plugins.harbor.spec import HarborTaskSpec
+from pf_plugins.harbor.spec import HarborTaskSpec, MultiStepSpec
 from pf_runner.board import (
     INTEGRATION_TOPOLOGY_HINT,
     BoardEventAction,
@@ -94,6 +95,7 @@ from pf_runner.contracts import (
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    build_multi_step_summary,
     check_network_resume_drift,
     is_standard_run_id,
     resolve_runner_network,
@@ -127,9 +129,11 @@ from pf_runner.level1_prompts import (
     build_free_collab_all_waiting_nudge_prompt,
     build_free_collab_empty_reply_prompt,
     build_free_collab_review_prompt,
+    build_free_collab_step_prompt,
     build_free_collab_task_prompt,
     build_free_collab_wakeup_prompt,
     build_level1_system_prompt,
+    build_pinned_step_context,
     build_pinned_task_context,
 )
 from pf_runner.metrics import write_summary_metrics
@@ -525,6 +529,48 @@ def _read_saved_session_phase(session_db: Path) -> str | None:
         return None
     finally:
         conn.close()
+
+
+def _read_saved_session_task_id(session_db: Path) -> str | None:
+    """Read-only lookup of a worker's saved `session.sqlite3` checkpoint `task_id`."""
+    if not session_db.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"{session_db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        row = conn.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
+        if not row or not row[0]:
+            return None
+        state = json.loads(str(row[0]))
+        if not isinstance(state, dict):
+            return None
+        task_id = state.get("task_id")
+        if isinstance(task_id, str) and task_id:
+            return task_id
+        return None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    finally:
+        conn.close()
+
+
+def _load_saved_chain_step_results(run_dir: Path) -> list[dict[str, Any]]:
+    """Best-effort loader for persisted multi-step `steps/chain_report.json` step records."""
+    report_path = run_dir / "steps" / "chain_report.json"
+    if not report_path.is_file():
+        return []
+    try:
+        parsed = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    raw_steps = parsed.get("steps")
+    if not isinstance(raw_steps, list):
+        return []
+    return [dict(item) for item in raw_steps if isinstance(item, dict)]
 
 
 def _emit_warnings(warnings: list[IntegrityWarning]) -> None:
@@ -1127,6 +1173,8 @@ class RunConfig:
     parent_unit_id: str | None = None
     step_index: int | None = None
     step_name: str | None = None
+    max_steps: int | None = None
+    pass_threshold: float = 1.0
     # Injectable hooks for deterministic unit & Mock Provider E2E testing.
     transport: Callable[..., dict[str, Any]] = send
     transport_factory: Callable[[str], Callable[..., dict[str, Any]]] | None = None
@@ -1140,6 +1188,8 @@ class RunConfig:
             raise ValueError(
                 f"container_liveness_interval_sec must be >= 0: {self.container_liveness_interval_sec}"
             )
+        if self.max_steps is not None and self.max_steps < 1:
+            raise ValueError(f"max_steps must be >= 1: {self.max_steps}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1152,6 +1202,8 @@ class RunResult:
     summary_path: Path
     verification: VerificationResult | None = None
     warnings: tuple[IntegrityWarning, ...] = field(default_factory=tuple)
+    step_results: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    multi_step_summary: dict[str, Any] | None = None
 
 
 class MultiWorkerOrchestrator:
@@ -1199,6 +1251,7 @@ class MultiWorkerOrchestrator:
         self._liveness_lock = threading.Lock()
         self._worker_liveness_cache: dict[str, tuple[bool, float]] = {}
         self._stop_event: threading.Event = _SignalSafeEvent()
+        self._step_finalized_event: threading.Event = _SignalSafeEvent()
         self._teardown_started = threading.Event()
         self._signal_stop_requested = False
         self._stop_reason: PauseReason | None = None
@@ -1238,10 +1291,22 @@ class MultiWorkerOrchestrator:
         self._cached_free_board_step_name: str | None = None
         self._resumed_step_index: int | None = None
         self._resumed_step_name: str | None = None
+        self._resumed_total_steps: int | None = None
+        self._resumed_completed_steps: int | None = None
+        self._resumed_max_steps: int | None = None
+        self._resumed_multi_step_chain: bool = False
         self._resume_saved_state: RunState | None = None
+        self._multi_step_chain_mode: bool = False
+        self._multi_step_all_steps: tuple[MultiStepSpec, ...] = ()
+        self._multi_step_selected_steps: tuple[MultiStepSpec, ...] = ()
+        self._multi_step_reward_strategy: str = "mean"
+        self._multi_step_active_step: MultiStepSpec | None = None
+        self._multi_step_completed_steps: int | None = None
+        self._pinned_single_step: MultiStepSpec | None = None
         self._started_at: str = utc_now_iso()
         self._accumulated_wall_ms: int = 0
         self._segment_start_mono: float = time.monotonic()
+        self._wall_clock_paused: bool = False
         self._run_start_mono: float | None = None
         self._original_wall_timeout_sec: int | None = None
         self._last_resume_wall_timeout_sec: int | None = None
@@ -1368,6 +1433,29 @@ class MultiWorkerOrchestrator:
                     and raw_saved_step_index > 0
                 ):
                     self._resumed_step_index = raw_saved_step_index
+                raw_saved_total_steps = saved_cfg.get("total_steps")
+                if (
+                    isinstance(raw_saved_total_steps, int)
+                    and not isinstance(raw_saved_total_steps, bool)
+                    and raw_saved_total_steps > 0
+                ):
+                    self._resumed_total_steps = raw_saved_total_steps
+                raw_saved_completed_steps = saved_cfg.get("completed_steps")
+                if (
+                    isinstance(raw_saved_completed_steps, int)
+                    and not isinstance(raw_saved_completed_steps, bool)
+                    and raw_saved_completed_steps >= 0
+                ):
+                    self._resumed_completed_steps = raw_saved_completed_steps
+                raw_saved_max_steps = saved_cfg.get("max_steps")
+                if (
+                    isinstance(raw_saved_max_steps, int)
+                    and not isinstance(raw_saved_max_steps, bool)
+                    and raw_saved_max_steps >= 1
+                ):
+                    self._resumed_max_steps = raw_saved_max_steps
+                if bool(saved_cfg.get("multi_step_chain")) or self._resumed_total_steps is not None:
+                    self._resumed_multi_step_chain = True
                 if isinstance(saved_cfg.get("accumulated_wall_ms"), (int, float)):
                     self._accumulated_wall_ms = max(0, int(saved_cfg["accumulated_wall_ms"]))
                 saved_repo_root = saved_cfg.get("repo_root")
@@ -1411,6 +1499,19 @@ class MultiWorkerOrchestrator:
                     and int(saved_state.step_index) > 0
                 ):
                     self._resumed_step_index = int(saved_state.step_index)
+                if (
+                    self._resumed_total_steps is None
+                    and saved_state.total_steps is not None
+                    and int(saved_state.total_steps) > 0
+                ):
+                    self._resumed_total_steps = int(saved_state.total_steps)
+                    self._resumed_multi_step_chain = True
+                if (
+                    self._resumed_completed_steps is None
+                    and saved_state.completed_steps is not None
+                    and int(saved_state.completed_steps) >= 0
+                ):
+                    self._resumed_completed_steps = int(saved_state.completed_steps)
                 # Preserve prior integrity warnings too.
                 self._merge_warnings(saved_state.warnings)
                 if saved_state.git_commit_short and saved_state.git_commit_short != self.git_commit_short:
@@ -1525,11 +1626,67 @@ class MultiWorkerOrchestrator:
             _emit_warnings(warnings)
             self._merge_warnings(warnings)
 
+    def _resolve_multi_step_plan(
+        self,
+    ) -> tuple[bool, tuple[MultiStepSpec, ...], tuple[MultiStepSpec, ...], str, MultiStepSpec | None]:
+        """Resolve multi-step chain execution vs 100%-compatible single-step mode.
+
+        Returns `(is_chain_mode, all_steps, selected_steps, reward_strategy, pinned_single_step)`.
+        """
+        multi_step = getattr(self.spec, "multi_step", None)
+        all_steps = tuple(getattr(multi_step, "steps", ())) if multi_step is not None else ()
+        reward_strategy = (
+            str(getattr(multi_step, "reward_strategy", "mean") or "mean")
+            if multi_step is not None
+            else "mean"
+        )
+        if not all_steps:
+            return False, (), (), reward_strategy, None
+
+        cfg_step_name = _normalize_step_name(self.config.step_name)
+        cfg_step_index = self.config.step_index
+        pinned_by_config = (cfg_step_index is not None) or (cfg_step_name is not None)
+        pinned_by_resume = (
+            self.config.resume
+            and (not self._resumed_multi_step_chain)
+            and (self._resumed_step_index is not None or self._resumed_step_name is not None)
+        )
+
+        if pinned_by_config or pinned_by_resume or self._effective_mode != RunMode.FREE_COLLAB:
+            pinned_step: MultiStepSpec | None = None
+            target_name = cfg_step_name or self._resumed_step_name
+            target_index = cfg_step_index if cfg_step_index is not None else self._resumed_step_index
+            if target_name is not None:
+                for st in all_steps:
+                    if _normalize_step_name(getattr(st, "name", None)) == target_name:
+                        pinned_step = st
+                        break
+            if pinned_step is None and target_index is not None:
+                for st in all_steps:
+                    if getattr(st, "index", None) == int(target_index):
+                        pinned_step = st
+                        break
+            return False, all_steps, (), reward_strategy, pinned_step
+
+        effective_max_steps = (
+            self.config.max_steps
+            if self.config.max_steps is not None
+            else (self._resumed_max_steps if self.config.resume else None)
+        )
+        selected_steps = (
+            all_steps[:effective_max_steps]
+            if effective_max_steps is not None
+            else all_steps
+        )
+        return True, all_steps, selected_steps, reward_strategy, None
+
     # ------------------------------------------------------------------
     # State persistence (`run_state.json` & `run_config.json`)
     # ------------------------------------------------------------------
 
     def _current_wall_ms(self) -> int:
+        if self._wall_clock_paused:
+            return self._accumulated_wall_ms
         return self._accumulated_wall_ms + max(0, round((time.monotonic() - self._segment_start_mono) * 1000.0))
 
     def _persisted_wall_timeout_sec(self) -> int:
@@ -1593,6 +1750,10 @@ class MultiWorkerOrchestrator:
             cached_step_name = self._cached_free_board_step_name
         if cached_step_name is not None:
             return cached_step_name
+        if self._multi_step_active_step is not None:
+            active_step_name = _normalize_step_name(self._multi_step_active_step.name)
+            if active_step_name is not None:
+                return active_step_name
         from_cfg = _normalize_step_name(self.config.step_name)
         if from_cfg is not None:
             return from_cfg
@@ -1652,13 +1813,22 @@ class MultiWorkerOrchestrator:
             workers = tuple(self._worker_snapshots[wid] for wid in self.worker_ids if wid in self._worker_snapshots)
             warnings = tuple(self._warnings)
         isolated_from_workers = tuple(sorted(w.worker_id for w in workers if w.status == WorkerStatus.ISOLATED))
-        eff_step_index = self.config.step_index if self.config.step_index is not None else self._resumed_step_index
+        eff_step_index = (
+            self._multi_step_active_step.index
+            if self._multi_step_active_step is not None
+            else (self.config.step_index if self.config.step_index is not None else self._resumed_step_index)
+        )
         extra_kwargs: dict[str, Any] = {
             "degraded": bool(isolated_from_workers),
             "available_workers_count": max(0, self.config.workers_count - len(isolated_from_workers)),
             "isolated_workers": isolated_from_workers,
             "step_index": eff_step_index,
         }
+        if self._multi_step_chain_mode:
+            extra_kwargs["total_steps"] = len(self._multi_step_all_steps)
+            extra_kwargs["completed_steps"] = (
+                self._multi_step_completed_steps if self._multi_step_completed_steps is not None else 0
+            )
         if self._effective_protocol == BoardProtocol.FREE_COLLAB:
             extra_kwargs["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
             if free_meta is not None:
@@ -1738,7 +1908,9 @@ class MultiWorkerOrchestrator:
             "repeat_idx": self.config.repeat_idx,
             "parent_unit_id": self.config.parent_unit_id,
             "step_index": (
-                self.config.step_index if self.config.step_index is not None else self._resumed_step_index
+                self._multi_step_active_step.index
+                if self._multi_step_active_step is not None
+                else (self.config.step_index if self.config.step_index is not None else self._resumed_step_index)
             ),
             "step_name": self._resolve_active_step_name(),
             **self._network.to_run_config_fields(),
@@ -1782,6 +1954,19 @@ class MultiWorkerOrchestrator:
         if self._effective_protocol == BoardProtocol.FREE_COLLAB:
             cfg_payload["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
             cfg_payload["max_all_waiting_nudges"] = int(self.config.max_all_waiting_nudges)
+        if self._multi_step_chain_mode:
+            cfg_payload["multi_step_chain"] = True
+            cfg_payload["total_steps"] = len(self._multi_step_all_steps)
+            cfg_payload["selected_steps"] = len(self._multi_step_selected_steps)
+            cfg_payload["completed_steps"] = (
+                self._multi_step_completed_steps if self._multi_step_completed_steps is not None else 0
+            )
+            cfg_payload["max_steps"] = (
+                self.config.max_steps
+                if self.config.max_steps is not None
+                else (self._resumed_max_steps if self.config.resume else None)
+            )
+            cfg_payload["pass_threshold"] = float(self.config.pass_threshold)
         if self.config.resume:
             cfg_payload["last_resume_wall_timeout_sec"] = (
                 self._last_resume_wall_timeout_sec
@@ -2101,6 +2286,7 @@ class MultiWorkerOrchestrator:
         return (
             self._signal_stop_requested
             or self._stop_event.is_set()
+            or self._step_finalized_event.is_set()
             or self._teardown_started.is_set()
             or (self._board is not None and self._board.is_finalized())
         )
@@ -2616,7 +2802,7 @@ class MultiWorkerOrchestrator:
             snap = self._worker_snapshots.get(worker_id)
         if snap is not None and snap.status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED):
             return
-        if self._board is not None and self._board.is_finalized():
+        if self._step_finalized_event.is_set() or (self._board is not None and self._board.is_finalized()):
             self._update_worker_snapshot(worker_id, status=WorkerStatus.DONE, clear_pause=True)
         elif self._stop_reason in (PauseReason.USAGE_LIMIT, PauseReason.ALL_WAITING_DEADLOCK):
             self._update_worker_snapshot(
@@ -2704,7 +2890,20 @@ class MultiWorkerOrchestrator:
             summary=f"All-waiting deadlock persisted after {nudges} single-member wakeup(s)",
         )
 
-    def _run_worker_free_collab(self, worker_index: int, worker_id: str, wall_deadline: float) -> None:
+    def _run_worker_free_collab(
+        self,
+        worker_index: int,
+        worker_id: str,
+        wall_deadline: float,
+        *,
+        step_spec: MultiStepSpec | None = None,
+        is_continuation_step: bool = False,
+        resuming_active_step: bool = False,
+        step_opened_seq: int = 0,
+        prior_revealed_steps: Sequence[tuple[int, str]] = (),
+        workdir_updated: bool = False,
+        unsynced_trunk_notice: bool = False,
+    ) -> None:
         """Free-collaboration worker loop: simultaneous start, zero-poll event parking, and anti-implicit-ready."""
         assert isinstance(self._board, FreeCollabBoardService)
         assert self._runtime is not None
@@ -2762,10 +2961,35 @@ class MultiWorkerOrchestrator:
         with self._lock:
             self._guarded_workspaces[worker_id] = guarded_ws
 
-        has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
-        saved_session_phase = _read_saved_session_phase(session_db) if has_saved_session else None
-        has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
-        prompt_sent = has_saved_session
+        if is_continuation_step:
+            expected_task_id = f"step:{step_spec.index}:{step_spec.name}" if step_spec is not None else None
+            already_received_step_prompt = False
+            if resuming_active_step and session_db.is_file() and session_db.stat().st_size > 0:
+                already_received_step_prompt = bool(
+                    (step_opened_seq > 0 and board.has_acked_event(worker_id, step_opened_seq))
+                    or (
+                        expected_task_id is not None
+                        and _read_saved_session_task_id(session_db) == expected_task_id
+                    )
+                )
+            if already_received_step_prompt:
+                has_saved_session = True
+                saved_session_phase = _read_saved_session_phase(session_db)
+                has_unfinished_saved_session = saved_session_phase != "complete"
+                prompt_sent = True
+                step_prompt_pending = False
+            else:
+                has_saved_session = False
+                saved_session_phase = None
+                has_unfinished_saved_session = False
+                prompt_sent = True
+                step_prompt_pending = True
+        else:
+            has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
+            saved_session_phase = _read_saved_session_phase(session_db) if has_saved_session else None
+            has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
+            prompt_sent = has_saved_session
+            step_prompt_pending = False
         pending_wakeup: FreeWakeupResult | None = None
         consecutive_empty_replies = 0
 
@@ -2773,6 +2997,7 @@ class MultiWorkerOrchestrator:
             return (
                 self._signal_stop_requested
                 or self._stop_event.is_set()
+                or self._step_finalized_event.is_set()
                 or board.is_finalized()
                 or iso_event.is_set()
                 or time.monotonic() >= wall_deadline
@@ -2793,7 +3018,7 @@ class MultiWorkerOrchestrator:
         worker_transport = _bind_cancellable_transport(raw_transport, _should_pause)
 
         def _finish_after_tool(_result: dict[str, Any]) -> bool:
-            if board.is_finalized():
+            if self._step_finalized_event.is_set() or board.is_finalized():
                 return True
             cur_member = board.get_member(worker_id)
             if cur_member is None:
@@ -2805,7 +3030,7 @@ class MultiWorkerOrchestrator:
             )
 
         def _finish_after_tool_cancel_message(_result: dict[str, Any]) -> str:
-            if board.is_finalized():
+            if self._step_finalized_event.is_set() or board.is_finalized():
                 return "Tool call skipped because the board was finalized."
             cur_member = board.get_member(worker_id)
             if cur_member is not None and cur_member.state == MemberLogicalState.WAITING:
@@ -2824,6 +3049,7 @@ class MultiWorkerOrchestrator:
             while (
                 not self._signal_stop_requested
                 and not self._stop_event.is_set()
+                and not self._step_finalized_event.is_set()
                 and not board.is_finalized()
                 and not iso_event.is_set()
             ):
@@ -2916,10 +3142,11 @@ class MultiWorkerOrchestrator:
                     ):
                         continue
 
-                # 2. Construct prompt (simultaneous kickoff, unfinished resume, event wakeup, or neutral continuation).
+                # 2. Construct prompt (simultaneous kickoff, step continuation, unfinished resume, event wakeup, or neutral continuation).
                 if (
                     (prompt_sent or self.config.resume)
                     and not has_unfinished_saved_session
+                    and not step_prompt_pending
                     and pending_wakeup is None
                     and member.state in (MemberLogicalState.WORKING, MemberLogicalState.VERIFYING)
                 ):
@@ -2951,12 +3178,54 @@ class MultiWorkerOrchestrator:
                 review_prompt_epoch: int | None = None
                 task_prompt: str | None
                 pinned_ctx: str | None = None
-                if not prompt_sent:
-                    base_initial = _build_free_collab_initial_prompt(
-                        self.spec,
-                        workers_count=self.config.workers_count,
+                if step_prompt_pending:
+                    assert step_spec is not None
+                    step_prompt_pending = False
+                    step_instr = step_spec.read_instruction()
+                    task_prompt = build_free_collab_step_prompt(
+                        step_index=step_spec.index,
+                        step_name=step_spec.name,
+                        instruction_text=step_instr,
+                        board_snapshot=self._render_compact_board_snapshot(),
+                        workdir_updated=workdir_updated,
+                        unsynced_trunk_notice=unsynced_trunk_notice,
                     )
-                    pinned_ctx = build_pinned_task_context(base_initial)
+                    pinned_ctx = build_pinned_step_context(
+                        task_prompt,
+                        prior_steps=prior_revealed_steps,
+                    )
+                    if step_opened_seq > 0:
+                        ack_event_seqs = (int(step_opened_seq),)
+                elif not prompt_sent:
+                    if step_spec is not None:
+                        raw_step_instr = step_spec.read_instruction()
+                        eff_instr = raw_step_instr if raw_step_instr.strip() else None
+                        base_initial = build_free_collab_task_prompt(
+                            self.spec,
+                            workers_count=self.config.workers_count,
+                            step_index=step_spec.index,
+                            step_name=step_spec.name,
+                            instruction_text=eff_instr,
+                        )
+                        pinned_ctx = build_pinned_step_context(base_initial, prior_steps=())
+                    elif (
+                        self._pinned_single_step is not None
+                        and not (getattr(self.spec, "instruction_text", "") or "").strip()
+                    ):
+                        base_initial = build_free_collab_task_prompt(
+                            self.spec,
+                            workers_count=self.config.workers_count,
+                            step_index=self._pinned_single_step.index,
+                            step_name=self._pinned_single_step.name,
+                            instruction_text=self._pinned_single_step.read_instruction(),
+                        )
+                        pinned_ctx = build_pinned_task_context(base_initial)
+                    else:
+                        base_initial = _build_free_collab_initial_prompt(
+                            self.spec,
+                            workers_count=self.config.workers_count,
+                        )
+                        pinned_ctx = build_pinned_task_context(base_initial)
                     if pending_wakeup is not None:
                         wake_obj = pending_wakeup
                         pending_wakeup = None
@@ -3149,10 +3418,14 @@ class MultiWorkerOrchestrator:
                     "compact_threshold_tokens": self.config.compact_threshold_tokens,
                     "compact_tail_tokens": self.config.compact_tail_tokens,
                     "wall_timeout_sec": remaining_wall,
-                    "acknowledge_uncertain": self.config.resume,
+                    "acknowledge_uncertain": bool(
+                        self.config.resume and ((not is_continuation_step) or resuming_active_step)
+                    ),
                     "pause_requested": _should_pause,
                     "git_commit_short": self.git_commit_short,
                 }
+                if step_spec is not None and _callable_accepts_kwarg(run_session, "task_id"):
+                    session_kwargs["task_id"] = f"step:{step_spec.index}:{step_spec.name}"
                 if pinned_ctx is not None and _callable_accepts_kwarg(run_session, "pinned_task_context"):
                     session_kwargs["pinned_task_context"] = pinned_ctx
                 if _callable_accepts_kwarg(run_session, "on_progress"):
@@ -3247,7 +3520,7 @@ class MultiWorkerOrchestrator:
                     return
 
                 if state.get("phase") == "complete":
-                    if board.is_finalized():
+                    if self._step_finalized_event.is_set() or board.is_finalized():
                         break
                     member_after = board.get_member(worker_id)
                     if member_after is not None and member_after.state == MemberLogicalState.ISOLATED:
@@ -3277,7 +3550,13 @@ class MultiWorkerOrchestrator:
                             rem_wall = max(0.0, wall_deadline - time.monotonic())
                             delay = min(delay, rem_wall)
                             if delay > 0.0:
-                                self._stop_event.wait(timeout=delay)
+                                wait_end = time.monotonic() + delay
+                                while (
+                                    not self._is_stopping()
+                                    and not iso_event.is_set()
+                                    and time.monotonic() < wait_end
+                                ):
+                                    self._stop_event.wait(timeout=min(0.05, max(0.0, wait_end - time.monotonic())))
                     continue
 
                 if self._is_stopping():
@@ -3308,6 +3587,7 @@ class MultiWorkerOrchestrator:
                 self._exited_workers.add(worker_id)
             if (
                 not self._is_stopping()
+                and not self._step_finalized_event.is_set()
                 and not board.is_finalized()
                 and not iso_event.is_set()
             ):
@@ -3949,6 +4229,1104 @@ class MultiWorkerOrchestrator:
                     self._board.notify_waiters()
 
     # ------------------------------------------------------------------
+    # Multi-step chain helpers (N=3 free-collab sequential progression)
+    # ------------------------------------------------------------------
+
+    def _checkpoint_live_sqlite_wals_passive(self) -> None:
+        """Passively checkpoint SQLite WALs between steps without closing live DB handles."""
+        db_paths: list[Path] = [self.run_dir / BOARD_DB_FILENAME]
+        if self.config.arm == Arm.PF:
+            db_paths.append(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+        for wid in self.worker_ids:
+            db_paths.append(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
+        for db_path in db_paths:
+            if not db_path.is_file():
+                continue
+            with contextlib.suppress(sqlite3.Error):
+                conn = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                finally:
+                    conn.close()
+
+    def _hard_quiescence_barrier(
+        self,
+        *,
+        freeze_reason: str,
+        freeze_runtime_trunk: Callable[[str, str], None],
+    ) -> None:
+        """Freeze trunk, close board RPC, close runtime, and checkpoint SQLite WALs."""
+        with contextlib.suppress(Exception):
+            freeze_runtime_trunk(freeze_reason, "")
+        if self._board_rpc is not None:
+            with contextlib.suppress(Exception):
+                self._board_rpc.close()
+            self._board_rpc = None
+        if self._runtime is not None:
+            with contextlib.suppress(Exception):
+                self._runtime.close()
+            with contextlib.suppress(Exception):
+                self._runtime.checkpoint_state()
+        if self.config.arm == Arm.PF:
+            _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+        for wid in self.worker_ids:
+            _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
+
+    def _write_chain_report(
+        self,
+        step_results: Sequence[Mapping[str, Any]],
+        *,
+        total_steps: int,
+        selected_steps: int,
+        reward_strategy: str,
+        stopped_early: bool,
+        stopped_by_min_reward: bool,
+        stop_reason: str | None,
+    ) -> dict[str, Any]:
+        summary = build_multi_step_summary(
+            step_results,
+            total_steps=total_steps,
+            selected_steps=selected_steps,
+            reward_strategy=reward_strategy,
+            pass_threshold=self.config.pass_threshold,
+            stopped_early=stopped_early,
+            stopped_by_min_reward=stopped_by_min_reward,
+            stop_reason=stop_reason,
+        )
+        chain_report_path = self.run_dir / "steps" / "chain_report.json"
+        _atomic_write_text(
+            chain_report_path,
+            json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+        )
+        return summary
+
+    def _export_and_verify_step(
+        self,
+        step: MultiStepSpec,
+        *,
+        step_agent_wall_ms: int,
+        cap_reached: bool = False,
+        workdir_overlay: dict[str, Any] | None = None,
+        is_finalized_normally: bool = True,
+    ) -> tuple[dict[str, Any], VerificationResult | None, bool, Path | None, dict[str, Any] | None]:
+        """Export and verify a single step while runtime may remain open and trunk stays frozen."""
+        assert isinstance(self._board, FreeCollabBoardService)
+        assert self._runtime is not None
+
+        if is_finalized_normally:
+            self._checkpoint_live_sqlite_wals_passive()
+
+        step_root = self.run_dir / "steps" / step.name
+        step_export_dir = step_root / "workspace"
+        step_verifier_root = step_root / VERIFIER_DIRNAME
+        step_logs_dir = step_verifier_root / "logs"
+        step_ver_json_path = step_verifier_root / "verification.json"
+        step_export_dir.parent.mkdir(parents=True, exist_ok=True)
+        step_logs_dir.mkdir(parents=True, exist_ok=True)
+
+        bs_fin = self._board.summary()
+        fin_ep = (
+            self._board.get_acceptance_epoch(bs_fin.finalized_epoch)
+            if (is_finalized_normally and bs_fin.finalized_epoch > 0)
+            else None
+        )
+        expected_ver = (
+            (fin_ep.bound_trunk_version if fin_ep is not None else "")
+            or (bs_fin.finalized_trunk_version if is_finalized_normally else "")
+            or (
+                str(self._runtime.current_trunk_version() or "")
+                if callable(getattr(self._runtime, "current_trunk_version", None))
+                else ""
+            )
+        )
+        acceptance_epoch = (
+            fin_ep.epoch
+            if fin_ep is not None
+            else (bs_fin.finalized_epoch if (is_finalized_normally and bs_fin.finalized_epoch > 0) else None)
+        )
+        finalized_by = (
+            (fin_ep.verifier_id if fin_ep is not None else None)
+            or (bs_fin.finalized_by or None)
+        )
+
+        if fin_ep is not None:
+            self._board.record_export_state(fin_ep.epoch, export_state="exporting")
+
+        if (
+            is_finalized_normally
+            and expected_ver
+            and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version")
+        ):
+            self._runtime.export_trunk(step_export_dir, expected_version=expected_ver)
+        else:
+            self._runtime.export_trunk(step_export_dir)
+
+        export_digest = compute_workspace_manifest_digest(step_export_dir) or ""
+        review_digest = fin_ep.review_manifest_digest if fin_ep is not None else ""
+        manifest_mismatch = bool(
+            is_finalized_normally
+            and fin_ep is not None
+            and review_digest
+            and export_digest != review_digest
+        )
+
+        if manifest_mismatch:
+            assert fin_ep is not None
+            self._board.record_export_state(
+                fin_ep.epoch,
+                export_state="manifest_mismatch",
+                export_manifest_digest=export_digest,
+            )
+            diffs: list[dict[str, Any]] = []
+            host_review_dir: Path | None = None
+            if callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
+                cand = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
+                if isinstance(cand, Path) and cand.is_dir():
+                    host_review_dir = cand
+                    diffs = diff_workspace_manifests(host_review_dir, step_export_dir)
+            mismatch_payload = {
+                "epoch": fin_ep.epoch,
+                "step_index": step.index,
+                "step_name": step.name,
+                "bound_trunk_version": fin_ep.bound_trunk_version,
+                "review_dir": str(host_review_dir) if host_review_dir is not None else fin_ep.review_dir,
+                "export_dir": str(step_export_dir),
+                "review_manifest_digest": review_digest,
+                "export_manifest_digest": export_digest,
+                "diffs": diffs,
+            }
+            mismatch_json = json.dumps(mismatch_payload, indent=2, ensure_ascii=False) + "\n"
+            _atomic_write_text(step_verifier_root / "export_manifest_mismatch.json", mismatch_json)
+            _atomic_write_text(self.run_dir / VERIFIER_DIRNAME / "export_manifest_mismatch.json", mismatch_json)
+            warn = IntegrityWarning(
+                code="export_manifest_mismatch",
+                message=(
+                    f"Exported trunk manifest ({export_digest}) did not match confirmed review "
+                    f"snapshot manifest ({review_digest}) for step {step.name} epoch {fin_ep.epoch} "
+                    f"({fin_ep.bound_trunk_version}); preserved evidence and refused grading."
+                ),
+                expected=review_digest,
+                actual=export_digest,
+            )
+            _emit_warnings([warn])
+            self._merge_warnings([warn])
+            step_record = {
+                "step_index": step.index,
+                "step_name": step.name,
+                "status": "failed",
+                "reward": None,
+                "verified": False,
+                "passed": False,
+                "cap_reached": bool(cap_reached),
+                "min_reward": step.min_reward,
+                "min_reward_failed": False,
+                "manifest_digest": export_digest,
+                "export_dir": str(step_export_dir),
+                "verification_path": None,
+                "duration_ms": 0,
+                "agent_wall_clock_ms": int(step_agent_wall_ms),
+                "trunk_version": expected_ver or None,
+                "acceptance_epoch": acceptance_epoch,
+                "finalized_by": finalized_by,
+                "workdir_overlay": workdir_overlay,
+                "reward_details": {},
+                "ctrf_passed": 0,
+                "ctrf_failed": 0,
+                "ctrf_skipped": 0,
+                "ctrf_total": 0,
+            }
+            return step_record, None, True, step_export_dir, None
+
+        if fin_ep is not None:
+            self._board.record_export_state(
+                fin_ep.epoch,
+                export_state="exported",
+                export_manifest_digest=export_digest,
+            )
+
+        verification: VerificationResult | None = None
+        finalized_meta: dict[str, Any] | None = None
+        if fin_ep is not None:
+            finalized_meta = {
+                "epoch": fin_ep.epoch,
+                "step_index": fin_ep.step_index,
+                "step_name": step.name,
+                "bound_trunk_version": fin_ep.bound_trunk_version or expected_ver,
+                "export_manifest_digest": export_digest,
+            }
+
+        if not self.config.skip_verifier:
+            verification = self._call_verify_workspace(
+                step_export_dir,
+                log_dir=step_logs_dir,
+                step_name=step.name,
+            )
+            ver_payload: dict[str, Any] = {
+                "step_index": step.index,
+                "step_name": step.name,
+                "verification": verification.to_dict(),
+                "outcome_metrics": verification.to_outcome_metrics(
+                    cap_reached=cap_reached
+                ).to_dict(),
+            }
+            if finalized_meta is not None:
+                ver_payload["finalized_meta"] = finalized_meta
+            _atomic_write_text(
+                step_ver_json_path,
+                json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+            )
+            if fin_ep is not None:
+                self._board.record_export_state(
+                    fin_ep.epoch,
+                    export_state="verified",
+                    export_manifest_digest=export_digest,
+                )
+
+        reward = verification.reward if verification is not None else None
+        verified = bool(verification.verified) if verification is not None else False
+        passed = bool(
+            verified
+            and reward is not None
+            and float(reward) >= float(self.config.pass_threshold)
+        )
+        min_reward_failed = bool(
+            step.min_reward is not None
+            and (not self.config.skip_verifier)
+            and (
+                verification is None
+                or not verified
+                or reward is None
+                or float(reward) < float(step.min_reward)
+            )
+        )
+        if cap_reached:
+            step_status = "cap_reached"
+        elif min_reward_failed:
+            step_status = "min_reward_failed"
+        else:
+            step_status = "completed"
+
+        step_record = {
+            "step_index": step.index,
+            "step_name": step.name,
+            "status": step_status,
+            "reward": reward,
+            "verified": verified,
+            "passed": passed,
+            "cap_reached": bool(cap_reached),
+            "min_reward": step.min_reward,
+            "min_reward_failed": min_reward_failed,
+            "manifest_digest": export_digest,
+            "export_dir": str(step_export_dir),
+            "verification_path": str(step_ver_json_path) if verification is not None else None,
+            "duration_ms": int(verification.duration_ms) if verification is not None else 0,
+            "agent_wall_clock_ms": int(step_agent_wall_ms),
+            "trunk_version": expected_ver or None,
+            "acceptance_epoch": acceptance_epoch,
+            "finalized_by": finalized_by,
+            "workdir_overlay": workdir_overlay,
+            "reward_details": dict(verification.reward_details) if verification is not None else {},
+            "ctrf_passed": int(verification.ctrf_passed) if verification is not None else 0,
+            "ctrf_failed": int(verification.ctrf_failed) if verification is not None else 0,
+            "ctrf_skipped": int(verification.ctrf_skipped) if verification is not None else 0,
+            "ctrf_total": int(verification.ctrf_total) if verification is not None else 0,
+        }
+        return step_record, verification, False, step_export_dir, finalized_meta
+
+    def _run_multi_step_chain(
+        self,
+        *,
+        already_finalized_on_resume: bool,
+        all_isolated_on_resume: bool,
+        freeze_runtime_trunk: Callable[[str, str], None],
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[str, Any],
+        VerificationResult | None,
+        RunStatus,
+        PauseReason | None,
+        str,
+        int,
+    ]:
+        """Run N=3 free-collab sequential multi-step chain keeping runtime/containers/sessions alive."""
+        assert isinstance(self._board, FreeCollabBoardService)
+        assert self._runtime is not None
+
+        all_steps = self._multi_step_all_steps
+        selected_steps = self._multi_step_selected_steps
+        reward_strategy = self._multi_step_reward_strategy
+
+        step_results: list[dict[str, Any]] = (
+            _load_saved_chain_step_results(self.run_dir) if self.config.resume else []
+        )
+        saved_by_step_index: dict[int, dict[str, Any]] = {}
+        completed_step_indices: set[int] = set()
+        for rec in step_results:
+            raw_idx = rec.get("step_index")
+            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 1:
+                saved_by_step_index[raw_idx] = rec
+                if rec.get("status") in ("completed", "min_reward_failed"):
+                    completed_step_indices.add(raw_idx)
+
+        revealed_steps: list[tuple[int, str]] = [
+            (st.index, st.name) for st in selected_steps if st.index in completed_step_indices
+        ]
+        self._multi_step_completed_steps = len(step_results)
+        stopped_early = False
+        stopped_by_min_reward = False
+        stop_reason_str: str | None = None
+        manifest_mismatch_failed = False
+        last_verification: VerificationResult | None = None
+        last_export_dir: Path | None = None
+        last_finalized_meta: dict[str, Any] | None = None
+        last_step_name: str | None = None
+        if step_results:
+            last_saved = step_results[-1]
+            raw_last_name = _normalize_step_name(last_saved.get("step_name"))
+            if raw_last_name is not None:
+                last_step_name = raw_last_name
+            raw_last_export = last_saved.get("export_dir")
+            if isinstance(raw_last_export, str) and raw_last_export:
+                cand_export = Path(raw_last_export)
+                if cand_export.is_dir():
+                    last_export_dir = cand_export
+            raw_last_ver = last_saved.get("verification_path")
+            if isinstance(raw_last_ver, str) and raw_last_ver:
+                last_verification = _load_saved_verification(
+                    Path(raw_last_ver),
+                    expected_step_name=last_step_name,
+                    require_meta=False,
+                )
+        quiescence_done = False
+
+        supports_on_progress = _callable_accepts_kwarg(run_session, "on_progress")
+        shutdown_grace_sec = max(1.0, float(self.config.shutdown_grace_sec))
+        coop_grace_sec = min(4.0, max(0.25, shutdown_grace_sec * 0.25))
+        wall_budget_remaining_sec = float(self.config.wall_timeout_sec)
+
+        bs_initial = self._board.summary()
+        resumed_board_step_index = int(bs_initial.step_index or 1)
+        resumed_board_step_start_seq = int(self._board.get_step_start_seq() or 0)
+
+        current_step_overlay_dict: dict[str, Any] | None = None
+        current_step_workdir_updated = False
+        current_step_unsynced_workers: set[str] = set()
+        current_step_opened_seq = 0
+
+        if all_isolated_on_resume and not already_finalized_on_resume:
+            freeze_runtime_trunk("worker_isolated", "")
+            self._stop_reason = PauseReason.WORKER_ISOLATED
+            self._stop_event.set()
+            stopped_early = True
+            stop_reason_str = str(PauseReason.WORKER_ISOLATED)
+            self._wall_clock_paused = True
+        else:
+            # Start non-isolated worker containers ONCE before Step 1.
+            if not already_finalized_on_resume or len(selected_steps) > 1:
+                for wid in self.worker_ids:
+                    if self._worker_isolated_events[wid].is_set():
+                        continue
+                    handle = self._runtime.start_worker(wid)
+                    self._handles[wid] = handle
+                    self._update_worker_snapshot(wid, container_name=handle.container_name)
+
+            # Step 1 workdir overlay (fresh non-resume run) runs BEFORE `on_workers_ready`.
+            first_step = selected_steps[0]
+            if (
+                not self.config.resume
+                and not already_finalized_on_resume
+                and first_step.workdir_dir is not None
+                and callable(getattr(self._runtime, "apply_step_workdir", None))
+            ):
+                overlay_res = self._runtime.apply_step_workdir(first_step)
+                current_step_overlay_dict = (
+                    overlay_res.to_dict() if callable(getattr(overlay_res, "to_dict", None)) else None
+                )
+                current_step_workdir_updated = bool(getattr(overlay_res, "applied", False))
+                current_step_unsynced_workers = set(getattr(overlay_res, "unsynced_workers", ()) or ())
+                with contextlib.suppress(Exception):
+                    self._board.status_snapshot(worker_id=None, notes_limit=0, record_call=False)
+
+            if (not already_finalized_on_resume or len(selected_steps) > 1) and self.config.on_workers_ready is not None:
+                self.config.on_workers_ready(dict(self._handles))
+
+            for step_pos, step in enumerate(selected_steps):
+                if self.config.resume and step.index < resumed_board_step_index:
+                    if (step.index, step.name) not in revealed_steps:
+                        revealed_steps.append((step.index, step.name))
+                    continue
+
+                self._multi_step_active_step = step
+                is_continuation_step = step_pos > 0
+                has_potential_next_step = (step_pos + 1) < len(selected_steps)
+                prior_revealed = tuple(
+                    item for item in revealed_steps if item[0] < step.index
+                )
+                step_agent_wall_ms = 0
+
+                is_resuming_board_step = bool(
+                    self.config.resume and step.index == resumed_board_step_index
+                )
+                is_resumed_finalized_step = bool(
+                    already_finalized_on_resume and step.index == resumed_board_step_index
+                )
+                already_verified_on_resume = bool(
+                    is_resumed_finalized_step and step.index in completed_step_indices
+                )
+                if is_resuming_board_step and is_continuation_step and current_step_opened_seq == 0:
+                    current_step_opened_seq = resumed_board_step_start_seq
+
+                if is_resumed_finalized_step:
+                    self._wall_clock_paused = True
+                else:
+                    if wall_budget_remaining_sec <= 0.0:
+                        self._trigger_team_stop(
+                            PauseReason.WALL_TIMEOUT,
+                            summary="Wall-clock timeout reached",
+                        )
+                        stopped_early = True
+                        stop_reason_str = str(PauseReason.WALL_TIMEOUT)
+                        self._wall_clock_paused = True
+                        break
+
+                    step_wall_start = time.monotonic()
+                    self._run_start_mono = step_wall_start
+                    self._segment_start_mono = step_wall_start
+                    self._wall_clock_paused = False
+                    step_wall_deadline = step_wall_start + wall_budget_remaining_sec
+
+                    with self._lock:
+                        for wid, handle in self._handles.items():
+                            if self._worker_isolated_events[wid].is_set():
+                                continue
+                            if callable(getattr(handle.workspace, "configure_cancellation", None)):
+                                handle.workspace.configure_cancellation(
+                                    cancel_event=self._worker_cancel_events[wid],
+                                    wall_deadline=step_wall_deadline,
+                                )
+
+                    self._persist_state(status=RunStatus.RUNNING)
+
+                    worker_threads: dict[str, threading.Thread] = {}
+                    for idx, wid in enumerate(self.worker_ids, start=1):
+                        if self._worker_isolated_events[wid].is_set():
+                            continue
+                        t = threading.Thread(
+                            target=self._run_worker_free_collab,
+                            args=(idx, wid, step_wall_deadline),
+                            kwargs={
+                                "step_spec": step,
+                                "is_continuation_step": is_continuation_step,
+                                "resuming_active_step": is_resuming_board_step,
+                                "step_opened_seq": current_step_opened_seq,
+                                "prior_revealed_steps": prior_revealed,
+                                "workdir_updated": current_step_workdir_updated,
+                                "unsynced_trunk_notice": wid in current_step_unsynced_workers,
+                            },
+                            name=f"pf-worker-{wid}-s{step.index}",
+                            daemon=True,
+                        )
+                        worker_threads[wid] = t
+                        t.start()
+
+                    stop_triggered_at: float | None = None
+                    signal_stop_propagated = False
+                    containers_stopped_for_teardown = False
+                    last_state_flush = time.monotonic()
+
+                    while any(t.is_alive() for t in worker_threads.values()):
+                        now = time.monotonic()
+                        if self._signal_stop_requested and not signal_stop_propagated:
+                            signal_stop_propagated = True
+                            self._trigger_team_stop(
+                                PauseReason.OPERATOR_STOP,
+                                summary="Received termination signal",
+                            )
+                        if now >= step_wall_deadline and not self._stop_event.is_set() and not self._step_finalized_event.is_set():
+                            self._trigger_team_stop(
+                                PauseReason.WALL_TIMEOUT,
+                                summary="Wall-clock timeout reached",
+                            )
+                        if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
+                            self._trigger_team_stop(
+                                PauseReason.TOKEN_FUSE,
+                                summary="Global token fuse reached",
+                            )
+
+                        if not self._is_stopping():
+                            with self._lock:
+                                active_handles = list(self._handles.items())
+                            for wid, handle in active_handles:
+                                if self._is_stopping():
+                                    break
+                                if (
+                                    not self._worker_isolated_events[wid].is_set()
+                                    and not self._is_worker_container_alive(wid, handle)
+                                    and not self._is_stopping()
+                                ):
+                                    self._isolate_worker(
+                                        wid,
+                                        reason_detail="container_killed_detected_by_watchdog",
+                                    )
+                            if not self._board.is_finalized() and not self._step_finalized_event.is_set():
+                                for wid, wthread in worker_threads.items():
+                                    if (
+                                        not wthread.is_alive()
+                                        and not self._worker_isolated_events[wid].is_set()
+                                        and not self._is_stopping()
+                                    ):
+                                        cur_m = self._board.get_member(wid)
+                                        if cur_m is not None and cur_m.state != MemberLogicalState.ISOLATED:
+                                            self._isolate_worker(
+                                                wid,
+                                                reason_detail="watchdog_worker_thread_exited",
+                                            )
+                                with self._lock:
+                                    alive_avail = [
+                                        w
+                                        for w in self.worker_ids
+                                        if self._is_worker_healthy_locked(w)
+                                        and w in worker_threads
+                                        and worker_threads[w].is_alive()
+                                    ]
+                                    all_avail_parked = bool(alive_avail) and all(
+                                        w in self._parked_in_wakeup for w in alive_avail
+                                    )
+                                if all_avail_parked:
+                                    with contextlib.suppress(Exception):
+                                        brk = self._board.check_and_break_all_waiting()
+                                        if brk.get("deadlock_exceeded"):
+                                            self._trigger_all_waiting_deadlock_hold(
+                                                nudges=int(brk.get("all_waiting_nudges") or 0)
+                                            )
+
+                        if now - last_state_flush >= 1.0:
+                            if not supports_on_progress:
+                                self._refresh_worker_snapshots_from_db()
+                                if self._is_global_token_fuse_tripped() and not self._stop_event.is_set():
+                                    self._trigger_team_stop(
+                                        PauseReason.TOKEN_FUSE,
+                                        summary="Global token fuse reached",
+                                    )
+                            self._persist_state(status=RunStatus.RUNNING)
+                            last_state_flush = now
+
+                        if self._stop_event.is_set() or self._step_finalized_event.is_set():
+                            if stop_triggered_at is None:
+                                stop_triggered_at = now
+                            elapsed_stop = now - stop_triggered_at
+                            if elapsed_stop >= min(1.0, coop_grace_sec):
+                                self._set_all_worker_cancel_events()
+                            keep_containers_alive = (
+                                has_potential_next_step
+                                and self._step_finalized_event.is_set()
+                                and not self._stop_event.is_set()
+                            )
+                            if (
+                                (not keep_containers_alive)
+                                and (not containers_stopped_for_teardown)
+                                and elapsed_stop >= coop_grace_sec
+                            ):
+                                alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
+                                if alive_wids:
+                                    self._teardown_started.set()
+                                    containers_stopped_for_teardown = True
+                                    self._set_all_worker_cancel_events()
+                                    if callable(getattr(self._runtime, "stop_worker_containers", None)):
+                                        with contextlib.suppress(Exception):
+                                            self._runtime.stop_worker_containers(alive_wids)
+                            if elapsed_stop >= shutdown_grace_sec:
+                                alive_names = [t.name for t in worker_threads.values() if t.is_alive()]
+                                logger.warning(
+                                    "Step %s shutdown budget (%.1fs) elapsed with worker thread(s) still active: %s.",
+                                    step.name,
+                                    shutdown_grace_sec,
+                                    alive_names,
+                                )
+                                break
+
+                        time.sleep(self.config.watchdog_interval_sec)
+
+                    # Join step worker threads cleanly; NEVER stop healthy containers between steps!
+                    keep_containers_alive = (
+                        has_potential_next_step
+                        and self._step_finalized_event.is_set()
+                        and not self._stop_event.is_set()
+                    )
+                    alive_wids = [wid for wid, t in worker_threads.items() if t.is_alive()]
+                    if alive_wids and not keep_containers_alive and not containers_stopped_for_teardown:
+                        self._teardown_started.set()
+                        containers_stopped_for_teardown = True
+                        self._set_all_worker_cancel_events()
+                        if callable(getattr(self._runtime, "stop_worker_containers", None)):
+                            with contextlib.suppress(Exception):
+                                self._runtime.stop_worker_containers(alive_wids)
+
+                    join_deadline = (
+                        (stop_triggered_at + shutdown_grace_sec + 1.0)
+                        if stop_triggered_at is not None
+                        else (time.monotonic() + min(30.0, shutdown_grace_sec))
+                    )
+                    for t in worker_threads.values():
+                        rem_join = max(0.1, join_deadline - time.monotonic())
+                        t.join(timeout=rem_join)
+
+                    if keep_containers_alive:
+                        for wid, t in worker_threads.items():
+                            if t.is_alive():
+                                self._isolate_worker(
+                                    wid,
+                                    reason_detail=f"step_shutdown_grace_exceeded:{step.name}",
+                                )
+                                t.join(timeout=2.0)
+
+                    # Exclude verifier duration from active wall budget & agent_wall_clock_ms.
+                    step_elapsed_sec = max(0.0, time.monotonic() - step_wall_start)
+                    step_agent_wall_ms = round(step_elapsed_sec * 1000.0)
+                    self._accumulated_wall_ms += step_agent_wall_ms
+                    self._wall_clock_paused = True
+                    wall_budget_remaining_sec = max(0.0, wall_budget_remaining_sec - step_elapsed_sec)
+
+                if (step.index, step.name) not in revealed_steps:
+                    revealed_steps.append((step.index, step.name))
+
+                # Evaluate step outcome and run per-step export & verification.
+                if already_verified_on_resume and not self._stop_event.is_set():
+                    saved_rec = saved_by_step_index.get(step.index) or {}
+                    if saved_rec.get("min_reward_failed"):
+                        stopped_by_min_reward = True
+                        stopped_early = True
+                        stop_reason_str = (
+                            f"min_reward_failed:{step.name}:"
+                            f"reward={saved_rec.get('reward')}<min_reward={step.min_reward}"
+                        )
+                        break
+                elif self._board.is_finalized() and not self._stop_event.is_set():
+                    (
+                        step_rec,
+                        step_ver,
+                        manifest_mismatch,
+                        step_export_dir,
+                        step_fin_meta,
+                    ) = self._export_and_verify_step(
+                        step,
+                        step_agent_wall_ms=step_agent_wall_ms,
+                        cap_reached=False,
+                        workdir_overlay=current_step_overlay_dict,
+                        is_finalized_normally=True,
+                    )
+                    step_results.append(step_rec)
+                    self._multi_step_completed_steps = len(step_results)
+                    if step_ver is not None:
+                        last_verification = step_ver
+                    if step_export_dir is not None and step_export_dir.is_dir():
+                        last_export_dir = step_export_dir
+                    if step_fin_meta is not None:
+                        last_finalized_meta = step_fin_meta
+                    last_step_name = step.name
+
+                    if manifest_mismatch:
+                        manifest_mismatch_failed = True
+                        stopped_early = True
+                        stop_reason_str = "export_manifest_mismatch"
+                        self._stop_reason = PauseReason.WORKSPACE_ERROR
+                        self._stop_event.set()
+                        self._write_chain_report(
+                            step_results,
+                            total_steps=len(all_steps),
+                            selected_steps=len(selected_steps),
+                            reward_strategy=reward_strategy,
+                            stopped_early=stopped_early,
+                            stopped_by_min_reward=stopped_by_min_reward,
+                            stop_reason=stop_reason_str,
+                        )
+                        break
+
+                    if step_rec["min_reward_failed"]:
+                        stopped_by_min_reward = True
+                        stopped_early = True
+                        stop_reason_str = (
+                            f"min_reward_failed:{step.name}:"
+                            f"reward={step_rec['reward']}<min_reward={step.min_reward}"
+                        )
+                        self._write_chain_report(
+                            step_results,
+                            total_steps=len(all_steps),
+                            selected_steps=len(selected_steps),
+                            reward_strategy=reward_strategy,
+                            stopped_early=stopped_early,
+                            stopped_by_min_reward=stopped_by_min_reward,
+                            stop_reason=stop_reason_str,
+                        )
+                        break
+
+                    self._write_chain_report(
+                        step_results,
+                        total_steps=len(all_steps),
+                        selected_steps=len(selected_steps),
+                        reward_strategy=reward_strategy,
+                        stopped_early=stopped_early,
+                        stopped_by_min_reward=stopped_by_min_reward,
+                        stop_reason=stop_reason_str,
+                    )
+                elif self._stop_event.is_set():
+                    stopped_early = True
+                    stop_reason_str = (
+                        str(self._stop_reason) if self._stop_reason is not None else "stopped"
+                    )
+                    if self._stop_reason == PauseReason.WALL_TIMEOUT and not self._board.is_finalized():
+                        self._hard_quiescence_barrier(
+                            freeze_reason=str(PauseReason.WALL_TIMEOUT),
+                            freeze_runtime_trunk=freeze_runtime_trunk,
+                        )
+                        quiescence_done = True
+                        (
+                            step_rec,
+                            step_ver,
+                            _mm,
+                            step_export_dir,
+                            _fm,
+                        ) = self._export_and_verify_step(
+                            step,
+                            step_agent_wall_ms=step_agent_wall_ms,
+                            cap_reached=True,
+                            workdir_overlay=current_step_overlay_dict,
+                            is_finalized_normally=False,
+                        )
+                        step_results.append(step_rec)
+                        self._multi_step_completed_steps = len(step_results)
+                        if step_ver is not None:
+                            last_verification = step_ver
+                        if step_export_dir is not None and step_export_dir.is_dir():
+                            last_export_dir = step_export_dir
+                        last_step_name = step.name
+                        self._write_chain_report(
+                            step_results,
+                            total_steps=len(all_steps),
+                            selected_steps=len(selected_steps),
+                            reward_strategy=reward_strategy,
+                            stopped_early=stopped_early,
+                            stopped_by_min_reward=stopped_by_min_reward,
+                            stop_reason=stop_reason_str,
+                        )
+                    elif self._board.is_finalized():
+                        (
+                            step_rec,
+                            step_ver,
+                            manifest_mismatch,
+                            step_export_dir,
+                            step_fin_meta,
+                        ) = self._export_and_verify_step(
+                            step,
+                            step_agent_wall_ms=step_agent_wall_ms,
+                            cap_reached=False,
+                            workdir_overlay=current_step_overlay_dict,
+                            is_finalized_normally=True,
+                        )
+                        step_results.append(step_rec)
+                        self._multi_step_completed_steps = len(step_results)
+                        if step_ver is not None:
+                            last_verification = step_ver
+                        if step_export_dir is not None and step_export_dir.is_dir():
+                            last_export_dir = step_export_dir
+                        if step_fin_meta is not None:
+                            last_finalized_meta = step_fin_meta
+                        last_step_name = step.name
+                        if manifest_mismatch:
+                            manifest_mismatch_failed = True
+                            stop_reason_str = "export_manifest_mismatch"
+                            self._stop_reason = PauseReason.WORKSPACE_ERROR
+                        self._write_chain_report(
+                            step_results,
+                            total_steps=len(all_steps),
+                            selected_steps=len(selected_steps),
+                            reward_strategy=reward_strategy,
+                            stopped_early=stopped_early,
+                            stopped_by_min_reward=stopped_by_min_reward,
+                            stop_reason=stop_reason_str,
+                        )
+                    break
+                else:
+                    # Neither finalized nor stop_event set (unexpected exit): stop safely.
+                    stopped_early = True
+                    stop_reason_str = str(self._stop_reason) if self._stop_reason is not None else "stopped"
+                    break
+
+                # Step continuation gate before opening Step k+1.
+                if not has_potential_next_step:
+                    break
+
+                if wall_budget_remaining_sec <= 0.0:
+                    self._trigger_team_stop(
+                        PauseReason.WALL_TIMEOUT,
+                        summary="Wall-clock timeout reached between steps",
+                    )
+                    stopped_early = True
+                    stop_reason_str = str(PauseReason.WALL_TIMEOUT)
+                    break
+
+                if self._is_global_token_fuse_tripped():
+                    self._trigger_team_stop(
+                        PauseReason.TOKEN_FUSE,
+                        summary="Global token fuse reached between steps",
+                    )
+                    stopped_early = True
+                    stop_reason_str = str(PauseReason.TOKEN_FUSE)
+                    break
+
+                with self._lock:
+                    active_handles = list(self._handles.items())
+                for wid, handle in active_handles:
+                    if not self._worker_isolated_events[wid].is_set() and not self._is_worker_container_alive(
+                        wid, handle, force=True
+                    ):
+                        self._isolate_worker(wid, reason_detail="container_dead_between_steps")
+
+                available_workers = [
+                    wid
+                    for wid in self.worker_ids
+                    if not self._worker_isolated_events[wid].is_set() and wid in self._handles
+                ]
+                if not available_workers:
+                    self._trigger_team_stop(
+                        PauseReason.WORKER_ISOLATED,
+                        summary="All workers isolated between steps",
+                    )
+                    stopped_early = True
+                    stop_reason_str = str(PauseReason.WORKER_ISOLATED)
+                    break
+
+                # Advance to Step k+1 while trunk is STILL frozen & workers quiesced!
+                next_step = selected_steps[step_pos + 1]
+                current_step_overlay_dict = None
+                current_step_workdir_updated = False
+                current_step_unsynced_workers = set()
+                apply_fn = getattr(self._runtime, "apply_step_workdir", None)
+                if callable(apply_fn):
+                    overlay_res = apply_fn(next_step)
+                    current_step_overlay_dict = (
+                        overlay_res.to_dict() if callable(getattr(overlay_res, "to_dict", None)) else None
+                    )
+                    current_step_workdir_updated = bool(getattr(overlay_res, "applied", False))
+                    current_step_unsynced_workers = set(getattr(overlay_res, "unsynced_workers", ()) or ())
+
+                new_trunk_ver = ""
+                if callable(getattr(self._runtime, "current_trunk_version", None)):
+                    with contextlib.suppress(Exception):
+                        new_trunk_ver = str(self._runtime.current_trunk_version() or "")
+
+                open_res = self._board.open_next_step(
+                    next_step.index,
+                    step_name=next_step.name,
+                    trunk_version=new_trunk_ver,
+                    advance_cursors=True,
+                )
+                current_step_opened_seq = int(open_res.get("step_start_seq") or 0)
+
+                # Reset orchestrator per-step state ONLY (preserve cumulative turns, tokens, container_name, isolated workers).
+                self._step_finalized_event.clear()
+                with self._lock:
+                    self._idle_parked_workers.clear()
+                    self._idle_parked_since.clear()
+                    self._parked_in_wakeup.clear()
+                    self._worker_completed_sessions.clear()
+                for wid in self.worker_ids:
+                    if self._worker_isolated_events[wid].is_set():
+                        continue
+                    self._worker_cancel_events[wid].clear()
+                    with self._lock:
+                        self._exited_workers.discard(wid)
+                    self._update_worker_snapshot(wid, status=WorkerStatus.RUNNING, clear_pause=True)
+                    self._sync_runtime_idle(wid)
+
+                self._multi_step_active_step = next_step
+                self._segment_start_mono = time.monotonic()
+                self._persist_state(status=RunStatus.RUNNING)
+
+        # Final chain teardown: hard quiescence barrier (idempotent if already done on CAP_REACHED).
+        freeze_reason = (
+            "board_finalized"
+            if (self._board.is_finalized() and not self._stop_event.is_set())
+            else (str(self._stop_reason) if self._stop_reason is not None else "run_teardown")
+        )
+        if not quiescence_done:
+            self._hard_quiescence_barrier(
+                freeze_reason=freeze_reason,
+                freeze_runtime_trunk=freeze_runtime_trunk,
+            )
+
+        ended_at = utc_now_iso()
+        agent_wall_clock_ms = self._current_wall_ms()
+
+        if manifest_mismatch_failed:
+            run_status = RunStatus.FAILED
+            pause_reason: PauseReason | None = PauseReason.WORKSPACE_ERROR
+        elif (not self._stop_event.is_set()) and (stopped_by_min_reward or self._board.is_finalized()):
+            run_status = RunStatus.COMPLETED
+            pause_reason = None
+        elif self._stop_reason == PauseReason.WALL_TIMEOUT:
+            run_status = RunStatus.CAP_REACHED
+            pause_reason = PauseReason.WALL_TIMEOUT
+        elif self._stop_reason in (PauseReason.USAGE_LIMIT, PauseReason.ALL_WAITING_DEADLOCK):
+            run_status = RunStatus.HOLD
+            pause_reason = self._stop_reason
+        elif self._stop_reason == PauseReason.CONFIGURATION:
+            run_status = RunStatus.FAILED
+            pause_reason = PauseReason.CONFIGURATION
+        elif self._stop_reason in (PauseReason.TOKEN_FUSE, PauseReason.OPERATOR_STOP):
+            run_status = RunStatus.PAUSED
+            pause_reason = self._stop_reason
+        elif all(
+            self._worker_snapshots[w].status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED)
+            for w in self.worker_ids
+        ):
+            run_status = RunStatus.FAILED
+            pause_reason = PauseReason.WORKER_ISOLATED
+        else:
+            run_status = RunStatus.PAUSED
+            pause_reason = self._stop_reason
+
+        # Normalize worker snapshots (never leave "running" or "verifying").
+        for wid in self.worker_ids:
+            with self._lock:
+                snap = self._worker_snapshots.get(wid)
+            if snap is None or snap.status in (WorkerStatus.ISOLATED, WorkerStatus.FAILED):
+                continue
+            if run_status == RunStatus.COMPLETED:
+                if snap.status != WorkerStatus.DONE or snap.pause_reason is not None:
+                    self._update_worker_snapshot(wid, status=WorkerStatus.DONE, clear_pause=True)
+            elif self._stop_reason in (PauseReason.USAGE_LIMIT, PauseReason.ALL_WAITING_DEADLOCK):
+                if snap.status != WorkerStatus.HOLD or snap.pause_reason != self._stop_reason:
+                    self._update_worker_snapshot(
+                        wid,
+                        status=WorkerStatus.HOLD,
+                        pause_reason=self._stop_reason,
+                    )
+            elif run_status in (RunStatus.PAUSED, RunStatus.CAP_REACHED) or snap.status in (
+                WorkerStatus.RUNNING,
+                WorkerStatus.VERIFYING,
+            ):
+                self._update_worker_snapshot(
+                    wid,
+                    status=WorkerStatus.PAUSED,
+                    pause_reason=self._stop_reason or pause_reason,
+                )
+            elif self._stop_reason is not None and snap.pause_reason is None:
+                self._update_worker_snapshot(wid, pause_reason=self._stop_reason)
+
+        # Copy last exported step snapshot into `<run_dir>/verifier/trunk-export/` for legacy readers & ledger.
+        verifier_root = self.run_dir / VERIFIER_DIRNAME
+        trunk_export_dir = verifier_root / "trunk-export"
+        if last_export_dir is not None and last_export_dir.is_dir():
+            if trunk_export_dir.exists():
+                shutil.rmtree(trunk_export_dir)
+            trunk_export_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(last_export_dir, trunk_export_dir, symlinks=True)
+
+        multi_step_summary = self._write_chain_report(
+            step_results,
+            total_steps=len(all_steps),
+            selected_steps=len(selected_steps),
+            reward_strategy=reward_strategy,
+            stopped_early=stopped_early,
+            stopped_by_min_reward=stopped_by_min_reward,
+            stop_reason=stop_reason_str,
+        )
+
+        # Write top-level `<run_dir>/verifier/verification.json` with `multi_step` + last step details.
+        ver_json_path = verifier_root / "verification.json"
+        top_ver_payload: dict[str, Any] = {
+            "multi_step": multi_step_summary,
+        }
+        if last_step_name is not None:
+            top_ver_payload["step_name"] = last_step_name
+        if last_verification is not None:
+            top_ver_payload["verification"] = last_verification.to_dict()
+            top_ver_payload["outcome_metrics"] = last_verification.to_outcome_metrics(
+                cap_reached=(run_status == RunStatus.CAP_REACHED)
+            ).to_dict()
+        if last_finalized_meta is not None:
+            top_ver_payload["finalized_meta"] = last_finalized_meta
+        _atomic_write_text(
+            ver_json_path,
+            json.dumps(top_ver_payload, indent=2, ensure_ascii=False) + "\n",
+        )
+
+        return (
+            step_results,
+            multi_step_summary,
+            last_verification,
+            run_status,
+            pause_reason,
+            ended_at,
+            agent_wall_clock_ms,
+        )
+
+    def _finalize_and_persist_run_outcome(
+        self,
+        *,
+        board_db_path: Path,
+        run_status: RunStatus,
+        pause_reason: PauseReason | None,
+        ended_at: str,
+        agent_wall_clock_ms: int,
+        verification: VerificationResult | None,
+        multi_step_summary: dict[str, Any] | None = None,
+    ) -> tuple[RunState, SummaryMetrics, Path]:
+        """Close board, checkpoint WAL, write summary.json, and persist final run_state/run_config."""
+        # Capture final free-collab board metadata BEFORE closing `self._board`.
+        if isinstance(self._board, FreeCollabBoardService):
+            self._capture_free_board_meta()
+
+        # Close host BoardService before truncating board.sqlite3 WAL so no active handle blocks TRUNCATE.
+        if self._board is not None:
+            with contextlib.suppress(Exception):
+                self._board.close()
+            self._board = None
+
+        _checkpoint_sqlite_wal(board_db_path)
+
+        if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
+            self._hold_count += 1
+            self._hold_counted_this_segment = True
+        self._host_load_end = collect_host_load_snapshot(
+            docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker")
+        )
+        wall_clock_ms = agent_wall_clock_ms
+        self._resume_segments.append(
+            {
+                "segment_index": self._resume_count + 1,
+                "ended_at": ended_at,
+                "git_commit_short": self.git_commit_short,
+                "git_dirty": self.git_dirty,
+                "model": self.config.provider.model,
+                "provider": self.config.provider.provider,
+                "accumulated_wall_ms": wall_clock_ms,
+                "end_status": str(run_status),
+                "pause_reason": str(pause_reason) if pause_reason is not None else None,
+            }
+        )
+        pending_final_state = self._snapshot_run_state(
+            status=run_status,
+            pause_reason=pause_reason,
+            ended_at=ended_at,
+        )
+
+        self._persist_run_config(accumulated_wall_ms=wall_clock_ms)
+        summary, summary_path = write_summary_metrics(
+            self.run_dir,
+            run_state=pending_final_state,
+            verification=verification,
+            wall_clock_ms=wall_clock_ms,
+            multi_step_summary=multi_step_summary,
+        )
+        final_state = self._persist_run_state_snapshot(
+            pending_final_state,
+            accumulated_wall_ms=wall_clock_ms,
+        )
+        return final_state, summary, summary_path
+
+    # ------------------------------------------------------------------
     # Main run orchestration
     # ------------------------------------------------------------------
 
@@ -3958,9 +5336,60 @@ class MultiWorkerOrchestrator:
         with self._liveness_lock:
             self._worker_liveness_cache.clear()
         self._segment_start_mono = time.monotonic()
+        self._wall_clock_paused = False
 
         # 1. Audit launch / resume integrity (strictly warn-only, NEVER hard-blocks!).
         self._audit_launch_and_resume()
+
+        (
+            is_chain_mode,
+            all_steps,
+            selected_steps,
+            reward_strategy,
+            pinned_single_step,
+        ) = self._resolve_multi_step_plan()
+        self._multi_step_chain_mode = is_chain_mode
+        self._multi_step_all_steps = all_steps
+        self._multi_step_selected_steps = selected_steps
+        self._multi_step_reward_strategy = reward_strategy
+        self._pinned_single_step = pinned_single_step
+        if is_chain_mode:
+            if self.config.resume:
+                saved_chain_steps = _load_saved_chain_step_results(self.run_dir)
+                self._multi_step_completed_steps = max(
+                    len(saved_chain_steps),
+                    self._resumed_completed_steps or 0,
+                )
+                resumed_active: MultiStepSpec | None = None
+                if self._resumed_step_index is not None:
+                    for st in selected_steps:
+                        if st.index == self._resumed_step_index:
+                            resumed_active = st
+                            break
+                if resumed_active is None and self._resumed_step_name is not None:
+                    for st in selected_steps:
+                        if _normalize_step_name(st.name) == self._resumed_step_name:
+                            resumed_active = st
+                            break
+                if resumed_active is None:
+                    saved_done_indices = {
+                        int(r["step_index"])
+                        for r in saved_chain_steps
+                        if isinstance(r.get("step_index"), int)
+                        and not isinstance(r.get("step_index"), bool)
+                        and r.get("status") in ("completed", "min_reward_failed")
+                    }
+                    for st in selected_steps:
+                        if st.index not in saved_done_indices:
+                            resumed_active = st
+                            break
+                self._multi_step_active_step = resumed_active or selected_steps[-1]
+            else:
+                self._multi_step_active_step = selected_steps[0]
+                self._multi_step_completed_steps = 0
+        else:
+            self._multi_step_active_step = None
+            self._multi_step_completed_steps = None
 
         saved_workers_by_id = (
             {w.worker_id: w for w in self._resume_saved_state.workers}
@@ -4043,7 +5472,8 @@ class MultiWorkerOrchestrator:
             signal.signal(signal.SIGTERM, _on_signal)
 
         verification: VerificationResult | None = None
-        pending_final_state: RunState | None = None
+        step_results_out: list[dict[str, Any]] = []
+        multi_step_summary_out: dict[str, Any] | None = None
         summary: SummaryMetrics | None = None
         summary_path: Path | None = None
         final_state: RunState | None = None
@@ -4062,9 +5492,13 @@ class MultiWorkerOrchestrator:
             if self._effective_protocol == BoardProtocol.FREE_COLLAB:
                 init_step_name = self._resolve_active_step_name()
                 init_step_index = (
-                    self.config.step_index
-                    if self.config.step_index is not None
-                    else self._resumed_step_index
+                    self._multi_step_active_step.index
+                    if self._multi_step_active_step is not None
+                    else (
+                        self.config.step_index
+                        if self.config.step_index is not None
+                        else self._resumed_step_index
+                    )
                 )
                 board_open_kwargs.update(
                     worker_ids=self.worker_ids,
@@ -4152,7 +5586,9 @@ class MultiWorkerOrchestrator:
                 if sig.reason == "finalized":
                     with contextlib.suppress(Exception):
                         _freeze_runtime_trunk("board_finalized", str(getattr(sig, "trunk_version", "") or ""))
-                    self._stop_event.set()
+                    self._step_finalized_event.set()
+                    if not self._multi_step_chain_mode:
+                        self._stop_event.set()
                     # Cancel peer workers immediately; let the finalizing worker's `board finalize`
                     # command exit cleanly (watchdog cancels all workers shortly if it lingers).
                     self._set_all_worker_cancel_events(exclude_worker=sig.triggered_by or None)
@@ -4256,7 +5692,7 @@ class MultiWorkerOrchestrator:
                 isinstance(self._board, FreeCollabBoardService) and self._board.is_finalized()
             )
             all_isolated_on_resume = False
-            if already_finalized_on_resume:
+            if already_finalized_on_resume and not self._multi_step_chain_mode:
                 assert isinstance(self._board, FreeCollabBoardService)
                 reconcile = self._board.reconcile_on_resume(
                     self.worker_ids,
@@ -4286,7 +5722,7 @@ class MultiWorkerOrchestrator:
                 self._runtime.prepare(self.worker_ids)
                 self._merge_warnings(getattr(self._runtime, "policy_warnings", ()))
                 if isinstance(self._board, FreeCollabBoardService):
-                    if self.config.resume:
+                    if self.config.resume or already_finalized_on_resume:
                         reconcile = self._board.reconcile_on_resume(
                             self.worker_ids,
                             actual_trunk_version=_get_runtime_trunk_version(),
@@ -4306,11 +5742,48 @@ class MultiWorkerOrchestrator:
                             self._merge_warnings(rec_warns)
                         _sync_free_member_snapshots()
                         all_isolated_on_resume = bool(reconcile.get("all_isolated"))
+                    if already_finalized_on_resume:
+                        bs_existing = self._board.summary()
+                        _freeze_runtime_trunk("board_finalized", bs_existing.finalized_trunk_version or "")
                     with contextlib.suppress(Exception):
                         # Populate initial trunk version metadata once runtime is prepared.
                         self._board.status_snapshot(worker_id=None, notes_limit=0, record_call=False)
                 elif self.config.resume and all(self._worker_isolated_events[w].is_set() for w in self.worker_ids):
                     all_isolated_on_resume = True
+
+            if self._multi_step_chain_mode:
+                (
+                    step_results_out,
+                    multi_step_summary_out,
+                    verification,
+                    run_status,
+                    pause_reason,
+                    ended_at,
+                    agent_wall_clock_ms,
+                ) = self._run_multi_step_chain(
+                    already_finalized_on_resume=already_finalized_on_resume,
+                    all_isolated_on_resume=all_isolated_on_resume,
+                    freeze_runtime_trunk=_freeze_runtime_trunk,
+                )
+                final_state, summary, summary_path = self._finalize_and_persist_run_outcome(
+                    board_db_path=board_db_path,
+                    run_status=run_status,
+                    pause_reason=pause_reason,
+                    ended_at=ended_at,
+                    agent_wall_clock_ms=agent_wall_clock_ms,
+                    verification=verification,
+                    multi_step_summary=multi_step_summary_out,
+                )
+                return RunResult(
+                    run_dir=self.run_dir,
+                    run_state=final_state,
+                    summary=summary,
+                    summary_path=summary_path,
+                    verification=verification,
+                    warnings=final_state.warnings,
+                    step_results=tuple(step_results_out),
+                    multi_step_summary=multi_step_summary_out,
+                )
 
             if (not already_finalized_on_resume) and all_isolated_on_resume:
                 _freeze_runtime_trunk("worker_isolated")
@@ -4764,54 +6237,14 @@ class MultiWorkerOrchestrator:
                         json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
                     )
 
-            # Capture final free-collab board metadata BEFORE closing `self._board`.
-            if isinstance(self._board, FreeCollabBoardService):
-                self._capture_free_board_meta()
-
-            # Close host BoardService before truncating board.sqlite3 WAL so no active handle blocks TRUNCATE.
-            if self._board is not None:
-                with contextlib.suppress(Exception):
-                    self._board.close()
-                self._board = None
-
-            _checkpoint_sqlite_wal(board_db_path)
-
-            if run_status == RunStatus.HOLD and not self._hold_counted_this_segment:
-                self._hold_count += 1
-                self._hold_counted_this_segment = True
-            self._host_load_end = collect_host_load_snapshot(
-                docker_bin=getattr(getattr(self, "adapter", None), "docker_bin", "docker")
-            )
-            wall_clock_ms = agent_wall_clock_ms
-            self._resume_segments.append(
-                {
-                    "segment_index": self._resume_count + 1,
-                    "ended_at": ended_at,
-                    "git_commit_short": self.git_commit_short,
-                    "git_dirty": self.git_dirty,
-                    "model": self.config.provider.model,
-                    "provider": self.config.provider.provider,
-                    "accumulated_wall_ms": wall_clock_ms,
-                    "end_status": str(run_status),
-                    "pause_reason": str(pause_reason) if pause_reason is not None else None,
-                }
-            )
-            pending_final_state = self._snapshot_run_state(
-                status=run_status,
+            final_state, summary, summary_path = self._finalize_and_persist_run_outcome(
+                board_db_path=board_db_path,
+                run_status=run_status,
                 pause_reason=pause_reason,
                 ended_at=ended_at,
-            )
-
-            self._persist_run_config(accumulated_wall_ms=wall_clock_ms)
-            summary, summary_path = write_summary_metrics(
-                self.run_dir,
-                run_state=pending_final_state,
+                agent_wall_clock_ms=agent_wall_clock_ms,
                 verification=verification,
-                wall_clock_ms=wall_clock_ms,
-            )
-            final_state = self._persist_run_state_snapshot(
-                pending_final_state,
-                accumulated_wall_ms=wall_clock_ms,
+                multi_step_summary=multi_step_summary_out,
             )
         except BaseException:
             fatal_error = True
@@ -4860,6 +6293,8 @@ class MultiWorkerOrchestrator:
             summary_path=summary_path,
             verification=verification,
             warnings=final_state.warnings,
+            step_results=tuple(step_results_out),
+            multi_step_summary=multi_step_summary_out,
         )
 
 
