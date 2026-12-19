@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .contracts import Tier, format_version_handle
+from .contracts import ReadEvidence, Tier, format_version_handle
 from .policy import PolicyEngine
 from .store import Store, parent_path
 
@@ -843,10 +843,14 @@ class Reconciliation:
         write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
         exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
         group_select = "w.input_group" if "input_group" in write_cols else "NULL AS input_group"
+        evidence_select = (
+            "a.read_evidence" if "read_evidence" in self._table_columns("activities") else "NULL AS read_evidence"
+        )
         act_row = self.db.execute(
             f"""
             SELECT a.act_id, a.session_id, a.cmd, a.cwd, a.exit_code, a.duration_ms,
-                   a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}, {group_select}
+                   a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}, {group_select},
+                   {evidence_select}
             FROM pf_activity_writes w
             JOIN activities a ON a.act_id = w.act_id
             WHERE w.path = ? AND w.version = ?
@@ -858,7 +862,15 @@ class Reconciliation:
         write_done_ns: int | None = None
         exact_causal: bool | None = None
         input_group: str | None = None
+        read_evidence: str | None = None
         if act_row is not None:
+            if act_row["read_evidence"] is not None:
+                read_evidence = str(act_row["read_evidence"])
+            elif self.db.execute(
+                "SELECT 1 FROM pf_activity_reads WHERE act_id = ? LIMIT 1", (str(act_row["act_id"]),)
+            ).fetchone() is not None:
+                # NULL with recorded reads predates TB4-R3-7.7 (legacy open-implies-read semantics).
+                read_evidence = str(ReadEvidence.LEGACY_OPEN)
             if act_row["write_done_ns"] is not None:
                 write_done_ns = int(act_row["write_done_ns"])
             if act_row["exact_causal"] is not None:
@@ -897,6 +909,10 @@ class Reconciliation:
             exact_causal=exact_causal,
             input_group=input_group,
         )
+        # Objective evidence-quality facts: how read edges were established and whether the
+        # producer's input set is complete (`exact_causal=0` keeps known inputs only).
+        freshness["read_evidence"] = read_evidence
+        freshness["complete"] = exact_causal
         return {
             "version": version.handle,
             "tier": int(version.tier),

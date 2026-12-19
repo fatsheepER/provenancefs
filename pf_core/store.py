@@ -189,7 +189,8 @@ CREATE TABLE activities(
     duration_ms INTEGER,
     trace_overhead_ms INTEGER,
     started_ns INTEGER NOT NULL,
-    ended_ns INTEGER
+    ended_ns INTEGER,
+    read_evidence TEXT
 );
 CREATE INDEX activities_session ON activities(session_id, started_ns);
 
@@ -243,6 +244,17 @@ CREATE TABLE IF NOT EXISTS pf_test_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_test_inputs_input
     ON pf_test_inputs(input_path, input_version);
+
+-- Read evidence that did not produce an exact read edge (open-only, EOF, failed read, mmap,
+-- read with unprovable file identity); `version` is the pre-command version when known.
+CREATE TABLE IF NOT EXISTS pf_activity_read_observations(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    version INTEGER REFERENCES versions(id),
+    first_ts_ns INTEGER,
+    PRIMARY KEY(act_id, path, kind)
+) WITHOUT ROWID;
 
 CREATE TABLE pf_dead_ends(
     dead_end_id TEXT PRIMARY KEY,
@@ -524,6 +536,17 @@ CREATE TABLE IF NOT EXISTS pf_test_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_test_inputs_input
     ON pf_test_inputs(input_path, input_version);
+
+-- Read evidence that did not produce an exact read edge (open-only, EOF, failed read, mmap,
+-- read with unprovable file identity); `version` is the pre-command version when known.
+CREATE TABLE IF NOT EXISTS pf_activity_read_observations(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    version INTEGER REFERENCES versions(id),
+    first_ts_ns INTEGER,
+    PRIMARY KEY(act_id, path, kind)
+) WITHOUT ROWID;
 """
 
 
@@ -1083,6 +1106,7 @@ class Store:
         self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column, col_type in (
             ("activities", "trace_overhead_ms", "INTEGER"),
+            ("activities", "read_evidence", "TEXT"),
             ("pf_activity_reads", "first_read_ns", "INTEGER"),
             ("pf_activity_writes", "write_done_ns", "INTEGER"),
             ("pf_activity_writes", "exact_causal", "INTEGER"),

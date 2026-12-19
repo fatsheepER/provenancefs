@@ -19,7 +19,7 @@ import pytest
 
 from pf_core.activity import ActivityRecorder
 from pf_core.contracts import (
-    PF_TRACE_SCHEMA_VERSION,
+    PF_TRACE_LEGACY_SCHEMA_VERSION,
     STORE_REQUIRED_TABLES,
     AccessMode,
     TraceEventFrame,
@@ -89,7 +89,7 @@ def _ev(
     extra: dict[str, object] | None = None,
 ) -> TraceEventFrame:
     return TraceEventFrame(
-        schema_version=PF_TRACE_SCHEMA_VERSION,
+        schema_version=PF_TRACE_LEGACY_SCHEMA_VERSION,
         kind=kind,
         ts_ns=ts_ns,
         pid=pid,

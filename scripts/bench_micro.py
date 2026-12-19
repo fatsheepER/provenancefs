@@ -1947,7 +1947,9 @@ def run_suite3_posix_lineage(work_root: Path) -> dict[str, Any]:
     def _seed_cat6(seed: Path) -> None:
         (seed / "pkg").mkdir(parents=True)
         (seed / "out").mkdir(parents=True)
-        (seed / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        # Non-empty package init so Python performs a positive-byte read (0-byte EOF reads
+        # are observational only under TB4-R3-7.7).
+        (seed / "pkg" / "__init__.py").write_text("# pkg\n", encoding="utf-8")
         (seed / "pkg" / "shared_util.py").write_text("def tag(b): return b'\\x00U:' + b\n", encoding="utf-8")
         (seed / "in_a.txt").write_text("AAA", encoding="utf-8")
         (seed / "in_b.txt").write_text("BBB", encoding="utf-8")

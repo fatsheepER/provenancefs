@@ -53,6 +53,30 @@
 #define PF_IOV_MAX 1024u
 #define PF_STDIO_UNITS_HARD_CAP (1u << 20)
 
+#ifndef CLONE_FILES
+#define CLONE_FILES 0x00000400
+#endif
+
+#ifndef CLOSE_RANGE_UNSHARE
+#define CLOSE_RANGE_UNSHARE (1U << 1)
+#endif
+
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+#endif
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS 0x20
+#endif
+
+#ifndef SYS_preadv2
+#define SYS_preadv2 327
+#endif
+
+#ifndef SYS_copy_file_range
+#define SYS_copy_file_range 326
+#endif
+
 void pending_clear(pending_syscall_t *p) {
     free(p->path);
     free(p->dst_path);
@@ -440,30 +464,322 @@ static bool read_exec_argv(pid_t tid, uintptr_t argv_ptr, char ***out_argv, size
 }
 
 static void maybe_drop_open_on_entry(const trace_ctx_t *ctx, tracee_t *t) {
+    /* Filtered opens are never emitted, but their fd still gets an untracked slot at exit so
+     * later reads on it hit the O(1) fast path instead of a /proc lookup. */
     if (!t->pending.path) {
         return; /* Defer to handle_exit fd fallback */
     }
     if (path_matches_skip_prefix(ctx, t->pending.path)) {
-        pending_clear(&t->pending);
+        t->pending.skip = true;
         return;
     }
     if (ctx->workspace_root != NULL && !path_in_workspace(ctx, t->pending.path)) {
         if (path_is_pseudo_fs(t->pending.path)) {
-            pending_clear(&t->pending);
+            t->pending.skip = true;
             return;
         }
         bool is_read_only = (t->pending.mode && t->pending.mode[0] == 'r' && t->pending.mode[1] == '\0');
         if (is_read_only && !outside_written_contains(&ctx->outside_written, t->pending.path)) {
-            pending_clear(&t->pending);
+            t->pending.skip = true;
             return;
         }
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* File descriptor identity, read evidence, and path mutation generations.    */
+/* ------------------------------------------------------------------------- */
+
+fd_table_t *tracee_fdt(tracee_t *t) {
+    if (!t->fdt) {
+        t->fdt = fdt_new();
+    }
+    return t->fdt;
+}
+
+static uint32_t path_epoch_bucket(const char *path) {
+    return (uint32_t)(fnv1a_64(path) & (PF_PATH_EPOCH_BUCKETS - 1));
+}
+
+static void bump_path_epoch(trace_ctx_t *ctx, const char *path) {
+    if (path && path[0] != '\0') {
+        ctx->path_epoch[path_epoch_bucket(path)]++;
+    }
+}
+
+static void bump_fd_epoch(trace_ctx_t *ctx, tracee_t *t, int fd) {
+    if (!t->fdt || fd < 0) {
+        return;
+    }
+    fd_slot_t *s = fdt_get(t->fdt, fd);
+    if (s && s->ofd->tracked) {
+        ctx->path_epoch[s->ofd->epoch_bucket]++;
+    }
+}
+
+/* Same keep/drop decision as for `open` events: workspace paths, or outside paths that were
+ * written earlier in this trace (e.g. /tmp/a.o), excluding skip prefixes and pseudo-fs. */
+static bool path_is_traced_input(const trace_ctx_t *ctx, const char *path) {
+    if (!path || path[0] != '/' || path_matches_skip_prefix(ctx, path)) {
+        return false;
+    }
+    if (ctx->workspace_root == NULL || path_in_workspace(ctx, path)) {
+        return true;
+    }
+    if (path_is_pseudo_fs(path)) {
+        return false;
+    }
+    return outside_written_contains(&ctx->outside_written, path);
+}
+
+static ofd_t *new_tracked_ofd(trace_ctx_t *ctx, const char *path, bool tracked) {
+    ofd_t *o = ofd_new(++ctx->next_open_id, path, tracked);
+    if (o && o->tracked) {
+        o->epoch_bucket = path_epoch_bucket(o->path);
+    }
+    return o;
+}
+
+static bool read_fdinfo_cloexec(pid_t tid, int fd) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/fdinfo/%d", (int)tid, fd);
+    int pfd = open(p, O_RDONLY | O_CLOEXEC);
+    if (pfd < 0) {
+        return false;
+    }
+    char buf[512];
+    ssize_t n = read(pfd, buf, sizeof(buf) - 1);
+    close(pfd);
+    if (n <= 0) {
+        return false;
+    }
+    buf[n] = '\0';
+    const char *f = strstr(buf, "flags:");
+    if (!f) {
+        return false;
+    }
+    unsigned long flags = strtoul(f + 6, NULL, 8);
+    return (flags & (unsigned long)O_CLOEXEC) != 0;
+}
+
+/* Look up `fd` in the tracee's table, resolving an unknown fd (inherited from outside the
+ * trace or created by an unmodeled syscall such as pipe/socket) from /proc exactly once. */
+static ofd_t *fd_lookup_or_resolve(trace_ctx_t *ctx, tracee_t *t, int fd) {
+    if (fd < 0) {
+        return NULL;
+    }
+    fd_table_t *tbl = tracee_fdt(t);
+    fd_slot_t *slot = fdt_get(tbl, fd);
+    if (slot) {
+        return slot->ofd;
+    }
+    char link[PF_MAX_PATH];
+    char sub[64];
+    snprintf(sub, sizeof(sub), "fd/%d", fd);
+    if (read_proc_link(t->tid, sub, link, sizeof(link)) != 0) {
+        return NULL;
+    }
+    bool deleted = false;
+    bool tracked = false;
+    char norm[PF_MAX_PATH];
+    const char *path = NULL;
+    if (link[0] == '/') {
+        size_t len = strlen(link);
+        static const char suffix[] = " (deleted)";
+        size_t slen = sizeof(suffix) - 1;
+        if (len > slen && strcmp(link + len - slen, suffix) == 0) {
+            link[len - slen] = '\0';
+            deleted = true;
+        }
+        path = (normalize_abs_path(link, norm, sizeof(norm)) == 0) ? norm : link;
+        struct stat st;
+        char proc_fd[64];
+        snprintf(proc_fd, sizeof(proc_fd), "/proc/%d/fd/%d", (int)t->tid, fd);
+        tracked = path_is_traced_input(ctx, path) && stat(proc_fd, &st) == 0 && S_ISREG(st.st_mode);
+    }
+    ofd_t *o = new_tracked_ofd(ctx, path, tracked);
+    if (!o) {
+        return NULL;
+    }
+    o->inherited = true;
+    o->deleted = deleted;
+    fdt_install(tbl, fd, o, read_fdinfo_cloexec(t->tid, fd));
+    slot = fdt_get(tbl, fd);
+    return slot ? slot->ofd : NULL;
+}
+
+static read_key_t current_read_key(const trace_ctx_t *ctx, const tracee_t *t, const ofd_t *o) {
+    read_key_t k;
+    k.tgid = t->tgid > 0 ? t->tgid : t->tid;
+    k.unit_seq = t->unit_seq;
+    k.epoch = ctx->path_epoch[o->epoch_bucket];
+    return k;
+}
+
+static bool read_key_eq(read_key_t a, read_key_t b) {
+    return a.tgid == b.tgid && a.unit_seq == b.unit_seq && a.epoch == b.epoch;
+}
+
+/* Arm exit-time processing only when this read could add new evidence for its reader. */
+static void pending_read_entry(trace_ctx_t *ctx, tracee_t *t, int fd, const char *name) {
+    ofd_t *o = fd_lookup_or_resolve(ctx, t, fd);
+    if (!o || !o->tracked) {
+        return;
+    }
+    if (o->data_emitted && read_key_eq(o->data_key, current_read_key(ctx, t, o))) {
+        return;
+    }
+    t->pending.active = true;
+    t->pending.kind = PENDING_READ;
+    t->pending.fd = fd;
+    t->pending.entry_ts_ns = realtime_ns();
+    snprintf(t->pending.syscall_name, sizeof(t->pending.syscall_name), "%s", name);
+}
+
+static void handle_read_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_error, int64_t ts_ns) {
+    fd_slot_t *slot = fdt_get(tracee_fdt(t), t->pending.fd);
+    if (!slot || !slot->ofd->tracked) {
+        return;
+    }
+    ofd_t *o = slot->ofd;
+    read_key_t key = current_read_key(ctx, t, o);
+    if (o->data_emitted && read_key_eq(o->data_key, key)) {
+        return;
+    }
+    const char *result;
+    int err = 0;
+    if (!is_error && rval > 0) {
+        result = "data";
+        o->data_emitted = true;
+        o->data_key = key;
+    } else {
+        /* EOF and failures stay observations: emit once per reader before any data. */
+        if (o->obs_emitted && read_key_eq(o->obs_key, key)) {
+            return;
+        }
+        o->obs_emitted = true;
+        o->obs_key = key;
+        if (!is_error && rval == 0) {
+            result = "eof";
+        } else {
+            result = "error";
+            err = (rval < 0) ? (int)(-rval) : 0;
+            rval = 0;
+        }
+    }
+    /* Stamp read at syscall entry so single-syscall transfers (copy_file_range / sendfile)
+     * order strictly before the FUSE write mtime produced inside the same syscall, and so
+     * reads entering before a concurrent writer finishes conservatively detect overlap. */
+    int64_t emit_ts = (t->pending.entry_ts_ns > 0) ? t->pending.entry_ts_ns : ts_ns;
+    emit_read_event(ctx->out_fd, emit_ts, t->tid, t->ppid, t->tgid, ctx->attempt_id,
+                    t->pending.syscall_name, o->path, o->open_id, t->pending.fd, result,
+                    rval > 0 ? rval : 0, err, o->inherited, o->deleted);
+}
+
+static void handle_map_exit(trace_ctx_t *ctx, tracee_t *t, int64_t ts_ns) {
+    ofd_t *o = fd_lookup_or_resolve(ctx, t, t->pending.fd);
+    if (!o || !o->tracked) {
+        return;
+    }
+    read_key_t key = current_read_key(ctx, t, o);
+    if (o->map_emitted && read_key_eq(o->map_key, key)) {
+        return;
+    }
+    o->map_emitted = true;
+    o->map_key = key;
+    emit_map_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id, o->path,
+                   o->open_id, t->pending.fd, t->pending.arg, t->pending.arg2, o->inherited, o->deleted);
+}
+
+static void pending_fdop(tracee_t *t, fdop_kind_t op, int fd, int fd2, uint64_t arg, uint64_t arg2) {
+    t->pending.active = true;
+    t->pending.kind = PENDING_FDOP;
+    t->pending.fdop = op;
+    t->pending.fd = fd;
+    t->pending.fd2 = fd2;
+    t->pending.arg = arg;
+    t->pending.arg2 = arg2;
+}
+
+static void handle_fdop_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_error) {
+    pending_syscall_t *p = &t->pending;
+    bool stdio = ctx->stdio_fd >= 0;
+    if (p->fdop == FDOP_CLOSE) {
+        /* Linux releases the descriptor even when close() reports EINTR/EIO. */
+        if (!is_error || rval != -EBADF) {
+            fdt_close(tracee_fdt(t), p->fd);
+        }
+        if (!is_error && stdio && (p->fd == 1 || p->fd == 2)) {
+            invalidate_stdio_cache(ctx, t, p->fd == 1, p->fd == 2);
+        }
+        return;
+    }
+    if (is_error || rval < 0) {
+        return;
+    }
+    switch (p->fdop) {
+    case FDOP_DUP:
+    case FDOP_FCNTL_DUPFD:
+    case FDOP_FCNTL_DUPFD_CLOEXEC: {
+        int new_fd = (int)rval;
+        fd_lookup_or_resolve(ctx, t, p->fd);
+        fdt_dup(tracee_fdt(t), p->fd, new_fd, p->fdop == FDOP_FCNTL_DUPFD_CLOEXEC);
+        if (stdio && (new_fd == 1 || new_fd == 2)) {
+            invalidate_stdio_cache(ctx, t, new_fd == 1, new_fd == 2);
+        }
+        break;
+    }
+    case FDOP_DUP2:
+    case FDOP_DUP3: {
+        if (p->fd != p->fd2) {
+            fd_lookup_or_resolve(ctx, t, p->fd);
+            bool cloexec = p->fdop == FDOP_DUP3 && (p->arg & (uint64_t)O_CLOEXEC) != 0;
+            fdt_dup(tracee_fdt(t), p->fd, p->fd2, cloexec);
+        }
+        if (stdio && (p->fd2 == 1 || p->fd2 == 2)) {
+            invalidate_stdio_cache(ctx, t, p->fd2 == 1, p->fd2 == 2);
+        }
+        break;
+    }
+    case FDOP_FCNTL_SETFD:
+        fdt_set_cloexec(tracee_fdt(t), p->fd, (p->arg & (uint64_t)FD_CLOEXEC) != 0);
+        break;
+    case FDOP_CLOSE_RANGE: {
+        unsigned int first = (unsigned int)p->fd;
+        unsigned int last = (unsigned int)p->arg;
+        uint64_t flags = p->arg2;
+        if (flags & CLOSE_RANGE_UNSHARE) {
+            t->fdt = fdt_unshare(tracee_fdt(t));
+        }
+        fdt_close_range(tracee_fdt(t), first, last, (flags & CLOSE_RANGE_CLOEXEC) != 0);
+        if (stdio) {
+            bool inv_out = first <= 1u && last >= 1u;
+            bool inv_err = first <= 2u && last >= 2u;
+            invalidate_stdio_cache(ctx, t, inv_out, inv_err);
+        }
+        break;
+    }
+    case FDOP_UNSHARE:
+        if (p->arg & (uint64_t)CLONE_FILES) {
+            t->fdt = fdt_unshare(tracee_fdt(t));
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* execve: the kernel unshares a CLONE_FILES table and closes every FD_CLOEXEC descriptor. */
+static void fdt_on_exec(tracee_t *t) {
+    t->fdt = fdt_unshare(tracee_fdt(t));
+    fdt_drop_cloexec(t->fdt);
 }
 
 static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t args[6]) {
     pending_clear(&t->pending);
     t->clone_flags_known = false;
     t->clone_is_thread = false;
+    t->clone_flags = 0;
 
     /* We target Linux x86-64 (AUDIT_ARCH_X86_64). */
     if (arch != AUDIT_ARCH_X86_64) {
@@ -475,10 +791,11 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
 
     switch (nr) {
     case SYS_write: {
+        int fd = (int)args[0];
+        bump_fd_epoch(ctx, t, fd);
         if (ctx->stdio_fd < 0) {
             return;
         }
-        int fd = (int)args[0];
         if ((fd != 1 && fd != 2) || !stdio_can_capture(ctx, t->unit_seq)) {
             return;
         }
@@ -490,10 +807,11 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
         break;
     }
     case SYS_writev: {
+        int fd = (int)args[0];
+        bump_fd_epoch(ctx, t, fd);
         if (ctx->stdio_fd < 0) {
             return;
         }
-        int fd = (int)args[0];
         int iovcnt = (int)args[2];
         if ((fd != 1 && fd != 2) || iovcnt <= 0 || !stdio_can_capture(ctx, t->unit_seq)) {
             return;
@@ -505,71 +823,84 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
         t->pending.stdio_count = (size_t)iovcnt;
         break;
     }
-    case SYS_dup: {
-        if (ctx->stdio_fd >= 0) {
+    case SYS_pwrite64:
+    case SYS_pwritev:
+    case SYS_pwritev2:
+    case SYS_ftruncate:
+        bump_fd_epoch(ctx, t, (int)args[0]);
+        break;
+    case SYS_read:
+    case SYS_pread64:
+    case SYS_readv:
+    case SYS_preadv:
+    case SYS_preadv2:
+    case SYS_copy_file_range:
+    case SYS_splice: {
+        if (nr == SYS_copy_file_range || nr == SYS_splice) {
+            bump_fd_epoch(ctx, t, (int)args[2]);
+        }
+        const char *name = nr == SYS_read ? "read"
+                           : nr == SYS_pread64 ? "pread64"
+                           : nr == SYS_readv ? "readv"
+                           : nr == SYS_preadv ? "preadv"
+                           : nr == SYS_preadv2 ? "preadv2"
+                           : nr == SYS_copy_file_range ? "copy_file_range"
+                                                       : "splice";
+        pending_read_entry(ctx, t, (int)args[0], name);
+        break;
+    }
+    case SYS_sendfile:
+        /* sendfile(out_fd, in_fd, ...): only the input side is a read. */
+        bump_fd_epoch(ctx, t, (int)args[0]);
+        pending_read_entry(ctx, t, (int)args[1], "sendfile");
+        break;
+    case SYS_mmap: {
+        int fd = (int)args[4];
+        uint64_t mflags = args[3];
+        if (fd >= 0 && (mflags & (uint64_t)MAP_ANONYMOUS) == 0) {
             t->pending.active = true;
-            t->pending.kind = PENDING_FD_DUP;
+            t->pending.kind = PENDING_MAP;
+            t->pending.fd = fd;
+            t->pending.arg = args[2];
+            t->pending.arg2 = mflags;
         }
         break;
     }
+    case SYS_dup:
+        pending_fdop(t, FDOP_DUP, (int)args[0], -1, 0, 0);
+        break;
     case SYS_dup2:
-    case SYS_dup3: {
-        if (ctx->stdio_fd >= 0) {
-            int newfd = (int)args[1];
-            if (newfd == 1 || newfd == 2) {
-                t->pending.active = true;
-                t->pending.kind = PENDING_FD_INV;
-                t->pending.stdio_inv_mask = (newfd == 1) ? 1u : 2u;
-            }
-        }
+        pending_fdop(t, FDOP_DUP2, (int)args[0], (int)args[1], 0, 0);
         break;
-    }
-    case SYS_close: {
-        if (ctx->stdio_fd >= 0) {
-            int fd = (int)args[0];
-            if (fd == 1 || fd == 2) {
-                t->pending.active = true;
-                t->pending.kind = PENDING_FD_INV;
-                t->pending.stdio_inv_mask = (fd == 1) ? 1u : 2u;
-            }
-        }
+    case SYS_dup3:
+        pending_fdop(t, FDOP_DUP3, (int)args[0], (int)args[1], args[2], 0);
         break;
-    }
-    case SYS_close_range: {
-        if (ctx->stdio_fd >= 0) {
-            uint32_t first = (uint32_t)args[0];
-            uint32_t last = (uint32_t)args[1];
-            uint8_t mask = 0;
-            if (first <= 1u && last >= 1u) {
-                mask |= 1u;
-            }
-            if (first <= 2u && last >= 2u) {
-                mask |= 2u;
-            }
-            if (mask != 0) {
-                t->pending.active = true;
-                t->pending.kind = PENDING_FD_INV;
-                t->pending.stdio_inv_mask = mask;
-            }
-        }
+    case SYS_close:
+        pending_fdop(t, FDOP_CLOSE, (int)args[0], -1, 0, 0);
         break;
-    }
+    case SYS_close_range:
+        pending_fdop(t, FDOP_CLOSE_RANGE, (int)(uint32_t)args[0], -1, (uint32_t)args[1], args[2]);
+        break;
     case SYS_fcntl: {
-        if (ctx->stdio_fd >= 0) {
-            int cmd = (int)args[1];
-            if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
-                int min_fd = (int)args[2];
-                if (min_fd <= 2) {
-                    t->pending.active = true;
-                    t->pending.kind = PENDING_FD_DUP;
-                }
-            }
+        int cmd = (int)args[1];
+        if (cmd == F_DUPFD) {
+            pending_fdop(t, FDOP_FCNTL_DUPFD, (int)args[0], -1, args[2], 0);
+        } else if (cmd == F_DUPFD_CLOEXEC) {
+            pending_fdop(t, FDOP_FCNTL_DUPFD_CLOEXEC, (int)args[0], -1, args[2], 0);
+        } else if (cmd == F_SETFD) {
+            pending_fdop(t, FDOP_FCNTL_SETFD, (int)args[0], -1, args[2], 0);
         }
         break;
     }
+    case SYS_unshare:
+        if (args[0] & (uint64_t)CLONE_FILES) {
+            pending_fdop(t, FDOP_UNSHARE, -1, -1, args[0], 0);
+        }
+        break;
     case SYS_clone: {
         uint64_t flags = args[0];
         t->clone_flags_known = true;
+        t->clone_flags = flags;
         t->clone_is_thread = ((flags & (uint64_t)CLONE_THREAD) != 0);
         break;
     }
@@ -580,10 +911,17 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
         if (cl_size >= sizeof(uint64_t) &&
             read_tracee_bytes(t->tid, cl_args_ptr, &flags, sizeof(flags)) == 0) {
             t->clone_flags_known = true;
+            t->clone_flags = flags;
             t->clone_is_thread = ((flags & (uint64_t)CLONE_THREAD) != 0);
         }
         break;
     }
+    case SYS_fork:
+    case SYS_vfork:
+        t->clone_flags_known = true;
+        t->clone_flags = 0;
+        t->clone_is_thread = false;
+        break;
     case SYS_open: {
         uint64_t flags = (uint32_t)args[1];
         if ((flags & (uint64_t)(O_DIRECTORY | O_PATH)) != 0) {
@@ -903,36 +1241,39 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
     if (!t->pending.active) {
         return;
     }
+    int64_t ts_ns = realtime_ns();
+    if (t->pending.kind == PENDING_READ) {
+        handle_read_exit(ctx, t, rval, is_error, ts_ns);
+        pending_clear(&t->pending);
+        return;
+    }
+    if (t->pending.kind == PENDING_FDOP) {
+        handle_fdop_exit(ctx, t, rval, is_error);
+        pending_clear(&t->pending);
+        return;
+    }
     if (is_error || rval < 0) {
         pending_clear(&t->pending);
         return;
     }
-
-    int64_t ts_ns = realtime_ns();
 
     switch (t->pending.kind) {
     case PENDING_WRITE:
     case PENDING_WRITEV:
         handle_stdio_write_exit(ctx, t, rval, ts_ns);
         break;
-    case PENDING_FD_DUP: {
-        int new_fd = (int)rval;
-        if (new_fd == 1 || new_fd == 2) {
-            invalidate_stdio_cache(ctx, t, new_fd == 1, new_fd == 2);
-        }
+    case PENDING_MAP:
+        handle_map_exit(ctx, t, ts_ns);
         break;
-    }
-    case PENDING_FD_INV: {
-        uint8_t mask = t->pending.stdio_inv_mask;
-        invalidate_stdio_cache(ctx, t, (mask & 1u) != 0, (mask & 2u) != 0);
-        break;
-    }
     case PENDING_OPEN: {
         int opened_fd = (int)rval;
         if (ctx->stdio_fd >= 0 && (opened_fd == 1 || opened_fd == 2)) {
             invalidate_stdio_cache(ctx, t, opened_fd == 1, opened_fd == 2);
         }
-        if (is_fd_directory(t->tid, opened_fd)) {
+        fd_table_t *fdt = tracee_fdt(t);
+        bool cloexec = (t->pending.flags & (uint64_t)O_CLOEXEC) != 0;
+        if (t->pending.skip || is_fd_directory(t->tid, opened_fd)) {
+            fdt_install(fdt, opened_fd, new_tracked_ofd(ctx, NULL, false), cloexec);
             break;
         }
         const char *path = t->pending.path;
@@ -950,23 +1291,32 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
             }
         }
         if (!path || path[0] == '\0' || path_matches_skip_prefix(ctx, path)) {
+            fdt_install(fdt, opened_fd, new_tracked_ofd(ctx, NULL, false), cloexec);
             break;
         }
+        bool write_mode = !(t->pending.mode && t->pending.mode[0] == 'r' && t->pending.mode[1] == '\0');
         if (ctx->workspace_root != NULL && !path_in_workspace(ctx, path)) {
             if (path_is_pseudo_fs(path)) {
+                fdt_install(fdt, opened_fd, new_tracked_ofd(ctx, NULL, false), cloexec);
                 break;
             }
-            bool is_read_only = (t->pending.mode && t->pending.mode[0] == 'r' && t->pending.mode[1] == '\0');
-            if (is_read_only) {
+            if (!write_mode) {
                 if (!outside_written_contains(&ctx->outside_written, path)) {
+                    fdt_install(fdt, opened_fd, new_tracked_ofd(ctx, NULL, false), cloexec);
                     break;
                 }
             } else {
                 outside_written_insert(&ctx->outside_written, path);
             }
         }
+        ofd_t *ofd = new_tracked_ofd(ctx, path, true);
         emit_open_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
-                        t->pending.syscall_name, path, t->pending.mode, t->pending.flags);
+                        t->pending.syscall_name, path, t->pending.mode, t->pending.flags,
+                        ofd ? ofd->open_id : 0, opened_fd);
+        if (write_mode) {
+            bump_path_epoch(ctx, path);
+        }
+        fdt_install(fdt, opened_fd, ofd, cloexec);
         break;
     }
     case PENDING_RENAME:
@@ -976,6 +1326,8 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
             emit_rename_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                               t->pending.syscall_name, t->pending.path, t->pending.dst_path,
                               t->pending.has_flags, t->pending.flags);
+            bump_path_epoch(ctx, t->pending.path);
+            bump_path_epoch(ctx, t->pending.dst_path);
             if (ctx->workspace_root != NULL &&
                 !path_in_workspace(ctx, t->pending.dst_path) &&
                 !path_is_pseudo_fs(t->pending.dst_path)) {
@@ -989,6 +1341,7 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
             emit_unlink_event(ctx->out_fd, ts_ns, t->tid, t->ppid, t->tgid, ctx->attempt_id,
                               t->pending.syscall_name, t->pending.path,
                               t->pending.has_flags, t->pending.flags);
+            bump_path_epoch(ctx, t->pending.path);
         }
         break;
     case PENDING_EXEC: {
@@ -996,6 +1349,7 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
         t->tgid = t->tid;
         t->stdout_valid = false;
         t->stderr_valid = false;
+        fdt_on_exec(t);
         uint32_t seq = ctx->next_unit_seq++;
         t->unit_seq = seq;
         const char *path = t->pending.path;
@@ -1023,11 +1377,17 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
 }
 
 void handle_exec_event(trace_ctx_t *ctx, tracee_t *t, pid_t former_tid, tracee_t *former_t) {
-    /* Multi-threaded exec: transfer pending execve metadata from former thread if needed. */
-    if (former_t && former_t != t && former_t->pending.active && former_t->pending.kind == PENDING_EXEC) {
-        pending_clear(&t->pending);
-        t->pending = former_t->pending;
-        memset(&former_t->pending, 0, sizeof(former_t->pending));
+    /* Multi-threaded exec: transfer pending execve metadata and fd table from former thread. */
+    if (former_t && former_t != t) {
+        if (former_t->pending.active && former_t->pending.kind == PENDING_EXEC) {
+            pending_clear(&t->pending);
+            t->pending = former_t->pending;
+            memset(&former_t->pending, 0, sizeof(former_t->pending));
+        }
+        if (former_t->fdt && former_t->fdt != t->fdt) {
+            fdt_unref(t->fdt);
+            t->fdt = fdt_ref(former_t->fdt);
+        }
     }
     (void)former_tid;
 
@@ -1069,6 +1429,7 @@ void handle_exec_event(trace_ctx_t *ctx, tracee_t *t, pid_t former_tid, tracee_t
     t->tgid = t->tid;
     t->stdout_valid = false;
     t->stderr_valid = false;
+    fdt_on_exec(t);
     uint32_t seq = ctx->next_unit_seq++;
     t->unit_seq = seq;
 

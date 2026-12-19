@@ -34,13 +34,21 @@ from pf_core.contracts import (
     CONTAINER_TRACE_BIN,
     PF_EXEC_TOKEN_ENV,
     PF_TRACE_SCHEMA_VERSION,
+    PF_TRACE_SUPPORTED_SCHEMA_VERSIONS,
     AccessMode,
+    ReadEvidence,
     TraceEventFrame,
     TraceEventKind,
     normalize_relpath,
     validate_identifier,
 )
 from pf_core.policy import PolicyEngine
+from pf_core.read_evidence import (
+    RW_OPEN_MARKER,
+    NormalizedTrace,
+    normalize_read_evidence,
+    unexplained_observations,
+)
 
 PF_TRACE_OUT_ENV = "PF_TRACE_OUT"
 PF_TRACE_DIR_ENV = "PF_TRACE_DIR"
@@ -255,6 +263,11 @@ class CommandObservation:
     malformed_lines: int = 0
     event_count: int = 0
     warnings: tuple[str, ...] = ()
+    # How `read_paths` were established; manual observations without a v3 trace are legacy.
+    read_evidence: ReadEvidence | None = ReadEvidence.LEGACY_OPEN
+    # Workspace-relative paths without an exact read edge: (path, kind, first_ts_ns), where
+    # kind is a `ReadObservationKind` (open / eof / error / map / unproven).
+    read_observations: tuple[tuple[str, str, int], ...] = ()
 
     def __getattribute__(self, name: str) -> Any:
         val = object.__getattribute__(self, name)
@@ -343,6 +356,10 @@ class CommandObservation:
             "malformed_lines": self.malformed_lines,
             "event_count": self.event_count,
             "warnings": list(self.warnings),
+            "read_evidence": str(self.read_evidence) if self.read_evidence is not None else None,
+            "read_observations": [
+                {"path": p, "kind": k, "first_ts_ns": ts} for p, k, ts in self.read_observations
+            ],
         }
 
 
@@ -558,7 +575,7 @@ def parse_trace_lines(
             _warn(f"line {line_no}: malformed trace frame ({exc})")
             continue
 
-        if frame.schema_version != PF_TRACE_SCHEMA_VERSION:
+        if frame.schema_version not in PF_TRACE_SUPPORTED_SCHEMA_VERSIONS:
             _warn(
                 f"line {line_no}: unexpected schema_version {frame.schema_version!r} "
                 f"(expected {PF_TRACE_SCHEMA_VERSION!r})"
@@ -1156,7 +1173,12 @@ def _compute_exact_causal_graph(
                 for pos_s, oeidx in enumerate(same_opens):
                     oev = ordered[oeidx]
                     should_transfer = True
-                    if is_replaced_exec and oev.path is not None and oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+                    if (
+                        is_replaced_exec
+                        and oev.path is not None
+                        and oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE)
+                        and oev.extra.get(RW_OPEN_MARKER) is not True
+                    ):
                         raw_o = _norm_path(oev.path)
                         scoped_o = scope_path(oev.path)
                         if (
@@ -1204,7 +1226,11 @@ def _compute_exact_causal_graph(
                     oev = ordered[oeidx]
                     if oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
                         should_transfer = True
-                        if oev.path is not None and oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+                        if (
+                            oev.path is not None
+                            and oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE)
+                            and oev.extra.get(RW_OPEN_MARKER) is not True
+                        ):
                             raw_o = _norm_path(oev.path)
                             scoped_o = scope_path(oev.path)
                             if (
@@ -1369,7 +1395,10 @@ def _compute_exact_causal_graph(
                     path_muts.setdefault(scoped, []).append(("write", ev.ts_ns, eidx, u, is_ow, None))
                     if not (root is None and (scoped in _PSEUDO_FS_EXACT or scoped.startswith(_PSEUDO_FS_PREFIXES))):
                         unit_writes.setdefault(u, set()).add(scoped)
-                        if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+                        if (
+                            ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE)
+                            and ev.extra.get(RW_OPEN_MARKER) is not True
+                        ):
                             unit_explicit_writes.setdefault(u, set()).add(scoped)
         elif ev.kind == TraceEventKind.RENAME:
             assert ev.path is not None and ev.dst_path is not None
@@ -2086,7 +2115,7 @@ def _compute_exact_causal_graph(
 
 
 def summarize_trace(
-    source: TraceParseResult | Iterable[TraceEventFrame],
+    source: TraceParseResult | NormalizedTrace | Iterable[TraceEventFrame],
     *,
     workspace_root: str | Path | None = None,
     is_scratch: Callable[[str], bool] | None = None,
@@ -2105,13 +2134,18 @@ def summarize_trace(
     `events` into `finish_activity()` avoid duplicate causal graph computation.
     """
     if isinstance(source, TraceParseResult):
-        events = source.events
+        raw_events: Iterable[TraceEventFrame] | NormalizedTrace = source.events
         malformed_lines = source.malformed_lines
         warnings = source.warnings
     else:
-        events = tuple(source)
+        raw_events = source if isinstance(source, NormalizedTrace) else tuple(source)
         malformed_lines = 0
         warnings = ()
+    raw_event_count = len(raw_events.events) if isinstance(raw_events, NormalizedTrace) else len(raw_events)
+    # Single read-evidence boundary: v3 opens become observations, positive-byte reads become
+    # read frames at read time; legacy v2 streams pass through unchanged (idempotent).
+    normalized = normalize_read_evidence(raw_events)
+    events = normalized.events
 
     root = _normalize_workspace_root(workspace_root)
     scope_cache: dict[str, str | None] = {}
@@ -2242,6 +2276,15 @@ def summarize_trace(
         exec_units = ()
         artifact_internal_evidence = ()
 
+    read_observations: list[tuple[str, str, int]] = []
+    for raw_obs_path, kinds in unexplained_observations(normalized).items():
+        scoped_obs = scope_path(raw_obs_path)
+        if scoped_obs is None or (is_shared is not None and is_shared(scoped_obs)):
+            continue
+        for kind, first_ts in kinds.items():
+            read_observations.append((scoped_obs, str(kind), int(first_ts)))
+    read_observations.sort()
+
     return CommandObservation(
         attempt_id=attempt_id,
         cmd=cmd,
@@ -2266,8 +2309,10 @@ def summarize_trace(
         truncated=truncated,
         truncation_reason=truncation_reason,
         malformed_lines=malformed_lines,
-        event_count=len(events),
+        event_count=raw_event_count,
         warnings=warnings,
+        read_evidence=normalized.read_evidence,
+        read_observations=tuple(read_observations),
     )
 
 

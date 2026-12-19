@@ -33,7 +33,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
 from .contracts import (
+    PARTIAL_READ_OBSERVATION_KINDS,
     AccessMode,
+    ReadEvidence,
+    ReadObservationKind,
     Tier,
     TraceEventFrame,
     TraceEventKind,
@@ -55,6 +58,7 @@ from .plugin_api import (
     TestParseResult,
     extract_explicit_check_unit_ids,
 )
+from .read_evidence import RW_OPEN_MARKER, normalize_read_evidence
 from .store import Store
 from .view import CommandFreezeResult, View
 
@@ -326,6 +330,30 @@ def _parse_iso_to_ns(iso_str: str | None) -> int | None:
 
 
 @dataclass(frozen=True, slots=True)
+class ActivityReadObservation:
+    """Workspace path touched without an exact read edge (see `ReadObservationKind`)."""
+
+    path: str
+    kind: str
+    version_id: int | None = None
+    handle: str | None = None
+    first_ts_ns: int | None = None
+
+    @property
+    def is_partial(self) -> bool:
+        return self.kind in PARTIAL_READ_OBSERVATION_KINDS
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "kind": self.kind,
+            "handle": self.handle,
+            "partial": self.is_partial,
+            "first_ts_ns": self.first_ts_ns,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ActivityRecord:
     """Persisted first-class command activity with read/write version edges and LogGC stats."""
 
@@ -348,6 +376,8 @@ class ActivityRecord:
     warnings: tuple[str, ...] = ()
     test_result: TestParseResult | None = None
     resolved_read_paths: tuple[str, ...] = ()
+    read_evidence: str | None = None
+    read_observations: tuple[ActivityReadObservation, ...] = ()
 
     @property
     def read_handles(self) -> tuple[str, ...]:
@@ -374,6 +404,8 @@ class ActivityRecord:
             "linked_cross_command_artifacts": list(self.linked_cross_command_artifacts),
             "excluded_scratch_paths": list(self.excluded_scratch_paths),
             "resolved_read_paths": list(self.resolved_read_paths),
+            "read_evidence": self.read_evidence,
+            "read_observations": [o.to_dict() for o in self.read_observations],
             "freeze_result": self.freeze_result,
             "truncated": self.truncated,
             "warnings": list(self.warnings),
@@ -439,7 +471,10 @@ def _extract_event_access_sets(
             rel = _scope(ev.path)
             if rel is None:
                 continue
-            if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+            if ev.mode == AccessMode.WRITE and ev.extra.get(RW_OPEN_MARKER) is True:
+                # v3 O_RDWR open normalized to its write side; reads come from read frames.
+                rw_seen.add(rel)
+            elif ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
                 explicit_writes.add(rel)
             elif ev.mode == AccessMode.READ_WRITE:
                 rw_seen.add(rel)
@@ -1257,17 +1292,22 @@ class ActivityRecorder:
         if scope.boundary_opened and self.boundary is not None:
             freeze_result = self.boundary.end_command(scope.act_id)
 
+        # Normalize read evidence exactly once: every downstream consumer sees read frames only for
+        # positive-byte reads (v3) or the verbatim legacy open frames (v2).
+        normalized_trace = normalize_read_evidence(events)
+        events = normalized_trace.events
+
         derived_observation = False
         if observation is None and events:
             if _SUMMARIZE_SUPPORTS_COMPUTE_CAUSAL:
                 observation = summarize_trace(
-                    events,
+                    normalized_trace,
                     workspace_root=workspace_root,
                     stdio_frames=stdio_frames,
                     compute_causal=False,
                 )
             else:
-                observation = summarize_trace(events, workspace_root=workspace_root, stdio_frames=stdio_frames)
+                observation = summarize_trace(normalized_trace, workspace_root=workspace_root, stdio_frames=stdio_frames)
             derived_observation = True
 
         eff_exit_code = exit_code
@@ -1340,10 +1380,10 @@ class ActivityRecorder:
         if events and not derived_observation:
             if _SUMMARIZE_SUPPORTS_COMPUTE_CAUSAL:
                 _merge_obs_timestamps(
-                    summarize_trace(events, workspace_root=workspace_root, compute_causal=False)
+                    summarize_trace(normalized_trace, workspace_root=workspace_root, compute_causal=False)
                 )
             else:
-                _merge_obs_timestamps(summarize_trace(events, workspace_root=workspace_root))
+                _merge_obs_timestamps(summarize_trace(normalized_trace, workspace_root=workspace_root))
 
         explicit_event_writes, rw_only_paths, event_execs, read_ts_by_path = _extract_event_access_sets(
             events, workspace_root
@@ -1500,17 +1540,19 @@ class ActivityRecorder:
         # (guarding against synthetic tests that attach a partial 1-event fragment alongside manual
         # `CommandObservation(read_paths=..., exec_paths=...)`).
         exact_source_obs: CommandObservation | None = None
+        evidence_obs: CommandObservation | None = observation
         exec_units: tuple[ExecutionUnitSummary, ...] = ()
         has_stdio_capture = bool(observation.has_stdio_capture) if observation is not None else False
         if events:
             exact_obs = summarize_trace(
-                events,
+                normalized_trace,
                 workspace_root=workspace_root,
                 is_scratch=policy.is_untracked,
                 is_shared=policy.is_shared,
                 write_mtime_ns=write_mtime_ns_map if write_mtime_ns_map else None,
                 stdio_frames=stdio_frames,
             )
+            evidence_obs = exact_obs
             ev_inputs = {
                 rel
                 for raw_p in (*exact_obs.read_paths, *exact_obs.exec_paths)
@@ -1975,6 +2017,57 @@ class ActivityRecorder:
 
             write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group))
 
+        # Read evidence that produced no exact edge: open-only / EOF / failed reads are kept as
+        # observations; mmap-only or identity-unproven reads are partial evidence, so this
+        # command's artifacts are marked incomplete (known inputs kept, never fabricated).
+        if normalized_trace.read_evidence is not None:
+            act_read_evidence: str | None = str(normalized_trace.read_evidence)
+        elif evidence_obs is not None and getattr(evidence_obs, "read_evidence", None) is not None:
+            act_read_evidence = str(evidence_obs.read_evidence)
+        else:
+            act_read_evidence = None
+        read_paths_final = {rel for rel, *_ in read_rows}
+        observation_refs: list[ActivityReadObservation] = []
+        for raw_obs_path, obs_kind, obs_ts in getattr(evidence_obs, "read_observations", ()):
+            obs_rel = _safe_relpath(raw_obs_path)
+            if (
+                not obs_rel
+                or obs_rel in read_paths_final
+                or obs_rel in excluded_scratch
+                or obs_rel in pruned_ephemeral
+                or policy.is_untracked(obs_rel)
+                or policy.is_shared(obs_rel)
+            ):
+                continue
+            obs_pre = scope.pre_snapshot.get(obs_rel)
+            if obs_pre is None and obs_rel not in externally_introduced_paths:
+                # Created by this same command: not an input observation.
+                continue
+            obs_vid: int | None = None
+            obs_handle: str | None = None
+            if obs_pre is not None and _is_file_mode(int(obs_pre["mode"])):
+                obs_vid = int(obs_pre["version_id"])
+                o_vnum, o_draft = self.store.resolve_row_display_version(obs_pre)
+                obs_handle = format_version_handle(obs_rel, o_vnum, is_draft=o_draft)
+            observation_refs.append(
+                ActivityReadObservation(
+                    path=obs_rel,
+                    kind=str(ReadObservationKind(obs_kind)),
+                    version_id=obs_vid,
+                    handle=obs_handle,
+                    first_ts_ns=int(obs_ts),
+                )
+            )
+        observation_refs.sort(key=lambda o: (o.path, o.kind))
+        if any(o.is_partial for o in observation_refs):
+            write_db_rows = [
+                (a_id, a_rel, a_vid, a_ns, 0, "" if a_grp is None else a_grp)
+                for a_id, a_rel, a_vid, a_ns, _flag, a_grp in write_db_rows
+            ]
+        observation_db_rows = [
+            (scope.act_id, o.path, o.kind, o.version_id, o.first_ts_ns) for o in observation_refs
+        ]
+
         artifact_group_rows: list[tuple[str, str, str, int]] = [
             (scope.act_id, gid, in_rel, in_vid)
             for gid, pairs in group_id_to_pairs.items()
@@ -2085,11 +2178,20 @@ class ActivityRecorder:
             self.store.db.execute(
                 """
                 UPDATE activities
-                SET exit_code = ?, duration_ms = ?, trace_overhead_ms = ?, ended_ns = ?
+                SET exit_code = ?, duration_ms = ?, trace_overhead_ms = ?, ended_ns = ?, read_evidence = ?
                 WHERE act_id = ?
                 """,
-                (eff_exit_code, eff_duration_ms, eff_overhead_ms, ended_ns, scope.act_id),
+                (eff_exit_code, eff_duration_ms, eff_overhead_ms, ended_ns, act_read_evidence, scope.act_id),
             )
+            if observation_db_rows:
+                self.store.db.executemany(
+                    """
+                    INSERT OR IGNORE INTO pf_activity_read_observations(
+                        act_id, path, kind, version, first_ts_ns
+                    ) VALUES(?, ?, ?, ?, ?)
+                    """,
+                    observation_db_rows,
+                )
             if backfill_writes:
                 self.store.db.executemany(
                     "INSERT OR IGNORE INTO pf_activity_writes(act_id, path, version) VALUES(?, ?, ?)",
@@ -2145,6 +2247,8 @@ class ActivityRecorder:
             warnings=observation.warnings if observation is not None else (),
             test_result=parsed_test,
             resolved_read_paths=tuple(sorted(resolved_read_targets)),
+            read_evidence=act_read_evidence,
+            read_observations=tuple(observation_refs),
         )
 
     @contextmanager
@@ -2206,6 +2310,50 @@ def _load_activity_edges(store: Store, table: str, act_id: str) -> tuple[Activit
     return tuple(refs)
 
 
+def _load_read_observations(store: Store, act_id: str) -> tuple[ActivityReadObservation, ...]:
+    exists = store.db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pf_activity_read_observations'"
+    ).fetchone()
+    if exists is None:
+        return ()
+    v_cols = store.version_handle_cols("v")
+    rows = store.db.execute(
+        f"""
+        SELECT o.path, o.kind, o.version AS version_id, o.first_ts_ns, v.version, {v_cols}
+        FROM pf_activity_read_observations o
+        LEFT JOIN versions v ON v.id = o.version
+        WHERE o.act_id = ?
+        ORDER BY o.path ASC, o.kind ASC
+        """,
+        (act_id,),
+    ).fetchall()
+    out: list[ActivityReadObservation] = []
+    for r in rows:
+        handle: str | None = None
+        if r["version_id"] is not None and r["version"] is not None:
+            disp_ver, is_draft = store.resolve_row_display_version(r)
+            handle = format_version_handle(str(r["path"]), disp_ver, is_draft=is_draft)
+        out.append(
+            ActivityReadObservation(
+                path=str(r["path"]),
+                kind=str(r["kind"]),
+                version_id=int(r["version_id"]) if r["version_id"] is not None else None,
+                handle=handle,
+                first_ts_ns=int(r["first_ts_ns"]) if r["first_ts_ns"] is not None else None,
+            )
+        )
+    return tuple(out)
+
+
+def _row_read_evidence(row: sqlite3.Row, reads: tuple[ActivityFileRef, ...]) -> str | None:
+    """Persisted tag; NULL rows that carry reads predate TB4-R3-7.7 and used legacy open semantics."""
+    keys = row.keys()
+    raw = row["read_evidence"] if "read_evidence" in keys else None
+    if raw is not None:
+        return str(raw)
+    return str(ReadEvidence.LEGACY_OPEN) if reads else None
+
+
 def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
     """Load a single persisted `ActivityRecord` with its read/write version edges."""
     with store.read_transaction():
@@ -2215,6 +2363,7 @@ def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
         reads = _load_activity_edges(store, "pf_activity_reads", act_id)
         writes = _load_activity_edges(store, "pf_activity_writes", act_id)
         test_res = store.get_activity_test_cases(act_id)
+        read_obs = _load_read_observations(store, act_id)
     return ActivityRecord(
         act_id=str(row["act_id"]),
         session_id=str(row["session_id"]),
@@ -2227,6 +2376,8 @@ def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
         reads=reads,
         writes=writes,
         test_result=test_res,
+        read_evidence=_row_read_evidence(row, reads),
+        read_observations=read_obs,
     )
 
 
@@ -2276,6 +2427,8 @@ def list_activities(
                     reads=reads,
                     writes=writes,
                     test_result=test_res,
+                    read_evidence=_row_read_evidence(row, reads),
+                    read_observations=_load_read_observations(store, aid),
                 )
             )
     return result

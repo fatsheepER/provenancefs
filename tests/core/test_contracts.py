@@ -8,6 +8,7 @@ import pytest
 
 from pf_core.contracts import (
     MAX_AT_BASE_STDIN_BYTES,
+    PF_TRACE_LEGACY_SCHEMA_VERSION,
     PF_TRACE_SCHEMA_VERSION,
     RPC_SCHEMA_VERSION,
     AccessMode,
@@ -205,10 +206,43 @@ def test_trace_event_frames_round_trip_and_validation() -> None:
         assert line.endswith("\n")
         roundtrip = TraceEventFrame.from_jsonl(line)
         assert roundtrip == ev
+        # Python-built frames without an explicit schema are legacy open-semantics frames.
+        assert roundtrip.schema_version == PF_TRACE_LEGACY_SCHEMA_VERSION
+
+    v3_frames = [
+        TraceEventFrame(
+            kind=TraceEventKind.READ,
+            ts_ns=5_000,
+            pid=102,
+            syscall="pread64",
+            path="/app/cfg.txt",
+            extra={"open_id": 7, "fd": 3, "result": "data", "bytes": 12},
+            schema_version=PF_TRACE_SCHEMA_VERSION,
+        ),
+        TraceEventFrame(
+            kind=TraceEventKind.MAP,
+            ts_ns=6_000,
+            pid=102,
+            syscall="mmap",
+            path="/app/cfg.txt",
+            extra={"open_id": 7, "fd": 3, "prot": 1, "map_flags": 2},
+            schema_version=PF_TRACE_SCHEMA_VERSION,
+        ),
+    ]
+    for ev in v3_frames:
+        roundtrip = TraceEventFrame.from_jsonl(ev.to_jsonl())
+        assert roundtrip == ev
         assert roundtrip.schema_version == PF_TRACE_SCHEMA_VERSION
+    # A JSONL line without `schema_version` is a legacy frame.
+    legacy_line = '{"kind":"proc_exit","ts_ns":1,"pid":2}'
+    assert TraceEventFrame.from_jsonl(legacy_line).schema_version == PF_TRACE_LEGACY_SCHEMA_VERSION
 
     with pytest.raises(ValueError):
         TraceEventFrame(kind=TraceEventKind.OPEN, ts_ns=1, pid=10)
+    with pytest.raises(ValueError):
+        TraceEventFrame(kind=TraceEventKind.READ, ts_ns=1, pid=10)
+    with pytest.raises(ValueError):
+        TraceEventFrame(kind=TraceEventKind.MAP, ts_ns=1, pid=10)
     with pytest.raises(ValueError):
         TraceEventFrame(kind=TraceEventKind.RENAME, ts_ns=1, pid=10, path="/app/a")
     with pytest.raises(ValueError):
