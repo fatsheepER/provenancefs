@@ -1824,7 +1824,15 @@ class PFRuntime:
                         trunk_advanced=overlay.trunk_advanced,
                     )
 
-                if overlay.trunk_advanced:
+                need_session_sync = bool(overlay.trunk_advanced)
+                if not need_session_sync and overlay.publication_after is not None:
+                    behind_row = store.db.execute(
+                        "SELECT 1 FROM sessions WHERE status = 'active' AND basis < ? LIMIT 1",
+                        (int(overlay.publication_after),),
+                    ).fetchone()
+                    need_session_sync = behind_row is not None
+
+                if need_session_sync:
                     active_sessions = [
                         str(r[0])
                         for r in store.db.execute(
@@ -1841,7 +1849,7 @@ class PFRuntime:
                                 force_paths=(),
                                 boundary=None,
                             )
-                        if sync_res.state == "synced" and not sync_res.conflicts:
+                        if sync_res.state in ("synced", "up_to_date") and not sync_res.conflicts:
                             synced.append(sid)
                         else:
                             unsynced.append(sid)

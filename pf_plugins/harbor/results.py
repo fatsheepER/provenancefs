@@ -317,6 +317,73 @@ def parse_step_detail(log_dir: Path, *, step_name: str | None = None) -> dict[st
     return parsed
 
 
+def parse_breakdown_json(log_dir: Path) -> dict[str, Any] | None:
+    """Optionally parse Multi-step-SWE diagnostic `breakdown.json` in `log_dir`.
+
+    Produces a compact diagnostic summary without ever altering primary reward scoring.
+    """
+    breakdown_path = log_dir / "breakdown.json"
+    if not breakdown_path.is_file():
+        return None
+    try:
+        data = json.loads(breakdown_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    parsed: dict[str, Any] = {"file": breakdown_path.name}
+    reward_val = _try_parse_float(data.get("reward"))
+    if reward_val is not None:
+        parsed["reward"] = reward_val
+
+    families = data.get("families")
+    if isinstance(families, dict):
+        compact_families: dict[str, Any] = {}
+        for k in sorted(families):
+            v = families[k]
+            if isinstance(v, (int, float, bool, str)) or v is None:
+                compact_families[str(k)] = v
+        if compact_families:
+            parsed["families"] = compact_families
+
+    recorded = data.get("recorded")
+    if isinstance(recorded, dict):
+        compact_rec: dict[str, Any] = {}
+        rec_score = _try_parse_float(recorded.get("score"))
+        if rec_score is not None:
+            compact_rec["score"] = rec_score
+        rec_passed = _try_parse_int(recorded.get("passed"))
+        if rec_passed is not None:
+            compact_rec["passed"] = rec_passed
+        rec_total = _try_parse_int(recorded.get("total"))
+        if rec_total is not None:
+            compact_rec["total"] = rec_total
+        retried = recorded.get("retried")
+        if isinstance(retried, list):
+            compact_rec["retried_count"] = len(retried)
+        retry_survived = recorded.get("retry_survived")
+        if isinstance(retry_survived, list):
+            compact_rec["retry_survived_count"] = len(retry_survived)
+        failures = recorded.get("failures")
+        if isinstance(failures, list):
+            compact_rec["failures_count"] = len(failures)
+        if compact_rec:
+            parsed["recorded"] = compact_rec
+
+    inputs = data.get("inputs")
+    if isinstance(inputs, dict):
+        compact_inputs: dict[str, Any] = {}
+        for k in sorted(inputs):
+            v = inputs[k]
+            if isinstance(v, (int, float, bool, str)) or v is None:
+                compact_inputs[str(k)] = v
+        if compact_inputs:
+            parsed["inputs"] = compact_inputs
+
+    return parsed
+
+
 def parse_verifier_logs(
     log_dir: Path,
     *,
@@ -356,6 +423,10 @@ def parse_verifier_logs(
     step_detail = parse_step_detail(log_dir, step_name=step_name)
     if step_detail is not None:
         reward_details["step_detail"] = step_detail
+
+    breakdown = parse_breakdown_json(log_dir)
+    if breakdown is not None:
+        reward_details["breakdown"] = breakdown
 
     passed, failed, skipped, pending, other, total, tests = _parse_ctrf(log_dir)
 

@@ -35,6 +35,7 @@ from pf_runner.contracts import (
     RUN_STATE_FILENAME,
     Arm,
     BoardProtocol,
+    DuplicateRunnerError,
     RunKind,
     RunMode,
     RunStatus,
@@ -1289,44 +1290,60 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.max_steps is not None
             else (_parse_optional_positive_int(saved_cfg.get("max_steps")) if is_resume else None)
         )
-        single_res = run_single_agent(
-            task_dir=task_dir,
-            arm=arm,
-            run_dir=run_dir,
-            run_id=run_id,
-            model=common.provider.model,
-            provider=common.provider,
-            reasoning_effort=common.provider.reasoning_effort,
-            reasoning_summary=common.provider.reasoning_summary,
-            compact_threshold_tokens=common.compact_threshold_tokens,
-            compact_tail_tokens=common.compact_tail_tokens,
-            wall_timeout_sec=common.wall_timeout_sec,
-            max_total_tokens=common.max_total_tokens,
-            max_request_seconds=common.provider.max_request_seconds,
-            network_policy=common.network_policy,
-            allow_internet=common.allow_internet,
-            verifier_allow_internet=common.verifier_allow_internet,
-            host_user_fallback=common.host_user_fallback,
-            host_task_policy_path=common.policy_path,
-            native_bin_dir=native_bin_dir,
-            skip_verifier=args.skip_verifier,
-            resume=is_resume,
-            acknowledge_uncertain=is_resume,
-            tasks_root=tasks_root,
-            repo_root=repo_meta.repo_root,
-            git_commit_short=repo_meta.git_commit_short,
-            git_dirty=repo_meta.git_dirty,
-            comparison_unit_id=comparison_unit_id,
-            model_batch_id=model_batch_id,
-            order_seed=order_seed,
-            order_slot=order_slot,
-            run_kind=run_kind,
-            repeat_idx=repeat_idx,
-            parent_unit_id=parent_unit_id,
-            step_index=step_index,
-            step_name=step_name,
-            max_steps=max_steps,
-        )
+        try:
+            single_res = run_single_agent(
+                task_dir=task_dir,
+                arm=arm,
+                run_dir=run_dir,
+                run_id=run_id,
+                model=common.provider.model,
+                provider=common.provider,
+                reasoning_effort=common.provider.reasoning_effort,
+                reasoning_summary=common.provider.reasoning_summary,
+                compact_threshold_tokens=common.compact_threshold_tokens,
+                compact_tail_tokens=common.compact_tail_tokens,
+                wall_timeout_sec=common.wall_timeout_sec,
+                max_total_tokens=common.max_total_tokens,
+                max_request_seconds=common.provider.max_request_seconds,
+                network_policy=common.network_policy,
+                allow_internet=common.allow_internet,
+                verifier_allow_internet=common.verifier_allow_internet,
+                host_user_fallback=common.host_user_fallback,
+                host_task_policy_path=common.policy_path,
+                native_bin_dir=native_bin_dir,
+                skip_verifier=args.skip_verifier,
+                resume=is_resume,
+                acknowledge_uncertain=is_resume,
+                tasks_root=tasks_root,
+                repo_root=repo_meta.repo_root,
+                git_commit_short=repo_meta.git_commit_short,
+                git_dirty=repo_meta.git_dirty,
+                comparison_unit_id=comparison_unit_id,
+                model_batch_id=model_batch_id,
+                order_seed=order_seed,
+                order_slot=order_slot,
+                run_kind=run_kind,
+                repeat_idx=repeat_idx,
+                parent_unit_id=parent_unit_id,
+                step_index=step_index,
+                step_name=step_name,
+                max_steps=max_steps,
+            )
+        except DuplicateRunnerError as exc:
+            logger.error("%s", exc)
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            if args.json:
+                _print_json_payload(
+                    {
+                        "error": "duplicate_runner",
+                        "message": str(exc),
+                        "run_dir": str(exc.run_dir),
+                        "lock_path": str(exc.lock_path),
+                        "holder": exc.holder,
+                    },
+                    compact=True,
+                )
+            return 3
         out_payload: dict[str, Any] = {
             "mode": str(RunMode.SINGLE),
             "run_id": single_res.run_state.run_id,
@@ -1514,7 +1531,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if max_steps is not None or "max_steps" in RunConfig.__dataclass_fields__:
         cfg_kwargs["max_steps"] = max_steps
     cfg = RunConfig(**cfg_kwargs)
-    result = run_multi_worker(cfg)
+    try:
+        result = run_multi_worker(cfg)
+    except DuplicateRunnerError as exc:
+        logger.error("%s", exc)
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        if args.json:
+            _print_json_payload(
+                {
+                    "error": "duplicate_runner",
+                    "message": str(exc),
+                    "run_dir": str(exc.run_dir),
+                    "lock_path": str(exc.lock_path),
+                    "holder": exc.holder,
+                },
+                compact=True,
+            )
+        return 3
 
     out_payload = {
         "run_id": result.run_state.run_id,

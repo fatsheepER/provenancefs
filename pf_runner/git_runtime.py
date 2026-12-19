@@ -2019,6 +2019,8 @@ class GitRuntime:
                         )
 
                     status_proc = _run_host_git(["status", "--porcelain"], cwd=tmp_dir)
+                    step_commit_subject = f"step({step.index}): overlay workdir for {step.name}"
+                    already_committed_overlay = False
                     if status_proc.stdout.strip():
                         step_env = _worker_git_env("harbor-step")
                         _run_host_git(["add", "-A"], cwd=tmp_dir, env=step_env)
@@ -2027,13 +2029,21 @@ class GitRuntime:
                                 "commit",
                                 "--quiet",
                                 "-m",
-                                f"step({step.index}): overlay workdir for {step.name}",
+                                step_commit_subject,
                             ],
                             cwd=tmp_dir,
                             env=step_env,
                         )
                         _run_host_git(["push", "--quiet", "origin", "main"], cwd=tmp_dir, env=step_env)
                         trunk_advanced = True
+                    else:
+                        head_subj_proc = _run_host_git(
+                            ["log", "-n", "1", "--format=%s", "HEAD"],
+                            cwd=tmp_dir,
+                            check=False,
+                        )
+                        if head_subj_proc.returncode == 0 and head_subj_proc.stdout.strip() == step_commit_subject:
+                            already_committed_overlay = True
 
                 trunk_after = self.current_trunk_version() or trunk_before
                 if trunk_after != trunk_before:
@@ -2041,7 +2051,7 @@ class GitRuntime:
 
                 synced: list[str] = []
                 unsynced: list[str] = []
-                if trunk_advanced and self.worktrees_repo_dir.is_dir():
+                if (trunk_advanced or already_committed_overlay) and self.worktrees_repo_dir.is_dir():
                     _run_host_git(["fetch", "--quiet", "origin"], cwd=self.worktrees_repo_dir)
 
                     worker_wt_map: dict[str, Path] = {}

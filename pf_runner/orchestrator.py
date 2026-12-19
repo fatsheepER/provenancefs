@@ -92,6 +92,7 @@ from pf_runner.contracts import (
     RunMode,
     RunState,
     RunStatus,
+    StepPhase,
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
@@ -136,8 +137,16 @@ from pf_runner.level1_prompts import (
     build_pinned_step_context,
     build_pinned_task_context,
 )
-from pf_runner.metrics import write_summary_metrics
+from pf_runner.metrics import collect_step_accounting, write_summary_metrics
 from pf_runner.pf_runtime import PFRuntime
+from pf_runner.run_lock import (
+    ChainStateStore,
+    RunDirLock,
+    atomic_swap_export_dir,
+    cleanup_stale_export_staging,
+    make_export_staging_dir,
+    upsert_step_result,
+)
 from pf_runner.trunk_gate import diff_workspace_manifests
 
 _HOST_LOOP_RUN_SESSION = run_session
@@ -1302,6 +1311,9 @@ class MultiWorkerOrchestrator:
         self._multi_step_reward_strategy: str = "mean"
         self._multi_step_active_step: MultiStepSpec | None = None
         self._multi_step_completed_steps: int | None = None
+        self._step_phase: str | None = None
+        self._step_phase_started_at: str | None = None
+        self._chain_state: ChainStateStore | None = None
         self._pinned_single_step: MultiStepSpec | None = None
         self._started_at: str = utc_now_iso()
         self._accumulated_wall_ms: int = 0
@@ -1826,9 +1838,13 @@ class MultiWorkerOrchestrator:
         }
         if self._multi_step_chain_mode:
             extra_kwargs["total_steps"] = len(self._multi_step_all_steps)
+            extra_kwargs["selected_steps"] = len(self._multi_step_selected_steps)
             extra_kwargs["completed_steps"] = (
                 self._multi_step_completed_steps if self._multi_step_completed_steps is not None else 0
             )
+            if self._step_phase is not None:
+                extra_kwargs["step_phase"] = self._step_phase
+                extra_kwargs["step_phase_started_at"] = self._step_phase_started_at
         if self._effective_protocol == BoardProtocol.FREE_COLLAB:
             extra_kwargs["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
             if free_meta is not None:
@@ -1961,6 +1977,9 @@ class MultiWorkerOrchestrator:
             cfg_payload["completed_steps"] = (
                 self._multi_step_completed_steps if self._multi_step_completed_steps is not None else 0
             )
+            if self._step_phase is not None:
+                cfg_payload["step_phase"] = self._step_phase
+                cfg_payload["step_phase_started_at"] = self._step_phase_started_at
             cfg_payload["max_steps"] = (
                 self.config.max_steps
                 if self.config.max_steps is not None
@@ -2965,13 +2984,14 @@ class MultiWorkerOrchestrator:
             expected_task_id = f"step:{step_spec.index}:{step_spec.name}" if step_spec is not None else None
             already_received_step_prompt = False
             if resuming_active_step and session_db.is_file() and session_db.stat().st_size > 0:
-                already_received_step_prompt = bool(
-                    (step_opened_seq > 0 and board.has_acked_event(worker_id, step_opened_seq))
-                    or (
-                        expected_task_id is not None
-                        and _read_saved_session_task_id(session_db) == expected_task_id
-                    )
-                )
+                saved_tid = _read_saved_session_task_id(session_db)
+                has_acked_open = bool(step_opened_seq > 0 and board.has_acked_event(worker_id, step_opened_seq))
+                has_saved_tid = bool(expected_task_id is not None and saved_tid == expected_task_id)
+                if has_saved_tid and step_opened_seq > 0 and not has_acked_open:
+                    with contextlib.suppress(Exception):
+                        board.acknowledge_events(worker_id, (int(step_opened_seq),))
+                        has_acked_open = True
+                already_received_step_prompt = bool(has_acked_open or has_saved_tid)
             if already_received_step_prompt:
                 has_saved_session = True
                 saved_session_phase = _read_saved_session_phase(session_db)
@@ -3426,6 +3446,8 @@ class MultiWorkerOrchestrator:
                 }
                 if step_spec is not None and _callable_accepts_kwarg(run_session, "task_id"):
                     session_kwargs["task_id"] = f"step:{step_spec.index}:{step_spec.name}"
+                if step_spec is not None and _callable_accepts_kwarg(run_session, "step_index"):
+                    session_kwargs["step_index"] = int(step_spec.index)
                 if pinned_ctx is not None and _callable_accepts_kwarg(run_session, "pinned_task_context"):
                     session_kwargs["pinned_task_context"] = pinned_ctx
                 if _callable_accepts_kwarg(run_session, "on_progress"):
@@ -4272,6 +4294,33 @@ class MultiWorkerOrchestrator:
         for wid in self.worker_ids:
             _checkpoint_sqlite_wal(self.run_dir / WORKERS_DIRNAME / wid / SESSION_DB_FILENAME)
 
+    def _set_step_phase(
+        self,
+        phase: StepPhase | str,
+        *,
+        step: MultiStepSpec | None = None,
+        persist_run_state: bool = True,
+        run_status: RunStatus = RunStatus.RUNNING,
+        reset_timestamp: bool = True,
+    ) -> None:
+        if not self._multi_step_chain_mode:
+            return
+        active_step = step if step is not None else self._multi_step_active_step
+        if self._chain_state is not None:
+            phase_str, phase_ts = self._chain_state.set_phase(
+                phase,
+                step_index=(active_step.index if active_step is not None else None),
+                step_name=(active_step.name if active_step is not None else None),
+                reset_timestamp=reset_timestamp,
+            )
+        else:
+            phase_str = str(phase)
+            phase_ts = utc_now_iso()
+        self._step_phase = phase_str
+        self._step_phase_started_at = phase_ts
+        if persist_run_state:
+            self._persist_state(status=run_status)
+
     def _write_chain_report(
         self,
         step_results: Sequence[Mapping[str, Any]],
@@ -4309,7 +4358,16 @@ class MultiWorkerOrchestrator:
         workdir_overlay: dict[str, Any] | None = None,
         is_finalized_normally: bool = True,
     ) -> tuple[dict[str, Any], VerificationResult | None, bool, Path | None, dict[str, Any] | None]:
-        """Export and verify a single step while runtime may remain open and trunk stays frozen."""
+        """Export and verify a single step while runtime may remain open and trunk stays frozen.
+
+        Crash-resilient across all 5 post-work boundaries:
+        - Window 1 (before export): stages fresh export, swaps atomically, grades.
+        - Window 2 (dirty/partial export): cleans `.workspace.tmp.*`, re-exports cleanly.
+        - Window 3 (after export, before grading): verifies manifest digest & reuses snapshot.
+        - Window 4 (during grading): cleans partial logs, re-runs verifier on verified snapshot.
+        - Window 5 (after `verification.json`, before `chain_report.json`): loads saved verdict
+          without re-exporting or re-running the verifier.
+        """
         assert isinstance(self._board, FreeCollabBoardService)
         assert self._runtime is not None
 
@@ -4323,6 +4381,7 @@ class MultiWorkerOrchestrator:
         step_ver_json_path = step_verifier_root / "verification.json"
         step_export_dir.parent.mkdir(parents=True, exist_ok=True)
         step_logs_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_stale_export_staging(step_root)
 
         bs_fin = self._board.summary()
         fin_ep = (
@@ -4349,102 +4408,203 @@ class MultiWorkerOrchestrator:
             or (bs_fin.finalized_by or None)
         )
 
-        if fin_ep is not None:
-            self._board.record_export_state(fin_ep.epoch, export_state="exporting")
+        cs_entry = self._chain_state.get_step(step.index) if self._chain_state is not None else {}
+        saved_lifecycle = str(cs_entry.get("lifecycle") or "")
+        saved_export_digest = str(cs_entry.get("export_manifest_digest") or "")
+        if workdir_overlay is None and isinstance(cs_entry.get("workdir_overlay"), dict):
+            workdir_overlay = dict(cs_entry["workdir_overlay"])
 
-        if (
-            is_finalized_normally
-            and expected_ver
-            and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version")
-        ):
-            self._runtime.export_trunk(step_export_dir, expected_version=expected_ver)
-        else:
-            self._runtime.export_trunk(step_export_dir)
-
-        export_digest = compute_workspace_manifest_digest(step_export_dir) or ""
         review_digest = fin_ep.review_manifest_digest if fin_ep is not None else ""
-        manifest_mismatch = bool(
-            is_finalized_normally
-            and fin_ep is not None
-            and review_digest
-            and export_digest != review_digest
+        # Never reuse a provisional cap_reached export/verdict when resuming into a freshly finalized step.
+        allow_saved_reuse = bool(
+            self.config.resume and (cap_reached or saved_lifecycle != "cap_reached_reported")
         )
 
-        if manifest_mismatch:
-            assert fin_ep is not None
-            self._board.record_export_state(
-                fin_ep.epoch,
-                export_state="manifest_mismatch",
-                export_manifest_digest=export_digest,
+        # Window 5: Check for an already-completed atomic `verification.json` FIRST.
+        reused_verification: VerificationResult | None = None
+        if allow_saved_reuse and (not self.config.skip_verifier) and step_ver_json_path.is_file():
+            raw_ver_doc: dict[str, Any] | None = None
+            with contextlib.suppress(OSError, ValueError):
+                parsed_v = json.loads(step_ver_json_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_v, dict):
+                    raw_ver_doc = parsed_v
+            saved_was_cap = bool(
+                isinstance(raw_ver_doc, dict)
+                and isinstance(raw_ver_doc.get("outcome_metrics"), dict)
+                and raw_ver_doc["outcome_metrics"].get("cap_reached")
             )
-            diffs: list[dict[str, Any]] = []
-            host_review_dir: Path | None = None
-            if callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
-                cand = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
-                if isinstance(cand, Path) and cand.is_dir():
-                    host_review_dir = cand
-                    diffs = diff_workspace_manifests(host_review_dir, step_export_dir)
-            mismatch_payload = {
-                "epoch": fin_ep.epoch,
-                "step_index": step.index,
-                "step_name": step.name,
-                "bound_trunk_version": fin_ep.bound_trunk_version,
-                "review_dir": str(host_review_dir) if host_review_dir is not None else fin_ep.review_dir,
-                "export_dir": str(step_export_dir),
-                "review_manifest_digest": review_digest,
-                "export_manifest_digest": export_digest,
-                "diffs": diffs,
-            }
-            mismatch_json = json.dumps(mismatch_payload, indent=2, ensure_ascii=False) + "\n"
-            _atomic_write_text(step_verifier_root / "export_manifest_mismatch.json", mismatch_json)
-            _atomic_write_text(self.run_dir / VERIFIER_DIRNAME / "export_manifest_mismatch.json", mismatch_json)
-            warn = IntegrityWarning(
-                code="export_manifest_mismatch",
-                message=(
-                    f"Exported trunk manifest ({export_digest}) did not match confirmed review "
-                    f"snapshot manifest ({review_digest}) for step {step.name} epoch {fin_ep.epoch} "
-                    f"({fin_ep.bound_trunk_version}); preserved evidence and refused grading."
-                ),
-                expected=review_digest,
-                actual=export_digest,
-            )
-            _emit_warnings([warn])
-            self._merge_warnings([warn])
-            step_record = {
-                "step_index": step.index,
-                "step_name": step.name,
-                "status": "failed",
-                "reward": None,
-                "verified": False,
-                "passed": False,
-                "cap_reached": bool(cap_reached),
-                "min_reward": step.min_reward,
-                "min_reward_failed": False,
-                "manifest_digest": export_digest,
-                "export_dir": str(step_export_dir),
-                "verification_path": None,
-                "duration_ms": 0,
-                "agent_wall_clock_ms": int(step_agent_wall_ms),
-                "trunk_version": expected_ver or None,
-                "acceptance_epoch": acceptance_epoch,
-                "finalized_by": finalized_by,
-                "workdir_overlay": workdir_overlay,
-                "reward_details": {},
-                "ctrf_passed": 0,
-                "ctrf_failed": 0,
-                "ctrf_skipped": 0,
-                "ctrf_total": 0,
-            }
-            return step_record, None, True, step_export_dir, None
+            if raw_ver_doc is not None and not (saved_was_cap and not cap_reached):
+                cand_ver = _load_saved_verification(
+                    step_ver_json_path,
+                    expected_step_name=step.name,
+                    require_meta=False,
+                )
+                if cand_ver is not None:
+                    reused_verification = cand_ver
 
-        if fin_ep is not None:
-            self._board.record_export_state(
-                fin_ep.epoch,
-                export_state="exported",
-                export_manifest_digest=export_digest,
-            )
+        # Determine whether existing `steps/<step>/workspace` is a verified clean export (Window 3/4/5).
+        export_digest = ""
+        reused_export = False
+        if allow_saved_reuse and step_export_dir.is_dir():
+            live_digest = compute_workspace_manifest_digest(step_export_dir) or ""
+            if reused_verification is not None:
+                export_digest = saved_export_digest or live_digest
+                reused_export = True
+            elif (
+                saved_lifecycle in ("exported", "verifying", "verified", "reported")
+                and saved_export_digest
+                and live_digest == saved_export_digest
+                and (not review_digest or live_digest == review_digest)
+            ):
+                export_digest = live_digest
+                reused_export = True
 
-        verification: VerificationResult | None = None
+        if not reused_export:
+            if self._chain_state is not None:
+                self._chain_state.update_step(
+                    step.index,
+                    step_name=step.name,
+                    lifecycle="exporting",
+                    export_dir=str(step_export_dir),
+                    trunk_version=expected_ver or None,
+                    acceptance_epoch=acceptance_epoch,
+                    finalized_by=finalized_by,
+                )
+            if fin_ep is not None:
+                self._board.record_export_state(fin_ep.epoch, export_state="exporting")
+
+            staging_dir = make_export_staging_dir(step_root)
+            try:
+                if (
+                    is_finalized_normally
+                    and expected_ver
+                    and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version")
+                ):
+                    self._runtime.export_trunk(staging_dir, expected_version=expected_ver)
+                else:
+                    self._runtime.export_trunk(staging_dir)
+
+                export_digest = compute_workspace_manifest_digest(staging_dir) or ""
+                manifest_mismatch = bool(
+                    is_finalized_normally
+                    and fin_ep is not None
+                    and review_digest
+                    and export_digest != review_digest
+                )
+
+                if manifest_mismatch:
+                    assert fin_ep is not None
+                    atomic_swap_export_dir(staging_dir, step_export_dir)
+                    self._board.record_export_state(
+                        fin_ep.epoch,
+                        export_state="manifest_mismatch",
+                        export_manifest_digest=export_digest,
+                    )
+                    if self._chain_state is not None:
+                        self._chain_state.update_step(
+                            step.index,
+                            step_name=step.name,
+                            lifecycle="manifest_mismatch",
+                            export_manifest_digest=export_digest,
+                        )
+                    diffs: list[dict[str, Any]] = []
+                    host_review_dir: Path | None = None
+                    if callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
+                        cand = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
+                        if isinstance(cand, Path) and cand.is_dir():
+                            host_review_dir = cand
+                            diffs = diff_workspace_manifests(host_review_dir, step_export_dir)
+                    mismatch_payload = {
+                        "epoch": fin_ep.epoch,
+                        "step_index": step.index,
+                        "step_name": step.name,
+                        "bound_trunk_version": fin_ep.bound_trunk_version,
+                        "review_dir": str(host_review_dir) if host_review_dir is not None else fin_ep.review_dir,
+                        "export_dir": str(step_export_dir),
+                        "review_manifest_digest": review_digest,
+                        "export_manifest_digest": export_digest,
+                        "diffs": diffs,
+                    }
+                    mismatch_json = json.dumps(mismatch_payload, indent=2, ensure_ascii=False) + "\n"
+                    _atomic_write_text(step_verifier_root / "export_manifest_mismatch.json", mismatch_json)
+                    _atomic_write_text(self.run_dir / VERIFIER_DIRNAME / "export_manifest_mismatch.json", mismatch_json)
+                    warn = IntegrityWarning(
+                        code="export_manifest_mismatch",
+                        message=(
+                            f"Exported trunk manifest ({export_digest}) did not match confirmed review "
+                            f"snapshot manifest ({review_digest}) for step {step.name} epoch {fin_ep.epoch} "
+                            f"({fin_ep.bound_trunk_version}); preserved evidence and refused grading."
+                        ),
+                        expected=review_digest,
+                        actual=export_digest,
+                    )
+                    _emit_warnings([warn])
+                    self._merge_warnings([warn])
+                    wm_start = cs_entry.get("watermarks_start") if isinstance(cs_entry, dict) else None
+                    wm_end = cs_entry.get("watermarks_end") if isinstance(cs_entry, dict) else None
+                    acc = collect_step_accounting(
+                        self.run_dir,
+                        arm=self.config.arm,
+                        workers_count=self.config.workers_count,
+                        expected_worker_ids=self.worker_ids,
+                        step_index=step.index,
+                        step_name=step.name,
+                        agent_wall_clock_ms=step_agent_wall_ms,
+                        verifier_duration_ms=0,
+                        watermarks_start=wm_start,
+                        watermarks_end=wm_end,
+                    )
+                    step_record = {
+                        "step_index": step.index,
+                        "step_name": step.name,
+                        "status": "failed",
+                        "reward": None,
+                        "verified": False,
+                        "passed": False,
+                        "cap_reached": bool(cap_reached),
+                        "min_reward": step.min_reward,
+                        "min_reward_failed": False,
+                        "manifest_digest": export_digest,
+                        "export_dir": str(step_export_dir),
+                        "verification_path": None,
+                        "duration_ms": 0,
+                        "agent_wall_clock_ms": int(step_agent_wall_ms),
+                        "trunk_version": expected_ver or None,
+                        "acceptance_epoch": acceptance_epoch,
+                        "finalized_by": finalized_by,
+                        "workdir_overlay": workdir_overlay,
+                        "reward_details": {},
+                        "ctrf_passed": 0,
+                        "ctrf_failed": 0,
+                        "ctrf_skipped": 0,
+                        "ctrf_total": 0,
+                        "cost_timing": acc["cost_timing"],
+                        "collaboration": acc["collaboration"],
+                        "per_worker": acc["per_worker"],
+                    }
+                    return step_record, None, True, step_export_dir, None
+
+                atomic_swap_export_dir(staging_dir, step_export_dir)
+            except BaseException:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                raise
+
+            if fin_ep is not None:
+                self._board.record_export_state(
+                    fin_ep.epoch,
+                    export_state="exported",
+                    export_manifest_digest=export_digest,
+                )
+            if self._chain_state is not None:
+                self._chain_state.update_step(
+                    step.index,
+                    step_name=step.name,
+                    lifecycle="exported",
+                    export_dir=str(step_export_dir),
+                    export_manifest_digest=export_digest,
+                )
+
+        verification: VerificationResult | None = reused_verification
         finalized_meta: dict[str, Any] | None = None
         if fin_ep is not None:
             finalized_meta = {
@@ -4456,29 +4616,51 @@ class MultiWorkerOrchestrator:
             }
 
         if not self.config.skip_verifier:
-            verification = self._call_verify_workspace(
-                step_export_dir,
-                log_dir=step_logs_dir,
-                step_name=step.name,
-            )
-            ver_payload: dict[str, Any] = {
-                "step_index": step.index,
-                "step_name": step.name,
-                "verification": verification.to_dict(),
-                "outcome_metrics": verification.to_outcome_metrics(
-                    cap_reached=cap_reached
-                ).to_dict(),
-            }
-            if finalized_meta is not None:
-                ver_payload["finalized_meta"] = finalized_meta
-            _atomic_write_text(
-                step_ver_json_path,
-                json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
-            )
+            if verification is None:
+                if self._chain_state is not None:
+                    self._chain_state.update_step(
+                        step.index,
+                        step_name=step.name,
+                        lifecycle="verifying",
+                        export_manifest_digest=export_digest,
+                    )
+                # Clean any partial logs from a crashed verifier attempt before re-running.
+                if step_logs_dir.is_dir():
+                    shutil.rmtree(step_logs_dir, ignore_errors=True)
+                step_logs_dir.mkdir(parents=True, exist_ok=True)
+                verification = self._call_verify_workspace(
+                    step_export_dir,
+                    log_dir=step_logs_dir,
+                    step_name=step.name,
+                )
+                ver_payload: dict[str, Any] = {
+                    "step_index": step.index,
+                    "step_name": step.name,
+                    "manifest_digest": export_digest,
+                    "export_dir": str(step_export_dir),
+                    "verification": verification.to_dict(),
+                    "outcome_metrics": verification.to_outcome_metrics(
+                        cap_reached=cap_reached
+                    ).to_dict(),
+                }
+                if finalized_meta is not None:
+                    ver_payload["finalized_meta"] = finalized_meta
+                _atomic_write_text(
+                    step_ver_json_path,
+                    json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                )
             if fin_ep is not None:
                 self._board.record_export_state(
                     fin_ep.epoch,
                     export_state="verified",
+                    export_manifest_digest=export_digest,
+                )
+            if self._chain_state is not None:
+                self._chain_state.update_step(
+                    step.index,
+                    step_name=step.name,
+                    lifecycle="verified",
+                    verification_path=str(step_ver_json_path),
                     export_manifest_digest=export_digest,
                 )
 
@@ -4506,7 +4688,24 @@ class MultiWorkerOrchestrator:
         else:
             step_status = "completed"
 
-        step_record = {
+        cs_latest = self._chain_state.get_step(step.index) if self._chain_state is not None else {}
+        wm_start = cs_latest.get("watermarks_start") if isinstance(cs_latest, dict) else None
+        wm_end = cs_latest.get("watermarks_end") if isinstance(cs_latest, dict) else None
+        verifier_dur_ms = int(verification.duration_ms) if verification is not None else 0
+        acc = collect_step_accounting(
+            self.run_dir,
+            arm=self.config.arm,
+            workers_count=self.config.workers_count,
+            expected_worker_ids=self.worker_ids,
+            step_index=step.index,
+            step_name=step.name,
+            agent_wall_clock_ms=step_agent_wall_ms,
+            verifier_duration_ms=verifier_dur_ms,
+            watermarks_start=wm_start,
+            watermarks_end=wm_end,
+        )
+
+        step_record: dict[str, Any] = {
             "step_index": step.index,
             "step_name": step.name,
             "status": step_status,
@@ -4519,7 +4718,7 @@ class MultiWorkerOrchestrator:
             "manifest_digest": export_digest,
             "export_dir": str(step_export_dir),
             "verification_path": str(step_ver_json_path) if verification is not None else None,
-            "duration_ms": int(verification.duration_ms) if verification is not None else 0,
+            "duration_ms": verifier_dur_ms,
             "agent_wall_clock_ms": int(step_agent_wall_ms),
             "trunk_version": expected_ver or None,
             "acceptance_epoch": acceptance_epoch,
@@ -4530,7 +4729,14 @@ class MultiWorkerOrchestrator:
             "ctrf_failed": int(verification.ctrf_failed) if verification is not None else 0,
             "ctrf_skipped": int(verification.ctrf_skipped) if verification is not None else 0,
             "ctrf_total": int(verification.ctrf_total) if verification is not None else 0,
+            "cost_timing": acc["cost_timing"],
+            "collaboration": acc["collaboration"],
+            "per_worker": acc["per_worker"],
         }
+        if "breakdown" in acc:
+            step_record["breakdown"] = acc["breakdown"]
+        elif verification is not None and isinstance(verification.reward_details.get("breakdown"), Mapping):
+            step_record["breakdown"] = dict(verification.reward_details["breakdown"])
         return step_record, verification, False, step_export_dir, finalized_meta
 
     def _run_multi_step_chain(
@@ -4555,6 +4761,13 @@ class MultiWorkerOrchestrator:
         all_steps = self._multi_step_all_steps
         selected_steps = self._multi_step_selected_steps
         reward_strategy = self._multi_step_reward_strategy
+
+        self._chain_state = ChainStateStore(
+            self.run_dir,
+            total_steps=len(all_steps),
+            selected_steps=len(selected_steps),
+            resume=self.config.resume,
+        )
 
         step_results: list[dict[str, Any]] = (
             _load_saved_chain_step_results(self.run_dir) if self.config.resume else []
@@ -4644,6 +4857,12 @@ class MultiWorkerOrchestrator:
                 )
                 current_step_workdir_updated = bool(getattr(overlay_res, "applied", False))
                 current_step_unsynced_workers = set(getattr(overlay_res, "unsynced_workers", ()) or ())
+                self._chain_state.update_step(
+                    first_step.index,
+                    step_name=first_step.name,
+                    workdir_overlay=current_step_overlay_dict,
+                    overlay_status="applied",
+                )
                 with contextlib.suppress(Exception):
                     self._board.status_snapshot(worker_id=None, notes_limit=0, record_call=False)
 
@@ -4662,8 +4881,6 @@ class MultiWorkerOrchestrator:
                 prior_revealed = tuple(
                     item for item in revealed_steps if item[0] < step.index
                 )
-                step_agent_wall_ms = 0
-
                 is_resuming_board_step = bool(
                     self.config.resume and step.index == resumed_board_step_index
                 )
@@ -4673,8 +4890,22 @@ class MultiWorkerOrchestrator:
                 already_verified_on_resume = bool(
                     is_resumed_finalized_step and step.index in completed_step_indices
                 )
+                if is_resuming_board_step and current_step_overlay_dict is None:
+                    saved_cs = self._chain_state.get_step(step.index)
+                    saved_ov = saved_cs.get("workdir_overlay")
+                    if isinstance(saved_ov, dict):
+                        current_step_overlay_dict = dict(saved_ov)
+                        current_step_workdir_updated = bool(saved_ov.get("applied", False))
+                        current_step_unsynced_workers = set(saved_ov.get("unsynced_workers") or ())
                 if is_resuming_board_step and is_continuation_step and current_step_opened_seq == 0:
                     current_step_opened_seq = resumed_board_step_start_seq
+
+                self._chain_state.ensure_watermarks_start(
+                    step.index,
+                    step_name=step.name,
+                    arm=self.config.arm,
+                )
+                step_agent_wall_ms = self._chain_state.step_agent_wall_ms(step.index)
 
                 if is_resumed_finalized_step:
                     self._wall_clock_paused = True
@@ -4705,7 +4936,17 @@ class MultiWorkerOrchestrator:
                                     wall_deadline=step_wall_deadline,
                                 )
 
-                    self._persist_state(status=RunStatus.RUNNING)
+                    self._chain_state.update_step(
+                        step.index,
+                        step_name=step.name,
+                        lifecycle="running",
+                    )
+                    self._set_step_phase(
+                        StepPhase.RUNNING,
+                        step=step,
+                        persist_run_state=True,
+                        reset_timestamp=(not is_resuming_board_step),
+                    )
 
                     worker_threads: dict[str, threading.Thread] = {}
                     for idx, wid in enumerate(self.worker_ids, start=1):
@@ -4882,8 +5123,13 @@ class MultiWorkerOrchestrator:
 
                     # Exclude verifier duration from active wall budget & agent_wall_clock_ms.
                     step_elapsed_sec = max(0.0, time.monotonic() - step_wall_start)
-                    step_agent_wall_ms = round(step_elapsed_sec * 1000.0)
-                    self._accumulated_wall_ms += step_agent_wall_ms
+                    delta_step_wall_ms = round(step_elapsed_sec * 1000.0)
+                    self._accumulated_wall_ms += delta_step_wall_ms
+                    step_agent_wall_ms = self._chain_state.add_step_agent_wall_ms(
+                        step.index,
+                        delta_step_wall_ms,
+                        step_name=step.name,
+                    )
                     self._wall_clock_paused = True
                     wall_budget_remaining_sec = max(0.0, wall_budget_remaining_sec - step_elapsed_sec)
 
@@ -4902,6 +5148,18 @@ class MultiWorkerOrchestrator:
                         )
                         break
                 elif self._board.is_finalized() and not self._stop_event.is_set():
+                    self._chain_state.record_watermarks_end(
+                        step.index,
+                        step_name=step.name,
+                        arm=self.config.arm,
+                        overwrite=(not is_resumed_finalized_step),
+                    )
+                    self._set_step_phase(
+                        StepPhase.VERIFYING,
+                        step=step,
+                        persist_run_state=True,
+                        reset_timestamp=True,
+                    )
                     (
                         step_rec,
                         step_ver,
@@ -4915,7 +5173,7 @@ class MultiWorkerOrchestrator:
                         workdir_overlay=current_step_overlay_dict,
                         is_finalized_normally=True,
                     )
-                    step_results.append(step_rec)
+                    upsert_step_result(step_results, step_rec)
                     self._multi_step_completed_steps = len(step_results)
                     if step_ver is not None:
                         last_verification = step_ver
@@ -4958,6 +5216,11 @@ class MultiWorkerOrchestrator:
                             stopped_by_min_reward=stopped_by_min_reward,
                             stop_reason=stop_reason_str,
                         )
+                        self._chain_state.update_step(
+                            step.index,
+                            step_name=step.name,
+                            lifecycle="reported",
+                        )
                         break
 
                     self._write_chain_report(
@@ -4969,12 +5232,29 @@ class MultiWorkerOrchestrator:
                         stopped_by_min_reward=stopped_by_min_reward,
                         stop_reason=stop_reason_str,
                     )
+                    self._chain_state.update_step(
+                        step.index,
+                        step_name=step.name,
+                        lifecycle="reported",
+                    )
                 elif self._stop_event.is_set():
                     stopped_early = True
                     stop_reason_str = (
                         str(self._stop_reason) if self._stop_reason is not None else "stopped"
                     )
                     if self._stop_reason == PauseReason.WALL_TIMEOUT and not self._board.is_finalized():
+                        self._chain_state.record_watermarks_end(
+                            step.index,
+                            step_name=step.name,
+                            arm=self.config.arm,
+                            overwrite=True,
+                        )
+                        self._set_step_phase(
+                            StepPhase.VERIFYING,
+                            step=step,
+                            persist_run_state=True,
+                            reset_timestamp=True,
+                        )
                         self._hard_quiescence_barrier(
                             freeze_reason=str(PauseReason.WALL_TIMEOUT),
                             freeze_runtime_trunk=freeze_runtime_trunk,
@@ -4993,7 +5273,7 @@ class MultiWorkerOrchestrator:
                             workdir_overlay=current_step_overlay_dict,
                             is_finalized_normally=False,
                         )
-                        step_results.append(step_rec)
+                        upsert_step_result(step_results, step_rec)
                         self._multi_step_completed_steps = len(step_results)
                         if step_ver is not None:
                             last_verification = step_ver
@@ -5009,7 +5289,24 @@ class MultiWorkerOrchestrator:
                             stopped_by_min_reward=stopped_by_min_reward,
                             stop_reason=stop_reason_str,
                         )
+                        self._chain_state.update_step(
+                            step.index,
+                            step_name=step.name,
+                            lifecycle="cap_reached_reported",
+                        )
                     elif self._board.is_finalized():
+                        self._chain_state.record_watermarks_end(
+                            step.index,
+                            step_name=step.name,
+                            arm=self.config.arm,
+                            overwrite=True,
+                        )
+                        self._set_step_phase(
+                            StepPhase.VERIFYING,
+                            step=step,
+                            persist_run_state=True,
+                            reset_timestamp=True,
+                        )
                         (
                             step_rec,
                             step_ver,
@@ -5023,7 +5320,7 @@ class MultiWorkerOrchestrator:
                             workdir_overlay=current_step_overlay_dict,
                             is_finalized_normally=True,
                         )
-                        step_results.append(step_rec)
+                        upsert_step_result(step_results, step_rec)
                         self._multi_step_completed_steps = len(step_results)
                         if step_ver is not None:
                             last_verification = step_ver
@@ -5045,6 +5342,12 @@ class MultiWorkerOrchestrator:
                             stopped_by_min_reward=stopped_by_min_reward,
                             stop_reason=stop_reason_str,
                         )
+                        if not manifest_mismatch:
+                            self._chain_state.update_step(
+                                step.index,
+                                step_name=step.name,
+                                lifecycle="reported",
+                            )
                     break
                 else:
                     # Neither finalized nor stop_event set (unexpected exit): stop safely.
@@ -5098,17 +5401,44 @@ class MultiWorkerOrchestrator:
 
                 # Advance to Step k+1 while trunk is STILL frozen & workers quiesced!
                 next_step = selected_steps[step_pos + 1]
+                self._set_step_phase(
+                    StepPhase.ADVANCING,
+                    step=step,
+                    persist_run_state=True,
+                    reset_timestamp=True,
+                )
                 current_step_overlay_dict = None
                 current_step_workdir_updated = False
                 current_step_unsynced_workers = set()
+                next_cs = self._chain_state.get_step(next_step.index)
+                saved_next_ov = next_cs.get("workdir_overlay")
                 apply_fn = getattr(self._runtime, "apply_step_workdir", None)
                 if callable(apply_fn):
+                    self._chain_state.update_step(
+                        next_step.index,
+                        step_name=next_step.name,
+                        overlay_status="applying",
+                    )
                     overlay_res = apply_fn(next_step)
                     current_step_overlay_dict = (
                         overlay_res.to_dict() if callable(getattr(overlay_res, "to_dict", None)) else None
                     )
                     current_step_workdir_updated = bool(getattr(overlay_res, "applied", False))
                     current_step_unsynced_workers = set(getattr(overlay_res, "unsynced_workers", ()) or ())
+                    if (
+                        not current_step_workdir_updated
+                        and isinstance(saved_next_ov, dict)
+                        and saved_next_ov.get("applied")
+                    ):
+                        current_step_overlay_dict = dict(saved_next_ov)
+                        current_step_workdir_updated = True
+                        current_step_unsynced_workers = set(saved_next_ov.get("unsynced_workers") or ())
+                    self._chain_state.update_step(
+                        next_step.index,
+                        step_name=next_step.name,
+                        workdir_overlay=current_step_overlay_dict,
+                        overlay_status="applied",
+                    )
 
                 new_trunk_ver = ""
                 if callable(getattr(self._runtime, "current_trunk_version", None)):
@@ -5122,6 +5452,11 @@ class MultiWorkerOrchestrator:
                     advance_cursors=True,
                 )
                 current_step_opened_seq = int(open_res.get("step_start_seq") or 0)
+                self._chain_state.ensure_watermarks_start(
+                    next_step.index,
+                    step_name=next_step.name,
+                    arm=self.config.arm,
+                )
 
                 # Reset orchestrator per-step state ONLY (preserve cumulative turns, tokens, container_name, isolated workers).
                 self._step_finalized_event.clear()
@@ -5141,7 +5476,12 @@ class MultiWorkerOrchestrator:
 
                 self._multi_step_active_step = next_step
                 self._segment_start_mono = time.monotonic()
-                self._persist_state(status=RunStatus.RUNNING)
+                self._set_step_phase(
+                    StepPhase.RUNNING,
+                    step=next_step,
+                    persist_run_state=True,
+                    reset_timestamp=True,
+                )
 
         # Final chain teardown: hard quiescence barrier (idempotent if already done on CAP_REACHED).
         freeze_reason = (
@@ -5164,6 +5504,11 @@ class MultiWorkerOrchestrator:
         elif (not self._stop_event.is_set()) and (stopped_by_min_reward or self._board.is_finalized()):
             run_status = RunStatus.COMPLETED
             pause_reason = None
+            self._set_step_phase(
+                StepPhase.COMPLETED,
+                persist_run_state=False,
+                reset_timestamp=True,
+            )
         elif self._stop_reason == PauseReason.WALL_TIMEOUT:
             run_status = RunStatus.CAP_REACHED
             pause_reason = PauseReason.WALL_TIMEOUT
@@ -5331,7 +5676,24 @@ class MultiWorkerOrchestrator:
     # ------------------------------------------------------------------
 
     def run(self) -> RunResult:
-        """Execute (or resume) the complete symmetric multi-worker run."""
+        """Execute (or resume) the complete symmetric multi-worker run under `<run_dir>/.runner.lock`."""
+        run_lock = RunDirLock(
+            self.run_dir,
+            run_id=self.config.run_id,
+            mode=str(self._effective_mode),
+            arm=str(self.config.arm),
+        )
+        lock_warnings = run_lock.acquire()
+        if lock_warnings:
+            _emit_warnings(lock_warnings)
+            self._merge_warnings(lock_warnings)
+        try:
+            return self._run_unlocked()
+        finally:
+            run_lock.release()
+
+    def _run_unlocked(self) -> RunResult:
+        """Internal orchestration body executed while holding `<run_dir>/.runner.lock`."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         with self._liveness_lock:
             self._worker_liveness_cache.clear()

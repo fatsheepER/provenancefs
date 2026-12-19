@@ -127,7 +127,7 @@ def _ensure_body_storage(db: sqlite3.Connection) -> None:
 
 
 def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
-    """Idempotently add v2/v3 accounting columns on existing DBs."""
+    """Idempotently add v2/v3/multi-step accounting columns on existing DBs."""
     existing = {str(r[1]) for r in db.execute("PRAGMA table_info(attempts)").fetchall()}
     additions = [
         ("purpose", "TEXT NOT NULL DEFAULT 'turn'"),
@@ -140,10 +140,15 @@ def _ensure_attempt_columns(db: sqlite3.Connection) -> None:
         ("billing_source", "TEXT"),
         ("opencode_list_cost", "REAL"),
         ("opencode_allowance", "REAL"),
+        ("step_index", "INTEGER"),
     ]
     for col, spec in additions:
         if col not in existing:
             db.execute(f"ALTER TABLE attempts ADD COLUMN {col} {spec}")
+    for table_name in ("receipts", "events"):
+        tbl_cols = {str(r[1]) for r in db.execute(f"PRAGMA table_info({table_name})").fetchall()}
+        if "step_index" not in tbl_cols:
+            db.execute(f"ALTER TABLE {table_name} ADD COLUMN step_index INTEGER")
 
 
 def store_body(db: sqlite3.Connection, digest: str, body: str, parsed: Any = None) -> None:
@@ -258,7 +263,8 @@ def archive(directory: str | Path) -> Iterator[sqlite3.Connection]:
                     usage_estimated INTEGER NOT NULL DEFAULT 0,
                     billing_source TEXT,
                     opencode_list_cost REAL,
-                    opencode_allowance REAL
+                    opencode_allowance REAL,
+                    step_index INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS receipts(
                     id INTEGER PRIMARY KEY,
@@ -267,12 +273,14 @@ def archive(directory: str | Path) -> Iterator[sqlite3.Connection]:
                     name TEXT NOT NULL,
                     arguments TEXT NOT NULL,
                     result TEXT NOT NULL,
+                    step_index INTEGER,
                     UNIQUE(logical_id, call_id)
                 );
                 CREATE TABLE IF NOT EXISTS events(
                     id INTEGER PRIMARY KEY,
                     kind TEXT NOT NULL,
-                    detail TEXT NOT NULL
+                    detail TEXT NOT NULL,
+                    step_index INTEGER
                 );
                 """
             )
@@ -286,9 +294,21 @@ def archive(directory: str | Path) -> Iterator[sqlite3.Connection]:
             db.close()
 
 
-def event(db: sqlite3.Connection, kind: str, detail: Any) -> None:
+def event(
+    db: sqlite3.Connection,
+    kind: str,
+    detail: Any,
+    *,
+    step_index: int | None = None,
+) -> None:
     """Append an event row to `events`."""
-    db.execute("INSERT INTO events(kind, detail) VALUES(?, ?)", (kind, encode(detail)))
+    if step_index is None:
+        db.execute("INSERT INTO events(kind, detail) VALUES(?, ?)", (kind, encode(detail)))
+    else:
+        db.execute(
+            "INSERT INTO events(kind, detail, step_index) VALUES(?, ?, ?)",
+            (kind, encode(detail), int(step_index)),
+        )
 
 
 def save(db: sqlite3.Connection, state: dict[str, Any]) -> None:
@@ -367,6 +387,7 @@ def start_attempt(
     now: float | None = None,
     *,
     purpose: str = "turn",
+    step_index: int | None = None,
 ) -> tuple[int, str]:
     """Record a physical LLM attempt row (`status='in_flight'`) before sending."""
     ts = time.time() if now is None else float(now)
@@ -379,13 +400,25 @@ def start_attempt(
                 max_output = max(0, int(parsed[key]))
                 break
     store_body(db, digest, body, parsed=parsed)
-    cur = db.execute(
-        """
-        INSERT INTO attempts(logical_id, body_hash, provider, started, status, charge_for_fuse, purpose)
-        VALUES(?, ?, ?, ?, 'in_flight', ?, ?)
-        """,
-        (logical_id, digest, encode(identity), ts, estimate_body_tokens(body, parsed=parsed) + max_output, purpose),
-    )
+    charge = estimate_body_tokens(body, parsed=parsed) + max_output
+    if step_index is None:
+        cur = db.execute(
+            """
+            INSERT INTO attempts(logical_id, body_hash, provider, started, status, charge_for_fuse, purpose)
+            VALUES(?, ?, ?, ?, 'in_flight', ?, ?)
+            """,
+            (logical_id, digest, encode(identity), ts, charge, purpose),
+        )
+    else:
+        cur = db.execute(
+            """
+            INSERT INTO attempts(
+                logical_id, body_hash, provider, started, status, charge_for_fuse, purpose, step_index
+            )
+            VALUES(?, ?, ?, ?, 'in_flight', ?, ?, ?)
+            """,
+            (logical_id, digest, encode(identity), ts, charge, purpose, int(step_index)),
+        )
     assert cur.lastrowid is not None
     return int(cur.lastrowid), digest
 
@@ -813,7 +846,12 @@ class SessionUsageSummary:
         }
 
 
-def _summarize_retry_wait_ms(db: sqlite3.Connection, *, failed_attempts: int) -> int | None:
+def _summarize_retry_wait_ms(
+    db: sqlite3.Connection,
+    *,
+    failed_attempts: int,
+    step_index: int | None = None,
+) -> int | None:
     """Aggregate explicitly recorded retry backoff waits from `events` (None when unrecorded)."""
     has_events = (
         db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone() is not None
@@ -822,11 +860,23 @@ def _summarize_retry_wait_ms(db: sqlite3.Connection, *, failed_attempts: int) ->
         return None if failed_attempts > 0 else 0
 
     try:
-        rows = db.execute(
-            "SELECT id, kind, detail FROM events "
-            "WHERE kind IN ('retry_wait', 'retry_wait_done', 'interrupted', 'wall_timeout', 'operator_stop') "
-            "ORDER BY id ASC"
-        ).fetchall()
+        if step_index is not None:
+            ev_cols = {str(r[1]) for r in db.execute("PRAGMA table_info(events)").fetchall()}
+            if "step_index" not in ev_cols:
+                return None if failed_attempts > 0 else 0
+            rows = db.execute(
+                "SELECT id, kind, detail FROM events "
+                "WHERE step_index = ? "
+                "AND kind IN ('retry_wait', 'retry_wait_done', 'interrupted', 'wall_timeout', 'operator_stop') "
+                "ORDER BY id ASC",
+                (int(step_index),),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT id, kind, detail FROM events "
+                "WHERE kind IN ('retry_wait', 'retry_wait_done', 'interrupted', 'wall_timeout', 'operator_stop') "
+                "ORDER BY id ASC"
+            ).fetchall()
     except sqlite3.Error:
         return None if failed_attempts > 0 else 0
 
@@ -885,9 +935,15 @@ def _summarize_retry_wait_ms(db: sqlite3.Connection, *, failed_attempts: int) ->
     return total_ms
 
 
-def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
+def summarize_session_usage(
+    db: sqlite3.Connection,
+    *,
+    step_index: int | None = None,
+) -> SessionUsageSummary:
     """Aggregate exact and HTTP-200 estimated token, billing, and timing accounting from `attempts`."""
     cols = {str(r[1]) for r in db.execute("PRAGMA table_info(attempts)").fetchall()}
+    if step_index is not None and "step_index" not in cols:
+        return SessionUsageSummary()
     sel_id = "id" if "id" in cols else "rowid AS id"
     sel_usage = "usage" if "usage" in cols else "NULL AS usage"
     sel_latency = "latency_s" if "latency_s" in cols else "NULL AS latency_s"
@@ -905,14 +961,15 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     sel_billing = "billing_source" if "billing_source" in cols else "NULL AS billing_source"
     sel_oc_list = "opencode_list_cost" if "opencode_list_cost" in cols else "NULL AS opencode_list_cost"
     sel_oc_allow = "opencode_allowance" if "opencode_allowance" in cols else "NULL AS opencode_allowance"
+    where_clause = "WHERE step_index = ? " if step_index is not None else ""
     select_sql = (
         f"SELECT {sel_id}, status, {sel_usage}, {sel_latency}, charge_for_fuse, {sel_purpose}, "
         f"{sel_body_hash}, {sel_observed}, {sel_response}, {sel_in}, {sel_out}, {sel_cached}, "
         f"{sel_cache_write}, {sel_reasoning}, {sel_estimated}, {sel_cost}, {sel_billing}, "
         f"{sel_oc_list}, {sel_oc_allow} "
-        "FROM attempts ORDER BY id ASC"
+        f"FROM attempts {where_clause}ORDER BY id ASC"
     )
-    rows = db.execute(select_sql).fetchall()
+    rows = db.execute(select_sql, (int(step_index),)).fetchall() if step_index is not None else db.execute(select_sql).fetchall()
 
     seen_ids: set[int] = set()
     retained_in = 0
@@ -1235,7 +1292,11 @@ def summarize_session_usage(db: sqlite3.Connection) -> SessionUsageSummary:
     elif cost_complete:
         pricing_source = "provider_reported_usage_cost"
 
-    retry_wait_ms = _summarize_retry_wait_ms(db, failed_attempts=retryable_failed)
+    retry_wait_ms = _summarize_retry_wait_ms(
+        db,
+        failed_attempts=retryable_failed,
+        step_index=step_index,
+    )
 
     return SessionUsageSummary(
         retained_input_tokens=retained_in,

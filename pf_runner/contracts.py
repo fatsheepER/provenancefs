@@ -39,16 +39,22 @@ BOARD_SCHEMA_VERSION = "pf.board.v1"
 BOARD_SCHEMA_VERSION_V2 = "pf.board.v2"
 BOARD_PROTOCOL_ENV = "PF_BOARD_PROTOCOL"
 RECOVERY_TAX_SCHEMA_VERSION = "pf.recovery_tax.v1"
+CHAIN_STATE_SCHEMA_VERSION = "pf.chain_state.v1"
 
 RUN_STATE_FILENAME = "run_state.json"
 RUN_CONFIG_FILENAME = "run_config.json"
 SUMMARY_FILENAME = "summary.json"
 RECOVERY_TAX_FILENAME = "recovery_tax.json"
+RUNNER_LOCK_FILENAME = ".runner.lock"
 BOARD_DB_FILENAME = "board.sqlite3"
 PF_STATE_DIRNAME = "pf-state"
 WORKERS_DIRNAME = "workers"
 SESSION_DB_FILENAME = "session.sqlite3"
 VERIFIER_DIRNAME = "verifier"
+STEPS_DIRNAME = "steps"
+CHAIN_REPORT_FILENAME = "chain_report.json"
+CHAIN_STATE_FILENAME = "chain_state.json"
+BREAKDOWN_FILENAME = "breakdown.json"
 CHECKPOINTS_DIRNAME = "checkpoints"
 CONTAINER_REVIEW_DIR = "/e2e_workspace/review"
 
@@ -203,6 +209,32 @@ class BoardGlobalPhase(StrEnum):
     RUNNING = "running"
     VERIFYING = "verifying"
     FINALIZED = "finalized"
+
+
+class StepPhase(StrEnum):
+    """Multi-step chain lifecycle phase persisted in `run_state.json:step_phase`."""
+
+    RUNNING = "running"
+    VERIFYING = "verifying"
+    ADVANCING = "advancing"
+    COMPLETED = "completed"
+
+
+class DuplicateRunnerError(RuntimeError):
+    """Raised when an active runner process already holds `<run_dir>/.runner.lock`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        run_dir: Path | str,
+        lock_path: Path | str,
+        holder: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.run_dir = Path(run_dir)
+        self.lock_path = Path(lock_path)
+        self.holder: dict[str, Any] = dict(holder) if isinstance(holder, Mapping) else {}
 
 
 class PauseReason(StrEnum):
@@ -706,7 +738,10 @@ class RunState:
     step_index: int | None = None
     step_name: str | None = None
     total_steps: int | None = None
+    selected_steps: int | None = None
     completed_steps: int | None = None
+    step_phase: str | None = None
+    step_phase_started_at: str | None = None
     comparison_unit_id: str | None = None
     model_batch_id: str | None = None
     order_seed: str | None = None
@@ -775,8 +810,14 @@ class RunState:
             payload["step_name"] = self.step_name
         if self.total_steps is not None:
             payload["total_steps"] = self.total_steps
+        if self.selected_steps is not None:
+            payload["selected_steps"] = self.selected_steps
         if self.completed_steps is not None:
             payload["completed_steps"] = self.completed_steps
+        if self.step_phase is not None:
+            payload["step_phase"] = self.step_phase
+        if self.step_phase_started_at is not None:
+            payload["step_phase_started_at"] = self.step_phase_started_at
         if self.comparison_unit_id is not None:
             payload["comparison_unit_id"] = self.comparison_unit_id
         if self.model_batch_id is not None:
@@ -847,7 +888,10 @@ class RunState:
             step_index=int(raw_step) if raw_step is not None else None,
             step_name=data.get("step_name"),
             total_steps=_opt_int(data.get("total_steps")),
+            selected_steps=_opt_int(data.get("selected_steps")),
             completed_steps=_opt_int(data.get("completed_steps")),
+            step_phase=data.get("step_phase"),
+            step_phase_started_at=data.get("step_phase_started_at"),
             comparison_unit_id=data.get("comparison_unit_id"),
             model_batch_id=data.get("model_batch_id"),
             order_seed=data.get("order_seed"),

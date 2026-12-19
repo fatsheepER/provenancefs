@@ -945,6 +945,7 @@ def compact_tier2(
     reason: str = "tier2_threshold",
     should_stop: Callable[[], bool] | None = None,
     pinned_task_context: str | None = None,
+    step_index: int | None = None,
 ) -> Tier2CompactionResult:
     """Run Tier 2 compaction using `provider`, accounting tokens in `attempts`, and rebuild messages.
 
@@ -987,6 +988,7 @@ def compact_tier2(
                 compaction_provider.identity,
                 time.time(),
                 purpose="compaction",
+                step_index=step_index,
             )
 
     try:

@@ -163,9 +163,16 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 
+def _state_step_index(state: dict[str, Any]) -> int | None:
+    raw = state.get("step_index")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return int(raw)
+    return None
+
+
 def checkpoint(db: Any, state: dict[str, Any], kind: str, detail: Any) -> None:
     with db:
-        event(db, kind, detail)
+        event(db, kind, detail, step_index=_state_step_index(state))
         save(db, state)
 
 
@@ -1326,11 +1333,19 @@ def _record_tool(
             cancel_msg = finish_after_tool_cancel_message.strip()
     elif not state["queue"]:
         state.update(phase="model", logical_id=new_id())
+    step_idx = _state_step_index(state)
     with db:
-        db.execute(
-            "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
-            (group, call["id"], name, raw, encoded_res),
-        )
+        if step_idx is None:
+            db.execute(
+                "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
+                (group, call["id"], name, raw, encoded_res),
+            )
+        else:
+            db.execute(
+                "INSERT INTO receipts(logical_id, call_id, name, arguments, result, step_index) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (group, call["id"], name, raw, encoded_res, step_idx),
+            )
         if tool_elapsed_ms is not None and not (
             isinstance(result, dict)
             and isinstance(result.get("duration_ms"), (int, float))
@@ -1345,14 +1360,29 @@ def _record_tool(
                     "name": name,
                     "duration_ms": max(0, int(tool_elapsed_ms)),
                 },
+                step_index=step_idx,
             )
         for skipped in cancelled:
             receipt = encode({"error": cancel_msg})
             state["messages"].append({"role": "tool", "tool_call_id": skipped["id"], "content": receipt})
-            db.execute(
-                "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
-                (group, skipped["id"], skipped["function"]["name"], skipped["function"]["arguments"], receipt),
-            )
+            if step_idx is None:
+                db.execute(
+                    "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
+                    (group, skipped["id"], skipped["function"]["name"], skipped["function"]["arguments"], receipt),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO receipts(logical_id, call_id, name, arguments, result, step_index) "
+                    "VALUES(?, ?, ?, ?, ?, ?)",
+                    (
+                        group,
+                        skipped["id"],
+                        skipped["function"]["name"],
+                        skipped["function"]["arguments"],
+                        receipt,
+                        step_idx,
+                    ),
+                )
         if tier1_truncation_saved > 0:
             state["compaction_tier1_count"] = int(state.get("compaction_tier1_count", 0)) + 1
             event(
@@ -1367,6 +1397,7 @@ def _record_tool(
                     "chars_saved": tier1_truncation_saved,
                     "tokens_saved_est": (tier1_truncation_saved + 3) // 4,
                 },
+                step_index=step_idx,
             )
         save(db, state)
     if on_tool_recorded is not None:
@@ -1466,6 +1497,7 @@ def _apply_tier2_compaction(
         reason=reason,
         should_stop=should_stop,
         pinned_task_context=pinned_task_context,
+        step_index=_state_step_index(state),
     )
     state["messages"] = res.messages
     state["last_prompt_tokens"] = 0
@@ -1579,6 +1611,7 @@ def run_session(
     git_commit_short: str | None = None,
     tools: list[dict[str, Any]] = TOOLS,
     pinned_task_context: str | None = None,
+    step_index: int | None = None,
 ) -> dict[str, Any]:
     """Run or resume a host-driven agent session against `workspace`.
 
@@ -1645,6 +1678,8 @@ def run_session(
         resume_handoff = False
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            if step_index is not None:
+                state["step_index"] = int(step_index)
             # A silent prefix can have finished its last tool turn but still need
             # a summary/export. Retry that work on the original transcript. A
             # raised trigger still lets the operator continue the prefix.
@@ -1753,6 +1788,8 @@ def run_session(
             }
             if cleaned_pinned_arg is not None:
                 state["pinned_task_context"] = cleaned_pinned_arg
+            if step_index is not None:
+                state["step_index"] = int(step_index)
             if initial_messages and task is None:
                 if task_id is not None:
                     state["task_id"] = task_id
@@ -1940,7 +1977,12 @@ def run_session(
             state["pause"] = None
             checkpoint(db, state, "retry_tool", state["active_tool"])
         elif state.get("active_tool") and acknowledge_uncertain:
-            event(db, "operator_acknowledged_uncertain_tool", state["active_tool"])
+            event(
+                db,
+                "operator_acknowledged_uncertain_tool",
+                state["active_tool"],
+                step_index=_state_step_index(state),
+            )
             state["pause"] = None
             _record_tool(
                 db,
@@ -2128,7 +2170,13 @@ def run_session(
             start_ts = time.monotonic()
             with db:
                 number, state["pending_hash"] = start_attempt(
-                    db, state["logical_id"], body, effective_provider.identity, time.time(), purpose="turn"
+                    db,
+                    state["logical_id"],
+                    body,
+                    effective_provider.identity,
+                    time.time(),
+                    purpose="turn",
+                    step_index=_state_step_index(state),
                 )
                 state["pause"] = None
                 save(db, state)
@@ -2158,7 +2206,12 @@ def run_session(
                     )
                     usage_summary = summarize_session_usage(db)
                     state["total_tokens"] = usage_summary.total_tokens
-                    event(db, "usage_limit", {"physical_attempt": number, "message": clean(str(error))})
+                    event(
+                        db,
+                        "usage_limit",
+                        {"physical_attempt": number, "message": clean(str(error))},
+                        step_index=_state_step_index(state),
+                    )
                     save(db, state)
                 _notify_progress()
                 return state
@@ -2192,6 +2245,7 @@ def run_session(
                                 "pause": stop_reason,
                                 "message": clean(str(error)),
                             },
+                            step_index=_state_step_index(state),
                         )
                         save(db, state)
                     _notify_progress()
@@ -2218,7 +2272,12 @@ def run_session(
                     )
                     usage_summary = summarize_session_usage(db)
                     state["total_tokens"] = usage_summary.total_tokens
-                    event(db, kind, {"physical_attempt": number, "message": clean(str(error))})
+                    event(
+                        db,
+                        kind,
+                        {"physical_attempt": number, "message": clean(str(error))},
+                        step_index=_state_step_index(state),
+                    )
                     save(db, state)
                 _notify_progress()
 
@@ -2315,6 +2374,7 @@ def run_session(
                                     "actual_wait_ms": actual_wait_ms,
                                     "interrupted": True,
                                 },
+                                step_index=_state_step_index(state),
                             )
                         state["pause"] = "interrupted"
                         checkpoint(db, state, "interrupted", {"during": "backoff", "physical_attempt": number})
@@ -2331,6 +2391,7 @@ def run_session(
                                 "actual_wait_ms": actual_wait_ms,
                                 "interrupted": stop_reason is not None,
                             },
+                            step_index=_state_step_index(state),
                         )
                     if stop_reason is not None:
                         state["pause"] = stop_reason
@@ -2374,6 +2435,7 @@ def run_session(
                                     "reason": kind,
                                     "interrupted": True,
                                 },
+                                step_index=_state_step_index(state),
                             )
                         state["pause"] = "interrupted"
                         checkpoint(db, state, "interrupted", {"during": "backoff", "physical_attempt": number})
@@ -2391,6 +2453,7 @@ def run_session(
                                 "reason": kind,
                                 "interrupted": stop_reason is not None,
                             },
+                            step_index=_state_step_index(state),
                         )
                     if stop_reason is not None:
                         state["pause"] = stop_reason

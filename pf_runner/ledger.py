@@ -654,6 +654,7 @@ def collect_session_traceability(
     db_path: Path,
     *,
     worker_id: str,
+    step_index: int | None = None,
 ) -> dict[str, Any]:
     """Collect deterministic input, receipt, tool-timing, and CLI-invocation anchors for one worker."""
     result: dict[str, Any] = {
@@ -689,9 +690,18 @@ def collect_session_traceability(
         if _has_table(conn, "attempts"):
             att_cols = _table_columns(conn, "attempts")
             sel_bh = "body_hash" if "body_hash" in att_cols else "NULL AS body_hash"
-            att_rows = conn.execute(
-                f"SELECT id, logical_id, {sel_bh} FROM attempts ORDER BY id ASC"
-            ).fetchall()
+            if step_index is not None:
+                if "step_index" in att_cols:
+                    att_rows = conn.execute(
+                        f"SELECT id, logical_id, {sel_bh} FROM attempts WHERE step_index = ? ORDER BY id ASC",
+                        (int(step_index),),
+                    ).fetchall()
+                else:
+                    att_rows = []
+            else:
+                att_rows = conn.execute(
+                    f"SELECT id, logical_id, {sel_bh} FROM attempts ORDER BY id ASC"
+                ).fetchall()
             seen_att_ids: set[int] = set()
             body_hashes: list[str] = []
             distinct_hashes: set[str] = set()
@@ -734,8 +744,27 @@ def collect_session_traceability(
 
         telemetry_duration_by_call: dict[tuple[str, str], int] = {}
         if _has_table(conn, "events"):
-            result["events_count"] = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-            for er in conn.execute("SELECT detail FROM events WHERE kind = 'tool_telemetry' ORDER BY id ASC").fetchall():
+            ev_cols = _table_columns(conn, "events")
+            if step_index is not None:
+                if "step_index" in ev_cols:
+                    result["events_count"] = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM events WHERE step_index = ?",
+                            (int(step_index),),
+                        ).fetchone()[0]
+                    )
+                    ev_rows = conn.execute(
+                        "SELECT detail FROM events WHERE kind = 'tool_telemetry' AND step_index = ? ORDER BY id ASC",
+                        (int(step_index),),
+                    ).fetchall()
+                else:
+                    ev_rows = []
+            else:
+                result["events_count"] = int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+                ev_rows = conn.execute(
+                    "SELECT detail FROM events WHERE kind = 'tool_telemetry' ORDER BY id ASC"
+                ).fetchall()
+            for er in ev_rows:
                 raw_d = er[0]
                 if not isinstance(raw_d, str) or not raw_d:
                     continue
@@ -752,9 +781,19 @@ def collect_session_traceability(
             rc_cols = _table_columns(conn, "receipts")
             sel_call_id = "call_id" if "call_id" in rc_cols else "'' AS call_id"
             sel_args = "arguments" if "arguments" in rc_cols else "'{}' AS arguments"
-            rows = conn.execute(
-                f"SELECT id, logical_id, {sel_call_id}, name, {sel_args}, result FROM receipts ORDER BY id ASC"
-            ).fetchall()
+            if step_index is not None:
+                if "step_index" in rc_cols:
+                    rows = conn.execute(
+                        f"SELECT id, logical_id, {sel_call_id}, name, {sel_args}, result "
+                        "FROM receipts WHERE step_index = ? ORDER BY id ASC",
+                        (int(step_index),),
+                    ).fetchall()
+                else:
+                    rows = []
+            else:
+                rows = conn.execute(
+                    f"SELECT id, logical_id, {sel_call_id}, name, {sel_args}, result FROM receipts ORDER BY id ASC"
+                ).fetchall()
             seen_rc_ids: set[int] = set()
             seen_lids: set[str] = set()
             tool_calls_by_name: dict[str, int] = {}
