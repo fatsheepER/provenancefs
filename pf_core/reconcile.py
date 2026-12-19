@@ -679,7 +679,7 @@ class Reconciliation:
         except sqlite3.OperationalError:
             pass
 
-        if has_exact_table and (exact_causal or exact_rows_by_path):
+        if has_exact_table and (exact_causal or exact_rows_by_path or input_group is not None):
             used_exact_table = True
             source = "pf_artifact_inputs"
             input_rows = [exact_rows_by_path[p] for p in sorted(exact_rows_by_path)]
@@ -863,7 +863,7 @@ class Reconciliation:
                 write_done_ns = int(act_row["write_done_ns"])
             if act_row["exact_causal"] is not None:
                 exact_causal = bool(act_row["exact_causal"])
-            if act_row["input_group"]:
+            if act_row["input_group"] is not None:
                 input_group = str(act_row["input_group"])
         else:
             act_row = self.db.execute(

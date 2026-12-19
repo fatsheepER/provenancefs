@@ -1880,8 +1880,12 @@ class StalenessEngine:
                             if wr["exact_causal"]:
                                 info.exact_artifact_inputs.setdefault(wpath, {})
                             raw_group = wr["input_group"]
-                            if raw_group:
-                                info.artifact_input_group_by_path[wpath] = str(raw_group)
+                            if raw_group is not None:
+                                if raw_group:
+                                    info.artifact_input_group_by_path[wpath] = str(raw_group)
+                                else:
+                                    info.exact_artifact_inputs.setdefault(wpath, {})
+                                    info.artifact_input_group_by_path.pop(wpath, None)
                             else:
                                 info.artifact_input_group_by_path.pop(wpath, None)
 
