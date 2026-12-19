@@ -2063,6 +2063,10 @@ def run_session(
             state["messages"].append({"role": "user", "content": clean_task})
             if task_id is not None:
                 state["task_id"] = task_id
+                rev_ids = list(state.get("revealed_step_identities") or [])
+                if task_id not in rev_ids:
+                    rev_ids.append(task_id)
+                state["revealed_step_identities"] = rev_ids
             state.update(phase="model", logical_id=new_id(), answer=None, pause=None)
             if turn_delivery:
                 turn_delivery.stage(state, state["messages"][-1], "task")

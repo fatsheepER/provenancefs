@@ -1426,6 +1426,25 @@ def _enrich_multi_step_summary(
             cs_entry = chain_steps_meta.get(str(step_idx))
             wm_start = cs_entry.get("watermarks_start") if isinstance(cs_entry, dict) else None
             wm_end = cs_entry.get("watermarks_end") if isinstance(cs_entry, dict) else None
+            if isinstance(cs_entry, dict):
+                cs_prep = cs_entry.get("workspace_prep")
+                if isinstance(cs_prep, Mapping):
+                    if "workspace_prep" not in rec:
+                        rec["workspace_prep"] = {
+                            "status": cs_prep.get("status"),
+                            "generation": cs_prep.get("generation"),
+                            "input_digest": cs_prep.get("input_digest"),
+                            "target_baseline": cs_prep.get("target_baseline"),
+                            "trunk_target_version": cs_prep.get("trunk_target_version"),
+                            "trunk_committed": cs_prep.get("trunk_committed"),
+                            "trunk_adopted": cs_prep.get("trunk_adopted"),
+                            "trunk_advanced": cs_prep.get("trunk_advanced"),
+                            "members": dict(cs_prep.get("members") or {}),
+                        }
+                    if "system_workspace_injection" not in rec and isinstance(
+                        cs_prep.get("system_injection"), Mapping
+                    ):
+                        rec["system_workspace_injection"] = dict(cs_prep["system_injection"])
             acc = collect_step_accounting(
                 run_dir,
                 arm=state.arm,

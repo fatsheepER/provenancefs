@@ -4113,6 +4113,28 @@ class FreeCollabBoardService:
         self._broadcast_shutdown(signal)
         return payload, signal, False
 
+    def _find_existing_step_opened_seq_in_tx(self, step_index: int, step_name: str) -> int:
+        rows = self._conn.execute(
+            """
+            SELECT id, detail FROM events
+            WHERE action = ? AND step_index = ?
+            ORDER BY id ASC
+            """,
+            (str(FreeBoardEventAction.STEP_OPENED), int(step_index)),
+        ).fetchall()
+        for er in rows:
+            det: dict[str, Any] = {}
+            raw_det = str(er["detail"] or "").strip()
+            if raw_det:
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed = json.loads(raw_det)
+                    if isinstance(parsed, dict):
+                        det = parsed
+            det_name = str(det.get("step_name") or "")
+            if not step_name or not det_name or det_name == step_name:
+                return int(er["id"])
+        return 0
+
     def open_next_step(
         self,
         step_index: int,
@@ -4135,12 +4157,19 @@ class FreeCollabBoardService:
                         exit_code=1,
                     )
                 if step_index == cur_step and self._get_meta("finalized") != "1":
+                    if trunk_version and not (self._get_meta("current_trunk_version") or ""):
+                        self._set_meta("current_trunk_version", trunk_version)
+                    existing_start_seq = int(self._get_meta("step_start_seq") or "0")
+                    if existing_start_seq <= 0:
+                        existing_start_seq = self._find_existing_step_opened_seq_in_tx(step_index, step_name)
+                        if existing_start_seq > 0:
+                            self._set_meta("step_start_seq", str(existing_start_seq))
                     self._conn.execute("COMMIT")
                     return {
                         "step_index": cur_step,
                         "step_name": self._get_meta("step_name") or "",
                         "already_open": True,
-                        "step_start_seq": int(self._get_meta("step_start_seq") or "0"),
+                        "step_start_seq": existing_start_seq,
                         "acceptance_epoch_floor": int(self._get_meta("acceptance_epoch") or "0"),
                     }
 
@@ -4195,15 +4224,23 @@ class FreeCollabBoardService:
                     (now,),
                 )
                 cur_trunk = self._get_meta("current_trunk_version") or ""
-                ev_seq = self._record_event(
-                    ts=now,
-                    step_index=step_index,
-                    worker_id="host",
-                    action=FreeBoardEventAction.STEP_OPENED,
-                    trunk_version=cur_trunk,
-                    acceptance_epoch=new_floor,
-                    detail={"step_index": step_index, "step_name": step_name},
-                )
+                existing_opened_seq = self._find_existing_step_opened_seq_in_tx(step_index, step_name)
+                if existing_opened_seq > 0:
+                    ev_seq = existing_opened_seq
+                else:
+                    ev_seq = self._record_event(
+                        ts=now,
+                        step_index=step_index,
+                        worker_id="host",
+                        action=FreeBoardEventAction.STEP_OPENED,
+                        trunk_version=cur_trunk,
+                        acceptance_epoch=new_floor,
+                        detail={
+                            "step_index": step_index,
+                            "step_name": step_name,
+                            "step_identity": f"step:{int(step_index)}:{step_name}",
+                        },
+                    )
                 self._set_meta("step_start_seq", str(ev_seq))
                 if advance_cursors:
                     cursor_floor = max(0, ev_seq - 1)

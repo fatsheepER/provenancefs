@@ -24,6 +24,7 @@ Implements the PF experimental arm with strict physical and protocol symmetry to
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import os
 import posixpath
@@ -36,7 +37,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -106,6 +107,7 @@ from pf_runner.contracts import (
     CliExecResult,
     IntegrityWarning,
     container_prefix_for_run_id,
+    utc_now_iso,
 )
 from pf_runner.free_board import FinalizeGateResult, render_free_board_compaction_status
 from pf_runner.git_runtime import (
@@ -1513,6 +1515,248 @@ def materialize_pf_session(
     )
 
 
+def _pf_publication_matches_manifest(store: Store, pub_id: int, manifest: Any) -> bool:
+    """Return True iff tracked entries of `manifest` match `store.publication_snapshot(pub_id)`."""
+    if not manifest.entries:
+        return True
+    policy = store.resolve_policy(session=None)
+    snap_by_path: dict[str, dict[str, Any]] = {
+        str(entry["path"]): entry for entry in store.publication_snapshot(int(pub_id))
+    }
+    for entry in manifest.entries:
+        rel = entry.path
+        if entry.kind == "symlink":
+            sym_mode = stat.S_IFLNK | 0o777
+            if policy.is_shared(rel, mode=sym_mode) or policy.is_scratch(rel, mode=sym_mode):
+                continue
+            live = snap_by_path.get(rel)
+            if live is None or not stat.S_ISLNK(int(live["mode"])):
+                return False
+            want_sha = hashlib.sha256(os.fsencode(entry.target or "")).hexdigest()
+            if live.get("sha256") != want_sha:
+                return False
+            continue
+        mode_int = int(entry.mode, 8) if isinstance(entry.mode, str) and entry.mode else (0o755 if entry.executable else 0o644)
+        reg_mode = stat.S_IFREG | mode_int
+        if policy.is_shared(rel, mode=reg_mode) or policy.is_scratch(rel, mode=reg_mode):
+            continue
+        live = snap_by_path.get(rel)
+        if live is None or not stat.S_ISREG(int(live["mode"])):
+            return False
+        if bool(stat.S_IMODE(int(live["mode"])) & 0o111) != bool(entry.executable):
+            return False
+        if live.get("sha256") != entry.sha256:
+            return False
+    return True
+
+
+def _find_existing_pf_step_overlay_pub(
+    store: Store,
+    *,
+    reason: str,
+    manifest: Any,
+) -> int | None:
+    """Locate an already-landed system `step_workdir_overlay` publication matching `manifest`."""
+    rows = store.db.execute(
+        """
+        SELECT id FROM publications
+        WHERE session IS NULL
+          AND origin = 'step_workdir_overlay'
+          AND reason = ?
+        ORDER BY id DESC
+        LIMIT 8
+        """,
+        (reason,),
+    ).fetchall()
+    for row in rows:
+        pub_id = int(row[0])
+        if _pf_publication_matches_manifest(store, pub_id, manifest):
+            return pub_id
+    return None
+
+
+def _extract_conflict_path(item: Any) -> str:
+    if isinstance(item, Mapping):
+        return str(item.get("path") or "")
+    return str(item or "")
+
+
+def _collect_pf_session_conflict_evidence(
+    store: Store,
+    session_id: str,
+    manifest: Any,
+    *,
+    source_root: Path,
+    conflict_paths: Sequence[Any] = (),
+) -> list[dict[str, Any]]:
+    """Build structured conflict evidence from a PF session's colliding private drafts."""
+    from pf_runner.step_workspace import build_file_conflict_evidence
+
+    entry_map = manifest.entry_map
+    rows = store.db.execute(
+        """
+        SELECT c.path, c.version, c.base, v.mode, v.sha256
+        FROM changes c
+        JOIN versions v ON v.id = c.version
+        WHERE c.session = ?
+        ORDER BY c.path ASC
+        """,
+        (session_id,),
+    ).fetchall()
+    draft_by_path = {str(r[0]): r for r in rows}
+
+    explicit_conflict_paths: set[str] = set()
+    candidate_paths: list[str] = []
+    seen: set[str] = set()
+    for p in conflict_paths:
+        sp = _extract_conflict_path(p)
+        if sp and sp not in seen:
+            seen.add(sp)
+            explicit_conflict_paths.add(sp)
+            candidate_paths.append(sp)
+    for p in sorted(entry_map.keys()):
+        if p in draft_by_path and p not in seen:
+            seen.add(p)
+            candidate_paths.append(p)
+
+    evidence_list: list[dict[str, Any]] = []
+    for rel in candidate_paths:
+        entry = entry_map.get(rel)
+        draft_row = draft_by_path.get(rel)
+        local_bytes: bytes | None = None
+        local_sym: str | None = None
+        baseline_sha: str | None = None
+        if draft_row is not None:
+            ver_id = int(draft_row[1])
+            base_id = draft_row[2]
+            ver_mode = int(draft_row[3])
+            if base_id is not None:
+                brow = store.db.execute("SELECT sha256 FROM versions WHERE id = ?", (int(base_id),)).fetchone()
+                if brow is not None and brow[0]:
+                    baseline_sha = str(brow[0])
+            raw_local: bytes | None = None
+            with contextlib.suppress(Exception):
+                raw_local = store.read_version_bytes(ver_id)
+            if stat.S_ISLNK(ver_mode) and raw_local is not None:
+                local_sym = os.fsdecode(raw_local)
+            else:
+                local_bytes = raw_local
+
+        overlay_bytes: bytes | None = None
+        overlay_sym: str | None = None
+        if entry is not None:
+            if entry.kind == "symlink":
+                overlay_sym = entry.target
+            else:
+                with contextlib.suppress(OSError):
+                    overlay_bytes = (source_root / rel).read_bytes()
+        # Skip if local draft already equals overlay verbatim and wasn't explicitly flagged by reconcile
+        if rel not in explicit_conflict_paths and entry is not None:
+            if entry.kind == "symlink" and local_sym == overlay_sym:
+                continue
+            if (
+                entry.kind == "file"
+                and local_bytes is not None
+                and hashlib.sha256(local_bytes).hexdigest() == entry.sha256
+            ):
+                continue
+
+        evidence_list.append(
+            build_file_conflict_evidence(
+                rel_path=rel,
+                reason="pf_draft_conflict",
+                local_bytes=local_bytes,
+                local_symlink_target=local_sym,
+                overlay_bytes=overlay_bytes,
+                overlay_symlink_target=overlay_sym,
+                baseline_sha256=baseline_sha,
+            )
+        )
+    return evidence_list
+
+
+def _inspect_stub_mountpoint_collisions(
+    mountpoint: Path,
+    manifest: Any,
+    *,
+    source_root: Path,
+    baseline_snap: Mapping[str, Mapping[str, Any]],
+    known_baseline_entries: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Diff/check a non-mounted local PF stub directory for local edits before mirroring overlay entries."""
+    from pf_runner.step_workspace import build_file_conflict_evidence, entry_matches_path_on_disk
+
+    collisions: list[dict[str, Any]] = []
+    for entry in manifest.entries:
+        if entry_matches_path_on_disk(mountpoint, entry):
+            continue
+        dst = mountpoint / entry.path
+        if not (dst.exists() or dst.is_symlink()):
+            continue
+
+        local_bytes: bytes | None = None
+        local_sym: str | None = None
+        local_exec: bool | None = None
+        if dst.is_symlink():
+            with contextlib.suppress(OSError):
+                local_sym = os.readlink(dst)
+        elif dst.is_file():
+            with contextlib.suppress(OSError):
+                local_bytes = dst.read_bytes()
+                local_exec = bool(stat.S_IMODE(os.lstat(dst).st_mode) & 0o111)
+        else:
+            collisions.append(build_file_conflict_evidence(rel_path=entry.path, reason="type_mismatch"))
+            continue
+
+        base_entry = baseline_snap.get(entry.path)
+        baseline_sha: str | None = str(base_entry["sha256"]) if (base_entry and base_entry.get("sha256")) else None
+        if base_entry is not None:
+            b_mode = int(base_entry["mode"])
+            if stat.S_ISLNK(b_mode) and local_sym is not None:
+                if hashlib.sha256(os.fsencode(local_sym)).hexdigest() == baseline_sha:
+                    continue
+            elif (
+                stat.S_ISREG(b_mode)
+                and local_bytes is not None
+                and hashlib.sha256(local_bytes).hexdigest() == baseline_sha
+                and local_exec == bool(stat.S_IMODE(b_mode) & 0o111)
+            ):
+                continue
+
+        if known_baseline_entries is not None and entry.path in known_baseline_entries:
+            prev = known_baseline_entries[entry.path]
+            if prev.get("kind") == "symlink" and local_sym is not None and local_sym == prev.get("target"):
+                continue
+            if (
+                prev.get("kind") == "file"
+                and local_bytes is not None
+                and hashlib.sha256(local_bytes).hexdigest() == prev.get("sha256")
+                and local_exec == bool(prev.get("executable", False))
+            ):
+                continue
+
+        overlay_bytes: bytes | None = None
+        overlay_sym: str | None = None
+        if entry.kind == "symlink":
+            overlay_sym = entry.target
+        else:
+            with contextlib.suppress(OSError):
+                overlay_bytes = (source_root / entry.path).read_bytes()
+
+        collisions.append(
+            build_file_conflict_evidence(
+                rel_path=entry.path,
+                reason="colliding_local_edit" if base_entry is not None else "untracked_collision",
+                local_bytes=local_bytes,
+                local_symlink_target=local_sym,
+                overlay_bytes=overlay_bytes,
+                overlay_symlink_target=overlay_sym,
+                baseline_sha256=baseline_sha,
+            )
+        )
+    return collisions
+
+
 def apply_single_pf_step_workdir(
     step: MultiStepSpec,
     *,
@@ -1523,74 +1767,252 @@ def apply_single_pf_step_workdir(
     rpc_lock: Any = None,
     reload_policy_cb: Callable[[], Any] | None = None,
     host_task_policy_path: Path | str | None = None,
+    manifest: Any = None,
+    target_baseline: str | None = None,
+    worker_ids: Sequence[str] | None = None,
+    isolated_workers: Collection[str] = (),
+    preserve_local_edits: bool = False,
+    known_baseline_entries: Mapping[str, Mapping[str, Any]] | None = None,
+    run_dir: Path | None = None,
+    on_trunk_landed: Callable[..., None] | None = None,
+    on_member_synced: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> RuntimeStepOverlayResult:
-    """Apply a Multi-step-SWE step's `workdir/` onto an N=1 PF store and active session (MT-01).
+    """Apply a Multi-step-SWE step's `workdir/` onto an N=1 PF store and active session.
 
-    Commits tracked files via `Store.commit_trunk_overlay()` (`session=NULL`) and force-syncs
-    the overlaid paths into `session_id` via `sync_session_overlay(..., force_paths=overlay.tracked_paths)`
-    while preserving all unrelated unpublished drafts and full PF history. Live FUSE mounts refresh
-    automatically via `PRAGMA data_version`; only non-mounted stub directories mirror `overlay_step_workdir`.
+    - Inspects `publications` BEFORE committing: if this step's `origin="step_workdir_overlay"`
+      publication already landed prior to a crash, adopts it with ZERO duplicate publication.
+    - When `preserve_local_edits=True`, checks session drafts (and stub mountpoint when not
+      FUSE-mounted) first, preserves colliding local edits untouched (never wiping the tree),
+      and saves structured conflict evidence.
+    - When `preserve_local_edits=False` (legacy direct unit calls), uses MT-01 `force_paths`
+      overwrite semantics preserving all unrelated unpublished drafts and full PF history.
     """
+    from pf_runner.step_workspace import (
+        MemberSyncStatus,
+        WorkspacePrepStatus,
+        apply_single_manifest_entry,
+        entry_matches_path_on_disk,
+        scan_step_workdir_manifest,
+        write_conflict_evidence_file,
+    )
+
+    _ = worker_ids, isolated_workers
     trunk_before = _query_pf_trunk_version(store_db_path)
+    eff_baseline = target_baseline or trunk_before
+    eff_manifest = manifest if manifest is not None else scan_step_workdir_manifest(step, skip_gitkeep=True, skip_git=True)
     source_root = _validate_step_workdir_containment(step)
-    if source_root is None:
+    if source_root is None or not eff_manifest.has_overlay:
         return RuntimeStepOverlayResult(
             step_index=step.index,
             step_name=step.name,
             applied=False,
-            trunk_version_before=trunk_before,
-            trunk_version_after=trunk_before,
+            skipped_files=eff_manifest.skipped_files,
+            trunk_version_before=eff_baseline,
+            trunk_version_after=trunk_before or eff_baseline,
             trunk_advanced=False,
+            status=str(WorkspacePrepStatus.NOT_REQUIRED),
         )
 
+    step_reason = f"step({step.index}): overlay workdir for {step.name}"
     lock_ctx: Any = rpc_lock if rpc_lock is not None else contextlib.nullcontext()
     with lock_ctx:
         if mounted is not None and callable(getattr(mounted, "freeze", None)):
             with contextlib.suppress(Exception):
                 mounted.freeze()
 
+        trunk_adopted = False
+        trunk_advanced = False
+        policy_changed = False
+        applied_files: tuple[str, ...] = tuple(e.path for e in eff_manifest.entries)
+        overwritten_files: tuple[str, ...] = ()
+        skipped_files: tuple[str, ...] = eff_manifest.skipped_files
+        tracked_paths: tuple[str, ...] = ()
+        pub_before = eff_baseline
+        pub_after = trunk_before or eff_baseline
+        target_pub_int = 0
+        member_rec: dict[str, Any] = {}
+        conflict_ev_map: dict[str, str] = {}
+        synced_out: tuple[str, ...] = ()
+        unsynced_out: tuple[str, ...] = ()
+
         with Store(store_db_path, host_task_policy=host_task_policy_path) as store:
-            overlay = store.commit_trunk_overlay(
-                source_root,
-                reason=f"step({step.index}): overlay workdir for {step.name}",
-                origin="step_workdir_overlay",
-                skip_gitkeep=True,
-                skip_git=True,
+            old_basis = int(store.session(session_id)["basis"])
+            baseline_snap: dict[str, dict[str, Any]] = {
+                str(e["path"]): e for e in store.publication_snapshot(old_basis)
+            }
+
+            existing_pub_id = _find_existing_pf_step_overlay_pub(
+                store,
+                reason=step_reason,
+                manifest=eff_manifest,
             )
-            pub_before = (
-                f"pub:{overlay.publication_before}"
-                if overlay.publication_before is not None
-                else trunk_before
-            )
-            pub_after = (
-                f"pub:{overlay.publication_after}"
-                if overlay.publication_after is not None
-                else pub_before
-            )
-            if not overlay.applied:
-                return RuntimeStepOverlayResult(
-                    step_index=step.index,
-                    step_name=step.name,
-                    applied=False,
-                    applied_files=(),
-                    overwritten_files=(),
-                    skipped_files=overlay.skipped_files,
-                    trunk_version_before=pub_before,
-                    trunk_version_after=pub_after,
-                    trunk_advanced=overlay.trunk_advanced,
+            if existing_pub_id is not None:
+                trunk_adopted = True
+                trunk_advanced = False
+                target_pub_int = existing_pub_id
+                pub_after = f"pub:{existing_pub_id}"
+                tracked_paths = tuple(e.path for e in eff_manifest.entries)
+            else:
+                overlay = store.commit_trunk_overlay(
+                    source_root,
+                    reason=step_reason,
+                    origin="step_workdir_overlay",
+                    skip_gitkeep=True,
+                    skip_git=True,
+                )
+                pub_before = (
+                    f"pub:{overlay.publication_before}"
+                    if overlay.publication_before is not None
+                    else eff_baseline
+                )
+                pub_after = (
+                    f"pub:{overlay.publication_after}"
+                    if overlay.publication_after is not None
+                    else pub_before
+                )
+                target_pub_int = int(overlay.publication_after or overlay.publication_before or 0)
+                trunk_advanced = bool(overlay.trunk_advanced)
+                trunk_adopted = not trunk_advanced
+                policy_changed = bool(overlay.policy_changed)
+                applied_files = overlay.applied_files
+                overwritten_files = overlay.overwritten_files
+                skipped_files = overlay.skipped_files
+                tracked_paths = overlay.tracked_paths
+                if not overlay.applied:
+                    return RuntimeStepOverlayResult(
+                        step_index=step.index,
+                        step_name=step.name,
+                        applied=False,
+                        applied_files=(),
+                        overwritten_files=(),
+                        skipped_files=overlay.skipped_files,
+                        trunk_version_before=pub_before,
+                        trunk_version_after=pub_after,
+                        trunk_advanced=False,
+                        status=str(WorkspacePrepStatus.NOT_REQUIRED),
+                    )
+
+            if on_trunk_landed is not None:
+                on_trunk_landed(
+                    trunk_before=eff_baseline,
+                    trunk_after=pub_after,
+                    trunk_advanced=trunk_advanced,
+                    trunk_adopted=trunk_adopted,
                 )
 
-            sync_session_overlay(
-                store,
-                session_id,
-                force_paths=overlay.tracked_paths,
-                boundary=None,
-            )
+            cur_basis = int(store.session(session_id)["basis"])
+            is_stub_dir = bool(mountpoint is not None and mountpoint.is_dir() and not os.path.ismount(mountpoint))
+            already_synced_basis = bool(target_pub_int > 0 and cur_basis >= target_pub_int)
 
-        if mountpoint is not None and mountpoint.is_dir() and not os.path.ismount(mountpoint):
-            overlay_step_workdir(step, mountpoint, skip_git=True)
+            if preserve_local_edits:
+                collisions: list[dict[str, Any]] = []
+                session_conflict = False
+                if not already_synced_basis:
+                    sync_res = sync_session_overlay(
+                        store,
+                        session_id,
+                        force_paths=(),
+                        boundary=None,
+                    )
+                    if sync_res.state not in ("synced", "up_to_date") or sync_res.conflicts:
+                        session_conflict = True
+                        collisions.extend(
+                            _collect_pf_session_conflict_evidence(
+                                store,
+                                session_id,
+                                eff_manifest,
+                                source_root=source_root,
+                                conflict_paths=sync_res.conflicts,
+                            )
+                        )
 
-        if overlay.policy_changed:
+                if is_stub_dir and mountpoint is not None:
+                    stub_collisions = _inspect_stub_mountpoint_collisions(
+                        mountpoint,
+                        eff_manifest,
+                        source_root=source_root,
+                        baseline_snap=baseline_snap,
+                        known_baseline_entries=known_baseline_entries,
+                    )
+                    existing_c_paths = {str(c.get("path") or "") for c in collisions}
+                    for sc in stub_collisions:
+                        if str(sc.get("path") or "") not in existing_c_paths:
+                            collisions.append(sc)
+                            existing_c_paths.add(str(sc.get("path") or ""))
+                    if not session_conflict:
+                        colliding_set = {str(c.get("path") or "") for c in collisions}
+                        for entry in eff_manifest.entries:
+                            if entry.path in colliding_set:
+                                continue
+                            if not entry_matches_path_on_disk(mountpoint, entry):
+                                apply_single_manifest_entry(source_root, mountpoint, entry)
+
+                if collisions:
+                    c_paths = sorted({str(c.get("path") or "") for c in collisions if c.get("path")})
+                    ev_path: str | None = None
+                    if run_dir is not None:
+                        ev_path = write_conflict_evidence_file(
+                            run_dir,
+                            step_index=step.index,
+                            step_name=step.name,
+                            worker_id=session_id,
+                            arm=str(Arm.PF),
+                            target_trunk_version=pub_after,
+                            conflicts=collisions,
+                        )
+                        conflict_ev_map[session_id] = ev_path
+                    member_rec = {
+                        "worker_id": session_id,
+                        "status": str(MemberSyncStatus.CONFLICT_PRESERVED),
+                        "target_trunk_version": pub_after,
+                        "synced_at": utc_now_iso(),
+                        "adopted": already_synced_basis,
+                        "preserved_local_edits": c_paths,
+                        "conflict_paths": c_paths,
+                        "conflict_evidence_path": ev_path,
+                        "conflict_summary": {"count": len(collisions), "paths": c_paths},
+                    }
+                    unsynced_out = (session_id,)
+                    synced_out = ()
+                else:
+                    member_rec = {
+                        "worker_id": session_id,
+                        "status": str(MemberSyncStatus.SYNCED),
+                        "target_trunk_version": pub_after,
+                        "synced_at": utc_now_iso(),
+                        "adopted": already_synced_basis,
+                        "preserved_local_edits": [],
+                        "conflict_paths": [],
+                        "conflict_evidence_path": None,
+                    }
+                    synced_out = (session_id,)
+                    unsynced_out = ()
+            else:
+                sync_session_overlay(
+                    store,
+                    session_id,
+                    force_paths=tracked_paths,
+                    boundary=None,
+                )
+                if is_stub_dir and mountpoint is not None:
+                    overlay_step_workdir(step, mountpoint, skip_git=True)
+                member_rec = {
+                    "worker_id": session_id,
+                    "status": str(MemberSyncStatus.SYNCED),
+                    "target_trunk_version": pub_after,
+                    "synced_at": utc_now_iso(),
+                    "adopted": already_synced_basis,
+                    "preserved_local_edits": [],
+                    "conflict_paths": [],
+                    "conflict_evidence_path": None,
+                }
+                synced_out = (session_id,)
+                unsynced_out = ()
+
+            if on_member_synced is not None:
+                on_member_synced(session_id, member_rec)
+
+        if policy_changed:
             if reload_policy_cb is not None:
                 with contextlib.suppress(Exception):
                     reload_policy_cb()
@@ -1602,14 +2024,18 @@ def apply_single_pf_step_workdir(
         step_index=step.index,
         step_name=step.name,
         applied=True,
-        applied_files=overlay.applied_files,
-        overwritten_files=overlay.overwritten_files,
-        skipped_files=overlay.skipped_files,
-        trunk_version_before=pub_before,
+        applied_files=applied_files,
+        overwritten_files=overwritten_files,
+        skipped_files=skipped_files,
+        trunk_version_before=eff_baseline,
         trunk_version_after=pub_after,
-        trunk_advanced=overlay.trunk_advanced,
-        synced_workers=(session_id,),
-        unsynced_workers=(),
+        trunk_advanced=trunk_advanced,
+        synced_workers=synced_out,
+        unsynced_workers=unsynced_out,
+        status=str(WorkspacePrepStatus.COMMITTED),
+        trunk_adopted=trunk_adopted,
+        member_sync={session_id: member_rec},
+        conflict_evidence=conflict_ev_map,
     )
 
 
@@ -1930,31 +2356,58 @@ class PFRuntime:
                 conn.close()
         return ""
 
-    def apply_step_workdir(self, step: MultiStepSpec) -> RuntimeStepOverlayResult:
+    def apply_step_workdir(
+        self,
+        step: MultiStepSpec,
+        *,
+        manifest: Any = None,
+        target_baseline: str | None = None,
+        worker_ids: Sequence[str] | None = None,
+        isolated_workers: Collection[str] = (),
+        on_trunk_landed: Callable[..., None] | None = None,
+        on_member_synced: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ) -> RuntimeStepOverlayResult:
         """Overlay a Multi-step-SWE step's `workdir/` onto PF trunk and cleanly sync worker sessions.
 
         Symmetric mirror of `GitRuntime.apply_step_workdir()`:
         - No-op when `step.workdir_dir` is absent or yields 0 applicable files.
+        - Inspects `publications` BEFORE committing: if this step's `origin="step_workdir_overlay"`
+          publication already landed prior to a crash, adopts it with ZERO duplicate publication.
         - Freezes active worker FUSE views, commits tracked entries as a system (`session=NULL`)
-          publication via `Store.commit_trunk_overlay()`, and syncs each active session via
-          `sync_session_overlay()` (rolling back cleanly on colliding private drafts ->
-          `unsynced_workers`, never writing to `pf_sync_events`).
+          publication via `Store.commit_trunk_overlay()`, and tracks each session's sync individually:
+          adopts if already at/past target basis, otherwise calls `sync_session_overlay()` (rolling
+          back cleanly on colliding private drafts, saving structured conflict evidence, never wiping
+          the tree, and never writing to `pf_sync_events`).
         - Broadcasts `reload_policy` to live FUSE views if `pf.toml` changed.
         """
+        from pf_runner.step_workspace import (
+            MemberSyncStatus,
+            WorkspacePrepStatus,
+            scan_step_workdir_manifest,
+            write_conflict_evidence_file,
+        )
+
         trunk_before_fast = self.current_trunk_version() or None
+        eff_manifest = manifest if manifest is not None else scan_step_workdir_manifest(step, skip_gitkeep=True, skip_git=True)
         source_root = _validate_step_workdir_containment(step)
-        if source_root is None:
+        if source_root is None or not eff_manifest.has_overlay:
             return RuntimeStepOverlayResult(
                 step_index=step.index,
                 step_name=step.name,
                 applied=False,
-                trunk_version_before=trunk_before_fast,
+                skipped_files=eff_manifest.skipped_files,
+                trunk_version_before=target_baseline or trunk_before_fast,
                 trunk_version_after=trunk_before_fast,
                 trunk_advanced=False,
+                status=str(WorkspacePrepStatus.NOT_REQUIRED),
             )
+
+        isolated_set = {str(w) for w in isolated_workers}
+        step_reason = f"step({step.index}): overlay workdir for {step.name}"
 
         with self._lock, self._publish_order_lock:
             trunk_before = self.current_trunk_version() or None
+            eff_baseline = target_baseline or trunk_before
             if not self.store_db_path.is_file():
                 raise RuntimeError(f"PF store not initialized at {self.store_db_path}")
 
@@ -1967,82 +2420,207 @@ class PFRuntime:
 
             synced: list[str] = []
             unsynced: list[str] = []
+            member_sync: dict[str, dict[str, Any]] = {}
+            conflict_ev_map: dict[str, str] = {}
+            trunk_adopted = False
+            trunk_advanced = False
+            policy_changed = False
+            applied_files: tuple[str, ...] = tuple(e.path for e in eff_manifest.entries)
+            overwritten_files: tuple[str, ...] = ()
+            skipped_files: tuple[str, ...] = eff_manifest.skipped_files
+            pub_before = eff_baseline
+            pub_after = trunk_before or eff_baseline
+            target_pub_int = 0
+
             with Store(self.store_db_path, host_task_policy=self._active_policy_path) as store:
-                overlay = store.commit_trunk_overlay(
-                    source_root,
-                    reason=f"step({step.index}): overlay workdir for {step.name}",
-                    origin="step_workdir_overlay",
-                    skip_gitkeep=True,
-                    skip_git=True,
+                existing_pub_id = _find_existing_pf_step_overlay_pub(
+                    store,
+                    reason=step_reason,
+                    manifest=eff_manifest,
                 )
-                pub_before = (
-                    f"pub:{overlay.publication_before}"
-                    if overlay.publication_before is not None
-                    else trunk_before
-                )
-                pub_after = (
-                    f"pub:{overlay.publication_after}"
-                    if overlay.publication_after is not None
-                    else pub_before
-                )
-                if not overlay.applied:
-                    return RuntimeStepOverlayResult(
-                        step_index=step.index,
-                        step_name=step.name,
-                        applied=False,
-                        applied_files=(),
-                        overwritten_files=(),
-                        skipped_files=overlay.skipped_files,
-                        trunk_version_before=pub_before,
-                        trunk_version_after=pub_after,
-                        trunk_advanced=overlay.trunk_advanced,
+                if existing_pub_id is not None:
+                    trunk_adopted = True
+                    trunk_advanced = False
+                    target_pub_int = existing_pub_id
+                    pub_after = f"pub:{existing_pub_id}"
+                else:
+                    overlay = store.commit_trunk_overlay(
+                        source_root,
+                        reason=step_reason,
+                        origin="step_workdir_overlay",
+                        skip_gitkeep=True,
+                        skip_git=True,
+                    )
+                    pub_before = (
+                        f"pub:{overlay.publication_before}"
+                        if overlay.publication_before is not None
+                        else eff_baseline
+                    )
+                    pub_after = (
+                        f"pub:{overlay.publication_after}"
+                        if overlay.publication_after is not None
+                        else pub_before
+                    )
+                    target_pub_int = int(overlay.publication_after or overlay.publication_before or 0)
+                    trunk_advanced = bool(overlay.trunk_advanced)
+                    trunk_adopted = not trunk_advanced
+                    policy_changed = bool(overlay.policy_changed)
+                    applied_files = overlay.applied_files
+                    overwritten_files = overlay.overwritten_files
+                    skipped_files = overlay.skipped_files
+                    if not overlay.applied:
+                        return RuntimeStepOverlayResult(
+                            step_index=step.index,
+                            step_name=step.name,
+                            applied=False,
+                            applied_files=(),
+                            overwritten_files=(),
+                            skipped_files=overlay.skipped_files,
+                            trunk_version_before=pub_before,
+                            trunk_version_after=pub_after,
+                            trunk_advanced=False,
+                            status=str(WorkspacePrepStatus.NOT_REQUIRED),
+                        )
+
+                if on_trunk_landed is not None:
+                    on_trunk_landed(
+                        trunk_before=eff_baseline,
+                        trunk_after=pub_after,
+                        trunk_advanced=trunk_advanced,
+                        trunk_adopted=trunk_adopted,
                     )
 
-                need_session_sync = bool(overlay.trunk_advanced)
-                if not need_session_sync and overlay.publication_after is not None:
-                    behind_row = store.db.execute(
-                        "SELECT 1 FROM sessions WHERE status = 'active' AND basis < ? LIMIT 1",
-                        (int(overlay.publication_after),),
-                    ).fetchone()
-                    need_session_sync = behind_row is not None
+                active_sessions_map = {
+                    str(r[0]): int(r[1])
+                    for r in store.db.execute(
+                        "SELECT id, basis FROM sessions WHERE status = 'active' ORDER BY id ASC"
+                    ).fetchall()
+                }
+                ordered_sessions = sorted(
+                    set(active_sessions_map.keys()) | (set(str(w) for w in worker_ids) if worker_ids else set())
+                )
+                for sid in ordered_sessions:
+                    if sid in isolated_set:
+                        m_rec = {
+                            "worker_id": sid,
+                            "status": str(MemberSyncStatus.ISOLATED),
+                            "target_trunk_version": pub_after,
+                            "synced_at": utc_now_iso(),
+                            "adopted": False,
+                            "preserved_local_edits": [],
+                            "conflict_paths": [],
+                            "conflict_evidence_path": None,
+                        }
+                        member_sync[sid] = m_rec
+                        if on_member_synced is not None:
+                            on_member_synced(sid, m_rec)
+                        continue
+                    if sid not in active_sessions_map:
+                        continue
 
-                if need_session_sync:
-                    active_sessions = [
-                        str(r[0])
-                        for r in store.db.execute(
-                            "SELECT id FROM sessions WHERE status = 'active' ORDER BY id ASC"
-                        ).fetchall()
-                    ]
-                    for sid in active_sessions:
-                        handle = self._workers.get(sid)
-                        lock_ctx: Any = handle.rpc_lock if handle is not None else contextlib.nullcontext()
-                        with lock_ctx:
-                            sync_res = sync_session_overlay(
-                                store,
-                                sid,
-                                force_paths=(),
-                                boundary=None,
-                            )
-                        if sync_res.state in ("synced", "up_to_date") and not sync_res.conflicts:
-                            synced.append(sid)
-                        else:
-                            unsynced.append(sid)
+                    cur_basis = active_sessions_map[sid]
+                    if target_pub_int > 0 and cur_basis >= target_pub_int:
+                        m_rec = {
+                            "worker_id": sid,
+                            "status": str(MemberSyncStatus.SYNCED),
+                            "target_trunk_version": pub_after,
+                            "synced_at": utc_now_iso(),
+                            "adopted": True,
+                            "preserved_local_edits": [],
+                            "conflict_paths": [],
+                            "conflict_evidence_path": None,
+                        }
+                        member_sync[sid] = m_rec
+                        synced.append(sid)
+                        if on_member_synced is not None:
+                            on_member_synced(sid, m_rec)
+                        continue
 
-            if overlay.policy_changed:
+                    handle = self._workers.get(sid)
+                    lock_ctx: Any = handle.rpc_lock if handle is not None else contextlib.nullcontext()
+                    with lock_ctx:
+                        sync_res = sync_session_overlay(
+                            store,
+                            sid,
+                            force_paths=(),
+                            boundary=None,
+                        )
+                    if sync_res.state in ("synced", "up_to_date") and not sync_res.conflicts:
+                        m_rec = {
+                            "worker_id": sid,
+                            "status": str(MemberSyncStatus.SYNCED),
+                            "target_trunk_version": pub_after,
+                            "synced_at": utc_now_iso(),
+                            "adopted": False,
+                            "preserved_local_edits": [],
+                            "conflict_paths": [],
+                            "conflict_evidence_path": None,
+                        }
+                        member_sync[sid] = m_rec
+                        synced.append(sid)
+                    else:
+                        collisions = _collect_pf_session_conflict_evidence(
+                            store,
+                            sid,
+                            eff_manifest,
+                            source_root=source_root,
+                            conflict_paths=sync_res.conflicts,
+                        )
+                        if not collisions:
+                            collisions = [
+                                {
+                                    "path": _extract_conflict_path(p),
+                                    "reason": "pf_draft_conflict",
+                                    "recorded_at": utc_now_iso(),
+                                }
+                                for p in sync_res.conflicts
+                            ]
+                        c_paths = sorted({str(c.get("path") or "") for c in collisions if c.get("path")})
+                        ev_rel = write_conflict_evidence_file(
+                            self.run_dir,
+                            step_index=step.index,
+                            step_name=step.name,
+                            worker_id=sid,
+                            arm=str(Arm.PF),
+                            target_trunk_version=pub_after,
+                            conflicts=collisions,
+                        )
+                        conflict_ev_map[sid] = ev_rel
+                        m_rec = {
+                            "worker_id": sid,
+                            "status": str(MemberSyncStatus.CONFLICT_PRESERVED),
+                            "target_trunk_version": pub_after,
+                            "synced_at": utc_now_iso(),
+                            "adopted": False,
+                            "preserved_local_edits": c_paths,
+                            "conflict_paths": c_paths,
+                            "conflict_evidence_path": ev_rel,
+                            "conflict_summary": {"count": len(collisions), "paths": c_paths},
+                        }
+                        member_sync[sid] = m_rec
+                        unsynced.append(sid)
+                    if on_member_synced is not None:
+                        on_member_synced(sid, m_rec)
+
+            if policy_changed:
                 self._broadcast_reload_policy()
 
             return RuntimeStepOverlayResult(
                 step_index=step.index,
                 step_name=step.name,
                 applied=True,
-                applied_files=overlay.applied_files,
-                overwritten_files=overlay.overwritten_files,
-                skipped_files=overlay.skipped_files,
-                trunk_version_before=pub_before,
+                applied_files=applied_files,
+                overwritten_files=overwritten_files,
+                skipped_files=skipped_files,
+                trunk_version_before=eff_baseline,
                 trunk_version_after=pub_after,
-                trunk_advanced=overlay.trunk_advanced,
+                trunk_advanced=trunk_advanced,
                 synced_workers=tuple(synced),
                 unsynced_workers=tuple(unsynced),
+                status=str(WorkspacePrepStatus.COMMITTED),
+                trunk_adopted=trunk_adopted,
+                member_sync=member_sync,
+                conflict_evidence=conflict_ev_map,
             )
 
     def _on_trunk_publish(self, worker_id: str, trunk_version: str, summary: str) -> None:

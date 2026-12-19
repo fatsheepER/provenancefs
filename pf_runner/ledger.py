@@ -1669,6 +1669,8 @@ def collect_pf_side_channel_evidence(
         "store_db_path": f"{PF_STATE_DIRNAME}/{STORE_DB_FILENAME}",
         "store_present": store_conn is not None,
         "publications_count": 0,
+        "agent_publications_count": 0,
+        "system_workspace_injections_count": 0,
         "latest_publication_id": None,
         "activities_count": 0,
         "pf_trace_overhead_ms": None,
@@ -1702,6 +1704,19 @@ def collect_pf_side_channel_evidence(
         if pub_row is not None:
             out["publications_count"] = int(pub_row[0] or 0)
             out["latest_publication_id"] = int(pub_row[1]) if pub_row[1] is not None else None
+        pub_cols = _table_columns(store_conn, "publications")
+        if "session" in pub_cols:
+            agent_row = store_conn.execute(
+                "SELECT COUNT(*) FROM publications WHERE id > 1 AND session IS NOT NULL"
+            ).fetchone()
+            if agent_row is not None:
+                out["agent_publications_count"] = int(agent_row[0] or 0)
+            if "origin" in pub_cols:
+                sys_row = store_conn.execute(
+                    "SELECT COUNT(*) FROM publications WHERE session IS NULL AND origin = 'step_workdir_overlay'"
+                ).fetchone()
+                if sys_row is not None:
+                    out["system_workspace_injections_count"] = int(sys_row[0] or 0)
 
     if _has_table(store_conn, "activities"):
         out["activities_count"] = int(store_conn.execute("SELECT COUNT(*) FROM activities").fetchone()[0])

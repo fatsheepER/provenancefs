@@ -24,6 +24,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import threading
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -408,6 +409,7 @@ class ChainStateStore:
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.path = self.run_dir / STEPS_DIRNAME / CHAIN_STATE_FILENAME
+        self._lock = threading.RLock()
         existing = load_chain_state(self.run_dir) if resume else {}
         raw_steps = existing.get("steps") if isinstance(existing.get("steps"), dict) else {}
         steps_clean: dict[str, dict[str, Any]] = {}
@@ -428,17 +430,19 @@ class ChainStateStore:
         }
 
     def save(self) -> Path:
-        self.data["updated_at"] = utc_now_iso()
-        return _atomic_write_json(self.path, self.data)
+        with self._lock:
+            self.data["updated_at"] = utc_now_iso()
+            return _atomic_write_json(self.path, self.data)
 
     def get_step(self, step_index: int) -> dict[str, Any]:
-        key = str(int(step_index))
-        steps = self.data.setdefault("steps", {})
-        entry = steps.get(key)
-        if not isinstance(entry, dict):
-            entry = {"step_index": int(step_index)}
-            steps[key] = entry
-        return entry
+        with self._lock:
+            key = str(int(step_index))
+            steps = self.data.setdefault("steps", {})
+            entry = steps.get(key)
+            if not isinstance(entry, dict):
+                entry = {"step_index": int(step_index)}
+                steps[key] = entry
+            return entry
 
     def set_phase(
         self,
@@ -448,31 +452,33 @@ class ChainStateStore:
         step_name: str | None = None,
         reset_timestamp: bool = True,
     ) -> tuple[str, str]:
-        phase_str = str(phase)
-        prev_phase = self.data.get("step_phase")
-        prev_ts = self.data.get("step_phase_started_at")
-        if reset_timestamp or prev_phase != phase_str or not isinstance(prev_ts, str) or not prev_ts:
-            phase_ts = utc_now_iso()
-        else:
-            phase_ts = prev_ts
-        self.data["step_phase"] = phase_str
-        self.data["step_phase_started_at"] = phase_ts
-        if step_index is not None:
-            self.data["current_step_index"] = int(step_index)
-        if step_name is not None:
-            self.data["current_step_name"] = str(step_name)
-        self.save()
-        return phase_str, phase_ts
+        with self._lock:
+            phase_str = str(phase)
+            prev_phase = self.data.get("step_phase")
+            prev_ts = self.data.get("step_phase_started_at")
+            if reset_timestamp or prev_phase != phase_str or not isinstance(prev_ts, str) or not prev_ts:
+                phase_ts = utc_now_iso()
+            else:
+                phase_ts = prev_ts
+            self.data["step_phase"] = phase_str
+            self.data["step_phase_started_at"] = phase_ts
+            if step_index is not None:
+                self.data["current_step_index"] = int(step_index)
+            if step_name is not None:
+                self.data["current_step_name"] = str(step_name)
+            self.save()
+            return phase_str, phase_ts
 
     def update_step(self, step_index: int, *, step_name: str | None = None, **fields: Any) -> dict[str, Any]:
-        entry = self.get_step(step_index)
-        if step_name is not None:
-            entry["step_name"] = str(step_name)
-        for k, v in fields.items():
-            entry[k] = v
-        entry["updated_at"] = utc_now_iso()
-        self.save()
-        return entry
+        with self._lock:
+            entry = self.get_step(step_index)
+            if step_name is not None:
+                entry["step_name"] = str(step_name)
+            for k, v in fields.items():
+                entry[k] = v
+            entry["updated_at"] = utc_now_iso()
+            self.save()
+            return entry
 
     def ensure_watermarks_start(self, step_index: int, *, step_name: str, arm: Arm) -> dict[str, int]:
         entry = self.get_step(step_index)

@@ -42,7 +42,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -76,7 +76,6 @@ from pf_core.view import SCRATCH_INODE_BASE, SHARED_INODE_BASE
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.artifacts import (
     WorkspaceSnapshotResult,
-    overlay_step_workdir,
     snapshot_workspace_clean,
 )
 from pf_plugins.harbor.docker import AgentContainer, MountSpec, is_dir_writable_by
@@ -221,6 +220,13 @@ from pf_runner.step_verification import (
     resolve_submission_type,
     rmtree_force,
     verify_workspace_manifest,
+)
+from pf_runner.step_workspace import (
+    collect_prior_committed_manifest_entries,
+    has_worker_received_step_reveal,
+    is_step_workspace_ready,
+    prepare_step_workspace,
+    record_step_reveal,
 )
 
 logger = logging.getLogger(__name__)
@@ -2006,7 +2012,6 @@ class _SingleAgentRunner:
             git_wt_dir: Path | None = None
             git_reclaim_cb: Callable[[Sequence[str]], bool] | None = None
             git_grant_cb: Callable[[], bool] | None = None
-            step1_seed_overlay: dict[str, Any] | None = None
 
             if self.config.arm == Arm.PF:
                 pf_state_dir = self.run_dir / PF_STATE_DIRNAME
@@ -2020,31 +2025,6 @@ class _SingleAgentRunner:
                     seed_dir,
                     existing_state=not pf_is_fresh,
                 )
-                if (
-                    self._is_multi_step_chain
-                    and selected_steps
-                    and pf_is_fresh
-                    and selected_steps[0].index not in self._applied_workdir_steps
-                ):
-                    step1 = selected_steps[0]
-                    if step1.workdir_dir is not None and (
-                        step1.workdir_dir.exists() or step1.workdir_dir.is_symlink()
-                    ):
-                        ov = overlay_step_workdir(step1, seed_dir, skip_git=True)
-                        step1_seed_overlay = {
-                            "step_index": step1.index,
-                            "step_name": step1.name,
-                            "applied": bool(ov.applied_files),
-                            "applied_files": list(ov.applied_files),
-                            "overwritten_files": list(ov.overwritten_files),
-                            "skipped_files": list(ov.skipped_files),
-                            "trunk_version_before": None,
-                            "trunk_version_after": "pub:1",
-                            "trunk_advanced": False,
-                            "synced_workers": [self.session_id] if ov.applied_files else [],
-                            "unsynced_workers": [],
-                        }
-                        self._applied_workdir_steps.add(step1.index)
                 store_db_path, active_policy_path = _init_pf_single_store(
                     pf_state_dir,
                     effective_policy_path,
@@ -2141,13 +2121,6 @@ class _SingleAgentRunner:
 
                 if self.config.use_local_workspace:
                     mounted.start()
-                    if (
-                        step1_seed_overlay is not None
-                        and step1_seed_overlay.get("applied")
-                        and mountpoint.is_dir()
-                        and not os.path.ismount(mountpoint)
-                    ):
-                        overlay_step_workdir(selected_steps[0], mountpoint, skip_git=True)
                     rpc_store = Store(store_db_path, host_task_policy=active_policy_path)
                     rpc_runner = ValidationRunner(
                         rpc_store,
@@ -2461,31 +2434,6 @@ class _SingleAgentRunner:
                     seed_dir,
                     existing_state=not git_is_fresh,
                 )
-                if (
-                    self._is_multi_step_chain
-                    and selected_steps
-                    and git_is_fresh
-                    and selected_steps[0].index not in self._applied_workdir_steps
-                ):
-                    step1 = selected_steps[0]
-                    if step1.workdir_dir is not None and (
-                        step1.workdir_dir.exists() or step1.workdir_dir.is_symlink()
-                    ):
-                        ov = overlay_step_workdir(step1, seed_dir, skip_git=True)
-                        step1_seed_overlay = {
-                            "step_index": step1.index,
-                            "step_name": step1.name,
-                            "applied": bool(ov.applied_files),
-                            "applied_files": list(ov.applied_files),
-                            "overwritten_files": list(ov.overwritten_files),
-                            "skipped_files": list(ov.skipped_files),
-                            "trunk_version_before": None,
-                            "trunk_version_after": None,
-                            "trunk_advanced": False,
-                            "synced_workers": [self.worker_id] if ov.applied_files else [],
-                            "unsynced_workers": [],
-                        }
-                        self._applied_workdir_steps.add(step1.index)
                 bare_repo_dir, worktrees_repo_dir, wt_dir = _init_git_single_workspace(
                     git_state_dir,
                     seed_dir,
@@ -3481,64 +3429,153 @@ class _SingleAgentRunner:
                             step_overlay_dict.get("applied") if isinstance(step_overlay_dict, dict) else False
                         )
 
-                        if step.index == selected_steps[0].index and step1_seed_overlay is not None:
-                            step_overlay_dict = step1_seed_overlay
-                            workdir_updated = bool(step1_seed_overlay.get("applied"))
-                            self._chain_state.update_step(
-                                step.index,
-                                step_name=step.name,
-                                workdir_overlay=step_overlay_dict,
-                                overlay_status="applied",
-                            )
-                        elif (
-                            step.index > selected_steps[0].index
-                            and step.index not in self._applied_workdir_steps
-                            and cs_step.get("overlay_status") != "applied"
-                        ):
-                            self._set_step_phase(
-                                StepPhase.ADVANCING,
-                                step=step,
-                                persist_run_state=True,
-                                reset_timestamp=True,
-                            )
-                            self._chain_state.update_step(
-                                step.index,
-                                step_name=step.name,
-                                overlay_status="applying",
-                            )
-                            if self.config.arm == Arm.PF:
-                                assert pf_store_db_path is not None
-                                ov_res = apply_single_pf_step_workdir(
-                                    step,
-                                    store_db_path=pf_store_db_path,
-                                    session_id=self.session_id,
-                                    mountpoint=pf_mountpoint,
-                                    mounted=mounted,
-                                    rpc_lock=pf_rpc_lock,
-                                    reload_policy_cb=pf_reload_policy_cb,
-                                    host_task_policy_path=pf_active_policy_path,
+                        step_task_id = f"step:{step.index}:{step.name}"
+                        saved_ckpt_meta = _read_saved_session_checkpoint_meta(self.session_db)
+                        already_revealed_this_step = has_worker_received_step_reveal(
+                            self.session_db,
+                            step_index=step.index,
+                            step_name=step.name,
+                            is_first_step=(step.index == selected_steps[0].index),
+                        )
+                        is_resuming_this_step = bool(
+                            self.config.resume
+                            and first_step_in_this_segment
+                            and already_revealed_this_step
+                        )
+                        # Window 1-5 recovery: session already finished or closed by official
+                        # step_timeout before crash — skip `run_session` and go straight to verify/report!
+                        step_already_closed_by_timeout = bool(
+                            self.config.resume
+                            and saved_closure_reason == str(PauseReason.STEP_TIMEOUT)
+                            and saved_lifecycle
+                            in ("closing_timeout", "exporting", "exported", "verifying", "verified", VERIFICATION_PENDING_STATUS)
+                        )
+                        step_already_completed_session = bool(
+                            is_resuming_this_step
+                            and saved_ckpt_meta.get("phase") == "complete"
+                            and saved_ckpt_meta.get("pause") is None
+                            and saved_lifecycle != "cap_reached_reported"
+                            and not step_already_closed_by_timeout
+                        )
+
+                        # Unified idempotent workspace preparation for ALL steps (Step 1 & Step k+1,
+                        # fresh & resume) — NO first-start flag branch! Must reach `committed` or
+                        # `not_required` BEFORE revealing this step's instructions.
+                        step_unsynced_workers: set[str] = set()
+                        step_conflict_evidence: dict[str, str] = {}
+                        if not (step_already_closed_by_timeout or step_already_completed_session):
+                            if step.index > selected_steps[0].index and not is_step_workspace_ready(
+                                self._chain_state, step.index
+                            ):
+                                self._set_step_phase(
+                                    StepPhase.ADVANCING,
+                                    step=step,
+                                    persist_run_state=True,
+                                    reset_timestamp=True,
                                 )
-                            else:
+
+                            known_prior_entries = collect_prior_committed_manifest_entries(
+                                self._chain_state,
+                                before_step_index=step.index,
+                            )
+
+                            def _get_single_baseline() -> str | None:
+                                if self.config.arm == Arm.PF:
+                                    if pf_store_db_path is not None and pf_store_db_path.is_file():
+                                        with contextlib.suppress(sqlite3.Error):
+                                            c = sqlite3.connect(
+                                                f"file:{pf_store_db_path.resolve()}?mode=ro",
+                                                uri=True,
+                                                timeout=2.0,
+                                            )
+                                            try:
+                                                r = c.execute("SELECT COALESCE(MAX(id), 0) FROM publications").fetchone()
+                                                if r is not None and int(r[0] or 0) > 0:
+                                                    return f"pub:{int(r[0])}"
+                                            finally:
+                                                c.close()
+                                    return None
+                                if git_bare_repo_dir is not None and git_bare_repo_dir.is_dir():
+                                    proc = _run_host_git(
+                                        ["rev-parse", "--verify", "refs/heads/main"],
+                                        cwd=git_bare_repo_dir,
+                                        check=False,
+                                    )
+                                    if proc.returncode == 0 and proc.stdout.strip():
+                                        return proc.stdout.strip()
+                                return None
+
+                            def _apply_single_overlay(
+                                st: MultiStepSpec,
+                                *,
+                                manifest: Any = None,
+                                target_baseline: str | None = None,
+                                worker_ids: Sequence[str] = (),
+                                isolated_workers: Sequence[str] = (),
+                                on_trunk_landed: Callable[..., None] | None = None,
+                                on_member_synced: Callable[[str, Mapping[str, Any]], None] | None = None,
+                                _known_prior: dict[str, dict[str, Any]] = known_prior_entries,
+                            ) -> Any:
+                                if self.config.arm == Arm.PF:
+                                    assert pf_store_db_path is not None
+                                    return apply_single_pf_step_workdir(
+                                        st,
+                                        store_db_path=pf_store_db_path,
+                                        session_id=self.session_id,
+                                        mountpoint=pf_mountpoint,
+                                        mounted=mounted,
+                                        rpc_lock=pf_rpc_lock,
+                                        reload_policy_cb=pf_reload_policy_cb,
+                                        host_task_policy_path=pf_active_policy_path,
+                                        manifest=manifest,
+                                        target_baseline=target_baseline,
+                                        worker_ids=worker_ids,
+                                        isolated_workers=isolated_workers,
+                                        preserve_local_edits=True,
+                                        known_baseline_entries=_known_prior,
+                                        run_dir=self.run_dir,
+                                        on_trunk_landed=on_trunk_landed,
+                                        on_member_synced=on_member_synced,
+                                    )
                                 assert git_wt_dir is not None
-                                ov_res = apply_single_git_step_workdir(
-                                    step,
+                                return apply_single_git_step_workdir(
+                                    st,
                                     git_wt_dir,
                                     reclaim_cb=git_reclaim_cb,
                                     grant_cb=git_grant_cb,
                                     container_workdir=self.spec.workdir,
                                     bare_repo_dir=git_bare_repo_dir,
                                     worker_id=self.worker_id,
+                                    manifest=manifest,
+                                    target_baseline=target_baseline,
+                                    worker_ids=worker_ids,
+                                    isolated_workers=isolated_workers,
+                                    preserve_local_edits=True,
+                                    known_baseline_entries=_known_prior,
+                                    run_dir=self.run_dir,
+                                    on_trunk_landed=on_trunk_landed,
+                                    on_member_synced=on_member_synced,
                                 )
-                            step_overlay_dict = ov_res.to_dict()
-                            workdir_updated = bool(ov_res.applied)
-                            self._applied_workdir_steps.add(step.index)
-                            self._chain_state.update_step(
-                                step.index,
-                                step_name=step.name,
-                                workdir_overlay=step_overlay_dict,
-                                overlay_status="applied",
+
+                            prep_res = prepare_step_workspace(
+                                chain_state=self._chain_state,
+                                step=step,
+                                arm=self.config.arm,
+                                worker_ids=(self.worker_id,),
+                                isolated_workers=(),
+                                get_baseline_version=_get_single_baseline,
+                                apply_overlay_fn=_apply_single_overlay,
                             )
-                        elif cs_step.get("overlay_status") == "applied":
+                            if prep_res.warnings:
+                                self._merge_warnings(prep_res.warnings)
+                            if not prep_res.is_ready:
+                                raise RuntimeError(
+                                    f"Step {step.index} ({step.name}) workspace preparation not committed: {prep_res.status}"
+                                )
+                            step_overlay_dict = prep_res.to_overlay_dict()
+                            workdir_updated = prep_res.workdir_updated
+                            step_unsynced_workers = set(prep_res.unsynced_workers)
+                            step_conflict_evidence = dict(prep_res.overlay_result.conflict_evidence)
                             self._applied_workdir_steps.add(step.index)
 
                         self._chain_state.ensure_watermarks_start(
@@ -3565,41 +3602,21 @@ class _SingleAgentRunner:
                                 instruction_text=step_instruction,
                                 workdir_updated=workdir_updated,
                             )
+                        if self.worker_id in step_unsynced_workers:
+                            ev_rel = step_conflict_evidence.get(self.worker_id)
+                            ev_note = f" (conflict evidence: {ev_rel})" if ev_rel else ""
+                            step_prompt = (
+                                f"{step_prompt.rstrip()}\n\n"
+                                f"[Workspace Notice] Existing local edits collided with Step {step.index} "
+                                f"overlay inputs and were preserved intact{ev_note}. Inspect your workspace "
+                                f"and reconcile as needed."
+                            )
                         pinned_ctx = build_single_agent_persistent_context(
                             self.spec,
                             step_index=step.index,
                             step_name=step.name,
                             instruction_text=step_instruction if (step_instruction.strip() or step.index > 1) else None,
                             prior_steps=prior_revealed_steps,
-                        )
-
-                        step_task_id = f"step:{step.index}:{step.name}"
-                        saved_ckpt_meta = (
-                            _read_saved_session_checkpoint_meta(self.session_db)
-                            if (self.config.resume and first_step_in_this_segment)
-                            else {}
-                        )
-                        saved_tid = saved_ckpt_meta.get("task_id")
-                        is_resuming_this_step = bool(
-                            self.config.resume
-                            and first_step_in_this_segment
-                            and saved_ckpt_meta
-                            and (saved_tid == step_task_id or (saved_tid is None and step.index == selected_steps[0].index))
-                        )
-                        # Window 1-5 recovery: session already finished or closed by official
-                        # step_timeout before crash — skip `run_session` and go straight to verify/report!
-                        step_already_closed_by_timeout = bool(
-                            self.config.resume
-                            and saved_closure_reason == str(PauseReason.STEP_TIMEOUT)
-                            and saved_lifecycle
-                            in ("closing_timeout", "exporting", "exported", "verifying", "verified", VERIFICATION_PENDING_STATUS)
-                        )
-                        step_already_completed_session = bool(
-                            is_resuming_this_step
-                            and saved_ckpt_meta.get("phase") == "complete"
-                            and saved_ckpt_meta.get("pause") is None
-                            and saved_lifecycle != "cap_reached_reported"
-                            and not step_already_closed_by_timeout
                         )
 
                         use_resume_flags = bool(self.config.resume and first_step_in_this_segment)
@@ -3643,7 +3660,7 @@ class _SingleAgentRunner:
                             final_tokens = int(saved_ckpt_meta.get("total_tokens") or final_tokens)
                             step_agent_wall_ms = step_budget.consumed_ms()
                         else:
-                            session_task = None if is_resuming_this_step else step_prompt
+                            session_task = None if already_revealed_this_step else step_prompt
                             self._cancel_event.clear()
                             self._chain_state.update_step(
                                 step.index,
@@ -3703,6 +3720,21 @@ class _SingleAgentRunner:
                                     run_session_kwargs["step_index"] = int(step.index)
                                 if _callable_accepts_kwarg(run_session, "clock"):
                                     run_session_kwargs["clock"] = self._clock
+                                if _callable_accepts_kwarg(run_session, "on_task_persisted"):
+                                    def _on_single_task_persisted(
+                                        _meta: dict[str, Any],
+                                        _st_idx: int = step.index,
+                                        _st_name: str = step.name,
+                                    ) -> None:
+                                        with contextlib.suppress(Exception):
+                                            record_step_reveal(
+                                                self._chain_state,
+                                                step_index=_st_idx,
+                                                step_name=_st_name,
+                                                worker_id=self.worker_id,
+                                            )
+
+                                    run_session_kwargs["on_task_persisted"] = _on_single_task_persisted
                                 session_state = run_session(
                                     self.session_dir,
                                     self.config.provider,
@@ -4025,6 +4057,21 @@ class _SingleAgentRunner:
                             "collaboration": acc["collaboration"],
                             "per_worker": acc["per_worker"],
                         }
+                        cs_prep_now = cs_now.get("workspace_prep") if isinstance(cs_now, Mapping) else None
+                        if isinstance(cs_prep_now, Mapping):
+                            step_record["workspace_prep"] = {
+                                "status": cs_prep_now.get("status"),
+                                "generation": cs_prep_now.get("generation"),
+                                "input_digest": cs_prep_now.get("input_digest"),
+                                "target_baseline": cs_prep_now.get("target_baseline"),
+                                "trunk_target_version": cs_prep_now.get("trunk_target_version"),
+                                "trunk_committed": cs_prep_now.get("trunk_committed"),
+                                "trunk_adopted": cs_prep_now.get("trunk_adopted"),
+                                "trunk_advanced": cs_prep_now.get("trunk_advanced"),
+                                "members": dict(cs_prep_now.get("members") or {}),
+                            }
+                            if isinstance(cs_prep_now.get("system_injection"), Mapping):
+                                step_record["system_workspace_injection"] = dict(cs_prep_now["system_injection"])
                         if "breakdown" in acc:
                             step_record["breakdown"] = acc["breakdown"]
                         elif step_ver is not None and isinstance(step_ver.reward_details.get("breakdown"), dict):

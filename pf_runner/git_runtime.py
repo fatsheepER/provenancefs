@@ -19,6 +19,7 @@ Implements the Git control arm with strict physical and protocol symmetry to
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
@@ -34,7 +35,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -1816,6 +1817,190 @@ def _invoke_reclaim_cb(
     reclaim_cb()
 
 
+def _git_ls_tree_entry(repo_dir: Path, ref: str, rel_path: str) -> tuple[str, str] | None:
+    """Return `(mode, blob_oid)` for `rel_path` at `ref`, or `None` if absent."""
+    proc = _run_host_git(["ls-tree", ref, "--", rel_path], cwd=repo_dir, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    first_line = proc.stdout.splitlines()[0]
+    head_part, _, _ = first_line.partition("\t")
+    parts = head_part.split()
+    if len(parts) < 3 or parts[1] != "blob":
+        return None
+    return parts[0], parts[2]
+
+
+def _git_read_blob_bytes(repo_dir: Path, oid: str) -> bytes | None:
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "blob", oid],
+            cwd=str(repo_dir),
+            capture_output=True,
+            timeout=15.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _git_commit_matches_manifest(repo_dir: Path, ref: str, manifest: Any) -> bool:
+    """Return True iff `ref` in `repo_dir` already contains every entry in `manifest` verbatim."""
+    if not manifest.entries:
+        return True
+    for entry in manifest.entries:
+        info = _git_ls_tree_entry(repo_dir, ref, entry.path)
+        if info is None:
+            return False
+        mode_str, oid = info
+        blob = _git_read_blob_bytes(repo_dir, oid)
+        if blob is None:
+            return False
+        if entry.kind == "symlink":
+            if mode_str != "120000":
+                return False
+            if os.fsdecode(blob) != (entry.target or ""):
+                return False
+        else:
+            if mode_str not in ("100644", "100755"):
+                return False
+            if (mode_str == "100755") != bool(entry.executable):
+                return False
+            if hashlib.sha256(blob).hexdigest() != entry.sha256:
+                return False
+    return True
+
+
+def _find_existing_git_step_overlay_commit(
+    bare_repo_dir: Path,
+    *,
+    step_commit_subject: str,
+    manifest: Any,
+) -> str | None:
+    """Locate an already-landed `harbor-step` system overlay commit in `bare.git` matching `manifest`."""
+    proc = _run_host_git(
+        ["log", "-n", "64", "--format=%H%x1f%an%x1f%ae%x1f%s", "refs/heads/main"],
+        cwd=bare_repo_dir,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    for line in proc.stdout.splitlines():
+        parts = line.split("\x1f", 3)
+        if len(parts) != 4:
+            continue
+        sha, author, email, subject = (
+            parts[0].strip(),
+            parts[1].strip(),
+            parts[2].strip(),
+            parts[3].strip(),
+        )
+        is_system_author = (
+            author in ("worker-harbor-step", "harbor-step")
+            or email == "harbor-step@provenancefs.local"
+        )
+        if (
+            is_system_author
+            and subject == step_commit_subject
+            and _git_commit_matches_manifest(bare_repo_dir, sha, manifest)
+        ):
+            return sha
+    return None
+
+
+def _inspect_git_worktree_collisions(
+    wt_dir: Path,
+    manifest: Any,
+    *,
+    source_root: Path,
+    known_baseline_entries: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Diff/check `wt_dir` against `manifest` and return structured conflict evidence for colliding local edits."""
+    from pf_runner.step_workspace import build_file_conflict_evidence, entry_matches_path_on_disk
+
+    collisions: list[dict[str, Any]] = []
+    for entry in manifest.entries:
+        if entry_matches_path_on_disk(wt_dir, entry):
+            continue
+        dst = wt_dir / entry.path
+        if not (dst.exists() or dst.is_symlink()):
+            continue
+
+        # Read current local state on disk.
+        local_bytes: bytes | None = None
+        local_sym: str | None = None
+        local_exec: bool | None = None
+        if dst.is_symlink():
+            with contextlib.suppress(OSError):
+                local_sym = os.readlink(dst)
+        elif dst.is_file():
+            with contextlib.suppress(OSError):
+                local_bytes = dst.read_bytes()
+                local_exec = bool(stat.S_IMODE(os.lstat(dst).st_mode) & 0o111)
+        else:
+            # Directory occupying a file/symlink slot -> definite collision!
+            collisions.append(
+                build_file_conflict_evidence(
+                    rel_path=entry.path,
+                    reason="type_mismatch",
+                )
+            )
+            continue
+
+        # Check whether disk content matches HEAD cleanly (no local edit).
+        head_info = _git_ls_tree_entry(wt_dir, "HEAD", entry.path)
+        baseline_sha: str | None = None
+        if head_info is not None:
+            head_mode, head_oid = head_info
+            head_blob = _git_read_blob_bytes(wt_dir, head_oid)
+            if head_blob is not None:
+                baseline_sha = hashlib.sha256(head_blob).hexdigest()
+                if head_mode == "120000" and local_sym is not None and local_sym == os.fsdecode(head_blob):
+                    continue
+                if (
+                    head_mode in ("100644", "100755")
+                    and local_bytes is not None
+                    and local_bytes == head_blob
+                    and local_exec == (head_mode == "100755")
+                ):
+                    continue
+
+        # Check whether disk content matches an untouched prior-step overlay baseline.
+        if known_baseline_entries is not None and entry.path in known_baseline_entries:
+            prev = known_baseline_entries[entry.path]
+            if prev.get("kind") == "symlink" and local_sym is not None and local_sym == prev.get("target"):
+                continue
+            if (
+                prev.get("kind") == "file"
+                and local_bytes is not None
+                and hashlib.sha256(local_bytes).hexdigest() == prev.get("sha256")
+                and local_exec == bool(prev.get("executable", False))
+            ):
+                continue
+
+        overlay_bytes: bytes | None = None
+        overlay_sym: str | None = None
+        if entry.kind == "symlink":
+            overlay_sym = entry.target
+        else:
+            with contextlib.suppress(OSError):
+                overlay_bytes = (source_root / entry.path).read_bytes()
+
+        reason = "colliding_local_edit" if head_info is not None else "untracked_collision"
+        collisions.append(
+            build_file_conflict_evidence(
+                rel_path=entry.path,
+                reason=reason,
+                local_bytes=local_bytes,
+                local_symlink_target=local_sym,
+                overlay_bytes=overlay_bytes,
+                overlay_symlink_target=overlay_sym,
+                baseline_sha256=baseline_sha,
+            )
+        )
+    return collisions
+
+
 def apply_single_git_step_workdir(
     step: MultiStepSpec,
     wt_dir: Path,
@@ -1825,51 +2010,199 @@ def apply_single_git_step_workdir(
     container_workdir: str | None = None,
     bare_repo_dir: Path | None = None,
     worker_id: str = "w1",
+    manifest: Any = None,
+    target_baseline: str | None = None,
+    worker_ids: Sequence[str] | None = None,
+    isolated_workers: Collection[str] = (),
+    preserve_local_edits: bool = False,
+    known_baseline_entries: Mapping[str, Mapping[str, Any]] | None = None,
+    run_dir: Path | None = None,
+    on_trunk_landed: Callable[..., None] | None = None,
+    on_member_synced: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> RuntimeStepOverlayResult:
-    """Apply a Multi-step-SWE step's `workdir/` directly onto an N=1 Git worktree (MT-01).
+    """Apply a Multi-step-SWE step's `workdir/` onto an N=1 Git worktree with crash-resilient inspection.
 
-    Reclaims container UID ownership before overlaying (`skip_git=True`) and restores
-    ownership afterward, preserving `.git`, local/bare commit history, and unrelated drafts.
+    - Inspects `wt_dir` against the input manifest before mutating disk; if all entries
+      already match on disk, adopts the existing state with ZERO redundant writes.
+    - When `preserve_local_edits=True`, diffs/checks each manifest path first, preserves
+      colliding local edits untouched (never wiping the whole tree), writes structured
+      conflict evidence, and applies all non-colliding entries cleanly.
+    - Reclaims container UID ownership before overlaying (`skip_git=True`) and restores
+      ownership afterward, preserving `.git`, commit history, and unrelated drafts.
     """
+    from pf_runner.step_workspace import (
+        MemberSyncStatus,
+        WorkspacePrepStatus,
+        apply_single_manifest_entry,
+        entry_matches_path_on_disk,
+        inspect_directory_against_manifest,
+        scan_step_workdir_manifest,
+        write_conflict_evidence_file,
+    )
+
+    _ = worker_ids, isolated_workers
     trunk_ver = (
         (_rev_parse_bare_ref(bare_repo_dir, "refs/heads/main") or None)
         if (bare_repo_dir is not None and bare_repo_dir.is_dir())
         else None
     )
-    raw_workdir = step.workdir_dir
-    if raw_workdir is None or not (raw_workdir.exists() or raw_workdir.is_symlink()):
+    eff_baseline = target_baseline or trunk_ver
+    eff_manifest = manifest if manifest is not None else scan_step_workdir_manifest(step, skip_gitkeep=True, skip_git=True)
+    if not eff_manifest.has_overlay or eff_manifest.source_dir is None:
         return RuntimeStepOverlayResult(
             step_index=step.index,
             step_name=step.name,
             applied=False,
-            trunk_version_before=trunk_ver,
-            trunk_version_after=trunk_ver,
+            skipped_files=eff_manifest.skipped_files,
+            trunk_version_before=eff_baseline,
+            trunk_version_after=trunk_ver or eff_baseline,
             trunk_advanced=False,
+            status=str(WorkspacePrepStatus.NOT_REQUIRED),
         )
 
+    now = utc_now_iso()
+    inspection = inspect_directory_against_manifest(wt_dir, eff_manifest)
+    if inspection["all_matched"]:
+        if on_trunk_landed is not None:
+            on_trunk_landed(
+                trunk_before=eff_baseline,
+                trunk_after=trunk_ver or eff_baseline,
+                trunk_advanced=False,
+                trunk_adopted=True,
+            )
+        member_rec = {
+            "worker_id": worker_id,
+            "status": str(MemberSyncStatus.SYNCED),
+            "target_trunk_version": trunk_ver or eff_baseline,
+            "synced_at": now,
+            "adopted": True,
+            "preserved_local_edits": [],
+            "conflict_paths": [],
+            "conflict_evidence_path": None,
+        }
+        if on_member_synced is not None:
+            on_member_synced(worker_id, member_rec)
+        return RuntimeStepOverlayResult(
+            step_index=step.index,
+            step_name=step.name,
+            applied=True,
+            applied_files=tuple(e.path for e in eff_manifest.entries),
+            overwritten_files=(),
+            skipped_files=eff_manifest.skipped_files,
+            trunk_version_before=eff_baseline,
+            trunk_version_after=trunk_ver or eff_baseline,
+            trunk_advanced=False,
+            synced_workers=(worker_id,),
+            unsynced_workers=(),
+            status=str(WorkspacePrepStatus.COMMITTED),
+            trunk_adopted=True,
+            member_sync={worker_id: member_rec},
+        )
+
+    applied_files: list[str] = []
+    overwritten_files: list[str] = []
+    collisions: list[dict[str, Any]] = []
     try:
         if reclaim_cb is not None:
             with contextlib.suppress(Exception):
                 _invoke_reclaim_cb(reclaim_cb, container_workdir=container_workdir)
-        overlay = overlay_step_workdir(step, wt_dir, skip_git=True)
+        if preserve_local_edits:
+            collisions = _inspect_git_worktree_collisions(
+                wt_dir,
+                eff_manifest,
+                source_root=eff_manifest.source_dir,
+                known_baseline_entries=known_baseline_entries,
+            )
+            colliding_set = {str(c["path"]) for c in collisions}
+            for entry in eff_manifest.entries:
+                if entry.path in colliding_set:
+                    continue
+                if entry_matches_path_on_disk(wt_dir, entry):
+                    applied_files.append(entry.path)
+                    continue
+                was_overwritten = apply_single_manifest_entry(eff_manifest.source_dir, wt_dir, entry)
+                applied_files.append(entry.path)
+                if was_overwritten:
+                    overwritten_files.append(entry.path)
+        else:
+            overlay = overlay_step_workdir(step, wt_dir, skip_git=True)
+            applied_files = list(overlay.applied_files)
+            overwritten_files = list(overlay.overwritten_files)
     finally:
         if grant_cb is not None:
             with contextlib.suppress(Exception):
                 grant_cb()
 
-    applied = bool(overlay.applied_files)
+    if on_trunk_landed is not None:
+        on_trunk_landed(
+            trunk_before=eff_baseline,
+            trunk_after=trunk_ver or eff_baseline,
+            trunk_advanced=False,
+            trunk_adopted=False,
+        )
+
+    conflict_ev_map: dict[str, str] = {}
+    if collisions:
+        conflict_paths = sorted({str(c["path"]) for c in collisions})
+        ev_path: str | None = None
+        if run_dir is not None:
+            ev_path = write_conflict_evidence_file(
+                run_dir,
+                step_index=step.index,
+                step_name=step.name,
+                worker_id=worker_id,
+                arm=str(Arm.GIT),
+                target_trunk_version=trunk_ver or eff_baseline,
+                conflicts=collisions,
+            )
+            conflict_ev_map[worker_id] = ev_path
+        member_rec = {
+            "worker_id": worker_id,
+            "status": str(MemberSyncStatus.CONFLICT_PRESERVED),
+            "target_trunk_version": trunk_ver or eff_baseline,
+            "synced_at": utc_now_iso(),
+            "adopted": False,
+            "preserved_local_edits": conflict_paths,
+            "conflict_paths": conflict_paths,
+            "conflict_evidence_path": ev_path,
+            "conflict_summary": {"count": len(collisions), "paths": conflict_paths},
+        }
+        synced_out: tuple[str, ...] = ()
+        unsynced_out: tuple[str, ...] = (worker_id,)
+    else:
+        member_rec = {
+            "worker_id": worker_id,
+            "status": str(MemberSyncStatus.SYNCED),
+            "target_trunk_version": trunk_ver or eff_baseline,
+            "synced_at": utc_now_iso(),
+            "adopted": False,
+            "preserved_local_edits": [],
+            "conflict_paths": [],
+            "conflict_evidence_path": None,
+        }
+        synced_out = (worker_id,)
+        unsynced_out = ()
+
+    if on_member_synced is not None:
+        on_member_synced(worker_id, member_rec)
+
+    applied = bool(applied_files or collisions)
     return RuntimeStepOverlayResult(
         step_index=step.index,
         step_name=step.name,
         applied=applied,
-        applied_files=overlay.applied_files,
-        overwritten_files=overlay.overwritten_files,
-        skipped_files=overlay.skipped_files,
-        trunk_version_before=trunk_ver,
-        trunk_version_after=trunk_ver,
+        applied_files=tuple(sorted(applied_files)),
+        overwritten_files=tuple(sorted(overwritten_files)),
+        skipped_files=eff_manifest.skipped_files,
+        trunk_version_before=eff_baseline,
+        trunk_version_after=trunk_ver or eff_baseline,
         trunk_advanced=False,
-        synced_workers=((worker_id,) if applied else ()),
-        unsynced_workers=(),
+        synced_workers=synced_out if applied else (),
+        unsynced_workers=unsynced_out,
+        status=str(WorkspacePrepStatus.COMMITTED),
+        trunk_adopted=False,
+        member_sync={worker_id: member_rec},
+        conflict_evidence=conflict_ev_map,
     )
 
 
@@ -2191,91 +2524,139 @@ class GitRuntime:
             return ""
         return _rev_parse_bare_ref(self.bare_repo_dir, "refs/heads/main") or ""
 
-    def apply_step_workdir(self, step: MultiStepSpec) -> RuntimeStepOverlayResult:
+    def apply_step_workdir(
+        self,
+        step: MultiStepSpec,
+        *,
+        manifest: Any = None,
+        target_baseline: str | None = None,
+        worker_ids: Sequence[str] | None = None,
+        isolated_workers: Collection[str] = (),
+        on_trunk_landed: Callable[..., None] | None = None,
+        on_member_synced: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ) -> RuntimeStepOverlayResult:
         """Overlay a Multi-step-SWE step's `workdir/` onto Git trunk and cleanly sync worker worktrees.
 
         - No-op (zero noise commits) when `step.workdir_dir` is absent or yields 0 applicable files.
+        - Inspects `bare.git` `refs/heads/main` BEFORE committing: if this step's overlay commit
+          (or exact manifest tree) already landed before a crash, adopts it with ZERO duplicate commit.
         - Bypasses `GitRpcServer` so host-side step transitions never pollute `git-state/events.jsonl`.
-        - For each worker worktree, attempts fast-forward or clean merge while preserving unrelated
-          dirty WIP and `.git` history; rolls back cleanly via `git merge --abort` on collision/conflict
-          and reports that worker in `unsynced_workers`.
+        - For each worker worktree, tracks sync individually: adopts if already ancestor-synced,
+          otherwise diffs/checks colliding paths first, attempts fast-forward or clean merge while
+          preserving unrelated dirty WIP and `.git` history; rolls back cleanly via `git merge --abort`
+          on collision/conflict, writes structured conflict evidence, and reports that worker in
+          `unsynced_workers` (never wiping the whole tree).
         """
+        from pf_runner.step_workspace import (
+            MemberSyncStatus,
+            WorkspacePrepStatus,
+            scan_step_workdir_manifest,
+            write_conflict_evidence_file,
+        )
+
         trunk_before_fast = self.current_trunk_version() or None
-        raw_workdir = step.workdir_dir
-        if raw_workdir is None or not (raw_workdir.exists() or raw_workdir.is_symlink()):
+        eff_manifest = manifest if manifest is not None else scan_step_workdir_manifest(step, skip_gitkeep=True, skip_git=True)
+        if not eff_manifest.has_overlay or eff_manifest.source_dir is None:
             return RuntimeStepOverlayResult(
                 step_index=step.index,
                 step_name=step.name,
                 applied=False,
-                trunk_version_before=trunk_before_fast,
+                skipped_files=eff_manifest.skipped_files,
+                trunk_version_before=target_baseline or trunk_before_fast,
                 trunk_version_after=trunk_before_fast,
                 trunk_advanced=False,
+                status=str(WorkspacePrepStatus.NOT_REQUIRED),
             )
+
+        isolated_set = {str(w) for w in isolated_workers}
+        step_commit_subject = f"step({step.index}): overlay workdir for {step.name}"
 
         with self._lock:
             rpc_srv = self._rpc_server
             repo_lock: Any = rpc_srv._git_repo_lock if rpc_srv is not None else contextlib.nullcontext()
             with repo_lock:
                 trunk_before = self.current_trunk_version() or None
+                eff_baseline = target_baseline or trunk_before
                 if not self.bare_repo_dir.is_dir():
                     raise RuntimeError(f"Git bare repository not initialized at {self.bare_repo_dir}")
 
                 trunk_advanced = False
-                with tempfile.TemporaryDirectory(prefix="pf-git-step-overlay-", dir=self.git_state_dir) as tmp:
-                    tmp_parent = Path(tmp)
-                    tmp_dir = tmp_parent / "repo"
-                    _run_host_git(
-                        ["clone", "--quiet", "--branch", "main", str(self.bare_repo_dir), str(tmp_dir)],
-                        cwd=tmp_parent,
-                    )
-                    overlay = overlay_step_workdir(step, tmp_dir, skip_git=True)
-                    if not overlay.applied_files:
-                        return RuntimeStepOverlayResult(
-                            step_index=step.index,
-                            step_name=step.name,
-                            applied=False,
-                            applied_files=(),
-                            overwritten_files=(),
-                            skipped_files=overlay.skipped_files,
-                            trunk_version_before=trunk_before,
-                            trunk_version_after=trunk_before,
-                            trunk_advanced=False,
-                        )
+                trunk_adopted = False
+                target_commit: str | None = None
+                applied_files: tuple[str, ...] = tuple(e.path for e in eff_manifest.entries)
+                overwritten_files: tuple[str, ...] = ()
 
-                    status_proc = _run_host_git(["status", "--porcelain"], cwd=tmp_dir)
-                    step_commit_subject = f"step({step.index}): overlay workdir for {step.name}"
-                    already_committed_overlay = False
-                    if status_proc.stdout.strip():
-                        step_env = _worker_git_env("harbor-step")
-                        _run_host_git(["add", "-A"], cwd=tmp_dir, env=step_env)
+                # 1. Inspect actual `bare.git` trunk BEFORE mutating: adopt if already landed!
+                existing_ov_sha = _find_existing_git_step_overlay_commit(
+                    self.bare_repo_dir,
+                    step_commit_subject=step_commit_subject,
+                    manifest=eff_manifest,
+                )
+                if existing_ov_sha is not None:
+                    trunk_adopted = True
+                    target_commit = existing_ov_sha
+                elif _git_commit_matches_manifest(self.bare_repo_dir, "refs/heads/main", eff_manifest):
+                    trunk_adopted = True
+                    target_commit = trunk_before
+                else:
+                    with tempfile.TemporaryDirectory(prefix="pf-git-step-overlay-", dir=self.git_state_dir) as tmp:
+                        tmp_parent = Path(tmp)
+                        tmp_dir = tmp_parent / "repo"
                         _run_host_git(
-                            [
-                                "commit",
-                                "--quiet",
-                                "-m",
-                                step_commit_subject,
-                            ],
-                            cwd=tmp_dir,
-                            env=step_env,
+                            ["clone", "--quiet", "--branch", "main", str(self.bare_repo_dir), str(tmp_dir)],
+                            cwd=tmp_parent,
                         )
-                        _run_host_git(["push", "--quiet", "origin", "main"], cwd=tmp_dir, env=step_env)
-                        trunk_advanced = True
-                    else:
-                        head_subj_proc = _run_host_git(
-                            ["log", "-n", "1", "--format=%s", "HEAD"],
-                            cwd=tmp_dir,
-                            check=False,
-                        )
-                        if head_subj_proc.returncode == 0 and head_subj_proc.stdout.strip() == step_commit_subject:
-                            already_committed_overlay = True
+                        overlay = overlay_step_workdir(step, tmp_dir, skip_git=True)
+                        applied_files = overlay.applied_files
+                        overwritten_files = overlay.overwritten_files
+                        if not overlay.applied_files:
+                            return RuntimeStepOverlayResult(
+                                step_index=step.index,
+                                step_name=step.name,
+                                applied=False,
+                                applied_files=(),
+                                overwritten_files=(),
+                                skipped_files=overlay.skipped_files,
+                                trunk_version_before=eff_baseline,
+                                trunk_version_after=trunk_before,
+                                trunk_advanced=False,
+                                status=str(WorkspacePrepStatus.NOT_REQUIRED),
+                            )
+
+                        status_proc = _run_host_git(["status", "--porcelain"], cwd=tmp_dir)
+                        if status_proc.stdout.strip():
+                            step_env = _worker_git_env("harbor-step")
+                            _run_host_git(["add", "-A"], cwd=tmp_dir, env=step_env)
+                            _run_host_git(
+                                ["commit", "--quiet", "-m", step_commit_subject],
+                                cwd=tmp_dir,
+                                env=step_env,
+                            )
+                            _run_host_git(["push", "--quiet", "origin", "main"], cwd=tmp_dir, env=step_env)
+                            trunk_advanced = True
+                        else:
+                            trunk_adopted = True
 
                 trunk_after = self.current_trunk_version() or trunk_before
+                if target_commit is None:
+                    target_commit = trunk_after
                 if trunk_after != trunk_before:
                     trunk_advanced = True
 
+                if on_trunk_landed is not None:
+                    on_trunk_landed(
+                        trunk_before=eff_baseline,
+                        trunk_after=trunk_after,
+                        trunk_advanced=trunk_advanced,
+                        trunk_adopted=trunk_adopted,
+                    )
+
                 synced: list[str] = []
                 unsynced: list[str] = []
-                if (trunk_advanced or already_committed_overlay) and self.worktrees_repo_dir.is_dir():
+                member_sync: dict[str, dict[str, Any]] = {}
+                conflict_evidence_map: dict[str, str] = {}
+
+                if (trunk_advanced or trunk_adopted) and self.worktrees_repo_dir.is_dir():
                     _run_host_git(["fetch", "--quiet", "origin"], cwd=self.worktrees_repo_dir)
 
                     worker_wt_map: dict[str, Path] = {}
@@ -2292,8 +2673,54 @@ class GitRuntime:
                         if handle.worktree_dir.is_dir() and (handle.worktree_dir / ".git").exists():
                             worker_wt_map[wid] = handle.worktree_dir
 
-                    for wid in sorted(worker_wt_map):
-                        wt_dir = worker_wt_map[wid]
+                    ordered_workers = sorted(
+                        set(worker_wt_map.keys()) | (set(str(w) for w in worker_ids) if worker_ids else set())
+                    )
+                    for wid in ordered_workers:
+                        if wid in isolated_set:
+                            m_rec = {
+                                "worker_id": wid,
+                                "status": str(MemberSyncStatus.ISOLATED),
+                                "target_trunk_version": trunk_after,
+                                "synced_at": utc_now_iso(),
+                                "adopted": False,
+                                "preserved_local_edits": [],
+                                "conflict_paths": [],
+                                "conflict_evidence_path": None,
+                            }
+                            member_sync[wid] = m_rec
+                            if on_member_synced is not None:
+                                on_member_synced(wid, m_rec)
+                            continue
+
+                        wt_dir = worker_wt_map.get(wid)
+                        if wt_dir is None:
+                            continue
+
+                        # If worker's HEAD already contains `target_commit`, adopt without touching local edits!
+                        if target_commit:
+                            anc_proc = _run_host_git(
+                                ["merge-base", "--is-ancestor", target_commit, "HEAD"],
+                                cwd=wt_dir,
+                                check=False,
+                            )
+                            if anc_proc.returncode == 0:
+                                m_rec = {
+                                    "worker_id": wid,
+                                    "status": str(MemberSyncStatus.SYNCED),
+                                    "target_trunk_version": trunk_after,
+                                    "synced_at": utc_now_iso(),
+                                    "adopted": True,
+                                    "preserved_local_edits": [],
+                                    "conflict_paths": [],
+                                    "conflict_evidence_path": None,
+                                }
+                                member_sync[wid] = m_rec
+                                synced.append(wid)
+                                if on_member_synced is not None:
+                                    on_member_synced(wid, m_rec)
+                                continue
+
                         handle = self._workers.get(wid)
                         reclaim_cb = handle.reclaim_cb if handle is not None else None
                         grant_cb = handle.grant_cb if handle is not None else None
@@ -2310,6 +2737,12 @@ class GitRuntime:
                                 with contextlib.suppress(Exception):
                                     reclaim_cb((self.spec.workdir,))
 
+                            pre_collisions = _inspect_git_worktree_collisions(
+                                wt_dir,
+                                eff_manifest,
+                                source_root=eff_manifest.source_dir,
+                            )
+
                             ff = _run_host_git(
                                 ["merge", "--ff-only", "--quiet", "origin/main"],
                                 cwd=wt_dir,
@@ -2317,7 +2750,20 @@ class GitRuntime:
                                 check=False,
                             )
                             if ff.returncode == 0:
+                                m_rec = {
+                                    "worker_id": wid,
+                                    "status": str(MemberSyncStatus.SYNCED),
+                                    "target_trunk_version": trunk_after,
+                                    "synced_at": utc_now_iso(),
+                                    "adopted": False,
+                                    "preserved_local_edits": [],
+                                    "conflict_paths": [],
+                                    "conflict_evidence_path": None,
+                                }
+                                member_sync[wid] = m_rec
                                 synced.append(wid)
+                                if on_member_synced is not None:
+                                    on_member_synced(wid, m_rec)
                                 continue
 
                             mg = _run_host_git(
@@ -2327,6 +2773,17 @@ class GitRuntime:
                                 check=False,
                             )
                             if mg.returncode == 0:
+                                m_rec = {
+                                    "worker_id": wid,
+                                    "status": str(MemberSyncStatus.SYNCED),
+                                    "target_trunk_version": trunk_after,
+                                    "synced_at": utc_now_iso(),
+                                    "adopted": False,
+                                    "preserved_local_edits": [],
+                                    "conflict_paths": [],
+                                    "conflict_evidence_path": None,
+                                }
+                                member_sync[wid] = m_rec
                                 synced.append(wid)
                             else:
                                 has_merge_head = (
@@ -2344,7 +2801,61 @@ class GitRuntime:
                                         env=worker_env,
                                         check=False,
                                     )
+                                collisions_final = pre_collisions
+                                if not collisions_final:
+                                    collisions_final = _inspect_git_worktree_collisions(
+                                        wt_dir,
+                                        eff_manifest,
+                                        source_root=eff_manifest.source_dir,
+                                    )
+                                if not collisions_final:
+                                    st_out = _run_host_git(
+                                        ["status", "--porcelain"], cwd=wt_dir, check=False
+                                    ).stdout
+                                    dirty_paths = [
+                                        ln[3:].strip() for ln in st_out.splitlines() if len(ln) > 3 and ln[3:].strip()
+                                    ]
+                                    collisions_final = [
+                                        {
+                                            "path": p,
+                                            "reason": "git_merge_conflict",
+                                            "recorded_at": utc_now_iso(),
+                                        }
+                                        for p in dirty_paths
+                                    ] or [
+                                        {
+                                            "path": "",
+                                            "reason": "git_merge_conflict",
+                                            "detail": (mg.stderr or mg.stdout or "").strip()[:512],
+                                            "recorded_at": utc_now_iso(),
+                                        }
+                                    ]
+                                conflict_paths = sorted({str(c.get("path") or "") for c in collisions_final if c.get("path")})
+                                ev_rel = write_conflict_evidence_file(
+                                    self.run_dir,
+                                    step_index=step.index,
+                                    step_name=step.name,
+                                    worker_id=wid,
+                                    arm=str(Arm.GIT),
+                                    target_trunk_version=trunk_after,
+                                    conflicts=collisions_final,
+                                )
+                                conflict_evidence_map[wid] = ev_rel
+                                m_rec = {
+                                    "worker_id": wid,
+                                    "status": str(MemberSyncStatus.CONFLICT_PRESERVED),
+                                    "target_trunk_version": trunk_after,
+                                    "synced_at": utc_now_iso(),
+                                    "adopted": False,
+                                    "preserved_local_edits": conflict_paths,
+                                    "conflict_paths": conflict_paths,
+                                    "conflict_evidence_path": ev_rel,
+                                    "conflict_summary": {"count": len(collisions_final), "paths": conflict_paths},
+                                }
+                                member_sync[wid] = m_rec
                                 unsynced.append(wid)
+                            if on_member_synced is not None:
+                                on_member_synced(wid, m_rec)
                         finally:
                             if grant_cb is not None:
                                 with contextlib.suppress(Exception):
@@ -2354,14 +2865,18 @@ class GitRuntime:
                     step_index=step.index,
                     step_name=step.name,
                     applied=True,
-                    applied_files=overlay.applied_files,
-                    overwritten_files=overlay.overwritten_files,
-                    skipped_files=overlay.skipped_files,
-                    trunk_version_before=trunk_before,
+                    applied_files=applied_files,
+                    overwritten_files=overwritten_files,
+                    skipped_files=eff_manifest.skipped_files,
+                    trunk_version_before=eff_baseline,
                     trunk_version_after=trunk_after,
                     trunk_advanced=trunk_advanced,
                     synced_workers=tuple(synced),
                     unsynced_workers=tuple(unsynced),
+                    status=str(WorkspacePrepStatus.COMMITTED),
+                    trunk_adopted=trunk_adopted,
+                    member_sync=member_sync,
+                    conflict_evidence=conflict_evidence_map,
                 )
 
     def _on_trunk_publish(self, worker_id: str, trunk_version: str, summary: str) -> None:

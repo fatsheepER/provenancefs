@@ -175,6 +175,13 @@ from pf_runner.step_verification import (
     rmtree_force,
     verify_workspace_manifest,
 )
+from pf_runner.step_workspace import (
+    StepWorkspacePrepResult,
+    has_worker_received_step_reveal,
+    prepare_step_workspace,
+    record_step_reveal,
+)
+from pf_runner.trunk_gate import RuntimeStepOverlayResult
 
 _HOST_LOOP_RUN_SESSION = run_session
 
@@ -3253,17 +3260,22 @@ class MultiWorkerOrchestrator:
             self._guarded_workspaces[worker_id] = guarded_ws
 
         if is_continuation_step:
-            expected_task_id = f"step:{step_spec.index}:{step_spec.name}" if step_spec is not None else None
             already_received_step_prompt = False
-            if resuming_active_step and has_saved_session_checkpoint(session_db):
-                saved_tid = _read_saved_session_task_id(session_db)
-                has_acked_open = bool(step_opened_seq > 0 and board.has_acked_event(worker_id, step_opened_seq))
-                has_saved_tid = bool(expected_task_id is not None and saved_tid == expected_task_id)
-                if has_saved_tid and step_opened_seq > 0 and not has_acked_open:
+            if step_spec is not None and has_saved_session_checkpoint(session_db):
+                already_received_step_prompt = has_worker_received_step_reveal(
+                    session_db,
+                    step_index=step_spec.index,
+                    step_name=step_spec.name,
+                    is_first_step=False,
+                    board=board,
+                    worker_id=worker_id,
+                    step_opened_seq=step_opened_seq,
+                )
+                if already_received_step_prompt and step_opened_seq > 0 and not board.has_acked_event(
+                    worker_id, step_opened_seq
+                ):
                     with contextlib.suppress(Exception):
                         board.acknowledge_events(worker_id, (int(step_opened_seq),))
-                        has_acked_open = True
-                already_received_step_prompt = bool(has_acked_open or has_saved_tid)
             if already_received_step_prompt:
                 has_saved_session = True
                 saved_session_phase = _read_saved_session_phase(session_db)
@@ -3277,7 +3289,15 @@ class MultiWorkerOrchestrator:
                 prompt_sent = True
                 step_prompt_pending = True
         else:
-            has_saved_session = self.config.resume and has_saved_session_checkpoint(session_db)
+            if step_spec is not None:
+                has_saved_session = has_worker_received_step_reveal(
+                    session_db,
+                    step_index=step_spec.index,
+                    step_name=step_spec.name,
+                    is_first_step=True,
+                )
+            else:
+                has_saved_session = self.config.resume and has_saved_session_checkpoint(session_db)
             saved_session_phase = _read_saved_session_phase(session_db) if has_saved_session else None
             has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
             prompt_sent = has_saved_session
@@ -3745,6 +3765,15 @@ class MultiWorkerOrchestrator:
                     if _review_ep is not None and _review_ep > 0:
                         with contextlib.suppress(Exception):
                             board.mark_review_prompt_persisted(_review_ep)
+                    if step_spec is not None and self._chain_state is not None:
+                        with contextlib.suppress(Exception):
+                            record_step_reveal(
+                                self._chain_state,
+                                step_index=step_spec.index,
+                                step_name=step_spec.name,
+                                step_opened_seq=step_opened_seq,
+                                worker_id=worker_id,
+                            )
 
                 def _on_tool_recorded(call_meta: dict[str, Any], _result: dict[str, Any]) -> None:
                     nonlocal tools_recorded_in_session
@@ -5094,6 +5123,21 @@ class MultiWorkerOrchestrator:
             "collaboration": acc["collaboration"],
             "per_worker": acc["per_worker"],
         }
+        cs_prep = cs_entry.get("workspace_prep")
+        if isinstance(cs_prep, Mapping):
+            step_record["workspace_prep"] = {
+                "status": cs_prep.get("status"),
+                "generation": cs_prep.get("generation"),
+                "input_digest": cs_prep.get("input_digest"),
+                "target_baseline": cs_prep.get("target_baseline"),
+                "trunk_target_version": cs_prep.get("trunk_target_version"),
+                "trunk_committed": cs_prep.get("trunk_committed"),
+                "trunk_adopted": cs_prep.get("trunk_adopted"),
+                "trunk_advanced": cs_prep.get("trunk_advanced"),
+                "members": dict(cs_prep.get("members") or {}),
+            }
+            if isinstance(cs_prep.get("system_injection"), Mapping):
+                step_record["system_workspace_injection"] = dict(cs_prep["system_injection"])
         if step_budget_snapshot is not None:
             step_record["step_budget"] = step_budget_snapshot
         if "breakdown" in acc:
@@ -5101,6 +5145,90 @@ class MultiWorkerOrchestrator:
         elif verification is not None and isinstance(verification.reward_details.get("breakdown"), Mapping):
             step_record["breakdown"] = dict(verification.reward_details["breakdown"])
         return step_record, verification, False, step_export_dir, finalized_meta
+
+    def _prepare_step_workspace(self, step: MultiStepSpec) -> StepWorkspacePrepResult:
+        """Single idempotent workspace-preparation entrypoint for Step 1 & Step k+1 (fresh & resume)."""
+        assert self._chain_state is not None
+        assert self._runtime is not None
+
+        def _get_baseline() -> str | None:
+            fn = getattr(self._runtime, "current_trunk_version", None)
+            if callable(fn):
+                with contextlib.suppress(Exception):
+                    val = str(fn() or "")
+                    return val or None
+            return None
+
+        isolated_now = [
+            wid for wid in self.worker_ids if self._worker_isolated_events[wid].is_set()
+        ]
+        apply_fn = getattr(self._runtime, "apply_step_workdir", None)
+
+        def _invoke_apply(
+            st: MultiStepSpec,
+            *,
+            manifest: Any = None,
+            target_baseline: str | None = None,
+            worker_ids: Sequence[str] = (),
+            isolated_workers: Sequence[str] = (),
+            on_trunk_landed: Callable[..., None] | None = None,
+            on_member_synced: Callable[[str, Mapping[str, Any]], None] | None = None,
+        ) -> RuntimeStepOverlayResult:
+            if not callable(apply_fn):
+                base_ver = _get_baseline()
+                return RuntimeStepOverlayResult(
+                    step_index=st.index,
+                    step_name=st.name,
+                    applied=False,
+                    trunk_version_before=target_baseline or base_ver,
+                    trunk_version_after=base_ver or target_baseline,
+                    trunk_advanced=False,
+                )
+            kwargs: dict[str, Any] = {}
+            if _callable_accepts_kwarg(apply_fn, "manifest"):
+                kwargs["manifest"] = manifest
+            if _callable_accepts_kwarg(apply_fn, "target_baseline"):
+                kwargs["target_baseline"] = target_baseline
+            if _callable_accepts_kwarg(apply_fn, "worker_ids"):
+                kwargs["worker_ids"] = worker_ids
+            if _callable_accepts_kwarg(apply_fn, "isolated_workers"):
+                kwargs["isolated_workers"] = isolated_workers
+            if _callable_accepts_kwarg(apply_fn, "on_trunk_landed"):
+                kwargs["on_trunk_landed"] = on_trunk_landed
+            if _callable_accepts_kwarg(apply_fn, "on_member_synced"):
+                kwargs["on_member_synced"] = on_member_synced
+            res = apply_fn(st, **kwargs)
+            if isinstance(res, RuntimeStepOverlayResult):
+                return res
+            return RuntimeStepOverlayResult(
+                step_index=st.index,
+                step_name=st.name,
+                applied=bool(getattr(res, "applied", False)),
+                applied_files=tuple(getattr(res, "applied_files", ()) or ()),
+                overwritten_files=tuple(getattr(res, "overwritten_files", ()) or ()),
+                skipped_files=tuple(getattr(res, "skipped_files", ()) or ()),
+                trunk_version_before=getattr(res, "trunk_version_before", target_baseline),
+                trunk_version_after=getattr(res, "trunk_version_after", _get_baseline()),
+                trunk_advanced=bool(getattr(res, "trunk_advanced", False)),
+                synced_workers=tuple(getattr(res, "synced_workers", ()) or ()),
+                unsynced_workers=tuple(getattr(res, "unsynced_workers", ()) or ()),
+            )
+
+        prep_res = prepare_step_workspace(
+            chain_state=self._chain_state,
+            step=step,
+            arm=self.config.arm,
+            worker_ids=self.worker_ids,
+            isolated_workers=isolated_now,
+            get_baseline_version=_get_baseline,
+            apply_overlay_fn=_invoke_apply,
+        )
+        if prep_res.warnings:
+            self._merge_warnings(prep_res.warnings)
+        if isinstance(self._board, FreeCollabBoardService) and (prep_res.trunk_advanced or prep_res.trunk_adopted):
+            with contextlib.suppress(Exception):
+                self._board.status_snapshot(worker_id=None, notes_limit=0, record_call=False)
+        return prep_res
 
     def _run_multi_step_chain(
         self,
@@ -5318,28 +5446,20 @@ class MultiWorkerOrchestrator:
                     self._handles[wid] = handle
                     self._update_worker_snapshot(wid, container_name=handle.container_name)
 
-            # Step 1 workdir overlay (fresh non-resume run) runs BEFORE `on_workers_ready`.
-            first_step = selected_steps[0]
-            if (
-                not self.config.resume
-                and not already_finalized_on_resume
-                and first_step.workdir_dir is not None
-                and callable(getattr(self._runtime, "apply_step_workdir", None))
-            ):
-                overlay_res = self._runtime.apply_step_workdir(first_step)
-                current_step_overlay_dict = (
-                    overlay_res.to_dict() if callable(getattr(overlay_res, "to_dict", None)) else None
-                )
-                current_step_workdir_updated = bool(getattr(overlay_res, "applied", False))
-                current_step_unsynced_workers = set(getattr(overlay_res, "unsynced_workers", ()) or ())
-                self._chain_state.update_step(
-                    first_step.index,
-                    step_name=first_step.name,
-                    workdir_overlay=current_step_overlay_dict,
-                    overlay_status="applied",
-                )
-                with contextlib.suppress(Exception):
-                    self._board.status_snapshot(worker_id=None, notes_limit=0, record_call=False)
+            # Unified idempotent workspace preparation for the active entry step (Step 1 on fresh
+            # launch, or `resumed_board_step_index` on resume) — NO first-start flag branch!
+            # Runs BEFORE `on_workers_ready` so callbacks/workers always observe committed inputs.
+            entry_step: MultiStepSpec | None = None
+            if not already_finalized_on_resume:
+                for cand in selected_steps:
+                    if cand.index == resumed_board_step_index and cand.index not in completed_step_indices:
+                        entry_step = cand
+                        break
+            if entry_step is not None:
+                entry_prep = self._prepare_step_workspace(entry_step)
+                current_step_overlay_dict = entry_prep.to_overlay_dict()
+                current_step_workdir_updated = entry_prep.workdir_updated
+                current_step_unsynced_workers = set(entry_prep.unsynced_workers)
 
             if (not already_finalized_on_resume or len(selected_steps) > 1) and self.config.on_workers_ready is not None:
                 self.config.on_workers_ready(dict(self._handles))
@@ -5364,24 +5484,6 @@ class MultiWorkerOrchestrator:
                 is_resumed_finalized_step = bool(
                     already_finalized_on_resume and step.index == resumed_board_step_index
                 )
-                already_verified_on_resume = bool(
-                    is_resumed_finalized_step and step.index in completed_step_indices
-                )
-                if is_resuming_board_step and current_step_overlay_dict is None:
-                    saved_cs = self._chain_state.get_step(step.index)
-                    saved_ov = saved_cs.get("workdir_overlay")
-                    if isinstance(saved_ov, dict):
-                        current_step_overlay_dict = dict(saved_ov)
-                        current_step_workdir_updated = bool(saved_ov.get("applied", False))
-                        current_step_unsynced_workers = set(saved_ov.get("unsynced_workers") or ())
-                if is_resuming_board_step and is_continuation_step and current_step_opened_seq == 0:
-                    current_step_opened_seq = resumed_board_step_start_seq
-
-                self._chain_state.ensure_watermarks_start(
-                    step.index,
-                    step_name=step.name,
-                    arm=self.config.arm,
-                )
                 saved_cs_entry = self._chain_state.get_step(step.index)
                 saved_step_lifecycle = str(saved_cs_entry.get("lifecycle") or "")
                 saved_step_closure_reason = str(saved_cs_entry.get("closure_reason") or "")
@@ -5394,6 +5496,29 @@ class MultiWorkerOrchestrator:
                 already_verified_on_resume = bool(
                     (is_resumed_finalized_step or is_resumed_timeout_closed_step)
                     and step.index in completed_step_indices
+                )
+                if not (is_resumed_finalized_step or is_resumed_timeout_closed_step):
+                    prep_res = self._prepare_step_workspace(step)
+                    if not prep_res.is_ready:
+                        raise RuntimeError(
+                            f"Step {step.index} ({step.name}) workspace preparation not committed: {prep_res.status}"
+                        )
+                    current_step_overlay_dict = prep_res.to_overlay_dict()
+                    current_step_workdir_updated = prep_res.workdir_updated
+                    current_step_unsynced_workers = set(prep_res.unsynced_workers)
+                elif current_step_overlay_dict is None:
+                    saved_ov = saved_cs_entry.get("workdir_overlay")
+                    if isinstance(saved_ov, dict):
+                        current_step_overlay_dict = dict(saved_ov)
+                        current_step_workdir_updated = bool(saved_ov.get("applied", False))
+                        current_step_unsynced_workers = set(saved_ov.get("unsynced_workers") or ())
+                if is_resuming_board_step and is_continuation_step and current_step_opened_seq == 0:
+                    current_step_opened_seq = resumed_board_step_start_seq
+
+                self._chain_state.ensure_watermarks_start(
+                    step.index,
+                    step_name=step.name,
+                    arm=self.config.arm,
                 )
 
                 step_timeout_res = resolve_step_agent_timeout(self.spec, step=step)
@@ -6119,38 +6244,14 @@ class MultiWorkerOrchestrator:
                     persist_run_state=True,
                     reset_timestamp=True,
                 )
-                current_step_overlay_dict = None
-                current_step_workdir_updated = False
-                current_step_unsynced_workers = set()
-                next_cs = self._chain_state.get_step(next_step.index)
-                saved_next_ov = next_cs.get("workdir_overlay")
-                apply_fn = getattr(self._runtime, "apply_step_workdir", None)
-                if callable(apply_fn):
-                    self._chain_state.update_step(
-                        next_step.index,
-                        step_name=next_step.name,
-                        overlay_status="applying",
+                next_prep = self._prepare_step_workspace(next_step)
+                if not next_prep.is_ready:
+                    raise RuntimeError(
+                        f"Step {next_step.index} ({next_step.name}) workspace preparation not committed: {next_prep.status}"
                     )
-                    overlay_res = apply_fn(next_step)
-                    current_step_overlay_dict = (
-                        overlay_res.to_dict() if callable(getattr(overlay_res, "to_dict", None)) else None
-                    )
-                    current_step_workdir_updated = bool(getattr(overlay_res, "applied", False))
-                    current_step_unsynced_workers = set(getattr(overlay_res, "unsynced_workers", ()) or ())
-                    if (
-                        not current_step_workdir_updated
-                        and isinstance(saved_next_ov, dict)
-                        and saved_next_ov.get("applied")
-                    ):
-                        current_step_overlay_dict = dict(saved_next_ov)
-                        current_step_workdir_updated = True
-                        current_step_unsynced_workers = set(saved_next_ov.get("unsynced_workers") or ())
-                    self._chain_state.update_step(
-                        next_step.index,
-                        step_name=next_step.name,
-                        workdir_overlay=current_step_overlay_dict,
-                        overlay_status="applied",
-                    )
+                current_step_overlay_dict = next_prep.to_overlay_dict()
+                current_step_workdir_updated = next_prep.workdir_updated
+                current_step_unsynced_workers = set(next_prep.unsynced_workers)
 
                 new_trunk_ver = ""
                 if callable(getattr(self._runtime, "current_trunk_version", None)):
@@ -6164,6 +6265,12 @@ class MultiWorkerOrchestrator:
                     advance_cursors=True,
                 )
                 current_step_opened_seq = int(open_res.get("step_start_seq") or 0)
+                record_step_reveal(
+                    self._chain_state,
+                    step_index=next_step.index,
+                    step_name=next_step.name,
+                    step_opened_seq=current_step_opened_seq,
+                )
                 self._chain_state.ensure_watermarks_start(
                     next_step.index,
                     step_name=next_step.name,

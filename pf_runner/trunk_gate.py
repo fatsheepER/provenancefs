@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +48,14 @@ class RuntimeStepOverlayResult:
     trunk_advanced: bool = False
     synced_workers: tuple[str, ...] = ()
     unsynced_workers: tuple[str, ...] = ()
+    status: str = ""
+    trunk_adopted: bool = False
+    member_sync: dict[str, dict[str, Any]] = field(default_factory=dict)
+    conflict_evidence: dict[str, str] = field(default_factory=dict)
+    system_injection: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "step_index": int(self.step_index),
             "step_name": self.step_name,
             "applied": bool(self.applied),
@@ -63,6 +68,17 @@ class RuntimeStepOverlayResult:
             "synced_workers": list(self.synced_workers),
             "unsynced_workers": list(self.unsynced_workers),
         }
+        if self.status:
+            out["status"] = self.status
+        if self.trunk_adopted:
+            out["trunk_adopted"] = True
+        if self.member_sync:
+            out["member_sync"] = {k: dict(v) for k, v in sorted(self.member_sync.items())}
+        if self.conflict_evidence:
+            out["conflict_evidence"] = dict(sorted(self.conflict_evidence.items()))
+        if self.system_injection:
+            out["system_injection"] = dict(self.system_injection)
+        return out
 
 
 class InFlightWriteTracker:
