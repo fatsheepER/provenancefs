@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from pf_runner.contracts import PauseReason, utc_now_iso
+from pf_runner.contracts import PauseReason, utc_now_iso, valid_step_reward
 
 # Step statuses representing an officially closed step (never re-run on `--resume`).
 OFFICIAL_CLOSED_STEP_STATUSES: frozenset[str] = frozenset(
@@ -210,22 +210,18 @@ def evaluate_harbor_step_progression(
         str(PauseReason.STEP_TIMEOUT) if is_step_timeout else str(StepClosureKind.FINALIZED)
     )
 
-    if is_step_timeout and (not skip_verifier) and (not verified or reward is None):
+    if skip_verifier or not valid_step_reward(verified, reward):
         return HarborStepProgressionDecision(
-            step_status="step_timeout",
+            step_status="verification_pending",
             closure_reason=closure_reason,
-            step_timeout_reached=True,
+            step_timeout_reached=is_step_timeout,
             cap_reached=False,
             min_reward_failed=False,
             should_advance=False,
-            stop_reason=f"step_timeout_unverified:{step_name}",
+            stop_reason=f"{closure_reason}_unverified:{step_name}",
         )
 
-    min_reward_failed = bool(
-        min_reward is not None
-        and (not skip_verifier)
-        and ((not verified) or reward is None or float(reward) < float(min_reward))
-    )
+    min_reward_failed = min_reward is not None and float(reward) < float(min_reward)
     if min_reward_failed:
         return HarborStepProgressionDecision(
             step_status="min_reward_failed",

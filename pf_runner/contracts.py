@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -792,6 +793,8 @@ class RunState:
     total_steps: int | None = None
     selected_steps: int | None = None
     completed_steps: int | None = None
+    chain_progress: dict[str, Any] | None = None
+    chain_cost: dict[str, Any] | None = None
     step_phase: str | None = None
     step_phase_started_at: str | None = None
     comparison_unit_id: str | None = None
@@ -865,6 +868,10 @@ class RunState:
             payload["total_steps"] = self.total_steps
         if self.selected_steps is not None:
             payload["selected_steps"] = self.selected_steps
+        if self.chain_cost is not None:
+            payload["chain_cost"] = dict(self.chain_cost)
+        if self.chain_progress is not None:
+            payload["chain_progress"] = dict(self.chain_progress)
         if self.completed_steps is not None:
             payload["completed_steps"] = self.completed_steps
         if self.step_phase is not None:
@@ -945,6 +952,8 @@ class RunState:
             total_steps=_opt_int(data.get("total_steps")),
             selected_steps=_opt_int(data.get("selected_steps")),
             completed_steps=_opt_int(data.get("completed_steps")),
+            chain_cost=dict(data["chain_cost"]) if isinstance(data.get("chain_cost"), dict) else None,
+            chain_progress=dict(data["chain_progress"]) if isinstance(data.get("chain_progress"), dict) else None,
             step_phase=data.get("step_phase"),
             step_phase_started_at=data.get("step_phase_started_at"),
             comparison_unit_id=data.get("comparison_unit_id"),
@@ -1621,6 +1630,156 @@ class SummaryMetrics:
         return cls.from_dict(json.loads(raw))
 
 
+class SubmissionType(StrEnum):
+    """Canonical classification of why a submission snapshot was sealed."""
+
+    OFFICIAL_FINALIZED = "official_finalized"
+    OFFICIAL_STEP_TIMEOUT = "official_step_timeout"
+    PROVISIONAL_CAP = "provisional_cap"
+    LEGACY_UNKNOWN = "legacy_unknown"
+
+
+def resolve_submission_type(
+    *,
+    cap_reached: bool = False,
+    step_timeout_reached: bool = False,
+    is_finalized: bool = True,
+) -> SubmissionType:
+    if cap_reached:
+        return SubmissionType.PROVISIONAL_CAP
+    if step_timeout_reached:
+        return SubmissionType.OFFICIAL_STEP_TIMEOUT
+    if is_finalized:
+        return SubmissionType.OFFICIAL_FINALIZED
+    return SubmissionType.LEGACY_UNKNOWN
+
+
+def valid_step_reward(verified: object, reward: object) -> bool:
+    return verified is True and type(reward) in (int, float) and math.isfinite(reward)
+
+
+def step_submission_type(rec: Mapping[str, Any]) -> SubmissionType:
+    """Explicit cap evidence takes precedence even on older, contradictory reports."""
+    kind = rec.get("submission_type")
+    reason = rec.get("closure_reason")
+    status = rec.get("status")
+    if rec.get("cap_reached") or status == "cap_reached" or reason == "wall_timeout":
+        return SubmissionType.PROVISIONAL_CAP
+    if reason and reason not in ("step_timeout", "finalized"):
+        return SubmissionType.LEGACY_UNKNOWN
+    if kind is not None:
+        try:
+            return SubmissionType(kind)
+        except ValueError:
+            return SubmissionType.LEGACY_UNKNOWN
+    if reason == "step_timeout" or rec.get("step_timeout_reached") or status == "step_timeout":
+        return SubmissionType.OFFICIAL_STEP_TIMEOUT
+    if reason == "finalized" or (not reason and status in ("completed", "min_reward_failed")):
+        return SubmissionType.OFFICIAL_FINALIZED
+    return SubmissionType.LEGACY_UNKNOWN
+
+
+def normalize_step_result(record: Mapping[str, Any], pass_threshold: float) -> dict[str, Any]:
+    """Keep accounting on every attempt, expose score fields only for settled official steps."""
+    rec = dict(record)
+    kind = step_submission_type(rec)
+    rec["submission_type"] = str(kind)
+    cap = kind == SubmissionType.PROVISIONAL_CAP
+    unknown = kind == SubmissionType.LEGACY_UNKNOWN
+    rec["execution_status"] = "paused" if cap else ("unknown" if unknown else "closed")
+    valid = (
+        not (cap or unknown)
+        and rec.get("status") in (None, "completed", "step_timeout", "min_reward_failed")
+        and rec.get("verification_status") in (None, "verified")
+        and rec.get("score_integrity") in (None, "valid")
+        and valid_step_reward(rec.get("verified"), rec.get("reward"))
+    )
+    rec["score_eligible"] = valid
+    if valid:
+        floor = rec.get("min_reward")
+        failed = valid_step_reward(True, floor) and rec["reward"] < floor
+        rec.update(
+            verification_status="verified",
+            score_integrity="valid",
+            passed=rec["reward"] >= pass_threshold,
+            min_reward_failed=failed,
+        )
+        rec["status"] = (
+            "min_reward_failed"
+            if failed
+            else ("step_timeout" if kind == SubmissionType.OFFICIAL_STEP_TIMEOUT else "completed")
+        )
+    else:
+        if cap:
+            if valid_step_reward(rec.get("verified"), rec.get("reward")):
+                rec["diagnostic_reward"] = rec["reward"]
+            rec.update(
+                status="cap_reached",
+                cap_reached=True,
+                verification_status="not_requested",
+                score_integrity="not_applicable",
+            )
+            if "diagnostic_reward" in rec:
+                rec["verification_status"] = "diagnostic"
+        elif unknown:
+            rec.update(verification_status="unknown", score_integrity="legacy_unknown")
+        else:
+            rec.update(status="verification_pending", verification_status="pending", score_integrity="unverified")
+        rec.update(reward=None, verified=False, passed=False, min_reward_failed=False)
+    return rec
+
+
+def chain_outcome(summary: Mapping[str, Any], *, cap_reached: bool) -> OutcomeMetrics:
+    """The full-chain reward is never inferred from a prefix or the last attempt."""
+    reward = summary.get("chain_mean_reward")
+    settled = [r for r in summary.get("steps", []) if r.get("score_eligible")]
+    return OutcomeMetrics(
+        reward=reward,
+        verified=reward is not None,
+        cap_reached=cap_reached,
+        **{
+            key: sum(int(r.get(key) or 0) for r in settled)
+            for key in ("ctrf_passed", "ctrf_failed", "ctrf_skipped", "ctrf_total")
+        },
+    )
+
+
+def chain_cost(cost: CostTimingMetrics) -> dict[str, Any]:
+    return {
+        key: getattr(cost, key)
+        for key in (
+            "total_tokens",
+            "total_tokens_complete",
+            "billed_cost_usd",
+            "estimated_cost_usd",
+            "usage_complete",
+            "cost_complete",
+        )
+    }
+
+
+def chain_progress(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Bounded, identical score projection for run_state and both CLI modes."""
+    return {
+        key: summary.get(key)
+        for key in (
+            "total_steps",
+            "selected_steps",
+            "completed_steps",
+            "verified_steps",
+            "passed_steps",
+            "chain_mean_reward",
+            "partial_mean_reward",
+            "full_chain_pass",
+            "stopped_by_min_reward",
+            "stop_reason",
+            "score_integrity",
+            "provisional_steps",
+            "pending_steps",
+        )
+    }
+
+
 def build_multi_step_summary(
     step_results: Sequence[Mapping[str, Any]],
     *,
@@ -1633,47 +1792,34 @@ def build_multi_step_summary(
     stop_reason: str | None = None,
 ) -> dict[str, Any]:
     """Build the canonical Multi-step-SWE chain summary shared across N=1 and N=3 (TB4-R3-4.1 §5.2)."""
-    steps_list = [dict(r) for r in step_results]
+    steps_list = [normalize_step_result(r, pass_threshold) for r in step_results]
     total = max(0, int(total_steps))
     selected = max(0, int(selected_steps)) if selected_steps is not None else total
-    completed_steps = len(steps_list)
+    by_index = {}
+    for pos, rec in enumerate(steps_list, 1):
+        index = rec.get("step_index", pos)
+        if type(index) is int and 1 <= index <= total:
+            by_index[index] = rec
+    settled = [r for r in by_index.values() if r["score_eligible"]]
+    completed_steps = verified_steps = len(settled)
+    verified_rewards = [float(r["reward"]) for r in settled]
+    passed_steps = sum(r["passed"] for r in settled)
+    stopped_by_min_reward = any(r["min_reward_failed"] for r in settled)
+    provisional = sum(r["submission_type"] == SubmissionType.PROVISIONAL_CAP for r in by_index.values())
+    pending = len(by_index) - completed_steps - provisional
+    unknown = any(r["submission_type"] == SubmissionType.LEGACY_UNKNOWN for r in steps_list)
+    complete = total > 0 and completed_steps == total
+    full_chain_pass = False if stopped_by_min_reward else (passed_steps == total if complete else None)
+    chain_mean_reward = sum(verified_rewards) / total if complete else None
+    if not stopped_by_min_reward and stop_reason and "min_reward" in stop_reason:
+        stop_reason = None
 
-    verified_rewards: list[float] = []
-    passed_steps = 0
-    for rec in steps_list:
-        is_verified = bool(rec.get("verified"))
-        raw_reward = rec.get("reward")
-        has_numeric_reward = isinstance(raw_reward, (int, float)) and not isinstance(raw_reward, bool)
-        reward_val = float(raw_reward) if has_numeric_reward else None
-        if is_verified and reward_val is not None:
-            verified_rewards.append(reward_val)
-
-        raw_passed = rec.get("passed")
-        if isinstance(raw_passed, bool):
-            step_passed = raw_passed
-        else:
-            step_passed = bool(is_verified and reward_val is not None and reward_val >= pass_threshold)
-        if step_passed:
-            passed_steps += 1
-
-    verified_steps = len(verified_rewards)
-    if completed_steps == total and total > 0:
-        full_chain_pass: bool | None = passed_steps == total
-    elif stopped_by_min_reward:
-        full_chain_pass = False
-    else:
-        full_chain_pass = None
-
-    if completed_steps == total and total > 0 and verified_steps == total:
-        chain_mean_reward: float | None = sum(verified_rewards) / total
-    else:
-        chain_mean_reward = None
-
-    partial_mean_reward: float | None = (
-        (sum(verified_rewards) / verified_steps) if verified_steps > 0 else None
-    )
+    partial_mean_reward: float | None = (sum(verified_rewards) / verified_steps) if verified_steps > 0 else None
 
     return {
+        "score_integrity": "legacy_unknown" if unknown else ("unverified" if pending else "valid"),
+        "provisional_steps": provisional,
+        "pending_steps": pending,
         "reward_strategy": str(reward_strategy or "mean"),
         "pass_threshold": float(pass_threshold),
         "total_steps": total,
@@ -1684,7 +1830,7 @@ def build_multi_step_summary(
         "full_chain_pass": full_chain_pass,
         "chain_mean_reward": chain_mean_reward,
         "partial_mean_reward": partial_mean_reward,
-        "stopped_early": bool(stopped_early or stopped_by_min_reward),
+        "stopped_early": bool(stopped_early or stopped_by_min_reward or provisional or pending),
         "stopped_by_min_reward": bool(stopped_by_min_reward),
         "stop_reason": stop_reason,
         "steps": steps_list,

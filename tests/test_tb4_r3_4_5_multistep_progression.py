@@ -1969,8 +1969,8 @@ def test_layer2_cli_max_steps_parsing_and_forwarding(
         captured_single.update(kwargs)
         ms = build_multi_step_summary(
             [
-                {"step_index": 1, "step_name": "01-init", "verified": True, "reward": 1.0, "passed": True},
-                {"step_index": 2, "step_name": "02-feature", "verified": True, "reward": 0.0, "passed": False},
+                {"step_index": 1, "step_name": "01-init", "status": "completed", "verified": True, "reward": 1.0, "passed": True},
+                {"step_index": 2, "step_name": "02-feature", "status": "completed", "verified": True, "reward": 0.0, "passed": False},
             ],
             total_steps=3,
             selected_steps=2,
@@ -2041,6 +2041,8 @@ def test_layer2_cli_max_steps_parsing_and_forwarding(
     assert out_single["total_steps"] == 3
     assert out_single["completed_steps"] == 2
     assert out_single["partial_mean_reward"] == pytest.approx(0.5)
+    assert out_single["reward"] is out_single["chain_mean_reward"] is out_single["full_chain_pass"] is None
+    assert out_single["verified_steps"] == 2 and out_single["billed_cost_usd"] is None
 
     # 3) Valid `--max-steps 2` forwarded to `run_multi_worker` (Mode 4: free-collab).
     captured_team: list[RunConfig] = []
@@ -2049,8 +2051,8 @@ def test_layer2_cli_max_steps_parsing_and_forwarding(
         captured_team.append(cfg)
         ms = build_multi_step_summary(
             [
-                {"step_index": 1, "step_name": "01-init", "verified": True, "reward": 1.0, "passed": True},
-                {"step_index": 2, "step_name": "02-feature", "verified": True, "reward": 1.0, "passed": True},
+                {"step_index": 1, "step_name": "01-init", "status": "completed", "verified": True, "reward": 1.0, "passed": True},
+                {"step_index": 2, "step_name": "02-feature", "status": "completed", "verified": True, "reward": 1.0, "passed": True},
             ],
             total_steps=2,
             selected_steps=2,
@@ -2114,6 +2116,7 @@ def test_layer2_cli_max_steps_parsing_and_forwarding(
     out_team = json.loads(capsys.readouterr().out)
     assert out_team["full_chain_pass"] is True
     assert out_team["chain_mean_reward"] == pytest.approx(1.0)
+    assert out_team["reward"] == 1.0 and out_team["verified_steps"] == 2
 
 
 @pytest.mark.parametrize("workers_count", [1, 3])

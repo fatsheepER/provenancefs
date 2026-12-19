@@ -113,10 +113,14 @@ from pf_runner.contracts import (
     WorkerStateSnapshot,
     WorkerStatus,
     build_multi_step_summary,
+    chain_cost,
+    chain_outcome,
+    chain_progress,
     check_network_resume_drift,
     container_prefix_for_run_id,
     is_standard_run_id,
     load_run_config,
+    normalize_step_result,
     resolve_runner_network,
     utc_now_iso,
     write_run_config,
@@ -206,7 +210,6 @@ from pf_runner.step_budget import (
 )
 from pf_runner.step_lifecycle import (
     CLOSED_AGENT_STEP_STATUSES,
-    OFFICIAL_CLOSED_STEP_STATUSES,
     StepClosureArbiter,
     StepClosureKind,
     closure_kind_for_pause_reason,
@@ -214,12 +217,13 @@ from pf_runner.step_lifecycle import (
 )
 from pf_runner.step_verification import (
     VERIFICATION_PENDING_STATUS,
+    audited_step_result,
     compute_verifier_identity,
+    load_saved_chain_step_results,
     publish_submission_generation,
     resolve_or_verify_step_submission,
     resolve_submission_type,
     rmtree_force,
-    verify_workspace_manifest,
 )
 from pf_runner.step_workspace import (
     collect_prior_committed_manifest_entries,
@@ -321,22 +325,6 @@ def _read_saved_session_task_id(session_db: Path) -> str | None:
         return None
     finally:
         conn.close()
-
-
-def _load_saved_chain_step_results(run_dir: Path) -> list[dict[str, Any]]:
-    report_path = run_dir / "steps" / "chain_report.json"
-    if not report_path.is_file():
-        return []
-    try:
-        parsed = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(parsed, dict):
-        return []
-    raw_steps = parsed.get("steps")
-    if not isinstance(raw_steps, list):
-        return []
-    return [dict(item) for item in raw_steps if isinstance(item, dict)]
 
 
 def _coerce_arm(arm: Arm | str) -> Arm:
@@ -1033,6 +1021,7 @@ class _SingleAgentRunner:
         self._total_steps: int | None = None
         self._selected_steps_count: int | None = None
         self._completed_steps: int | None = None
+        self._chain_progress: dict[str, Any] | None = None
         self._step_phase: str | None = None
         self._step_phase_started_at: str | None = None
         self._chain_state: ChainStateStore | None = None
@@ -1191,6 +1180,7 @@ class _SingleAgentRunner:
             total_steps=self._total_steps,
             selected_steps=self._selected_steps_count if self._is_multi_step_chain else None,
             completed_steps=self._completed_steps,
+            chain_progress=self._chain_progress,
             step_phase=self._step_phase if self._is_multi_step_chain else None,
             step_phase_started_at=self._step_phase_started_at if self._is_multi_step_chain else None,
             comparison_unit_id=self.config.comparison_unit_id,
@@ -1850,8 +1840,8 @@ class _SingleAgentRunner:
         step_results: list[dict[str, Any]] = []
         multi_step_summary: dict[str, Any] | None = None
         if self._is_multi_step_chain and self.config.resume:
-            step_results = _load_saved_chain_step_results(self.run_dir)
-            self._completed_steps = len(step_results)
+            step_results = load_saved_chain_step_results(self.run_dir)
+            self._completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
 
         if self.config.resume and self.session_db.is_file():
             saved_turns, saved_tokens = _read_saved_session_counters(self.session_db)
@@ -3263,15 +3253,7 @@ class _SingleAgentRunner:
                         r_ed = rec.get("export_dir")
                         if not (isinstance(r_sidx, int) and not isinstance(r_sidx, bool) and r_sname and r_dig and isinstance(r_ed, str)):
                             continue
-                        if rec.get("status") not in OFFICIAL_CLOSED_STEP_STATUSES:
-                            continue
-                        chk = verify_workspace_manifest(
-                            Path(r_ed),
-                            expected_digest=r_dig,
-                            expected_algorithm=rec.get("manifest_algorithm"),
-                            exclude_top_level_git=True,
-                        )
-                        if chk.valid:
+                        if rec.get("status") not in CLOSED_AGENT_STEP_STATUSES or rec.get("cap_reached"):
                             continue
                         st_obj = steps_by_idx.get(r_sidx)
                         if st_obj is None:
@@ -3349,35 +3331,16 @@ class _SingleAgentRunner:
                         if audit_out.warnings:
                             _emit_warnings(list(audit_out.warnings))
                             self._merge_warnings(audit_out.warnings)
-                        upd = dict(rec)
-                        av = audit_out.verification
-                        upd["reward"] = av.reward if av is not None else None
-                        upd["verified"] = bool(av.verified) if av is not None else False
-                        upd["passed"] = bool(
-                            upd["verified"]
-                            and upd["reward"] is not None
-                            and float(upd["reward"]) >= float(self.config.pass_threshold)
-                        )
-                        if audit_out.verification_pending:
-                            upd["status"] = VERIFICATION_PENDING_STATUS
-                        upd["manifest_digest"] = audit_out.manifest_digest or r_dig
-                        upd["manifest_algorithm"] = audit_out.manifest_algorithm
-                        upd["verification_path"] = (
-                            str(audit_out.verification_path) if audit_out.verification_path else None
-                        )
-                        upd["score_quarantined"] = bool(audit_out.score_quarantined)
-                        upd["quarantine_path"] = (
-                            str(audit_out.quarantine_path) if audit_out.quarantine_path else None
-                        )
-                        upd["verification_provenance"] = audit_out.to_provenance_dict()
+                        upd = audited_step_result(rec, audit_out, st_obj, self.config.pass_threshold)
                         step_results[rec_idx] = upd
 
                 last_exported_step_dir: Path | None = None
                 last_step_verification: VerificationResult | None = None
                 last_step_name: str | None = None
                 already_stopped_by_min_reward: dict[str, Any] | None = None
-                if step_results:
-                    prev_last = step_results[-1]
+                official = [r for r in step_results if r.get("score_eligible")]
+                if official:
+                    prev_last = official[-1]
                     raw_prev_dir = prev_last.get("export_dir")
                     if isinstance(raw_prev_dir, str) and raw_prev_dir.strip():
                         cand_prev = Path(raw_prev_dir)
@@ -3408,7 +3371,16 @@ class _SingleAgentRunner:
                 segment_wall_remaining_sec = float(self.config.wall_timeout_sec)
                 self._wall_clock_paused = True
 
-                if already_stopped_by_min_reward is not None:
+                # Keep the previously disclosed session position, even if older evidence is incomplete.
+                resume_index = self._resumed_step_index or 1
+                pending = next((
+                    r for r in step_results if r.get("status") == VERIFICATION_PENDING_STATUS
+                    and (r.get("step_index") or 0) >= resume_index
+                ), None)
+                if pending:
+                    stopped_early = True
+                    stop_reason = f"verification_pending:{pending.get('step_name')}"
+                elif already_stopped_by_min_reward is not None:
                     stopped_by_min_reward = True
                     stopped_early = True
                     stop_reason = (
@@ -3423,7 +3395,7 @@ class _SingleAgentRunner:
 
                         self._active_step_index = step.index
                         self._active_step_name = step.name
-                        self._completed_steps = len(step_results)
+                        self._completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
                         if self._cli_recorder is not None:
                             self._cli_recorder.set_step_index(step.index)
 
@@ -3632,6 +3604,7 @@ class _SingleAgentRunner:
                         use_resume_flags = bool(self.config.resume and first_step_in_this_segment)
                         first_step_in_this_segment = False
 
+                        self._chain_state.update_step(step.index, step_name=step.name, min_reward=step.min_reward)
                         step_timeout_res = resolve_step_agent_timeout(self.spec, step=step)
                         step_budget = StepBudgetTracker(
                             step_index=step.index,
@@ -3874,11 +3847,12 @@ class _SingleAgentRunner:
                             str(cs_latest.get("export_manifest_algorithm") or "") or None
                         )
                         allow_saved_reuse = bool(
-                            self.config.resume and (is_cap or saved_lifecycle != "cap_reached_reported")
+                            self.config.resume and not is_cap and saved_lifecycle != "cap_reached_reported"
                         )
 
-                        def _step_export_fn(dst_ws: Path, _st: MultiStepSpec = step) -> None:
-                            _record_n1_immutable_source_candidate(_st.index, _st.name)
+                        def _step_export_fn(dst_ws: Path, _st: MultiStepSpec = step, _cap: bool = is_cap) -> None:
+                            if not _cap:
+                                _record_n1_immutable_source_candidate(_st.index, _st.name)
                             _snapshot_active_step_workspace(dst_ws)
 
                         def _step_verify_fn(
@@ -3940,6 +3914,7 @@ class _SingleAgentRunner:
                             verifier_fn=self.config.verifier_fn,
                         )
                         ver_outcome = resolve_or_verify_step_submission(
+                            chain_step=True,
                             step_root=step_dir_root,
                             verifier_root=step_verifier_root,
                             compat_workspace_path=step_snapshot_dir,
@@ -3973,10 +3948,10 @@ class _SingleAgentRunner:
 
                         snap_digest = ver_outcome.manifest_digest or ""
                         step_ver: VerificationResult | None = ver_outcome.verification
-                        if ver_outcome.export_dir is not None and ver_outcome.export_dir.is_dir():
+                        if not is_cap and ver_outcome.export_dir is not None and ver_outcome.export_dir.is_dir():
                             last_exported_step_dir = ver_outcome.export_dir
-                        last_step_name = step.name
-                        if step_ver is not None:
+                        if not is_cap:
+                            last_step_name = step.name
                             last_step_verification = step_ver
 
                         step_reward = step_ver.reward if step_ver is not None else None
@@ -4064,7 +4039,7 @@ class _SingleAgentRunner:
                                 str(ver_outcome.quarantine_path) if ver_outcome.quarantine_path is not None else None
                             ),
                             "verification_provenance": ver_outcome.to_provenance_dict(),
-                            "export_dir": str(step_snapshot_dir),
+                            "export_dir": str(ver_outcome.export_dir or step_snapshot_dir),
                             "verification_path": (
                                 str(ver_outcome.verification_path)
                                 if ver_outcome.verification_path is not None and step_ver is not None
@@ -4103,18 +4078,19 @@ class _SingleAgentRunner:
                         elif step_ver is not None and isinstance(step_ver.reward_details.get("breakdown"), dict):
                             step_record["breakdown"] = dict(step_ver.reward_details["breakdown"])
 
+                        step_record = normalize_step_result(step_record, self.config.pass_threshold)
                         upsert_step_result(step_results, step_record)
                         if not prog.cap_reached:
                             completed_step_indices.add(step.index)
                             if (step.index, step.name) not in prior_revealed_steps:
                                 prior_revealed_steps.append((step.index, step.name))
-                        self._completed_steps = len(step_results)
+                        self._completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
 
                         if prog.cap_reached:
                             run_status = RunStatus.CAP_REACHED
                             worker_status = step_worker_status
                             pause_reason = step_pause_reason
-                            stopped_early = len(step_results) < len(all_steps)
+                            stopped_early = self._completed_steps < len(all_steps)
                             stop_reason = prog.stop_reason or str(PauseReason.WALL_TIMEOUT)
                         elif min_reward_failed:
                             stopped_by_min_reward = True
@@ -4124,7 +4100,7 @@ class _SingleAgentRunner:
                             worker_status = WorkerStatus.DONE
                             pause_reason = None
                         elif prog.stop_reason is not None:
-                            stopped_early = len(step_results) < len(all_steps)
+                            stopped_early = self._completed_steps < len(all_steps)
                             stop_reason = prog.stop_reason
                             run_status = RunStatus.COMPLETED
                             worker_status = WorkerStatus.DONE
@@ -4140,6 +4116,7 @@ class _SingleAgentRunner:
                             stopped_by_min_reward=stopped_by_min_reward,
                             stop_reason=stop_reason,
                         )
+                        self._chain_progress = chain_progress(incremental_summary)
                         _atomic_write_text(
                             chain_report_path,
                             json.dumps(incremental_summary, indent=2, ensure_ascii=False) + "\n",
@@ -4150,7 +4127,7 @@ class _SingleAgentRunner:
                             lifecycle=(
                                 "cap_reached_reported"
                                 if prog.cap_reached
-                                else (VERIFICATION_PENDING_STATUS if ver_outcome.verification_pending else "reported")
+                                else (VERIFICATION_PENDING_STATUS if not step_record["score_eligible"] else "reported")
                             ),
                             closure_reason=prog.closure_reason,
                         )
@@ -4281,6 +4258,8 @@ class _SingleAgentRunner:
                     stopped_by_min_reward=stopped_by_min_reward,
                     stop_reason=stop_reason,
                 )
+                self._chain_progress = chain_progress(multi_step_summary)
+                self._completed_steps = multi_step_summary["completed_steps"]
                 _atomic_write_text(
                     chain_report_path,
                     json.dumps(multi_step_summary, indent=2, ensure_ascii=False) + "\n",
@@ -4290,26 +4269,17 @@ class _SingleAgentRunner:
                 if step_results:
                     verifier_root = self.run_dir / VERIFIER_DIRNAME
                     top_ver_payload: dict[str, Any] = {
-                        "total_steps": multi_step_summary["total_steps"],
-                        "selected_steps": multi_step_summary["selected_steps"],
-                        "completed_steps": multi_step_summary["completed_steps"],
-                        "verified_steps": multi_step_summary["verified_steps"],
-                        "passed_steps": multi_step_summary["passed_steps"],
-                        "full_chain_pass": multi_step_summary["full_chain_pass"],
-                        "chain_mean_reward": multi_step_summary["chain_mean_reward"],
-                        "partial_mean_reward": multi_step_summary["partial_mean_reward"],
+                        **chain_progress(multi_step_summary),
                         "stopped_early": multi_step_summary["stopped_early"],
-                        "stopped_by_min_reward": multi_step_summary["stopped_by_min_reward"],
-                        "stop_reason": multi_step_summary["stop_reason"],
                         "multi_step": multi_step_summary,
+                        "outcome_metrics": chain_outcome(
+                            multi_step_summary, cap_reached=run_status == RunStatus.CAP_REACHED,
+                        ).to_dict(),
                     }
                     if last_step_name is not None:
                         top_ver_payload["step_name"] = last_step_name
                     if last_step_verification is not None:
                         top_ver_payload["verification"] = last_step_verification.to_dict()
-                        top_ver_payload["outcome_metrics"] = last_step_verification.to_outcome_metrics(
-                            cap_reached=(run_status == RunStatus.CAP_REACHED)
-                        ).to_dict()
                     _atomic_write_text(
                         verifier_root / "verification.json",
                         json.dumps(top_ver_payload, indent=2, ensure_ascii=False) + "\n",
@@ -4347,6 +4317,8 @@ class _SingleAgentRunner:
                 wall_clock_ms=wall_clock_ms,
                 multi_step_summary=multi_step_summary,
             )
+            if pending_final_state.chain_progress is not None:
+                pending_final_state = replace(pending_final_state, chain_cost=chain_cost(summary.cost_timing))
             final_state = self._persist_run_state_snapshot(
                 pending_final_state,
                 accumulated_wall_ms=wall_clock_ms,

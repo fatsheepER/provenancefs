@@ -39,6 +39,8 @@ from pf_runner.contracts import (
     RunKind,
     RunMode,
     RunStatus,
+    chain_cost,
+    chain_progress,
     load_run_config,
 )
 from pf_runner.fork_protocol import (
@@ -1366,15 +1368,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         single_ms = single_res.multi_step_summary or single_res.summary.multi_step
         if isinstance(single_ms, dict):
-            out_payload.update(
-                {
-                    "completed_steps": single_ms.get("completed_steps"),
-                    "total_steps": single_ms.get("total_steps"),
-                    "full_chain_pass": single_ms.get("full_chain_pass"),
-                    "chain_mean_reward": single_ms.get("chain_mean_reward"),
-                    "partial_mean_reward": single_ms.get("partial_mean_reward"),
-                }
-            )
+            out_payload.update(chain_progress(single_ms))
+            out_payload.update(chain_cost(single_res.summary.cost_timing))
+            out_payload["reward"] = single_ms.get("chain_mean_reward")
         _print_json_payload(out_payload, compact=bool(args.json))
         return 0 if single_res.run_state.status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) else 2
 
@@ -1566,15 +1562,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     team_ms = getattr(result, "multi_step_summary", None) or result.summary.multi_step
     if isinstance(team_ms, dict):
-        out_payload.update(
-            {
-                "completed_steps": team_ms.get("completed_steps"),
-                "total_steps": team_ms.get("total_steps"),
-                "full_chain_pass": team_ms.get("full_chain_pass"),
-                "chain_mean_reward": team_ms.get("chain_mean_reward"),
-                "partial_mean_reward": team_ms.get("partial_mean_reward"),
-            }
-        )
+        out_payload.update(chain_progress(team_ms))
+        out_payload.update(chain_cost(result.summary.cost_timing))
+        out_payload["reward"] = team_ms.get("chain_mean_reward")
     _print_json_payload(out_payload, compact=bool(args.json))
 
     return 0 if result.run_state.status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) else 2

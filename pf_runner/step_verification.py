@@ -33,7 +33,6 @@ import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -61,8 +60,13 @@ from pf_plugins.harbor.spec import DEFAULT_NETWORK_POLICY, HarborTaskSpec, Multi
 from pf_runner.contracts import (
     VERIFIER_DIRNAME,
     IntegrityWarning,
+    SubmissionType,
     build_multi_step_summary,
+    normalize_step_result,
+    resolve_submission_type,
+    step_submission_type,
     utc_now_iso,
+    valid_step_reward,
 )
 from pf_runner.trunk_gate import diff_workspace_manifests
 
@@ -81,30 +85,6 @@ CURRENT_POINTER_FILENAME = "current.json"
 VERIFICATION_JSON_FILENAME = "verification.json"
 SUBMISSION_STAGING_PREFIX = ".submission.tmp."
 VERIFICATION_PENDING_STATUS = "verification_pending"
-
-
-class SubmissionType(StrEnum):
-    """Canonical classification of why a submission snapshot was sealed."""
-
-    OFFICIAL_FINALIZED = "official_finalized"
-    OFFICIAL_STEP_TIMEOUT = "official_step_timeout"
-    PROVISIONAL_CAP = "provisional_cap"
-    LEGACY_UNKNOWN = "legacy_unknown"
-
-
-def resolve_submission_type(
-    *,
-    cap_reached: bool = False,
-    step_timeout_reached: bool = False,
-    is_finalized: bool = True,
-) -> SubmissionType:
-    if cap_reached:
-        return SubmissionType.PROVISIONAL_CAP
-    if step_timeout_reached:
-        return SubmissionType.OFFICIAL_STEP_TIMEOUT
-    if is_finalized:
-        return SubmissionType.OFFICIAL_FINALIZED
-    return SubmissionType.LEGACY_UNKNOWN
 
 
 def _canonical_json(obj: Any) -> str:
@@ -197,6 +177,8 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
 def _parse_verification_result(raw: Mapping[str, Any] | None) -> VerificationResult | None:
     if not isinstance(raw, Mapping):
         return None
+    if raw.get("reward") is not None and not valid_step_reward(True, raw["reward"]):
+        return None
     try:
         ctrf_tests_raw = raw.get("ctrf_tests") or ()
         ctrf_tests = tuple(
@@ -211,7 +193,7 @@ def _parse_verification_result(raw: Mapping[str, Any] | None) -> VerificationRes
         )
         return VerificationResult(
             reward=float(raw["reward"]) if raw.get("reward") is not None else None,
-            verified=bool(raw.get("verified")),
+            verified=raw.get("verified") is True,
             exit_code=int(raw.get("exit_code") or 0),
             timed_out=bool(raw.get("timed_out")),
             ctrf_passed=int(raw.get("ctrf_passed") or 0),
@@ -871,6 +853,8 @@ def _inspect_candidate_receipt(
     if ver_json_doc is None:
         return False, None, None, None, None, "receipt_missing"
 
+    if ver_json_doc.get("schema_version") == RECEIPT_SCHEMA_VERSION:
+        return False, None, ver_json_doc, None, ver_json_path, "current_pointer_missing"
     if ver_json_doc.get("quarantined") or ver_json_doc.get("status") == VERIFICATION_PENDING_STATUS:
         return False, None, ver_json_doc, None, ver_json_path, "legacy_verification_quarantined"
 
@@ -884,6 +868,8 @@ def _inspect_candidate_receipt(
 
     # Check submission type / cap_reached consistency
     om = ver_json_doc.get("outcome_metrics")
+    if not (isinstance(om, Mapping) and isinstance(om.get("cap_reached"), bool)) and not ver_json_doc.get("closure_reason"):
+        return False, None, ver_json_doc, None, ver_json_path, "legacy_submission_type_unknown"
     saved_was_cap = bool(isinstance(om, Mapping) and om.get("cap_reached"))
     if saved_was_cap != (expected_submission_type == SubmissionType.PROVISIONAL_CAP):
         return False, None, ver_json_doc, None, ver_json_path, "legacy_submission_type_mismatch"
@@ -997,6 +983,60 @@ class StepVerificationOutcome:
             "verification_pending": bool(self.verification_pending),
             "manifest_mismatch": bool(self.manifest_mismatch),
         }
+
+
+def load_saved_chain_step_results(run_dir: Path) -> list[dict[str, Any]]:
+    """Restore execution positions without treating cached scores as fresh evidence."""
+    report = _read_json_dict(run_dir / "steps" / "chain_report.json") or {}
+    rows = report.get("steps")
+    if not isinstance(rows, list):
+        return []
+    restored = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rec = normalize_step_result(row, report.get("pass_threshold", 1.0))
+        if rec["score_eligible"]:
+            # The resume audit below reopens the actual receipt before any advancement.
+            rec.update(verified=False, reward=None, passed=False, min_reward_failed=False, score_eligible=False)
+            if not rec.get("manifest_digest") or not rec.get("export_dir"):
+                rec.update(
+                    status=VERIFICATION_PENDING_STATUS, score_integrity="unverified", verification_status="pending"
+                )
+        restored.append(rec)
+    return restored
+
+
+def audited_step_result(
+    rec: Mapping[str, Any],
+    audit: StepVerificationOutcome,
+    step: MultiStepSpec,
+    pass_threshold: float,
+) -> dict[str, Any]:
+    """Recompute both the score and its gate from the same audited attempt."""
+    av = audit.verification
+    updated = dict(rec)
+    updated.update(
+        reward=av.reward if av else None,
+        verified=bool(av and av.verified),
+        status=VERIFICATION_PENDING_STATUS if audit.verification_pending else "completed",
+        verification_status=None,
+        score_integrity=None,
+        min_reward=step.min_reward,
+        identity_digest=audit.identity.identity_digest if audit.identity else None,
+        submission_generation=audit.submission_generation,
+        attempt_id=audit.attempt_id,
+        manifest_digest=audit.manifest_digest or rec.get("manifest_digest"),
+        manifest_algorithm=audit.manifest_algorithm,
+        verification_path=str(audit.verification_path) if audit.verification_path else None,
+        score_quarantined=audit.score_quarantined,
+        quarantine_path=str(audit.quarantine_path) if audit.quarantine_path else None,
+        verification_provenance=audit.to_provenance_dict(),
+        reward_details=dict(av.reward_details) if av else {},
+    )
+    for key in ("ctrf_passed", "ctrf_failed", "ctrf_skipped", "ctrf_total"):
+        updated[key] = getattr(av, key) if av else 0
+    return normalize_step_result(updated, pass_threshold)
 
 
 def run_isolated_verification(
@@ -1127,7 +1167,7 @@ def run_isolated_verification(
     rel_ws = os.path.relpath(sealed_workspace_dir.resolve(), step_root.resolve())
     current_payload: dict[str, Any] = {
         "schema_version": CURRENT_POINTER_SCHEMA_VERSION,
-        "status": "verified",
+        "status": "verified" if valid_step_reward(ver_result.verified, ver_result.reward) else VERIFICATION_PENDING_STATUS,
         "updated_at": utc_now_iso(),
         "step_index": int(identity.step_index),
         "step_name": identity.step_name,
@@ -1182,8 +1222,26 @@ def resolve_or_verify_step_submission(
     on_lifecycle: Callable[[str, dict[str, Any]], None] | None = None,
     extra_mismatch_paths: Sequence[Path] = (),
     emit_step_name_in_verification_json: bool = True,
+    chain_step: bool = False,
 ) -> StepVerificationOutcome:
     """Unified submission export, integrity verification, reuse/re-verify/rebuild/quarantine state machine."""
+    if chain_step and submission_type == SubmissionType.PROVISIONAL_CAP:
+        # A segment cutoff leaves the official submission tree and recovery cursor untouched.
+        if export_fn is None:
+            raise ValueError("A diagnostic snapshot requires a live workspace")
+        snapshot = publish_submission_generation(
+            step_root / "diagnostics", export_fn=export_fn, run_id=run_id, task_slug=task_slug,
+            step_index=step_index, step_name=step_name, submission_type=submission_type,
+            bound_trunk_version=bound_trunk_version, source_ref=bound_trunk_version,
+            exclude_top_level_git=exclude_top_level_git,
+        )
+        return StepVerificationOutcome(
+            verification=None, action="diagnostic_snapshot", export_dir=snapshot.workspace_dir,
+            submission_dir=snapshot.submission_dir, submission_generation=snapshot.generation,
+            attempt_id=None, receipt_path=None, verification_path=None,
+            manifest_algorithm=snapshot.manifest.algorithm, manifest_digest=snapshot.manifest.manifest_digest,
+            identity=None, verifier_identity=None,
+        )
     warnings: list[IntegrityWarning] = []
     step_root.mkdir(parents=True, exist_ok=True)
     verifier_root.mkdir(parents=True, exist_ok=True)
@@ -1385,7 +1443,7 @@ def resolve_or_verify_step_submission(
             expected_trunk_version=bound_trunk_version,
             expected_acceptance_epoch=acceptance_epoch,
         )
-        if receipt_ok and reused_ver is not None:
+        if receipt_ok and reused_ver is not None and valid_step_reward(reused_ver.verified, reused_ver.reward):
             reuse_count = 1
             reused_identity = SubmissionIdentity(
                 run_id=run_id,
@@ -2057,14 +2115,23 @@ def load_verified_receipt_for_dir(
                 rp = (v_root / rp).resolve()
             receipt_doc = _read_json_dict(rp)
         if receipt_doc is None:
-            return None, None, None, "receipt_missing"
+            return current_doc, None, None, "receipt_missing"
         raw_id = receipt_doc.get("identity")
         if isinstance(raw_id, Mapping):
-            parsed_id = SubmissionIdentity.from_dict(raw_id)
+            try:
+                parsed_id = SubmissionIdentity.from_dict(raw_id)
+            except (ValueError, TypeError):
+                return receipt_doc, None, None, "identity_invalid"
+            if (current_doc.get("identity_digest") != parsed_id.identity_digest
+                    or current_doc.get("active_attempt_id") != receipt_doc.get("attempt_id")
+                    or current_doc.get("submission_generation") != parsed_id.generation):
+                return receipt_doc, None, None, "pointer_mismatch"
             if str(raw_id.get("identity_digest") or "") != parsed_id.identity_digest:
                 return receipt_doc, None, None, "identity_digest_corrupt"
             expected_alg = parsed_id.manifest_algorithm or None
             expected_dig = parsed_id.manifest_digest or None
+        else:
+            return receipt_doc, None, None, "identity_missing"
         raw_ws_rel = current_doc.get("workspace_relpath")
         if isinstance(raw_ws_rel, str) and raw_ws_rel.strip():
             cand = Path(raw_ws_rel)
@@ -2078,6 +2145,8 @@ def load_verified_receipt_for_dir(
             if raw_m is not None:
                 expected_manifest = DirectoryManifest.from_dict(raw_m)
     elif ver_json_doc is not None:
+        if ver_json_doc.get("schema_version") == RECEIPT_SCHEMA_VERSION:
+            return ver_json_doc, None, None, "current_pointer_missing"
         if ver_json_doc.get("quarantined") or ver_json_doc.get("status") == VERIFICATION_PENDING_STATUS:
             return ver_json_doc, None, None, "quarantined_pending"
         receipt_doc = ver_json_doc
@@ -2126,25 +2195,67 @@ def rebuild_chain_summary_from_receipts(
     selected_steps: int | None = None,
     reward_strategy: str = "mean",
     verify_live_snapshots: bool = True,
+    report: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, list[IntegrityWarning]]:
     """Reconstruct a multi-step chain summary strictly from verified per-step receipts on disk."""
     root = Path(run_dir).resolve()
     steps_root = root / "steps"
-    if not steps_root.is_dir():
-        return None, []
-
+    report = report or {}
     chain_state = _read_json_dict(steps_root / "chain_state.json") or {}
-    eff_total = total_steps if total_steps is not None else int(chain_state.get("total_steps") or 0)
-    eff_selected = selected_steps if selected_steps is not None else int(chain_state.get("selected_steps") or eff_total)
-
+    state_steps = chain_state.get("steps") if isinstance(chain_state.get("steps"), dict) else {}
+    eff_total = (
+        total_steps
+        if total_steps is not None
+        else int(chain_state.get("total_steps") or report.get("total_steps") or 0)
+    )
+    eff_selected = (
+        selected_steps
+        if selected_steps is not None
+        else int(chain_state.get("selected_steps") or report.get("selected_steps") or eff_total)
+    )
     step_records: list[dict[str, Any]] = []
     warnings: list[IntegrityWarning] = []
-
-    for child in sorted(steps_root.iterdir()):
-        if not child.is_dir():
+    cached = {r["step_name"]: r for r in report.get("steps") or [] if isinstance(r, dict) and r.get("step_name")}
+    dirs = {d.name for d in steps_root.iterdir() if d.is_dir()} if steps_root.is_dir() else set()
+    for name in sorted(dirs | cached.keys()):
+        if Path(name).name != name or name in (".", ".."):
             continue
+        child = steps_root / name
         v_root = child / VERIFIER_DIRNAME
-        if not (v_root / CURRENT_POINTER_FILENAME).is_file() and not (v_root / VERIFICATION_JSON_FILENAME).is_file():
+        prior = cached.get(name, {})
+        if prior and step_submission_type(prior) == SubmissionType.PROVISIONAL_CAP:
+            # A crash can leave a newer official receipt committed before report replacement.
+            pointer = _read_json_dict(v_root / CURRENT_POINTER_FILENAME) or {}
+            binding = pointer.get("identity")
+            if not isinstance(binding, Mapping) or binding.get("submission_type") not in (
+                SubmissionType.OFFICIAL_FINALIZED,
+                SubmissionType.OFFICIAL_STEP_TIMEOUT,
+            ):
+                step_records.append(dict(prior))
+                continue
+            prior = {}
+        if (
+            not prior
+            and not (v_root / CURRENT_POINTER_FILENAME).is_file()
+            and not (v_root / VERIFICATION_JSON_FILENAME).is_file()
+        ):
+            diagnostics = _list_submission_generations(child / "diagnostics")
+            if diagnostics:
+                generation, directory = diagnostics[-1]
+                meta = _read_json_dict(directory / SUBMISSION_META_FILENAME) or {}
+                if meta.get("submission_type") == SubmissionType.PROVISIONAL_CAP:
+                    step_records.append(
+                        {
+                            "step_index": meta.get("step_index"),
+                            "step_name": name,
+                            "status": "cap_reached",
+                            "closure_reason": "wall_timeout",
+                            "submission_generation": generation,
+                            "trunk_version": meta.get("bound_trunk_version"),
+                            "manifest_digest": meta.get("manifest_digest"),
+                            "export_dir": str(directory / "workspace"),
+                        }
+                    )
             continue
 
         rec_doc, ver_res, mcheck, status_reason = load_verified_receipt_for_dir(
@@ -2153,10 +2264,8 @@ def rebuild_chain_summary_from_receipts(
             compat_workspace_path=child / "workspace",
             verify_live_snapshot=verify_live_snapshots,
         )
-        if status_reason == "no_receipt":
-            continue
-
-        s_idx = int((rec_doc or {}).get("step_index") or 0)
+        raw_index = prior.get("step_index") or (rec_doc or {}).get("step_index")
+        s_idx = raw_index if type(raw_index) is int else 0
         if s_idx <= 0:
             # Infer from chain_state.json by step_name if available
             raw_cs_steps = chain_state.get("steps")
@@ -2167,8 +2276,50 @@ def rebuild_chain_summary_from_receipts(
                             s_idx = int(k_str)
                             break
         if s_idx <= 0:
-            s_idx = len(step_records) + 1
+            status_reason = "missing_step_index"
 
+        doc = rec_doc or {}
+        identity = doc["identity"] if isinstance(doc.get("identity"), Mapping) else {}
+        om = doc["outcome_metrics"] if isinstance(doc.get("outcome_metrics"), Mapping) else {}
+        state = state_steps.get(str(s_idx), {})
+        if not isinstance(state, Mapping):
+            state = {}
+        floor = state.get("min_reward", prior.get("min_reward"))
+        kind = (
+            step_submission_type(
+                {
+                    "submission_type": identity.get("submission_type") or doc.get("submission_type"),
+                    "closure_reason": doc.get("closure_reason"),
+                    "step_timeout_reached": doc.get("step_timeout_reached"),
+                    "cap_reached": om.get("cap_reached"),
+                }
+            )
+            if doc
+            else step_submission_type(prior)
+        )
+        if kind == SubmissionType.LEGACY_UNKNOWN and status_reason != "ok":
+            kind = step_submission_type(prior)
+        if (
+            kind == SubmissionType.LEGACY_UNKNOWN
+            and not identity
+            and not doc.get("submission_type")
+            and om.get("cap_reached") is False
+            and doc.get("manifest_digest")
+        ):
+            kind = SubmissionType.OFFICIAL_FINALIZED
+        if status_reason == "ok":
+            if kind == SubmissionType.LEGACY_UNKNOWN:
+                status_reason = "legacy_unknown"
+            elif not mcheck and verify_live_snapshots:
+                status_reason = "missing_manifest"
+            elif identity and (
+                identity.get("step_index") != s_idx
+                or identity.get("step_name") != name
+                or (prior.get("identity_digest") and identity.get("identity_digest") != prior["identity_digest"])
+            ):
+                status_reason = "step_identity_mismatch"
+            elif not ver_res or not valid_step_reward(ver_res.verified, ver_res.reward):
+                status_reason = "unverified"
         if status_reason != "ok" or ver_res is None or rec_doc is None:
             warnings.append(
                 IntegrityWarning(
@@ -2183,6 +2334,8 @@ def rebuild_chain_summary_from_receipts(
             )
             step_records.append(
                 {
+                    **prior,
+                    "submission_type": str(kind),
                     "step_index": s_idx,
                     "step_name": child.name,
                     "status": VERIFICATION_PENDING_STATUS,
@@ -2190,14 +2343,14 @@ def rebuild_chain_summary_from_receipts(
                     "verified": False,
                     "passed": False,
                     "cap_reached": False,
-                    "min_reward": None,
+                    "min_reward": floor,
                     "min_reward_failed": False,
                     "score_quarantined": True,
                     "manifest_digest": (rec_doc or {}).get("manifest_digest"),
                     "manifest_algorithm": (rec_doc or {}).get("manifest_algorithm"),
                     "export_dir": str(child / "workspace"),
                     "verification_path": None,
-                    "duration_ms": 0,
+                    "duration_ms": prior.get("duration_ms", 0),
                     "ctrf_passed": 0,
                     "ctrf_failed": 0,
                     "ctrf_skipped": 0,
@@ -2206,8 +2359,7 @@ def rebuild_chain_summary_from_receipts(
             )
             continue
 
-        om = rec_doc.get("outcome_metrics") if isinstance(rec_doc.get("outcome_metrics"), Mapping) else {}
-        cap_reached = bool(om.get("cap_reached", False))
+        cap_reached = kind == SubmissionType.PROVISIONAL_CAP
         step_timeout_reached = bool(rec_doc.get("step_timeout_reached", False))
         closure_reason = str(
             rec_doc.get("closure_reason")
@@ -2221,6 +2373,10 @@ def rebuild_chain_summary_from_receipts(
         fm = rec_doc.get("finalized_meta") if isinstance(rec_doc.get("finalized_meta"), Mapping) else {}
         step_records.append(
             {
+                **prior,
+                "submission_type": str(kind),
+                "verification_status": "verified",
+                "score_integrity": "valid",
                 "step_index": s_idx,
                 "step_name": str(rec_doc.get("step_name") or child.name),
                 "status": step_status,
@@ -2230,7 +2386,7 @@ def rebuild_chain_summary_from_receipts(
                 "verified": verified,
                 "passed": passed,
                 "cap_reached": cap_reached,
-                "min_reward": None,
+                "min_reward": floor,
                 "min_reward_failed": False,
                 "manifest_digest": rec_doc.get("manifest_digest") or ident.get("manifest_digest"),
                 "manifest_algorithm": (
@@ -2255,11 +2411,12 @@ def rebuild_chain_summary_from_receipts(
             }
         )
 
-    if not step_records:
+    # A lone chain_state may only contain RPC window metadata, even for a single task.
+    if not step_records and not report:
         return None, warnings
 
     step_records.sort(key=lambda r: int(r.get("step_index") or 0))
-    eff_total = max(eff_total, len(step_records))
+    # Without the declared chain length, a prefix cannot prove full success.
     eff_selected = max(eff_selected, len(step_records))
     summary = build_multi_step_summary(
         step_records,
@@ -2267,9 +2424,8 @@ def rebuild_chain_summary_from_receipts(
         selected_steps=eff_selected,
         reward_strategy=reward_strategy,
         pass_threshold=pass_threshold,
-        stopped_early=(len(step_records) < eff_total),
-        stopped_by_min_reward=False,
-        stop_reason=None,
+        stopped_early=bool(report.get("stopped_early", len(step_records) < eff_total)),
+        stop_reason=report.get("stop_reason"),
     )
     summary["rebuilt_from_receipts"] = True
     return summary, warnings

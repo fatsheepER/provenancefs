@@ -55,6 +55,8 @@ from pf_runner.contracts import (
     RunMode,
     RunState,
     RunStatus,
+    SubmissionType,
+    step_submission_type,
     utc_now_iso,
 )
 from pf_runner.git_runtime import GIT_STATE_DIRNAME, _clean_git_env
@@ -1836,6 +1838,8 @@ def _resolve_multistep_export_fallback(root: Path) -> tuple[Path | None, str | N
         if isinstance(raw_steps, list):
             for step_rec in reversed(raw_steps):
                 if not isinstance(step_rec, Mapping):
+                    continue
+                if step_submission_type(step_rec) == SubmissionType.PROVISIONAL_CAP:
                     continue
                 for key in ("export_dir", "snapshot_dir", "workspace_dir"):
                     raw_dir = step_rec.get(key)

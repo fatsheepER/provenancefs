@@ -652,7 +652,8 @@ def test_l2_4arm_r05_receipt_written_ledger_missing_and_verifier_config_change(
     assert offline_summary.multi_step is not None
     assert offline_summary.multi_step["rebuilt_from_receipts"] is True
     assert offline_summary.multi_step["steps"][0]["reward"] == 1.0
-    assert offline_summary.outcome.reward == 1.0
+    assert offline_summary.outcome.reward is None  # One scored step is still a prefix.
+    assert offline_summary.multi_step["partial_mean_reward"] == 1.0
 
     # Resume with SAME verifier config -> strict reuse (0 Step 1 verify calls)!
     _reopen_for_w5_resume(run_dir, max_steps=2, lifecycle="verified")

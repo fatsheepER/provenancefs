@@ -99,8 +99,12 @@ from pf_runner.contracts import (
     WorkerStateSnapshot,
     WorkerStatus,
     build_multi_step_summary,
+    chain_cost,
+    chain_outcome,
+    chain_progress,
     check_network_resume_drift,
     is_standard_run_id,
+    normalize_step_result,
     resolve_runner_network,
     utc_now_iso,
     write_run_config,
@@ -169,11 +173,12 @@ from pf_runner.step_lifecycle import (
 )
 from pf_runner.step_verification import (
     VERIFICATION_PENDING_STATUS,
+    audited_step_result,
     compute_verifier_identity,
+    load_saved_chain_step_results,
     resolve_or_verify_step_submission,
     resolve_submission_type,
     rmtree_force,
-    verify_workspace_manifest,
 )
 from pf_runner.step_workspace import (
     StepWorkspacePrepResult,
@@ -597,23 +602,6 @@ def _read_saved_session_task_id(session_db: Path) -> str | None:
         return None
     finally:
         conn.close()
-
-
-def _load_saved_chain_step_results(run_dir: Path) -> list[dict[str, Any]]:
-    """Best-effort loader for persisted multi-step `steps/chain_report.json` step records."""
-    report_path = run_dir / "steps" / "chain_report.json"
-    if not report_path.is_file():
-        return []
-    try:
-        parsed = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(parsed, dict):
-        return []
-    raw_steps = parsed.get("steps")
-    if not isinstance(raw_steps, list):
-        return []
-    return [dict(item) for item in raw_steps if isinstance(item, dict)]
 
 
 def _emit_warnings(warnings: list[IntegrityWarning]) -> None:
@@ -1494,6 +1482,7 @@ class MultiWorkerOrchestrator:
         self._multi_step_reward_strategy: str = "mean"
         self._multi_step_active_step: MultiStepSpec | None = None
         self._multi_step_completed_steps: int | None = None
+        self._chain_progress: dict[str, Any] | None = None
         self._step_phase: str | None = None
         self._step_phase_started_at: str | None = None
         self._chain_state: ChainStateStore | None = None
@@ -2038,6 +2027,7 @@ class MultiWorkerOrchestrator:
         if self._multi_step_chain_mode:
             extra_kwargs["total_steps"] = len(self._multi_step_all_steps)
             extra_kwargs["selected_steps"] = len(self._multi_step_selected_steps)
+            extra_kwargs["chain_progress"] = self._chain_progress
             extra_kwargs["completed_steps"] = (
                 self._multi_step_completed_steps if self._multi_step_completed_steps is not None else 0
             )
@@ -4791,6 +4781,8 @@ class MultiWorkerOrchestrator:
             stopped_by_min_reward=stopped_by_min_reward,
             stop_reason=stop_reason,
         )
+        self._chain_progress = chain_progress(summary)
+        self._multi_step_completed_steps = summary["completed_steps"]
         chain_report_path = self.run_dir / "steps" / "chain_report.json"
         _atomic_write_text(
             chain_report_path,
@@ -4843,7 +4835,7 @@ class MultiWorkerOrchestrator:
         expected_ver = (
             (fin_ep.bound_trunk_version if fin_ep is not None else "")
             or (bs_fin.finalized_trunk_version if is_finalized_normally else "")
-            or str(cs_entry.get("trunk_version") or "")
+            or (str(cs_entry.get("trunk_version") or "") if not cap_reached else "")
             or (
                 str(self._runtime.current_trunk_version() or "")
                 if callable(getattr(self._runtime, "current_trunk_version", None))
@@ -4876,7 +4868,7 @@ class MultiWorkerOrchestrator:
 
         # Never reuse a provisional cap_reached export/verdict when resuming into a freshly finalized step.
         allow_saved_reuse = bool(
-            self.config.resume and (cap_reached or saved_lifecycle != "cap_reached_reported")
+            self.config.resume and not cap_reached and saved_lifecycle != "cap_reached_reported"
         )
         eff_closure_reason = closure_reason or (
             str(PauseReason.STEP_TIMEOUT)
@@ -4886,8 +4878,7 @@ class MultiWorkerOrchestrator:
 
         def _n3_export_fn(dst_ws: Path) -> None:
             if (
-                is_finalized_normally
-                and expected_ver
+                expected_ver
                 and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version")
             ):
                 self._runtime.export_trunk(dst_ws, expected_version=expected_ver)
@@ -4939,6 +4930,7 @@ class MultiWorkerOrchestrator:
             network_policy=self._network.network_policy,
         )
         ver_outcome = resolve_or_verify_step_submission(
+            chain_step=True,
             step_root=step_root,
             verifier_root=step_verifier_root,
             compat_workspace_path=step_export_dir,
@@ -5008,7 +5000,7 @@ class MultiWorkerOrchestrator:
                 "min_reward_failed": False,
                 "manifest_digest": export_digest,
                 "manifest_algorithm": ver_outcome.manifest_algorithm,
-                "export_dir": str(step_export_dir),
+                "export_dir": str(ver_outcome.export_dir or step_export_dir),
                 "verification_path": None,
                 "verification_provenance": ver_outcome.to_provenance_dict(),
                 "duration_ms": 0,
@@ -5130,7 +5122,7 @@ class MultiWorkerOrchestrator:
                 str(ver_outcome.quarantine_path) if ver_outcome.quarantine_path is not None else None
             ),
             "verification_provenance": ver_outcome.to_provenance_dict(),
-            "export_dir": str(step_export_dir),
+            "export_dir": str(ver_outcome.export_dir or step_export_dir),
             "verification_path": (
                 str(ver_outcome.verification_path)
                 if ver_outcome.verification_path is not None and verification is not None
@@ -5172,7 +5164,7 @@ class MultiWorkerOrchestrator:
             step_record["breakdown"] = acc["breakdown"]
         elif verification is not None and isinstance(verification.reward_details.get("breakdown"), Mapping):
             step_record["breakdown"] = dict(verification.reward_details["breakdown"])
-        return step_record, verification, False, step_export_dir, finalized_meta
+        return normalize_step_result(step_record, self.config.pass_threshold), verification, False, step_export_dir, finalized_meta
 
     def _prepare_step_workspace(self, step: MultiStepSpec) -> StepWorkspacePrepResult:
         """Single idempotent workspace-preparation entrypoint for Step 1 & Step k+1 (fresh & resume)."""
@@ -5289,16 +5281,13 @@ class MultiWorkerOrchestrator:
         )
 
         step_results: list[dict[str, Any]] = (
-            _load_saved_chain_step_results(self.run_dir) if self.config.resume else []
+            load_saved_chain_step_results(self.run_dir) if self.config.resume else []
         )
-        saved_by_step_index: dict[int, dict[str, Any]] = {}
         completed_step_indices: set[int] = set()
         for rec in step_results:
             raw_idx = rec.get("step_index")
-            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 1:
-                saved_by_step_index[raw_idx] = rec
-                if rec.get("status") in CLOSED_AGENT_STEP_STATUSES:
-                    completed_step_indices.add(raw_idx)
+            if type(raw_idx) is int and raw_idx >= 1 and rec.get("status") in CLOSED_AGENT_STEP_STATUSES:
+                completed_step_indices.add(raw_idx)
 
         # Audit already-reported steps on --resume (catches retroactive W6+ tampering;
         # rebuilds ONLY from that step's immutable Git commit / PF publication, NEVER a later trunk!).
@@ -5311,14 +5300,7 @@ class MultiWorkerOrchestrator:
                 r_ed = rec.get("export_dir")
                 if not (isinstance(r_sidx, int) and not isinstance(r_sidx, bool) and r_sname and r_dig and isinstance(r_ed, str)):
                     continue
-                if rec.get("status") not in OFFICIAL_CLOSED_STEP_STATUSES:
-                    continue
-                chk = verify_workspace_manifest(
-                    Path(r_ed),
-                    expected_digest=r_dig,
-                    expected_algorithm=rec.get("manifest_algorithm"),
-                )
-                if chk.valid:
+                if rec.get("status") not in CLOSED_AGENT_STEP_STATUSES or rec.get("cap_reached"):
                     continue
                 st_obj = steps_by_idx.get(r_sidx)
                 if st_obj is None:
@@ -5386,34 +5368,13 @@ class MultiWorkerOrchestrator:
                 if audit_out.warnings:
                     _emit_warnings(list(audit_out.warnings))
                     self._merge_warnings(audit_out.warnings)
-                upd = dict(rec)
-                av = audit_out.verification
-                upd["reward"] = av.reward if av is not None else None
-                upd["verified"] = bool(av.verified) if av is not None else False
-                upd["passed"] = bool(
-                    upd["verified"]
-                    and upd["reward"] is not None
-                    and float(upd["reward"]) >= float(self.config.pass_threshold)
-                )
-                if audit_out.verification_pending:
-                    upd["status"] = VERIFICATION_PENDING_STATUS
-                upd["manifest_digest"] = audit_out.manifest_digest or r_dig
-                upd["manifest_algorithm"] = audit_out.manifest_algorithm
-                upd["verification_path"] = (
-                    str(audit_out.verification_path) if audit_out.verification_path else None
-                )
-                upd["score_quarantined"] = bool(audit_out.score_quarantined)
-                upd["quarantine_path"] = (
-                    str(audit_out.quarantine_path) if audit_out.quarantine_path else None
-                )
-                upd["verification_provenance"] = audit_out.to_provenance_dict()
+                upd = audited_step_result(rec, audit_out, st_obj, self.config.pass_threshold)
                 step_results[rec_idx] = upd
-                saved_by_step_index[r_sidx] = upd
 
         revealed_steps: list[tuple[int, str]] = [
             (st.index, st.name) for st in selected_steps if st.index in completed_step_indices
         ]
-        self._multi_step_completed_steps = len(step_results)
+        self._multi_step_completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
         stopped_early = False
         stopped_by_min_reward = False
         stop_reason_str: str | None = None
@@ -5424,8 +5385,9 @@ class MultiWorkerOrchestrator:
         last_export_dir: Path | None = None
         last_finalized_meta: dict[str, Any] | None = None
         last_step_name: str | None = None
-        if step_results:
-            last_saved = step_results[-1]
+        official = [r for r in step_results if r.get("score_eligible")]
+        if official:
+            last_saved = official[-1]
             raw_last_name = _normalize_step_name(last_saved.get("step_name"))
             if raw_last_name is not None:
                 last_step_name = raw_last_name
@@ -5457,7 +5419,17 @@ class MultiWorkerOrchestrator:
         current_step_unsynced_workers: set[str] = set()
         current_step_opened_seq = 0
 
-        if all_isolated_on_resume and not already_finalized_on_resume:
+        # A missing historical score cannot revoke an already-open board step.
+        blocked = next((
+            r for r in step_results if r.get("step_index") == resumed_board_step_index
+            and (r.get("status") == VERIFICATION_PENDING_STATUS or r.get("min_reward_failed"))
+        ), None)
+        if blocked:
+            stopped_early = True
+            last_step_closed_officially = True
+            stopped_by_min_reward = bool(blocked.get("min_reward_failed"))
+            stop_reason_str = f"{blocked['status']}:{blocked.get('step_name')}"
+        elif all_isolated_on_resume and not already_finalized_on_resume:
             freeze_runtime_trunk("worker_isolated", "")
             self._stop_reason = PauseReason.WORKER_ISOLATED
             self._stop_event.set()
@@ -5549,6 +5521,7 @@ class MultiWorkerOrchestrator:
                     arm=self.config.arm,
                 )
 
+                self._chain_state.update_step(step.index, step_name=step.name, min_reward=step.min_reward)
                 step_timeout_res = resolve_step_agent_timeout(self.spec, step=step)
                 step_budget = StepBudgetTracker(
                     step_index=step.index,
@@ -5888,16 +5861,7 @@ class MultiWorkerOrchestrator:
 
                 # Evaluate step outcome and run per-step export & verification.
                 if already_verified_on_resume and not self._stop_event.is_set():
-                    saved_rec = saved_by_step_index.get(step.index) or {}
                     last_step_closed_officially = True
-                    if saved_rec.get("min_reward_failed"):
-                        stopped_by_min_reward = True
-                        stopped_early = True
-                        stop_reason_str = (
-                            f"min_reward_failed:{step.name}:"
-                            f"reward={saved_rec.get('reward')}<min_reward={step.min_reward}"
-                        )
-                        break
                 elif step_decision.kind == StepClosureKind.FINALIZED and self._board.is_finalized() and not self._stop_event.is_set():
                     last_step_closed_officially = True
                     self._chain_state.record_watermarks_end(
@@ -5929,7 +5893,7 @@ class MultiWorkerOrchestrator:
                         is_finalized_normally=True,
                     )
                     upsert_step_result(step_results, step_rec)
-                    self._multi_step_completed_steps = len(step_results)
+                    self._multi_step_completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
                     if step_ver is not None:
                         last_verification = step_ver
                     if step_export_dir is not None and step_export_dir.is_dir():
@@ -5955,6 +5919,11 @@ class MultiWorkerOrchestrator:
                         )
                         break
 
+                    if not step_rec["score_eligible"]:
+                        stopped_early = True
+                        stop_reason_str = f"verification_pending:{step.name}"
+                        self._chain_state.update_step(step.index, step_name=step.name, lifecycle=VERIFICATION_PENDING_STATUS)
+                        break
                     if step_rec["min_reward_failed"]:
                         stopped_by_min_reward = True
                         stopped_early = True
@@ -6036,7 +6005,7 @@ class MultiWorkerOrchestrator:
                         is_finalized_normally=False,
                     )
                     upsert_step_result(step_results, step_rec)
-                    self._multi_step_completed_steps = len(step_results)
+                    self._multi_step_completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
                     if step_ver is not None:
                         last_verification = step_ver
                     if step_export_dir is not None and step_export_dir.is_dir():
@@ -6059,7 +6028,7 @@ class MultiWorkerOrchestrator:
                         stopped_early = True
                         stop_reason_str = prog_to.stop_reason
                     elif prog_to.stop_reason is not None:
-                        stopped_early = len(step_results) < len(all_steps)
+                        stopped_early = self._multi_step_completed_steps < len(all_steps)
                         stop_reason_str = prog_to.stop_reason
 
                     self._write_chain_report(
@@ -6133,12 +6102,7 @@ class MultiWorkerOrchestrator:
                             is_finalized_normally=False,
                         )
                         upsert_step_result(step_results, step_rec)
-                        self._multi_step_completed_steps = len(step_results)
-                        if step_ver is not None:
-                            last_verification = step_ver
-                        if step_export_dir is not None and step_export_dir.is_dir():
-                            last_export_dir = step_export_dir
-                        last_step_name = step.name
+                        self._multi_step_completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
                         self._write_chain_report(
                             step_results,
                             total_steps=len(all_steps),
@@ -6185,7 +6149,7 @@ class MultiWorkerOrchestrator:
                             is_finalized_normally=True,
                         )
                         upsert_step_result(step_results, step_rec)
-                        self._multi_step_completed_steps = len(step_results)
+                        self._multi_step_completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
                         if step_ver is not None:
                             last_verification = step_ver
                         if step_export_dir is not None and step_export_dir.is_dir():
@@ -6193,6 +6157,9 @@ class MultiWorkerOrchestrator:
                         if step_fin_meta is not None:
                             last_finalized_meta = step_fin_meta
                         last_step_name = step.name
+                        if step_rec.get("min_reward_failed"):
+                            stopped_by_min_reward = True
+                            stop_reason_str = f"min_reward_failed:{step.name}"
                         if manifest_mismatch:
                             manifest_mismatch_failed = True
                             stop_reason_str = "export_manifest_mismatch"
@@ -6210,7 +6177,7 @@ class MultiWorkerOrchestrator:
                             self._chain_state.update_step(
                                 step.index,
                                 step_name=step.name,
-                                lifecycle="reported",
+                                lifecycle="reported" if step_rec["score_eligible"] else VERIFICATION_PENDING_STATUS,
                                 closure_reason=str(StepClosureKind.FINALIZED),
                             )
                     break
@@ -6437,15 +6404,17 @@ class MultiWorkerOrchestrator:
         # Write top-level `<run_dir>/verifier/verification.json` with `multi_step` + last step details.
         ver_json_path = verifier_root / "verification.json"
         top_ver_payload: dict[str, Any] = {
+            **chain_progress(multi_step_summary),
+            "stopped_early": multi_step_summary["stopped_early"],
             "multi_step": multi_step_summary,
+            "outcome_metrics": chain_outcome(
+                multi_step_summary, cap_reached=run_status == RunStatus.CAP_REACHED,
+            ).to_dict(),
         }
         if last_step_name is not None:
             top_ver_payload["step_name"] = last_step_name
         if last_verification is not None:
             top_ver_payload["verification"] = last_verification.to_dict()
-            top_ver_payload["outcome_metrics"] = last_verification.to_outcome_metrics(
-                cap_reached=(run_status == RunStatus.CAP_REACHED)
-            ).to_dict()
         if last_finalized_meta is not None:
             top_ver_payload["finalized_meta"] = last_finalized_meta
         _atomic_write_text(
@@ -6521,6 +6490,8 @@ class MultiWorkerOrchestrator:
             wall_clock_ms=wall_clock_ms,
             multi_step_summary=multi_step_summary,
         )
+        if pending_final_state.chain_progress is not None:
+            pending_final_state = replace(pending_final_state, chain_cost=chain_cost(summary.cost_timing))
         final_state = self._persist_run_state_snapshot(
             pending_final_state,
             accumulated_wall_ms=wall_clock_ms,
@@ -6573,11 +6544,8 @@ class MultiWorkerOrchestrator:
         self._pinned_single_step = pinned_single_step
         if is_chain_mode:
             if self.config.resume:
-                saved_chain_steps = _load_saved_chain_step_results(self.run_dir)
-                self._multi_step_completed_steps = max(
-                    len(saved_chain_steps),
-                    self._resumed_completed_steps or 0,
-                )
+                saved_chain_steps = load_saved_chain_step_results(self.run_dir)
+                self._multi_step_completed_steps = sum(bool(r.get("score_eligible")) for r in saved_chain_steps)
                 resumed_active: MultiStepSpec | None = None
                 if self._resumed_step_index is not None:
                     for st in selected_steps:

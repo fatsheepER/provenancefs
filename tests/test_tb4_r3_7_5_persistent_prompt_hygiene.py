@@ -945,6 +945,11 @@ def test_legacy_run_resume_rebuilds_persistent_context_without_wiping_sessions(
     orch_box["orch"] = orch
     res = orch.run()
     assert res.run_state.status == RunStatus.COMPLETED
+    # The board already opened step 3. Legacy scores without receipts stay unverified.
+    assert res.multi_step_summary["pending_steps"] == 2
+    assert res.multi_step_summary["chain_mean_reward"] is None
+    assert res.multi_step_summary["full_chain_pass"] is None
+    assert all(row["reward"] is None for row in res.multi_step_summary["steps"][:2])
     # Operator sovereignty: legacy config emits warning instead of hard-blocking
     assert any(w.code == "team_delivery_legacy" for w in orch._warnings)
 

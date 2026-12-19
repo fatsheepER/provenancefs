@@ -58,6 +58,8 @@ from pf_runner.contracts import (
     RunStatus,
     SummaryMetrics,
     WorkerStatus,
+    build_multi_step_summary,
+    chain_outcome,
     load_run_config,
 )
 from pf_runner.git_runtime import GIT_EVENTS_FILENAME, GIT_STATE_DIRNAME
@@ -375,29 +377,26 @@ def _collect_worker_session_dirs(run_dir: Path) -> list[tuple[str, Path]]:
 def _load_offline_multi_step_summary(
     run_dir: Path,
 ) -> tuple[dict[str, Any] | None, list[IntegrityWarning]]:
-    """Load persisted multi-step chain summary, falling back to verified receipts when ledger is missing."""
+    """Reports carry progress and accounting. Only receipts can supply official scores."""
+    report = {}
     for candidate in (
         run_dir / "steps" / "chain_report.json",
         run_dir / VERIFIER_DIRNAME / "steps" / "chain_report.json",
+        run_dir / VERIFIER_DIRNAME / "verification.json",
     ):
-        if candidate.is_file():
-            with contextlib.suppress(ValueError, OSError):
-                parsed = json.loads(candidate.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and ("steps" in parsed or "total_steps" in parsed):
-                    return parsed, []
-
-    ver_json = run_dir / VERIFIER_DIRNAME / "verification.json"
-    if ver_json.is_file():
         with contextlib.suppress(ValueError, OSError):
-            parsed = json.loads(ver_json.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict) and isinstance(parsed.get("multi_step"), dict):
-                return dict(parsed["multi_step"]), []
-
-    # Fallback: rebuild multi-step ledger directly from verified per-step receipts on disk.
-    rebuilt, warns = rebuild_chain_summary_from_receipts(run_dir)
-    if rebuilt is not None:
-        return rebuilt, warns
-    return None, warns
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw = parsed.get("multi_step", parsed)
+                if isinstance(raw, dict) and ("steps" in raw or "total_steps" in raw):
+                    report = raw
+                    break
+    return rebuild_chain_summary_from_receipts(
+        run_dir,
+        report=report,
+        pass_threshold=report.get("pass_threshold", 1.0),
+        reward_strategy=report.get("reward_strategy", "mean"),
+    )
 
 
 def _compute_outcome_metrics(
@@ -407,6 +406,8 @@ def _compute_outcome_metrics(
     cap_reached: bool,
     multi_step_summary: Mapping[str, Any] | None = None,
 ) -> OutcomeMetrics:
+    if multi_step_summary is not None:
+        return chain_outcome(multi_step_summary, cap_reached=cap_reached)
     base_outcome: OutcomeMetrics | None = None
     if verification is not None:
         base_outcome = verification.to_outcome_metrics(cap_reached=cap_reached)
@@ -454,46 +455,7 @@ def _compute_outcome_metrics(
                     parsed = parse_verifier_logs(logs_dir)
                     base_outcome = parsed.to_outcome_metrics(cap_reached=cap_reached)
 
-    if multi_step_summary is None:
-        return base_outcome if base_outcome is not None else OutcomeMetrics(cap_reached=cap_reached)
-
-    raw_chain = multi_step_summary.get("chain_mean_reward")
-    raw_partial = multi_step_summary.get("partial_mean_reward")
-    if isinstance(raw_chain, (int, float)) and not isinstance(raw_chain, bool):
-        ms_reward: float | None = float(raw_chain)
-    elif isinstance(raw_partial, (int, float)) and not isinstance(raw_partial, bool):
-        ms_reward = float(raw_partial)
-    else:
-        ms_reward = None
-
-    raw_verified_steps = multi_step_summary.get("verified_steps")
-    if isinstance(raw_verified_steps, int) and not isinstance(raw_verified_steps, bool):
-        ms_verified = raw_verified_steps > 0
-    else:
-        ms_verified = ms_reward is not None
-
-    ctrf_passed = base_outcome.ctrf_passed if base_outcome is not None else 0
-    ctrf_failed = base_outcome.ctrf_failed if base_outcome is not None else 0
-    ctrf_skipped = base_outcome.ctrf_skipped if base_outcome is not None else 0
-    ctrf_total = base_outcome.ctrf_total if base_outcome is not None else 0
-    if ctrf_total == 0 and isinstance(multi_step_summary.get("steps"), list):
-        for st in multi_step_summary["steps"]:
-            if isinstance(st, Mapping):
-                ctrf_passed += int(st.get("ctrf_passed") or 0)
-                ctrf_failed += int(st.get("ctrf_failed") or 0)
-                ctrf_skipped += int(st.get("ctrf_skipped") or 0)
-                ctrf_total += int(st.get("ctrf_total") or 0)
-
-    return OutcomeMetrics(
-        reward=ms_reward,
-        verified=ms_verified,
-        cap_reached=bool((base_outcome.cap_reached if base_outcome is not None else False) or cap_reached),
-        ctrf_passed=ctrf_passed,
-        ctrf_failed=ctrf_failed,
-        ctrf_skipped=ctrf_skipped,
-        ctrf_total=ctrf_total,
-        reward_details=dict(base_outcome.reward_details) if base_outcome is not None else {},
-    )
+    return base_outcome if base_outcome is not None else OutcomeMetrics(cap_reached=cap_reached)
 
 
 # ---------------------------------------------------------------------------
@@ -1747,6 +1709,13 @@ def collect_summary_metrics(
         resolved_multi_step: dict[str, Any] | None = dict(multi_step_summary)
     else:
         resolved_multi_step, receipt_rebuild_warnings = _load_offline_multi_step_summary(root)
+        if resolved_multi_step is None and state.total_steps is not None:
+            # A surviving top-level outcome cannot establish even one individual submission.
+            resolved_multi_step = build_multi_step_summary([], total_steps=state.total_steps, selected_steps=state.selected_steps)
+            resolved_multi_step["score_integrity"] = "legacy_unknown"
+            receipt_rebuild_warnings.append(IntegrityWarning(
+                code="ledger_chain_evidence_missing", message="No step report or committed receipts; chain score unknown.",
+            ))
     cap_reached = state.status == RunStatus.CAP_REACHED
     outcome = _compute_outcome_metrics(
         root,
