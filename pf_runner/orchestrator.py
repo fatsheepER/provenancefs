@@ -130,7 +130,6 @@ from pf_runner.host_loop import (
 from pf_runner.host_provider import Provider, send
 from pf_runner.ledger import (
     collect_host_load_snapshot,
-    compute_workspace_manifest_digest,
     host_process_cpu_ms,
     init_segment_tracking,
     normalize_run_kind,
@@ -151,9 +150,7 @@ from pf_runner.pf_runtime import PFRuntime
 from pf_runner.run_lock import (
     ChainStateStore,
     RunDirLock,
-    atomic_swap_export_dir,
     cleanup_stale_export_staging,
-    make_export_staging_dir,
     upsert_step_result,
 )
 from pf_runner.step_budget import (
@@ -162,6 +159,7 @@ from pf_runner.step_budget import (
     resolve_step_agent_timeout,
 )
 from pf_runner.step_lifecycle import (
+    CLOSED_AGENT_STEP_STATUSES,
     OFFICIAL_CLOSED_STEP_STATUSES,
     StepClosureArbiter,
     StepClosureDecision,
@@ -169,7 +167,14 @@ from pf_runner.step_lifecycle import (
     closure_kind_for_pause_reason,
     evaluate_harbor_step_progression,
 )
-from pf_runner.trunk_gate import diff_workspace_manifests
+from pf_runner.step_verification import (
+    VERIFICATION_PENDING_STATUS,
+    compute_verifier_identity,
+    resolve_or_verify_step_submission,
+    resolve_submission_type,
+    rmtree_force,
+    verify_workspace_manifest,
+)
 
 _HOST_LOOP_RUN_SESSION = run_session
 
@@ -4784,10 +4789,8 @@ class MultiWorkerOrchestrator:
         step_root = self.run_dir / "steps" / step.name
         step_export_dir = step_root / "workspace"
         step_verifier_root = step_root / VERIFIER_DIRNAME
-        step_logs_dir = step_verifier_root / "logs"
-        step_ver_json_path = step_verifier_root / "verification.json"
         step_export_dir.parent.mkdir(parents=True, exist_ok=True)
-        step_logs_dir.mkdir(parents=True, exist_ok=True)
+        step_verifier_root.mkdir(parents=True, exist_ok=True)
         cleanup_stale_export_staging(step_root)
 
         bs_fin = self._board.summary()
@@ -4796,9 +4799,11 @@ class MultiWorkerOrchestrator:
             if (is_finalized_normally and bs_fin.finalized_epoch > 0)
             else None
         )
+        cs_entry = self._chain_state.get_step(step.index) if self._chain_state is not None else {}
         expected_ver = (
             (fin_ep.bound_trunk_version if fin_ep is not None else "")
             or (bs_fin.finalized_trunk_version if is_finalized_normally else "")
+            or str(cs_entry.get("trunk_version") or "")
             or (
                 str(self._runtime.current_trunk_version() or "")
                 if callable(getattr(self._runtime, "current_trunk_version", None))
@@ -4816,206 +4821,173 @@ class MultiWorkerOrchestrator:
             else None
         )
 
-        cs_entry = self._chain_state.get_step(step.index) if self._chain_state is not None else {}
         saved_lifecycle = str(cs_entry.get("lifecycle") or "")
         saved_export_digest = str(cs_entry.get("export_manifest_digest") or "")
+        saved_manifest_alg = str(cs_entry.get("export_manifest_algorithm") or "") or None
         if workdir_overlay is None and isinstance(cs_entry.get("workdir_overlay"), dict):
             workdir_overlay = dict(cs_entry["workdir_overlay"])
 
         review_digest = fin_ep.review_manifest_digest if fin_ep is not None else ""
+        host_review_dir: Path | None = None
+        if fin_ep is not None and callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
+            cand_rev = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
+            if isinstance(cand_rev, Path) and cand_rev.is_dir():
+                host_review_dir = cand_rev
+
         # Never reuse a provisional cap_reached export/verdict when resuming into a freshly finalized step.
         allow_saved_reuse = bool(
             self.config.resume and (cap_reached or saved_lifecycle != "cap_reached_reported")
         )
+        eff_closure_reason = closure_reason or (
+            str(PauseReason.STEP_TIMEOUT)
+            if step_timeout_reached
+            else (str(PauseReason.WALL_TIMEOUT) if cap_reached else str(StepClosureKind.FINALIZED))
+        )
 
-        # Window 5: Check for an already-completed atomic `verification.json` FIRST.
-        reused_verification: VerificationResult | None = None
-        if allow_saved_reuse and (not self.config.skip_verifier) and step_ver_json_path.is_file():
-            raw_ver_doc: dict[str, Any] | None = None
-            with contextlib.suppress(OSError, ValueError):
-                parsed_v = json.loads(step_ver_json_path.read_text(encoding="utf-8"))
-                if isinstance(parsed_v, dict):
-                    raw_ver_doc = parsed_v
-            saved_was_cap = bool(
-                isinstance(raw_ver_doc, dict)
-                and isinstance(raw_ver_doc.get("outcome_metrics"), dict)
-                and raw_ver_doc["outcome_metrics"].get("cap_reached")
-            )
-            if raw_ver_doc is not None and not (saved_was_cap and not cap_reached):
-                cand_ver = _load_saved_verification(
-                    step_ver_json_path,
-                    expected_step_name=step.name,
-                    require_meta=False,
-                )
-                if cand_ver is not None:
-                    reused_verification = cand_ver
-
-        # Determine whether existing `steps/<step>/workspace` is a verified clean export (Window 3/4/5).
-        export_digest = ""
-        reused_export = False
-        if allow_saved_reuse and step_export_dir.is_dir():
-            live_digest = compute_workspace_manifest_digest(step_export_dir) or ""
-            if reused_verification is not None:
-                export_digest = saved_export_digest or live_digest
-                reused_export = True
-            elif (
-                saved_lifecycle in ("exported", "verifying", "verified", "reported")
-                and saved_export_digest
-                and live_digest == saved_export_digest
-                and (not review_digest or live_digest == review_digest)
+        def _n3_export_fn(dst_ws: Path) -> None:
+            if (
+                is_finalized_normally
+                and expected_ver
+                and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version")
             ):
-                export_digest = live_digest
-                reused_export = True
+                self._runtime.export_trunk(dst_ws, expected_version=expected_ver)
+            else:
+                self._runtime.export_trunk(dst_ws)
 
-        if not reused_export:
+        def _n3_rebuild_source_fn(dst_ws: Path) -> tuple[str, str] | None:
+            ver_ref = expected_ver or str(cs_entry.get("trunk_version") or "")
+            if not ver_ref:
+                return None
+            mat_fn = getattr(self._runtime, "materialize_version", None)
+            if not callable(mat_fn):
+                return None
+            mat_fn(ver_ref, dst_ws)
+            src_kind = "git_commit" if self.config.arm == Arm.GIT else "pf_publication"
+            return (src_kind, ver_ref)
+
+        def _n3_verify_fn(iso_ws: Path, attempt_logs: Path) -> VerificationResult | None:
+            return self._call_verify_workspace(
+                iso_ws,
+                log_dir=attempt_logs,
+                step_name=step.name,
+            )
+
+        def _on_n3_lc(lc_state: str, lc_fields: dict[str, Any]) -> None:
             if self._chain_state is not None:
                 self._chain_state.update_step(
                     step.index,
                     step_name=step.name,
-                    lifecycle="exporting",
-                    export_dir=str(step_export_dir),
+                    lifecycle=lc_state,
                     trunk_version=expected_ver or None,
                     acceptance_epoch=acceptance_epoch,
                     finalized_by=finalized_by,
+                    **lc_fields,
                 )
-            if fin_ep is not None:
-                self._board.record_export_state(fin_ep.epoch, export_state="exporting")
-
-            staging_dir = make_export_staging_dir(step_root)
-            try:
-                if (
-                    is_finalized_normally
-                    and expected_ver
-                    and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version")
-                ):
-                    self._runtime.export_trunk(staging_dir, expected_version=expected_ver)
-                else:
-                    self._runtime.export_trunk(staging_dir)
-
-                export_digest = compute_workspace_manifest_digest(staging_dir) or ""
-                manifest_mismatch = bool(
-                    is_finalized_normally
-                    and fin_ep is not None
-                    and review_digest
-                    and export_digest != review_digest
-                )
-
-                if manifest_mismatch:
-                    assert fin_ep is not None
-                    atomic_swap_export_dir(staging_dir, step_export_dir)
-                    self._board.record_export_state(
-                        fin_ep.epoch,
-                        export_state="manifest_mismatch",
-                        export_manifest_digest=export_digest,
-                    )
-                    if self._chain_state is not None:
-                        self._chain_state.update_step(
-                            step.index,
-                            step_name=step.name,
-                            lifecycle="manifest_mismatch",
-                            export_manifest_digest=export_digest,
-                        )
-                    diffs: list[dict[str, Any]] = []
-                    host_review_dir: Path | None = None
-                    if callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
-                        cand = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
-                        if isinstance(cand, Path) and cand.is_dir():
-                            host_review_dir = cand
-                            diffs = diff_workspace_manifests(host_review_dir, step_export_dir)
-                    mismatch_payload = {
-                        "epoch": fin_ep.epoch,
-                        "step_index": step.index,
-                        "step_name": step.name,
-                        "bound_trunk_version": fin_ep.bound_trunk_version,
-                        "review_dir": str(host_review_dir) if host_review_dir is not None else fin_ep.review_dir,
-                        "export_dir": str(step_export_dir),
-                        "review_manifest_digest": review_digest,
-                        "export_manifest_digest": export_digest,
-                        "diffs": diffs,
-                    }
-                    mismatch_json = json.dumps(mismatch_payload, indent=2, ensure_ascii=False) + "\n"
-                    _atomic_write_text(step_verifier_root / "export_manifest_mismatch.json", mismatch_json)
-                    _atomic_write_text(self.run_dir / VERIFIER_DIRNAME / "export_manifest_mismatch.json", mismatch_json)
-                    warn = IntegrityWarning(
-                        code="export_manifest_mismatch",
-                        message=(
-                            f"Exported trunk manifest ({export_digest}) did not match confirmed review "
-                            f"snapshot manifest ({review_digest}) for step {step.name} epoch {fin_ep.epoch} "
-                            f"({fin_ep.bound_trunk_version}); preserved evidence and refused grading."
-                        ),
-                        expected=review_digest,
-                        actual=export_digest,
-                    )
-                    _emit_warnings([warn])
-                    self._merge_warnings([warn])
-                    wm_start = cs_entry.get("watermarks_start") if isinstance(cs_entry, dict) else None
-                    wm_end = cs_entry.get("watermarks_end") if isinstance(cs_entry, dict) else None
-                    if self._cli_recorder is not None:
-                        with contextlib.suppress(Exception):
-                            self._cli_recorder.flush()
-                    acc = collect_step_accounting(
-                        self.run_dir,
-                        arm=self.config.arm,
-                        workers_count=self.config.workers_count,
-                        expected_worker_ids=self.worker_ids,
-                        step_index=step.index,
-                        step_name=step.name,
-                        agent_wall_clock_ms=step_agent_wall_ms,
-                        verifier_duration_ms=0,
-                        watermarks_start=wm_start,
-                        watermarks_end=wm_end,
-                    )
-                    step_record = {
-                        "step_index": step.index,
-                        "step_name": step.name,
-                        "status": "failed",
-                        "reward": None,
-                        "verified": False,
-                        "passed": False,
-                        "cap_reached": bool(cap_reached),
-                        "min_reward": step.min_reward,
-                        "min_reward_failed": False,
-                        "manifest_digest": export_digest,
-                        "export_dir": str(step_export_dir),
-                        "verification_path": None,
-                        "duration_ms": 0,
-                        "agent_wall_clock_ms": int(step_agent_wall_ms),
-                        "trunk_version": expected_ver or None,
-                        "acceptance_epoch": acceptance_epoch,
-                        "finalized_by": finalized_by,
-                        "workdir_overlay": workdir_overlay,
-                        "reward_details": {},
-                        "ctrf_passed": 0,
-                        "ctrf_failed": 0,
-                        "ctrf_skipped": 0,
-                        "ctrf_total": 0,
-                        "cost_timing": acc["cost_timing"],
-                        "collaboration": acc["collaboration"],
-                        "per_worker": acc["per_worker"],
-                    }
-                    return step_record, None, True, step_export_dir, None
-
-                atomic_swap_export_dir(staging_dir, step_export_dir)
-            except BaseException:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                raise
-
-            if fin_ep is not None:
+            if fin_ep is not None and lc_state in ("exporting", "exported", "verified", "manifest_mismatch"):
                 self._board.record_export_state(
                     fin_ep.epoch,
-                    export_state="exported",
-                    export_manifest_digest=export_digest,
-                )
-            if self._chain_state is not None:
-                self._chain_state.update_step(
-                    step.index,
-                    step_name=step.name,
-                    lifecycle="exported",
-                    export_dir=str(step_export_dir),
-                    export_manifest_digest=export_digest,
+                    export_state=lc_state,
+                    export_manifest_digest=str(lc_fields.get("export_manifest_digest") or ""),
                 )
 
-        verification: VerificationResult | None = reused_verification
+        step_ver_identity = compute_verifier_identity(
+            self.spec,
+            step=step,
+            step_name=step.name,
+            adapter=self.adapter,
+            verifier_allow_internet=bool(self._network.verifier_allow_internet),
+            network_policy=self._network.network_policy,
+        )
+        ver_outcome = resolve_or_verify_step_submission(
+            step_root=step_root,
+            verifier_root=step_verifier_root,
+            compat_workspace_path=step_export_dir,
+            run_id=self.config.run_id,
+            task_slug=self.spec.slug,
+            step_index=step.index,
+            step_name=step.name,
+            submission_type=resolve_submission_type(
+                cap_reached=cap_reached,
+                step_timeout_reached=step_timeout_reached,
+                is_finalized=is_finalized_normally,
+            ),
+            verifier_identity=step_ver_identity,
+            export_fn=_n3_export_fn,
+            verify_fn=_n3_verify_fn,
+            rebuild_source_fn=_n3_rebuild_source_fn,
+            allow_saved_reuse=allow_saved_reuse,
+            skip_verifier=bool(self.config.skip_verifier),
+            saved_lifecycle=saved_lifecycle,
+            saved_export_digest=saved_export_digest,
+            saved_manifest_algorithm=saved_manifest_alg,
+            require_trunk_binding=True,
+            bound_trunk_version=expected_ver or None,
+            acceptance_epoch=acceptance_epoch,
+            finalized_by=finalized_by,
+            review_manifest_digest=(review_digest if is_finalized_normally else ""),
+            host_review_dir=host_review_dir,
+            closure_reason=eff_closure_reason,
+            cap_reached=cap_reached,
+            step_timeout_reached=step_timeout_reached,
+            on_lifecycle=_on_n3_lc,
+            extra_mismatch_paths=(self.run_dir / VERIFIER_DIRNAME / "export_manifest_mismatch.json",),
+        )
+        if ver_outcome.warnings:
+            _emit_warnings(list(ver_outcome.warnings))
+            self._merge_warnings(ver_outcome.warnings)
+
+        export_digest = ver_outcome.manifest_digest or ""
+        if ver_outcome.manifest_mismatch:
+            wm_start = cs_entry.get("watermarks_start") if isinstance(cs_entry, dict) else None
+            wm_end = cs_entry.get("watermarks_end") if isinstance(cs_entry, dict) else None
+            if self._cli_recorder is not None:
+                with contextlib.suppress(Exception):
+                    self._cli_recorder.flush()
+            acc = collect_step_accounting(
+                self.run_dir,
+                arm=self.config.arm,
+                workers_count=self.config.workers_count,
+                expected_worker_ids=self.worker_ids,
+                step_index=step.index,
+                step_name=step.name,
+                agent_wall_clock_ms=step_agent_wall_ms,
+                verifier_duration_ms=0,
+                watermarks_start=wm_start,
+                watermarks_end=wm_end,
+            )
+            step_record = {
+                "step_index": step.index,
+                "step_name": step.name,
+                "status": "failed",
+                "reward": None,
+                "verified": False,
+                "passed": False,
+                "cap_reached": bool(cap_reached),
+                "min_reward": step.min_reward,
+                "min_reward_failed": False,
+                "manifest_digest": export_digest,
+                "manifest_algorithm": ver_outcome.manifest_algorithm,
+                "export_dir": str(step_export_dir),
+                "verification_path": None,
+                "verification_provenance": ver_outcome.to_provenance_dict(),
+                "duration_ms": 0,
+                "agent_wall_clock_ms": int(step_agent_wall_ms),
+                "trunk_version": expected_ver or None,
+                "acceptance_epoch": acceptance_epoch,
+                "finalized_by": finalized_by,
+                "workdir_overlay": workdir_overlay,
+                "reward_details": {},
+                "ctrf_passed": 0,
+                "ctrf_failed": 0,
+                "ctrf_skipped": 0,
+                "ctrf_total": 0,
+                "cost_timing": acc["cost_timing"],
+                "collaboration": acc["collaboration"],
+                "per_worker": acc["per_worker"],
+            }
+            return step_record, None, True, step_export_dir, None
+
+        verification: VerificationResult | None = ver_outcome.verification
         finalized_meta: dict[str, Any] | None = None
         if fin_ep is not None:
             finalized_meta = {
@@ -5024,62 +4996,8 @@ class MultiWorkerOrchestrator:
                 "step_name": step.name,
                 "bound_trunk_version": fin_ep.bound_trunk_version or expected_ver,
                 "export_manifest_digest": export_digest,
+                "manifest_algorithm": ver_outcome.manifest_algorithm,
             }
-
-        if not self.config.skip_verifier:
-            if verification is None:
-                if self._chain_state is not None:
-                    self._chain_state.update_step(
-                        step.index,
-                        step_name=step.name,
-                        lifecycle="verifying",
-                        export_manifest_digest=export_digest,
-                    )
-                # Clean any partial logs from a crashed verifier attempt before re-running.
-                if step_logs_dir.is_dir():
-                    shutil.rmtree(step_logs_dir, ignore_errors=True)
-                step_logs_dir.mkdir(parents=True, exist_ok=True)
-                verification = self._call_verify_workspace(
-                    step_export_dir,
-                    log_dir=step_logs_dir,
-                    step_name=step.name,
-                )
-                ver_payload: dict[str, Any] = {
-                    "step_index": step.index,
-                    "step_name": step.name,
-                    "closure_reason": closure_reason or (
-                        str(PauseReason.STEP_TIMEOUT)
-                        if step_timeout_reached
-                        else (str(PauseReason.WALL_TIMEOUT) if cap_reached else str(StepClosureKind.FINALIZED))
-                    ),
-                    "step_timeout_reached": bool(step_timeout_reached),
-                    "manifest_digest": export_digest,
-                    "export_dir": str(step_export_dir),
-                    "verification": verification.to_dict(),
-                    "outcome_metrics": verification.to_outcome_metrics(
-                        cap_reached=cap_reached
-                    ).to_dict(),
-                }
-                if finalized_meta is not None:
-                    ver_payload["finalized_meta"] = finalized_meta
-                _atomic_write_text(
-                    step_ver_json_path,
-                    json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
-                )
-            if fin_ep is not None:
-                self._board.record_export_state(
-                    fin_ep.epoch,
-                    export_state="verified",
-                    export_manifest_digest=export_digest,
-                )
-            if self._chain_state is not None:
-                self._chain_state.update_step(
-                    step.index,
-                    step_name=step.name,
-                    lifecycle="verified",
-                    verification_path=str(step_ver_json_path),
-                    export_manifest_digest=export_digest,
-                )
 
         reward = verification.reward if verification is not None else None
         verified = bool(verification.verified) if verification is not None else False
@@ -5105,7 +5023,11 @@ class MultiWorkerOrchestrator:
             pause_reason=closure_reason,
         )
         min_reward_failed = prog.min_reward_failed
-        step_status = prog.step_status
+        step_status = (
+            VERIFICATION_PENDING_STATUS
+            if (ver_outcome.verification_pending and not min_reward_failed and not prog.cap_reached)
+            else prog.step_status
+        )
 
         cs_latest = self._chain_state.get_step(step.index) if self._chain_state is not None else {}
         wm_start = cs_latest.get("watermarks_start") if isinstance(cs_latest, dict) else None
@@ -5140,8 +5062,23 @@ class MultiWorkerOrchestrator:
             "min_reward": step.min_reward,
             "min_reward_failed": min_reward_failed,
             "manifest_digest": export_digest,
+            "manifest_algorithm": ver_outcome.manifest_algorithm,
+            "identity_digest": (
+                ver_outcome.identity.identity_digest if ver_outcome.identity is not None else None
+            ),
+            "submission_generation": ver_outcome.submission_generation,
+            "attempt_id": ver_outcome.attempt_id,
+            "score_quarantined": bool(ver_outcome.score_quarantined),
+            "quarantine_path": (
+                str(ver_outcome.quarantine_path) if ver_outcome.quarantine_path is not None else None
+            ),
+            "verification_provenance": ver_outcome.to_provenance_dict(),
             "export_dir": str(step_export_dir),
-            "verification_path": str(step_ver_json_path) if verification is not None else None,
+            "verification_path": (
+                str(ver_outcome.verification_path)
+                if ver_outcome.verification_path is not None and verification is not None
+                else None
+            ),
             "duration_ms": verifier_dur_ms,
             "agent_wall_clock_ms": int(step_agent_wall_ms),
             "trunk_version": expected_ver or None,
@@ -5204,8 +5141,118 @@ class MultiWorkerOrchestrator:
             raw_idx = rec.get("step_index")
             if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 1:
                 saved_by_step_index[raw_idx] = rec
-                if rec.get("status") in OFFICIAL_CLOSED_STEP_STATUSES:
+                if rec.get("status") in CLOSED_AGENT_STEP_STATUSES:
                     completed_step_indices.add(raw_idx)
+
+        # Audit already-reported steps on --resume (catches retroactive W6+ tampering;
+        # rebuilds ONLY from that step's immutable Git commit / PF publication, NEVER a later trunk!).
+        if self.config.resume and step_results:
+            steps_by_idx = {st.index: st for st in selected_steps}
+            for rec_idx, rec in enumerate(list(step_results)):
+                r_sidx = rec.get("step_index")
+                r_sname = str(rec.get("step_name") or "")
+                r_dig = str(rec.get("manifest_digest") or "")
+                r_ed = rec.get("export_dir")
+                if not (isinstance(r_sidx, int) and not isinstance(r_sidx, bool) and r_sname and r_dig and isinstance(r_ed, str)):
+                    continue
+                if rec.get("status") not in OFFICIAL_CLOSED_STEP_STATUSES:
+                    continue
+                chk = verify_workspace_manifest(
+                    Path(r_ed),
+                    expected_digest=r_dig,
+                    expected_algorithm=rec.get("manifest_algorithm"),
+                )
+                if chk.valid:
+                    continue
+                st_obj = steps_by_idx.get(r_sidx)
+                if st_obj is None:
+                    continue
+                st_root = self.run_dir / "steps" / st_obj.name
+                st_ver_root = st_root / VERIFIER_DIRNAME
+                st_ws_compat = st_root / "workspace"
+                r_trunk = str(rec.get("trunk_version") or self._chain_state.get_step(st_obj.index).get("trunk_version") or "")
+                r_ep = rec.get("acceptance_epoch")
+                st_ver_id = compute_verifier_identity(
+                    self.spec,
+                    step=st_obj,
+                    step_name=st_obj.name,
+                    adapter=self.adapter,
+                    verifier_allow_internet=bool(self._network.verifier_allow_internet),
+                    network_policy=self._network.network_policy,
+                )
+
+                def _audit_n3_rebuild(dst_ws: Path, _tv: str = r_trunk) -> tuple[str, str] | None:
+                    if not _tv:
+                        return None
+                    mat_fn = getattr(self._runtime, "materialize_version", None)
+                    if not callable(mat_fn):
+                        return None
+                    mat_fn(_tv, dst_ws)
+                    return ("git_commit" if self.config.arm == Arm.GIT else "pf_publication", _tv)
+
+                def _audit_n3_verify(
+                    iso_ws: Path,
+                    attempt_logs: Path,
+                    _sn: str = st_obj.name,
+                ) -> VerificationResult | None:
+                    return self._call_verify_workspace(iso_ws, log_dir=attempt_logs, step_name=_sn)
+
+                audit_out = resolve_or_verify_step_submission(
+                    step_root=st_root,
+                    verifier_root=st_ver_root,
+                    compat_workspace_path=st_ws_compat,
+                    run_id=self.config.run_id,
+                    task_slug=self.spec.slug,
+                    step_index=st_obj.index,
+                    step_name=st_obj.name,
+                    submission_type=resolve_submission_type(
+                        cap_reached=bool(rec.get("cap_reached")),
+                        step_timeout_reached=bool(rec.get("step_timeout_reached")),
+                        is_finalized=not bool(rec.get("cap_reached") or rec.get("step_timeout_reached")),
+                    ),
+                    verifier_identity=st_ver_id,
+                    export_fn=None,
+                    verify_fn=_audit_n3_verify,
+                    rebuild_source_fn=_audit_n3_rebuild,
+                    allow_saved_reuse=True,
+                    allow_fresh_export=False,
+                    skip_verifier=bool(self.config.skip_verifier),
+                    saved_lifecycle=str(self._chain_state.get_step(st_obj.index).get("lifecycle") or "reported"),
+                    saved_export_digest=r_dig,
+                    saved_manifest_algorithm=rec.get("manifest_algorithm"),
+                    require_trunk_binding=True,
+                    bound_trunk_version=r_trunk or None,
+                    acceptance_epoch=(int(r_ep) if isinstance(r_ep, int) and not isinstance(r_ep, bool) else None),
+                    closure_reason=str(rec.get("closure_reason") or "finalized"),
+                    cap_reached=bool(rec.get("cap_reached")),
+                    step_timeout_reached=bool(rec.get("step_timeout_reached")),
+                )
+                if audit_out.warnings:
+                    _emit_warnings(list(audit_out.warnings))
+                    self._merge_warnings(audit_out.warnings)
+                upd = dict(rec)
+                av = audit_out.verification
+                upd["reward"] = av.reward if av is not None else None
+                upd["verified"] = bool(av.verified) if av is not None else False
+                upd["passed"] = bool(
+                    upd["verified"]
+                    and upd["reward"] is not None
+                    and float(upd["reward"]) >= float(self.config.pass_threshold)
+                )
+                if audit_out.verification_pending:
+                    upd["status"] = VERIFICATION_PENDING_STATUS
+                upd["manifest_digest"] = audit_out.manifest_digest or r_dig
+                upd["manifest_algorithm"] = audit_out.manifest_algorithm
+                upd["verification_path"] = (
+                    str(audit_out.verification_path) if audit_out.verification_path else None
+                )
+                upd["score_quarantined"] = bool(audit_out.score_quarantined)
+                upd["quarantine_path"] = (
+                    str(audit_out.quarantine_path) if audit_out.quarantine_path else None
+                )
+                upd["verification_provenance"] = audit_out.to_provenance_dict()
+                step_results[rec_idx] = upd
+                saved_by_step_index[r_sidx] = upd
 
         revealed_steps: list[tuple[int, str]] = [
             (st.index, st.name) for st in selected_steps if st.index in completed_step_indices
@@ -5341,7 +5388,8 @@ class MultiWorkerOrchestrator:
                 is_resumed_timeout_closed_step = bool(
                     self.config.resume
                     and saved_step_closure_reason == str(PauseReason.STEP_TIMEOUT)
-                    and saved_step_lifecycle in ("closing_timeout", "exporting", "exported", "verifying", "verified")
+                    and saved_step_lifecycle
+                    in ("closing_timeout", "exporting", "exported", "verifying", "verified", VERIFICATION_PENDING_STATUS)
                 )
                 already_verified_on_resume = bool(
                     (is_resumed_finalized_step or is_resumed_timeout_closed_step)
@@ -5790,7 +5838,11 @@ class MultiWorkerOrchestrator:
                     self._chain_state.update_step(
                         step.index,
                         step_name=step.name,
-                        lifecycle="reported",
+                        lifecycle=(
+                            VERIFICATION_PENDING_STATUS
+                            if step_rec.get("status") == VERIFICATION_PENDING_STATUS
+                            else "reported"
+                        ),
                         closure_reason=str(StepClosureKind.FINALIZED),
                     )
                 elif step_decision.kind == StepClosureKind.STEP_TIMEOUT and not self._stop_event.is_set():
@@ -5869,7 +5921,11 @@ class MultiWorkerOrchestrator:
                     self._chain_state.update_step(
                         step.index,
                         step_name=step.name,
-                        lifecycle="reported",
+                        lifecycle=(
+                            VERIFICATION_PENDING_STATUS
+                            if step_rec.get("status") == VERIFICATION_PENDING_STATUS
+                            else "reported"
+                        ),
                         closure_reason=str(PauseReason.STEP_TIMEOUT),
                     )
                     if not prog_to.should_advance:
@@ -6228,10 +6284,10 @@ class MultiWorkerOrchestrator:
         verifier_root = self.run_dir / VERIFIER_DIRNAME
         trunk_export_dir = verifier_root / "trunk-export"
         if last_export_dir is not None and last_export_dir.is_dir():
-            if trunk_export_dir.exists():
-                shutil.rmtree(trunk_export_dir)
+            if trunk_export_dir.exists() or trunk_export_dir.is_symlink():
+                rmtree_force(trunk_export_dir)
             trunk_export_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(last_export_dir, trunk_export_dir, symlinks=True)
+            shutil.copytree(last_export_dir.resolve(), trunk_export_dir, symlinks=True)
 
         multi_step_summary = self._write_chain_report(
             step_results,
@@ -7231,8 +7287,6 @@ class MultiWorkerOrchestrator:
             if (not self.config.skip_verifier) and run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED):
                 verifier_root = self.run_dir / VERIFIER_DIRNAME
                 trunk_export_dir = verifier_root / "trunk-export"
-                verifier_logs_dir = verifier_root / "logs"
-                ver_json_path = verifier_root / "verification.json"
 
                 if isinstance(self._board, FreeCollabBoardService) and run_status == RunStatus.COMPLETED:
                     bs_fin = self._board.summary()
@@ -7241,154 +7295,167 @@ class MultiWorkerOrchestrator:
                         if bs_fin.finalized_epoch > 0
                         else None
                     )
+                    resolved_step_idx = int(
+                        fin_ep.step_index if fin_ep is not None else (bs_fin.step_index or self.config.step_index or 1)
+                    )
                     active_step_name = self._resolve_active_step_name(
                         board_step_name=bs_fin.step_name,
-                        step_index=(fin_ep.step_index if fin_ep is not None else bs_fin.step_index),
+                        step_index=resolved_step_idx,
                     )
-                    reused_verification: VerificationResult | None = None
-                    if fin_ep is not None and fin_ep.export_state == "verified":
-                        reused_verification = _load_saved_verification(
-                            ver_json_path,
-                            expected_epoch=fin_ep.epoch,
-                            expected_step_index=fin_ep.step_index,
-                            expected_step_name=active_step_name,
-                            expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
-                            require_meta=False,
-                        )
-                    elif fin_ep is not None and fin_ep.export_state == "exported":
-                        reused_verification = _load_saved_verification(
-                            ver_json_path,
-                            expected_epoch=fin_ep.epoch,
-                            expected_step_index=fin_ep.step_index,
-                            expected_step_name=active_step_name,
-                            expected_trunk_version=fin_ep.bound_trunk_version or bs_fin.finalized_trunk_version,
-                            expected_export_digest=fin_ep.export_manifest_digest or None,
-                            require_meta=True,
-                        )
-                        if reused_verification is not None:
-                            self._board.record_export_state(
-                                fin_ep.epoch,
-                                export_state="verified",
-                                export_manifest_digest=fin_ep.export_manifest_digest,
-                            )
-                    if reused_verification is not None:
-                        verification = reused_verification
-                    else:
-                        if fin_ep is not None:
-                            self._board.record_export_state(fin_ep.epoch, export_state="exporting")
-                        expected_ver = (
-                            (fin_ep.bound_trunk_version if fin_ep is not None else "")
-                            or bs_fin.finalized_trunk_version
-                            or ""
-                        )
-                        if expected_ver and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version"):
-                            self._runtime.export_trunk(trunk_export_dir, expected_version=expected_ver)
-                        else:
-                            self._runtime.export_trunk(trunk_export_dir)
+                    expected_ver = (
+                        (fin_ep.bound_trunk_version if fin_ep is not None else "")
+                        or bs_fin.finalized_trunk_version
+                        or ""
+                    )
+                    review_digest = fin_ep.review_manifest_digest if fin_ep is not None else ""
+                    host_review_dir_s: Path | None = None
+                    if fin_ep is not None and callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
+                        cand_r = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
+                        if isinstance(cand_r, Path) and cand_r.is_dir():
+                            host_review_dir_s = cand_r
 
-                        export_digest = compute_workspace_manifest_digest(trunk_export_dir) or ""
-                        review_digest = fin_ep.review_manifest_digest if fin_ep is not None else ""
-                        if fin_ep is not None and review_digest and export_digest != review_digest:
+                    def _s_export_fn(dst_ws: Path) -> None:
+                        if expected_ver and _callable_accepts_kwarg(self._runtime.export_trunk, "expected_version"):
+                            self._runtime.export_trunk(dst_ws, expected_version=expected_ver)
+                        else:
+                            self._runtime.export_trunk(dst_ws)
+
+                    def _s_rebuild_fn(dst_ws: Path) -> tuple[str, str] | None:
+                        if not expected_ver:
+                            return None
+                        mat_fn = getattr(self._runtime, "materialize_version", None)
+                        if not callable(mat_fn):
+                            return None
+                        mat_fn(expected_ver, dst_ws)
+                        return ("git_commit" if self.config.arm == Arm.GIT else "pf_publication", expected_ver)
+
+                    def _s_verify_fn(iso_ws: Path, attempt_logs: Path) -> VerificationResult | None:
+                        return self._call_verify_workspace(
+                            iso_ws,
+                            log_dir=attempt_logs,
+                            step_name=active_step_name,
+                        )
+
+                    def _on_s_lc(lc_state: str, lc_fields: dict[str, Any]) -> None:
+                        if fin_ep is not None and lc_state in ("exporting", "exported", "verified", "manifest_mismatch"):
                             self._board.record_export_state(
                                 fin_ep.epoch,
-                                export_state="manifest_mismatch",
-                                export_manifest_digest=export_digest,
+                                export_state=lc_state,
+                                export_manifest_digest=str(lc_fields.get("export_manifest_digest") or ""),
                             )
-                            diffs: list[dict[str, Any]] = []
-                            host_review_dir: Path | None = None
-                            if callable(getattr(self._runtime, "host_review_dir_for_epoch", None)):
-                                cand = self._runtime.host_review_dir_for_epoch(fin_ep.epoch)
-                                if isinstance(cand, Path) and cand.is_dir():
-                                    host_review_dir = cand
-                                    diffs = diff_workspace_manifests(host_review_dir, trunk_export_dir)
-                            mismatch_payload = {
-                                "epoch": fin_ep.epoch,
-                                "step_index": fin_ep.step_index,
-                                "bound_trunk_version": fin_ep.bound_trunk_version,
-                                "review_dir": str(host_review_dir) if host_review_dir is not None else fin_ep.review_dir,
-                                "export_dir": str(trunk_export_dir),
-                                "review_manifest_digest": review_digest,
-                                "export_manifest_digest": export_digest,
-                                "diffs": diffs,
-                            }
-                            _atomic_write_text(
-                                verifier_root / "export_manifest_mismatch.json",
-                                json.dumps(mismatch_payload, indent=2, ensure_ascii=False) + "\n",
-                            )
-                            warn = IntegrityWarning(
-                                code="export_manifest_mismatch",
-                                message=(
-                                    f"Exported trunk manifest ({export_digest}) did not match confirmed review "
-                                    f"snapshot manifest ({review_digest}) for epoch {fin_ep.epoch} "
-                                    f"({fin_ep.bound_trunk_version}); preserved evidence and refused grading."
-                                ),
-                                expected=review_digest,
-                                actual=export_digest,
-                            )
-                            _emit_warnings([warn])
-                            self._merge_warnings([warn])
-                            run_status = RunStatus.FAILED
-                            pause_reason = PauseReason.WORKSPACE_ERROR
-                        else:
-                            if fin_ep is not None:
-                                self._board.record_export_state(
-                                    fin_ep.epoch,
-                                    export_state="exported",
-                                    export_manifest_digest=export_digest,
-                                )
-                            verification = self._call_verify_workspace(
-                                trunk_export_dir,
-                                log_dir=verifier_logs_dir,
-                                step_name=active_step_name,
-                            )
-                            ver_payload: dict[str, Any] = {
-                                "verification": verification.to_dict(),
-                                "outcome_metrics": verification.to_outcome_metrics(
-                                    cap_reached=False
-                                ).to_dict(),
-                            }
-                            if active_step_name is not None:
-                                ver_payload["step_name"] = active_step_name
-                            if fin_ep is not None:
-                                finalized_meta: dict[str, Any] = {
-                                    "epoch": fin_ep.epoch,
-                                    "step_index": fin_ep.step_index,
-                                    "bound_trunk_version": fin_ep.bound_trunk_version or expected_ver,
-                                    "export_manifest_digest": export_digest,
-                                }
-                                if active_step_name is not None:
-                                    finalized_meta["step_name"] = active_step_name
-                                ver_payload["finalized_meta"] = finalized_meta
-                            _atomic_write_text(
-                                ver_json_path,
-                                json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
-                            )
-                            if fin_ep is not None:
-                                self._board.record_export_state(
-                                    fin_ep.epoch,
-                                    export_state="verified",
-                                    export_manifest_digest=export_digest,
-                                )
+
+                    s_ver_id = compute_verifier_identity(
+                        self.spec,
+                        step_name=active_step_name,
+                        adapter=self.adapter,
+                        verifier_allow_internet=bool(self._network.verifier_allow_internet),
+                        network_policy=self._network.network_policy,
+                    )
+                    s_outcome = resolve_or_verify_step_submission(
+                        step_root=verifier_root,
+                        verifier_root=verifier_root,
+                        compat_workspace_path=trunk_export_dir,
+                        run_id=self.config.run_id,
+                        task_slug=self.spec.slug,
+                        step_index=resolved_step_idx,
+                        step_name=active_step_name or "single",
+                        submission_type=resolve_submission_type(
+                            cap_reached=False,
+                            step_timeout_reached=bool(self._step_timeout_event.is_set()),
+                            is_finalized=True,
+                        ),
+                        verifier_identity=s_ver_id,
+                        export_fn=_s_export_fn,
+                        verify_fn=_s_verify_fn,
+                        rebuild_source_fn=_s_rebuild_fn,
+                        allow_saved_reuse=bool(
+                            fin_ep is not None and fin_ep.export_state in ("exported", "verified")
+                        ),
+                        skip_verifier=False,
+                        saved_lifecycle=(fin_ep.export_state if fin_ep is not None else ""),
+                        saved_export_digest=(fin_ep.export_manifest_digest if fin_ep is not None else ""),
+                        require_trunk_binding=True,
+                        bound_trunk_version=expected_ver or None,
+                        acceptance_epoch=(fin_ep.epoch if fin_ep is not None else None),
+                        finalized_by=(fin_ep.verifier_id if fin_ep is not None else (bs_fin.finalized_by or None)),
+                        review_manifest_digest=review_digest,
+                        host_review_dir=host_review_dir_s,
+                        closure_reason=str(StepClosureKind.FINALIZED),
+                        cap_reached=False,
+                        step_timeout_reached=bool(self._step_timeout_event.is_set()),
+                        on_lifecycle=_on_s_lc,
+                        emit_step_name_in_verification_json=(active_step_name is not None),
+                    )
+                    if s_outcome.warnings:
+                        _emit_warnings(list(s_outcome.warnings))
+                        self._merge_warnings(s_outcome.warnings)
+                    if s_outcome.manifest_mismatch:
+                        run_status = RunStatus.FAILED
+                        pause_reason = PauseReason.WORKSPACE_ERROR
+                        verification = None
+                    else:
+                        verification = s_outcome.verification
                 else:
                     active_step_name = self._resolve_active_step_name()
-                    self._runtime.export_trunk(trunk_export_dir)
-                    verification = self._call_verify_workspace(
-                        trunk_export_dir,
-                        log_dir=verifier_logs_dir,
+                    is_cap_s = run_status == RunStatus.CAP_REACHED
+                    is_to_s = bool(self._step_timeout_event.is_set())
+                    cur_tv = (
+                        str(self._runtime.current_trunk_version() or "")
+                        if callable(getattr(self._runtime, "current_trunk_version", None))
+                        else ""
+                    )
+
+                    def _nf_export_fn(dst_ws: Path) -> None:
+                        self._runtime.export_trunk(dst_ws)
+
+                    def _nf_verify_fn(iso_ws: Path, attempt_logs: Path) -> VerificationResult | None:
+                        return self._call_verify_workspace(
+                            iso_ws,
+                            log_dir=attempt_logs,
+                            step_name=active_step_name,
+                        )
+
+                    nf_ver_id = compute_verifier_identity(
+                        self.spec,
                         step_name=active_step_name,
+                        adapter=self.adapter,
+                        verifier_allow_internet=bool(self._network.verifier_allow_internet),
+                        network_policy=self._network.network_policy,
                     )
-                    ver_payload = {
-                        "verification": verification.to_dict(),
-                        "outcome_metrics": verification.to_outcome_metrics(
-                            cap_reached=(run_status == RunStatus.CAP_REACHED)
-                        ).to_dict(),
-                    }
-                    if active_step_name is not None:
-                        ver_payload["step_name"] = active_step_name
-                    _atomic_write_text(
-                        ver_json_path,
-                        json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
+                    nf_outcome = resolve_or_verify_step_submission(
+                        step_root=verifier_root,
+                        verifier_root=verifier_root,
+                        compat_workspace_path=trunk_export_dir,
+                        run_id=self.config.run_id,
+                        task_slug=self.spec.slug,
+                        step_index=int(self.config.step_index or 1),
+                        step_name=active_step_name or "single",
+                        submission_type=resolve_submission_type(
+                            cap_reached=is_cap_s,
+                            step_timeout_reached=is_to_s,
+                            is_finalized=(not is_cap_s and not is_to_s),
+                        ),
+                        verifier_identity=nf_ver_id,
+                        export_fn=_nf_export_fn,
+                        verify_fn=_nf_verify_fn,
+                        allow_saved_reuse=False,
+                        skip_verifier=False,
+                        require_trunk_binding=True,
+                        bound_trunk_version=cur_tv or None,
+                        acceptance_epoch=None,
+                        closure_reason=str(
+                            PauseReason.WALL_TIMEOUT
+                            if is_cap_s
+                            else (PauseReason.STEP_TIMEOUT if is_to_s else run_status)
+                        ),
+                        cap_reached=is_cap_s,
+                        step_timeout_reached=is_to_s,
+                        emit_step_name_in_verification_json=(active_step_name is not None),
                     )
+                    if nf_outcome.warnings:
+                        _emit_warnings(list(nf_outcome.warnings))
+                        self._merge_warnings(nf_outcome.warnings)
+                    verification = nf_outcome.verification
 
             final_state, summary, summary_path = self._finalize_and_persist_run_outcome(
                 board_db_path=board_db_path,

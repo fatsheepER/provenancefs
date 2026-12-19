@@ -51,7 +51,11 @@ from pf_runner.contracts import (
     utc_now_iso,
 )
 from pf_runner.git_runtime import GIT_STATE_DIRNAME, _clean_git_env
-from pf_runner.trunk_gate import compute_workspace_manifest_digest
+from pf_runner.step_verification import (
+    CURRENT_POINTER_FILENAME,
+    MANIFEST_ALGORITHM_V1,
+    compute_workspace_manifest_digest,
+)
 
 _CLI_FAMILIES = frozenset({"git", "board", "pf"})
 _SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "|&", "&", "\n", "(", ")"})
@@ -1568,8 +1572,29 @@ def collect_trunk_provenance(
             export_candidate = fallback_path
             export_dir = fallback_rel
 
+    export_manifest_algorithm: str | None = None
     if export_manifest_digest is None and export_dir is not None:
-        export_manifest_digest = compute_workspace_manifest_digest(export_candidate)
+        with contextlib.suppress(OSError):
+            export_manifest_digest = compute_workspace_manifest_digest(export_candidate)
+            export_manifest_algorithm = MANIFEST_ALGORITHM_V1
+
+    # Inspect `current.json` pointer (if present) for unified verification identity metadata.
+    current_ptr: dict[str, Any] | None = None
+    for ptr_candidate in (
+        root / VERIFIER_DIRNAME / CURRENT_POINTER_FILENAME,
+        (export_candidate.parent / VERIFIER_DIRNAME / CURRENT_POINTER_FILENAME) if export_dir else None,
+    ):
+        if ptr_candidate is not None and ptr_candidate.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                parsed_ptr = json.loads(ptr_candidate.read_text(encoding="utf-8"))
+                if isinstance(parsed_ptr, dict):
+                    current_ptr = parsed_ptr
+                    break
+    if isinstance(current_ptr, dict):
+        if export_manifest_algorithm is None and isinstance(current_ptr.get("manifest_algorithm"), str):
+            export_manifest_algorithm = str(current_ptr["manifest_algorithm"])
+        if export_manifest_digest is None and isinstance(current_ptr.get("manifest_digest"), str):
+            export_manifest_digest = str(current_ptr["manifest_digest"])
 
     final_trunk_ref: str | None = None
     latest_publication_id: int | None = None
@@ -1618,6 +1643,16 @@ def collect_trunk_provenance(
         "latest_publication_id": latest_publication_id if arm == Arm.PF else None,
         "export_dir": export_dir,
         "export_manifest_digest": export_manifest_digest,
+        "export_manifest_algorithm": export_manifest_algorithm,
+        "verification_identity_digest": (
+            current_ptr.get("identity_digest") if isinstance(current_ptr, dict) else None
+        ),
+        "submission_generation": (
+            current_ptr.get("submission_generation") if isinstance(current_ptr, dict) else None
+        ),
+        "verification_attempt_id": (
+            current_ptr.get("active_attempt_id") if isinstance(current_ptr, dict) else None
+        ),
         "verification_path": f"{VERIFIER_DIRNAME}/verification.json" if ver_json.is_file() else None,
         "step_index": step_index,
         "step_name": step_name,

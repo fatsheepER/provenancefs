@@ -26,6 +26,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pf_plugins.harbor.artifacts import (
+    compute_workspace_manifest_digest as _canonical_compute_manifest_digest,
+)
 from pf_runner.contracts import utc_now_iso
 from pf_runner.free_board import FinalizeGateResult
 
@@ -254,54 +257,13 @@ def ensure_tree_readable(root: Path) -> None:
 
 
 def compute_workspace_manifest_digest(export_root: Path) -> str | None:
-    """Compute a deterministic SHA-256 manifest digest over a materialized workspace directory."""
+    """Compute the unified canonical `pf.manifest.v1` SHA-256 digest over a materialized workspace directory."""
     if not export_root.is_dir():
         return None
-    manifest = hashlib.sha256()
     try:
-        entries: list[tuple[str, Path]] = []
-        for dirpath, dirnames, filenames in os.walk(export_root, followlinks=False):
-            dirnames.sort()
-            filenames.sort()
-            cur = Path(dirpath)
-            rel_dir = cur.relative_to(export_root).as_posix()
-            if rel_dir != ".":
-                entries.append((rel_dir + "/", cur))
-            for dname in list(dirnames):
-                dp = cur / dname
-                if dp.is_symlink():
-                    dirnames.remove(dname)
-                    rel = dp.relative_to(export_root).as_posix()
-                    entries.append((rel, dp))
-            for fname in filenames:
-                fp = cur / fname
-                rel = fp.relative_to(export_root).as_posix()
-                entries.append((rel, fp))
-        entries.sort(key=lambda item: item[0])
-        for rel, path in entries:
-            st = os.lstat(path)
-            if stat.S_ISLNK(st.st_mode):
-                target = os.readlink(path)
-                manifest.update(f"L\t{rel}\t{target}\n".encode("utf-8", errors="surrogateescape"))
-            elif stat.S_ISDIR(st.st_mode):
-                manifest.update(f"D\t{rel}\n".encode("utf-8", errors="surrogateescape"))
-            elif stat.S_ISREG(st.st_mode):
-                file_h = hashlib.sha256()
-                with path.open("rb") as fh:
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        file_h.update(chunk)
-                mode = stat.S_IMODE(st.st_mode) & 0o111
-                manifest.update(
-                    f"F\t{rel}\t{mode:o}\t{st.st_size}\t{file_h.hexdigest()}\n".encode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                )
+        return _canonical_compute_manifest_digest(export_root)
     except OSError:
         return None
-    return f"sha256:{manifest.hexdigest()}"
 
 
 def _collect_manifest_entries(root: Path) -> dict[str, dict[str, Any]]:
@@ -309,22 +271,23 @@ def _collect_manifest_entries(root: Path) -> dict[str, dict[str, Any]]:
     entries: dict[str, dict[str, Any]] = {}
     if not root.is_dir():
         return entries
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    resolved = Path(root).resolve()
+    for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
         dirnames.sort()
         filenames.sort()
         cur = Path(dirpath)
-        rel_dir = cur.relative_to(root).as_posix()
+        rel_dir = cur.relative_to(resolved).as_posix()
         if rel_dir != ".":
             entries[rel_dir + "/"] = {"kind": "dir"}
         for dname in list(dirnames):
             dp = cur / dname
             if dp.is_symlink():
                 dirnames.remove(dname)
-                rel = dp.relative_to(root).as_posix()
+                rel = dp.relative_to(resolved).as_posix()
                 entries[rel] = {"kind": "symlink", "target": os.readlink(dp)}
         for fname in filenames:
             fp = cur / fname
-            rel = fp.relative_to(root).as_posix()
+            rel = fp.relative_to(resolved).as_posix()
             st = os.lstat(fp)
             if stat.S_ISLNK(st.st_mode):
                 entries[rel] = {"kind": "symlink", "target": os.readlink(fp)}

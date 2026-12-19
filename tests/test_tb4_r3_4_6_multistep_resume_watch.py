@@ -1085,7 +1085,11 @@ def test_l2_4arm_crash_recovery_all_7_windows(
         cs.set_phase(StepPhase.VERIFYING, step_index=1, step_name="01-init")
         expected_s1_verify_calls = 1
     elif window == "w2_dirty_export":
-        shutil.rmtree(s1_ws, ignore_errors=True)
+        if s1_ws.is_symlink():
+            s1_ws.unlink()
+        else:
+            shutil.rmtree(s1_ws, ignore_errors=True)
+        shutil.rmtree(s1_root / "submissions", ignore_errors=True)
         s1_ws.mkdir(parents=True)
         (s1_ws / "CORRUPT_PARTIAL.tmp").write_text("broken", encoding="utf-8")
         (s1_root / ".workspace.tmp.99999.abcd").mkdir(parents=True)

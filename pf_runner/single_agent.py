@@ -153,7 +153,6 @@ from pf_runner.host_provider import Provider, send
 from pf_runner.ledger import (
     collect_container_cpu_ms,
     collect_host_load_snapshot,
-    compute_workspace_manifest_digest,
     host_process_cpu_ms,
     init_segment_tracking,
     normalize_run_kind,
@@ -177,21 +176,22 @@ from pf_runner.pf_runtime import (
     _CallContextActivityRecorder,
     _chown_root_owned_best_effort,
     _LockedDispatcher,
+    _query_pf_trunk_version,
     _short_control_sock_path,
     apply_single_pf_step_workdir,
     build_trace_skip_prefixes,
     copy_regular_file_reflink,
     make_container_at_base_runner,
     materialize_pf_session,
+    materialize_pf_trunk,
+    parse_pf_trunk_version,
     select_passthrough_dep_entries,
 )
 from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME, write_effective_policy
 from pf_runner.run_lock import (
     ChainStateStore,
     RunDirLock,
-    atomic_swap_export_dir,
     cleanup_stale_export_staging,
-    make_export_staging_dir,
     upsert_step_result,
 )
 from pf_runner.single_prompts import (
@@ -206,11 +206,21 @@ from pf_runner.step_budget import (
     resolve_step_agent_timeout,
 )
 from pf_runner.step_lifecycle import (
+    CLOSED_AGENT_STEP_STATUSES,
     OFFICIAL_CLOSED_STEP_STATUSES,
     StepClosureArbiter,
     StepClosureKind,
     closure_kind_for_pause_reason,
     evaluate_harbor_step_progression,
+)
+from pf_runner.step_verification import (
+    VERIFICATION_PENDING_STATUS,
+    compute_verifier_identity,
+    publish_submission_generation,
+    resolve_or_verify_step_submission,
+    resolve_submission_type,
+    rmtree_force,
+    verify_workspace_manifest,
 )
 
 logger = logging.getLogger(__name__)
@@ -522,8 +532,8 @@ def _copy_workspace_tree(
     """
     src_root = Path(src).resolve()
     dst_root = Path(dst).resolve()
-    if dst_root.exists():
-        shutil.rmtree(dst_root)
+    if dst_root.exists() or dst_root.is_symlink():
+        rmtree_force(dst_root)
     dst_root.mkdir(parents=True, exist_ok=True)
 
     src_is_mount = os.path.ismount(src_root)
@@ -2858,6 +2868,11 @@ class _SingleAgentRunner:
                     step_index=int(active_step_idx or 1),
                     step_name=str(active_step_nm or self.spec.slug),
                 )
+                single_prior_complete = bool(
+                    self.config.resume
+                    and _read_saved_session_checkpoint_meta(self.session_db).get("phase") == "complete"
+                    and _read_saved_session_checkpoint_meta(self.session_db).get("pause") is None
+                )
                 self._active_budget = single_budget
                 self._active_arbiter = single_arbiter
                 single_budget.begin_segment()
@@ -2962,27 +2977,61 @@ class _SingleAgentRunner:
                 _cleanup_at_base_containers()
                 _reclaim_and_remove_agent_container()
 
-                # Direct live-workspace final export (NO forced git commit or pf publish required!).
+                # Direct live-workspace final export BEFORE FUSE unmount (NO forced git commit or pf publish!).
+                verifier_root = self.run_dir / VERIFIER_DIRNAME
+                active_step_name = self._resolve_active_step_name()
+                resolved_step_idx = int(self.config.step_index or 1)
+                resolved_step_label = active_step_name or "single"
+                is_single_cap = run_status == RunStatus.CAP_REACHED
+                is_single_timeout = bool(
+                    single_win is not None and single_win.kind == StepClosureKind.STEP_TIMEOUT
+                )
+                single_sub_type = resolve_submission_type(
+                    cap_reached=is_single_cap,
+                    step_timeout_reached=is_single_timeout,
+                    is_finalized=(not is_single_cap and not is_single_timeout),
+                )
+                single_published_fresh = None
                 if run_status in (RunStatus.COMPLETED, RunStatus.CAP_REACHED) and active_export_root is not None:
-                    if self.config.arm == Arm.PF:
-                        if mounted is not None:
-                            mounted.freeze()
-                        if (
-                            pf_store_db_path is not None
+                    if self.config.arm == Arm.PF and mounted is not None:
+                        mounted.freeze()
+                    if not (single_prior_complete and not is_single_cap):
+                        pf_is_live_mount = bool(
+                            self.config.arm == Arm.PF
+                            and pf_store_db_path is not None
                             and pf_store_db_path.is_file()
                             and os.path.ismount(active_export_root)
-                        ):
-                            materialize_pf_session(
-                                pf_store_db_path,
-                                self.session_id,
-                                final_ws_dir,
-                                exclude_top_level_git=False,
-                            )
-                        else:
-                            _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=False)
+                        )
+
+                        def _single_export_fn(dst: Path) -> None:
+                            if self.config.arm == Arm.PF:
+                                if pf_is_live_mount:
+                                    assert pf_store_db_path is not None
+                                    materialize_pf_session(
+                                        pf_store_db_path,
+                                        self.session_id,
+                                        dst,
+                                        exclude_top_level_git=False,
+                                    )
+                                else:
+                                    _copy_workspace_tree(active_export_root, dst, exclude_top_level_git=False)
+                            else:
+                                _copy_workspace_tree(active_export_root, dst, exclude_top_level_git=True)
+
+                        single_published_fresh = publish_submission_generation(
+                            verifier_root,
+                            export_fn=_single_export_fn,
+                            run_id=self.config.run_id,
+                            task_slug=self.spec.slug,
+                            step_index=resolved_step_idx,
+                            step_name=resolved_step_label,
+                            submission_type=single_sub_type,
+                            compat_workspace_path=final_ws_dir,
+                            exclude_top_level_git=(self.config.arm == Arm.GIT),
+                        )
+                        final_ws_exported = True
                     else:
-                        _copy_workspace_tree(active_export_root, final_ws_dir, exclude_top_level_git=True)
-                    final_ws_exported = True
+                        final_ws_exported = bool(final_ws_dir.is_dir())
 
                 # Unmount FUSE & close stores cleanly before WAL checkpoint and verification.
                 if mounted is not None:
@@ -3008,24 +3057,23 @@ class _SingleAgentRunner:
                 ended_at = utc_now_iso()
                 wall_clock_ms = self._current_wall_ms()
 
-                # Run clean separate Harbor verifier (or injected verifier_fn) on live exported workspace.
+                # Run clean separate Harbor verifier (or injected verifier_fn) on isolated copy of sealed snapshot.
                 if final_ws_exported and not self.config.skip_verifier:
-                    verifier_root = self.run_dir / VERIFIER_DIRNAME
-                    active_step_name = self._resolve_active_step_name()
-                    if self.config.verifier_fn is not None:
-                        raw_ver = self.config.verifier_fn(final_ws_dir)
-                        if isinstance(raw_ver, VerificationResult):
-                            verification = raw_ver
-                        elif raw_ver is not None:
-                            reward_val = float(raw_ver)
-                            verification = VerificationResult(
-                                reward=reward_val,
-                                verified=True,
-                                exit_code=0 if reward_val > 0.0 else 1,
-                            )
-                    else:
+                    def _single_verify_fn(iso_ws: Path, attempt_logs: Path) -> VerificationResult | None:
+                        if self.config.verifier_fn is not None:
+                            raw_ver = self.config.verifier_fn(iso_ws)
+                            if isinstance(raw_ver, VerificationResult):
+                                return raw_ver
+                            if raw_ver is not None:
+                                reward_val = float(raw_ver)
+                                return VerificationResult(
+                                    reward=reward_val,
+                                    verified=True,
+                                    exit_code=0 if reward_val > 0.0 else 1,
+                                )
+                            return None
                         verify_kwargs: dict[str, Any] = {
-                            "log_dir": verifier_root / "logs",
+                            "log_dir": attempt_logs,
                             "allow_internet": bool(self._network.verifier_allow_internet),
                             "run_id": self.config.run_id,
                             "arm": self.config.arm,
@@ -3036,24 +3084,58 @@ class _SingleAgentRunner:
                             self.adapter.verify_workspace, "step_name"
                         ):
                             verify_kwargs["step_name"] = active_step_name
-                        verification = self.adapter.verify_workspace(
+                        return self.adapter.verify_workspace(
                             self.spec,
-                            final_ws_dir,
+                            iso_ws,
                             **verify_kwargs,
                         )
-                    if verification is not None:
-                        ver_payload: dict[str, Any] = {
-                            "verification": verification.to_dict(),
-                            "outcome_metrics": verification.to_outcome_metrics(
-                                cap_reached=(run_status == RunStatus.CAP_REACHED)
-                            ).to_dict(),
-                        }
-                        if active_step_name is not None:
-                            ver_payload["step_name"] = active_step_name
-                        _atomic_write_text(
-                            verifier_root / "verification.json",
-                            json.dumps(ver_payload, indent=2, ensure_ascii=False) + "\n",
-                        )
+
+                    single_ver_id = compute_verifier_identity(
+                        self.spec,
+                        step_name=active_step_name,
+                        adapter=self.adapter,
+                        verifier_allow_internet=bool(self._network.verifier_allow_internet),
+                        network_policy=self._network.network_policy,
+                        verifier_fn=self.config.verifier_fn,
+                    )
+                    single_outcome = resolve_or_verify_step_submission(
+                        step_root=verifier_root,
+                        verifier_root=verifier_root,
+                        compat_workspace_path=final_ws_dir,
+                        run_id=self.config.run_id,
+                        task_slug=self.spec.slug,
+                        step_index=resolved_step_idx,
+                        step_name=resolved_step_label,
+                        submission_type=single_sub_type,
+                        verifier_identity=single_ver_id,
+                        export_fn=None,
+                        verify_fn=_single_verify_fn,
+                        allow_saved_reuse=True,
+                        allow_fresh_export=False,
+                        skip_verifier=False,
+                        saved_lifecycle="exported",
+                        saved_export_digest=(
+                            single_published_fresh.manifest.manifest_digest
+                            if single_published_fresh is not None
+                            else ""
+                        ),
+                        saved_manifest_algorithm=(
+                            single_published_fresh.manifest.algorithm
+                            if single_published_fresh is not None
+                            else None
+                        ),
+                        closure_reason=str(
+                            single_win.reason if single_win is not None else run_status
+                        ),
+                        cap_reached=is_single_cap,
+                        step_timeout_reached=is_single_timeout,
+                        exclude_top_level_git=(self.config.arm == Arm.GIT),
+                        emit_step_name_in_verification_json=(active_step_name is not None),
+                    )
+                    if single_outcome.warnings:
+                        _emit_warnings(list(single_outcome.warnings))
+                        self._merge_warnings(single_outcome.warnings)
+                    verification = single_outcome.verification
             else:
                 # ------------------------------------------------------------------
                 # Multi-step chain progression (keep container, FUSE, RPC, stores,
@@ -3123,20 +3205,214 @@ class _SingleAgentRunner:
                     resume=self.config.resume,
                 )
 
+                def _make_n1_immutable_rebuild_fn(
+                    step_idx: int,
+                ) -> Callable[[Path], tuple[str, str] | None]:
+                    """Attempt rebuild ONLY from a step-recorded immutable Git commit or PF publication."""
+                    cs_rec = self._chain_state.get_step(step_idx)
+                    recorded_commit = str(cs_rec.get("source_commit") or "").strip()
+                    recorded_pub = str(cs_rec.get("source_pub_ref") or "").strip()
+
+                    def _rebuild(dst_ws: Path) -> tuple[str, str] | None:
+                        if self.config.arm == Arm.GIT:
+                            if not recorded_commit:
+                                return None
+                            repo_dir = (
+                                git_wt_dir
+                                if (git_wt_dir is not None and git_wt_dir.is_dir())
+                                else git_bare_repo_dir
+                            )
+                            if repo_dir is None or not repo_dir.exists():
+                                return None
+                            import subprocess
+                            import tarfile
+                            import tempfile
+
+                            with tempfile.TemporaryFile() as arch_fh:
+                                proc = subprocess.run(
+                                    ["git", "archive", "--format=tar", recorded_commit],
+                                    cwd=str(repo_dir),
+                                    stdout=arch_fh,
+                                    stderr=subprocess.PIPE,
+                                    check=False,
+                                )
+                                if proc.returncode != 0:
+                                    return None
+                                arch_fh.seek(0)
+                                with tarfile.open(fileobj=arch_fh, mode="r:") as tf:
+                                    tf.extractall(dst_ws, filter="tar")
+                            return ("git_commit", recorded_commit)
+
+                        if self.config.arm == Arm.PF:
+                            if not recorded_pub or pf_store_db_path is None or not pf_store_db_path.is_file():
+                                return None
+                            pub_id = parse_pf_trunk_version(recorded_pub)
+                            materialize_pf_trunk(
+                                pf_store_db_path,
+                                dst_ws,
+                                publication=pub_id,
+                                include_shared_dir=False,
+                            )
+                            return ("pf_publication", recorded_pub)
+                        return None
+
+                    return _rebuild
+
+                def _record_n1_immutable_source_candidate(step_idx: int, step_name_str: str) -> None:
+                    if self.config.arm == Arm.GIT and git_wt_dir is not None and git_wt_dir.is_dir():
+                        with contextlib.suppress(Exception):
+                            proc = _run_host_git(["rev-parse", "HEAD"], cwd=git_wt_dir, check=False)
+                            sha = (proc.stdout or "").strip()
+                            if proc.returncode == 0 and sha:
+                                self._chain_state.update_step(
+                                    step_idx,
+                                    step_name=step_name_str,
+                                    source_commit=sha,
+                                )
+                    elif self.config.arm == Arm.PF and pf_store_db_path is not None and pf_store_db_path.is_file():
+                        with contextlib.suppress(Exception):
+                            pub_ref = _query_pf_trunk_version(pf_store_db_path)
+                            if pub_ref:
+                                self._chain_state.update_step(
+                                    step_idx,
+                                    step_name=step_name_str,
+                                    source_pub_ref=pub_ref,
+                                )
+
                 completed_step_indices: set[int] = {
                     int(rec["step_index"])
                     for rec in step_results
                     if isinstance(rec.get("step_index"), int)
                     and not isinstance(rec.get("step_index"), bool)
-                    and rec.get("status") in OFFICIAL_CLOSED_STEP_STATUSES
+                    and rec.get("status") in CLOSED_AGENT_STEP_STATUSES
                 }
                 prior_revealed_steps: list[tuple[int, str]] = [
                     (int(rec["step_index"]), str(rec.get("step_name") or ""))
                     for rec in step_results
                     if isinstance(rec.get("step_index"), int)
                     and not isinstance(rec.get("step_index"), bool)
-                    and rec.get("status") in OFFICIAL_CLOSED_STEP_STATUSES
+                    and rec.get("status") in CLOSED_AGENT_STEP_STATUSES
                 ]
+
+                # Audit already-reported steps on --resume (catches retroactive W6+ tampering
+                # WITHOUT ever backfilling an earlier step from a later workspace!).
+                if self.config.resume and step_results:
+                    steps_by_idx = {st.index: st for st in selected_steps}
+                    for rec_idx, rec in enumerate(list(step_results)):
+                        r_sidx = rec.get("step_index")
+                        r_sname = str(rec.get("step_name") or "")
+                        r_dig = str(rec.get("manifest_digest") or "")
+                        r_ed = rec.get("export_dir")
+                        if not (isinstance(r_sidx, int) and not isinstance(r_sidx, bool) and r_sname and r_dig and isinstance(r_ed, str)):
+                            continue
+                        if rec.get("status") not in OFFICIAL_CLOSED_STEP_STATUSES:
+                            continue
+                        chk = verify_workspace_manifest(
+                            Path(r_ed),
+                            expected_digest=r_dig,
+                            expected_algorithm=rec.get("manifest_algorithm"),
+                            exclude_top_level_git=True,
+                        )
+                        if chk.valid:
+                            continue
+                        st_obj = steps_by_idx.get(r_sidx)
+                        if st_obj is None:
+                            continue
+                        st_dir_root = steps_root_dir / st_obj.name
+                        st_ver_root = st_dir_root / VERIFIER_DIRNAME
+                        st_ws_compat = st_dir_root / "workspace"
+                        st_ver_id = compute_verifier_identity(
+                            self.spec,
+                            step=st_obj,
+                            step_name=st_obj.name,
+                            adapter=self.adapter,
+                            verifier_allow_internet=bool(self._network.verifier_allow_internet),
+                            network_policy=self._network.network_policy,
+                            verifier_fn=self.config.verifier_fn,
+                        )
+
+                        def _audit_verify_fn(
+                            iso_ws: Path,
+                            attempt_logs: Path,
+                            _st: MultiStepSpec = st_obj,
+                        ) -> VerificationResult | None:
+                            if self.config.verifier_fn is not None:
+                                fn_kw: dict[str, Any] = {}
+                                if _callable_accepts_kwarg(self.config.verifier_fn, "step_name"):
+                                    fn_kw["step_name"] = _st.name
+                                if _callable_accepts_kwarg(self.config.verifier_fn, "step_index"):
+                                    fn_kw["step_index"] = _st.index
+                                raw_v = self.config.verifier_fn(iso_ws, **fn_kw)
+                                if isinstance(raw_v, VerificationResult):
+                                    return raw_v
+                                if raw_v is not None:
+                                    rv = float(raw_v)
+                                    return VerificationResult(reward=rv, verified=True, exit_code=0 if rv > 0.0 else 1)
+                                return None
+                            vk: dict[str, Any] = {
+                                "log_dir": attempt_logs,
+                                "allow_internet": bool(self._network.verifier_allow_internet),
+                                "run_id": self.config.run_id,
+                                "arm": self.config.arm,
+                                "step_name": _st.name,
+                            }
+                            if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
+                                vk["network_policy"] = self._network.network_policy
+                            return self.adapter.verify_workspace(self.spec, iso_ws, **vk)
+
+                        audit_out = resolve_or_verify_step_submission(
+                            step_root=st_dir_root,
+                            verifier_root=st_ver_root,
+                            compat_workspace_path=st_ws_compat,
+                            run_id=self.config.run_id,
+                            task_slug=self.spec.slug,
+                            step_index=st_obj.index,
+                            step_name=st_obj.name,
+                            submission_type=resolve_submission_type(
+                                cap_reached=bool(rec.get("cap_reached")),
+                                step_timeout_reached=bool(rec.get("step_timeout_reached")),
+                                is_finalized=not bool(rec.get("cap_reached") or rec.get("step_timeout_reached")),
+                            ),
+                            verifier_identity=st_ver_id,
+                            export_fn=None,
+                            verify_fn=_audit_verify_fn,
+                            rebuild_source_fn=_make_n1_immutable_rebuild_fn(st_obj.index),
+                            allow_saved_reuse=True,
+                            allow_fresh_export=False,
+                            skip_verifier=bool(self.config.skip_verifier),
+                            saved_lifecycle=str(self._chain_state.get_step(st_obj.index).get("lifecycle") or "reported"),
+                            saved_export_digest=r_dig,
+                            saved_manifest_algorithm=rec.get("manifest_algorithm"),
+                            closure_reason=str(rec.get("closure_reason") or "finalized"),
+                            cap_reached=bool(rec.get("cap_reached")),
+                            step_timeout_reached=bool(rec.get("step_timeout_reached")),
+                            exclude_top_level_git=True,
+                        )
+                        if audit_out.warnings:
+                            _emit_warnings(list(audit_out.warnings))
+                            self._merge_warnings(audit_out.warnings)
+                        upd = dict(rec)
+                        av = audit_out.verification
+                        upd["reward"] = av.reward if av is not None else None
+                        upd["verified"] = bool(av.verified) if av is not None else False
+                        upd["passed"] = bool(
+                            upd["verified"]
+                            and upd["reward"] is not None
+                            and float(upd["reward"]) >= float(self.config.pass_threshold)
+                        )
+                        if audit_out.verification_pending:
+                            upd["status"] = VERIFICATION_PENDING_STATUS
+                        upd["manifest_digest"] = audit_out.manifest_digest or r_dig
+                        upd["manifest_algorithm"] = audit_out.manifest_algorithm
+                        upd["verification_path"] = (
+                            str(audit_out.verification_path) if audit_out.verification_path else None
+                        )
+                        upd["score_quarantined"] = bool(audit_out.score_quarantined)
+                        upd["quarantine_path"] = (
+                            str(audit_out.quarantine_path) if audit_out.quarantine_path else None
+                        )
+                        upd["verification_provenance"] = audit_out.to_provenance_dict()
+                        step_results[rec_idx] = upd
 
                 last_exported_step_dir: Path | None = None
                 last_step_verification: VerificationResult | None = None
@@ -3315,7 +3591,8 @@ class _SingleAgentRunner:
                         step_already_closed_by_timeout = bool(
                             self.config.resume
                             and saved_closure_reason == str(PauseReason.STEP_TIMEOUT)
-                            and saved_lifecycle in ("closing_timeout", "exporting", "exported", "verifying", "verified")
+                            and saved_lifecycle
+                            in ("closing_timeout", "exporting", "exported", "verifying", "verified", VERIFICATION_PENDING_STATUS)
                         )
                         step_already_completed_session = bool(
                             is_resuming_this_step
@@ -3547,149 +3824,118 @@ class _SingleAgentRunner:
                         step_dir_root = steps_root_dir / step.name
                         step_snapshot_dir = step_dir_root / "workspace"
                         step_verifier_root = step_dir_root / VERIFIER_DIRNAME
-                        step_logs_dir = step_verifier_root / "logs"
-                        step_ver_path = step_verifier_root / "verification.json"
                         cleanup_stale_export_staging(step_dir_root)
 
                         cs_latest = self._chain_state.get_step(step.index)
                         saved_export_digest = str(cs_latest.get("export_manifest_digest") or "")
+                        saved_manifest_alg = (
+                            str(cs_latest.get("export_manifest_algorithm") or "") or None
+                        )
                         allow_saved_reuse = bool(
                             self.config.resume and (is_cap or saved_lifecycle != "cap_reached_reported")
                         )
 
-                        # Window 5: Load already-completed atomic `verification.json` without re-grading.
-                        reused_ver: VerificationResult | None = None
-                        if allow_saved_reuse and (not self.config.skip_verifier) and step_ver_path.is_file():
-                            raw_vdoc: dict[str, Any] | None = None
-                            with contextlib.suppress(OSError, ValueError):
-                                parsed_v = json.loads(step_ver_path.read_text(encoding="utf-8"))
-                                if isinstance(parsed_v, dict):
-                                    raw_vdoc = parsed_v
-                            saved_was_cap = bool(
-                                isinstance(raw_vdoc, dict)
-                                and isinstance(raw_vdoc.get("outcome_metrics"), dict)
-                                and raw_vdoc["outcome_metrics"].get("cap_reached")
+                        def _step_export_fn(dst_ws: Path, _st: MultiStepSpec = step) -> None:
+                            _record_n1_immutable_source_candidate(_st.index, _st.name)
+                            _snapshot_active_step_workspace(dst_ws)
+
+                        def _step_verify_fn(
+                            iso_ws: Path,
+                            attempt_logs: Path,
+                            _st: MultiStepSpec = step,
+                        ) -> VerificationResult | None:
+                            if self.config.verifier_fn is not None:
+                                fn_kwargs: dict[str, Any] = {}
+                                if _callable_accepts_kwarg(self.config.verifier_fn, "step_name"):
+                                    fn_kwargs["step_name"] = _st.name
+                                if _callable_accepts_kwarg(self.config.verifier_fn, "step_index"):
+                                    fn_kwargs["step_index"] = _st.index
+                                raw_ver = self.config.verifier_fn(iso_ws, **fn_kwargs)
+                                if isinstance(raw_ver, VerificationResult):
+                                    return raw_ver
+                                if raw_ver is not None:
+                                    reward_val = float(raw_ver)
+                                    return VerificationResult(
+                                        reward=reward_val,
+                                        verified=True,
+                                        exit_code=0 if reward_val > 0.0 else 1,
+                                    )
+                                return None
+                            step_verify_kwargs: dict[str, Any] = {
+                                "log_dir": attempt_logs,
+                                "allow_internet": bool(self._network.verifier_allow_internet),
+                                "run_id": self.config.run_id,
+                                "arm": self.config.arm,
+                                "step_name": _st.name,
+                            }
+                            if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
+                                step_verify_kwargs["network_policy"] = self._network.network_policy
+                            return self.adapter.verify_workspace(
+                                self.spec,
+                                iso_ws,
+                                **step_verify_kwargs,
                             )
-                            if raw_vdoc is not None and not (saved_was_cap and not is_cap):
-                                cand_ver = _load_saved_verification(
-                                    step_ver_path,
-                                    expected_step_name=step.name,
-                                    require_meta=False,
-                                )
-                                if cand_ver is not None:
-                                    reused_ver = cand_ver
 
-                        # Window 3/4/5: Reuse verified clean snapshot without re-exporting.
-                        snap_digest = ""
-                        reused_export = False
-                        if allow_saved_reuse and step_snapshot_dir.is_dir():
-                            live_digest = compute_workspace_manifest_digest(step_snapshot_dir) or ""
-                            if reused_ver is not None:
-                                snap_digest = saved_export_digest or live_digest
-                                reused_export = True
-                            elif (
-                                saved_lifecycle in ("exported", "verifying", "verified", "reported")
-                                and saved_export_digest
-                                and live_digest == saved_export_digest
-                            ):
-                                snap_digest = live_digest
-                                reused_export = True
-
-                        if not reused_export:
+                        def _on_step_lc(
+                            lc_state: str,
+                            lc_fields: dict[str, Any],
+                            _st: MultiStepSpec = step,
+                        ) -> None:
                             self._chain_state.update_step(
-                                step.index,
-                                step_name=step.name,
-                                lifecycle="exporting",
-                                export_dir=str(step_snapshot_dir),
-                            )
-                            staging_dir = make_export_staging_dir(step_dir_root)
-                            try:
-                                snap_result = _snapshot_active_step_workspace(staging_dir)
-                                snap_digest = snap_result.manifest_digest
-                                atomic_swap_export_dir(staging_dir, step_snapshot_dir)
-                            except BaseException:
-                                shutil.rmtree(staging_dir, ignore_errors=True)
-                                raise
-                            self._chain_state.update_step(
-                                step.index,
-                                step_name=step.name,
-                                lifecycle="exported",
-                                export_dir=str(step_snapshot_dir),
-                                export_manifest_digest=snap_digest,
+                                _st.index,
+                                step_name=_st.name,
+                                lifecycle=lc_state,
+                                **lc_fields,
                             )
 
-                        last_exported_step_dir = step_snapshot_dir
+                        step_ver_identity = compute_verifier_identity(
+                            self.spec,
+                            step=step,
+                            step_name=step.name,
+                            adapter=self.adapter,
+                            verifier_allow_internet=bool(self._network.verifier_allow_internet),
+                            network_policy=self._network.network_policy,
+                            verifier_fn=self.config.verifier_fn,
+                        )
+                        ver_outcome = resolve_or_verify_step_submission(
+                            step_root=step_dir_root,
+                            verifier_root=step_verifier_root,
+                            compat_workspace_path=step_snapshot_dir,
+                            run_id=self.config.run_id,
+                            task_slug=self.spec.slug,
+                            step_index=step.index,
+                            step_name=step.name,
+                            submission_type=resolve_submission_type(
+                                cap_reached=is_cap,
+                                step_timeout_reached=is_step_timeout,
+                                is_finalized=(not is_cap and not is_step_timeout),
+                            ),
+                            verifier_identity=step_ver_identity,
+                            export_fn=_step_export_fn,
+                            verify_fn=_step_verify_fn,
+                            rebuild_source_fn=_make_n1_immutable_rebuild_fn(step.index),
+                            allow_saved_reuse=allow_saved_reuse,
+                            skip_verifier=bool(self.config.skip_verifier),
+                            saved_lifecycle=saved_lifecycle,
+                            saved_export_digest=saved_export_digest,
+                            saved_manifest_algorithm=saved_manifest_alg,
+                            closure_reason=step_decision.reason,
+                            cap_reached=is_cap,
+                            step_timeout_reached=is_step_timeout,
+                            exclude_top_level_git=True,
+                            on_lifecycle=_on_step_lc,
+                        )
+                        if ver_outcome.warnings:
+                            _emit_warnings(list(ver_outcome.warnings))
+                            self._merge_warnings(ver_outcome.warnings)
+
+                        snap_digest = ver_outcome.manifest_digest or ""
+                        step_ver: VerificationResult | None = ver_outcome.verification
+                        if ver_outcome.export_dir is not None and ver_outcome.export_dir.is_dir():
+                            last_exported_step_dir = ver_outcome.export_dir
                         last_step_name = step.name
-
-                        step_ver: VerificationResult | None = reused_ver
-                        if not self.config.skip_verifier:
-                            if step_ver is None:
-                                self._chain_state.update_step(
-                                    step.index,
-                                    step_name=step.name,
-                                    lifecycle="verifying",
-                                    export_manifest_digest=snap_digest,
-                                )
-                                if step_logs_dir.is_dir():
-                                    shutil.rmtree(step_logs_dir, ignore_errors=True)
-                                step_logs_dir.mkdir(parents=True, exist_ok=True)
-                                if self.config.verifier_fn is not None:
-                                    fn_kwargs: dict[str, Any] = {}
-                                    if _callable_accepts_kwarg(self.config.verifier_fn, "step_name"):
-                                        fn_kwargs["step_name"] = step.name
-                                    if _callable_accepts_kwarg(self.config.verifier_fn, "step_index"):
-                                        fn_kwargs["step_index"] = step.index
-                                    raw_ver = self.config.verifier_fn(step_snapshot_dir, **fn_kwargs)
-                                    if isinstance(raw_ver, VerificationResult):
-                                        step_ver = raw_ver
-                                    elif raw_ver is not None:
-                                        reward_val = float(raw_ver)
-                                        step_ver = VerificationResult(
-                                            reward=reward_val,
-                                            verified=True,
-                                            exit_code=0 if reward_val > 0.0 else 1,
-                                        )
-                                else:
-                                    step_verify_kwargs: dict[str, Any] = {
-                                        "log_dir": step_logs_dir,
-                                        "allow_internet": bool(self._network.verifier_allow_internet),
-                                        "run_id": self.config.run_id,
-                                        "arm": self.config.arm,
-                                        "step_name": step.name,
-                                    }
-                                    if _callable_accepts_kwarg(self.adapter.verify_workspace, "network_policy"):
-                                        step_verify_kwargs["network_policy"] = self._network.network_policy
-                                    step_ver = self.adapter.verify_workspace(
-                                        self.spec,
-                                        step_snapshot_dir,
-                                        **step_verify_kwargs,
-                                    )
-                                if step_ver is not None:
-                                    step_ver_payload: dict[str, Any] = {
-                                        "step_index": int(step.index),
-                                        "step_name": step.name,
-                                        "closure_reason": step_decision.reason,
-                                        "step_timeout_reached": is_step_timeout,
-                                        "manifest_digest": snap_digest,
-                                        "export_dir": str(step_snapshot_dir),
-                                        "verification": step_ver.to_dict(),
-                                        "outcome_metrics": step_ver.to_outcome_metrics(
-                                            cap_reached=is_cap
-                                        ).to_dict(),
-                                    }
-                                    _atomic_write_text(
-                                        step_ver_path,
-                                        json.dumps(step_ver_payload, indent=2, ensure_ascii=False) + "\n",
-                                    )
-                            if step_ver is not None:
-                                last_step_verification = step_ver
-                                self._chain_state.update_step(
-                                    step.index,
-                                    step_name=step.name,
-                                    lifecycle="verified",
-                                    verification_path=str(step_ver_path),
-                                    export_manifest_digest=snap_digest,
-                                )
+                        if step_ver is not None:
+                            last_step_verification = step_ver
 
                         step_reward = step_ver.reward if step_ver is not None else None
                         step_verified = bool(step_ver.verified) if step_ver is not None else False
@@ -3710,6 +3956,11 @@ class _SingleAgentRunner:
                             pause_reason=str(step_pause_reason) if step_pause_reason is not None else None,
                         )
                         min_reward_failed = prog.min_reward_failed
+                        eff_step_status = (
+                            VERIFICATION_PENDING_STATUS
+                            if (ver_outcome.verification_pending and not min_reward_failed and not prog.cap_reached)
+                            else prog.step_status
+                        )
 
                         cs_now = self._chain_state.get_step(step.index)
                         wm_start = cs_now.get("watermarks_start") if isinstance(cs_now, dict) else None
@@ -3734,7 +3985,7 @@ class _SingleAgentRunner:
                         step_record: dict[str, Any] = {
                             "step_index": int(step.index),
                             "step_name": step.name,
-                            "status": prog.step_status,
+                            "status": eff_step_status,
                             "closure_reason": prog.closure_reason,
                             "step_timeout_reached": prog.step_timeout_reached,
                             "reward": step_reward,
@@ -3744,8 +3995,23 @@ class _SingleAgentRunner:
                             "min_reward": step.min_reward,
                             "min_reward_failed": min_reward_failed,
                             "manifest_digest": snap_digest,
+                            "manifest_algorithm": ver_outcome.manifest_algorithm,
+                            "identity_digest": (
+                                ver_outcome.identity.identity_digest if ver_outcome.identity is not None else None
+                            ),
+                            "submission_generation": ver_outcome.submission_generation,
+                            "attempt_id": ver_outcome.attempt_id,
+                            "score_quarantined": bool(ver_outcome.score_quarantined),
+                            "quarantine_path": (
+                                str(ver_outcome.quarantine_path) if ver_outcome.quarantine_path is not None else None
+                            ),
+                            "verification_provenance": ver_outcome.to_provenance_dict(),
                             "export_dir": str(step_snapshot_dir),
-                            "verification_path": str(step_ver_path) if step_ver is not None else None,
+                            "verification_path": (
+                                str(ver_outcome.verification_path)
+                                if ver_outcome.verification_path is not None and step_ver is not None
+                                else None
+                            ),
                             "duration_ms": verifier_dur_ms,
                             "agent_wall_clock_ms": step_agent_wall_ms,
                             "step_budget": step_budget.snapshot(),
@@ -3808,7 +4074,11 @@ class _SingleAgentRunner:
                         self._chain_state.update_step(
                             step.index,
                             step_name=step.name,
-                            lifecycle=("cap_reached_reported" if prog.cap_reached else "reported"),
+                            lifecycle=(
+                                "cap_reached_reported"
+                                if prog.cap_reached
+                                else (VERIFICATION_PENDING_STATUS if ver_outcome.verification_pending else "reported")
+                            ),
                             closure_reason=prog.closure_reason,
                         )
 

@@ -30,6 +30,10 @@ from pf_runner.contracts import PauseReason, utc_now_iso
 OFFICIAL_CLOSED_STEP_STATUSES: frozenset[str] = frozenset(
     {"completed", "min_reward_failed", "step_timeout"}
 )
+# Step statuses where agent execution is closed (including pending/quarantined verification).
+CLOSED_AGENT_STEP_STATUSES: frozenset[str] = OFFICIAL_CLOSED_STEP_STATUSES | frozenset(
+    {"verification_pending"}
+)
 
 
 class StepClosureKind(StrEnum):
@@ -248,6 +252,7 @@ def evaluate_harbor_step_progression(
 
 
 __all__ = [
+    "CLOSED_AGENT_STEP_STATUSES",
     "HarborStepProgressionDecision",
     "OFFICIAL_CLOSED_STEP_STATUSES",
     "StepClosureArbiter",

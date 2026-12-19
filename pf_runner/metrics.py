@@ -67,6 +67,11 @@ from pf_runner.ledger import (
     normalize_run_kind,
 )
 from pf_runner.run_lock import load_chain_state
+from pf_runner.step_verification import (
+    CURRENT_POINTER_FILENAME,
+    load_verified_receipt_for_dir,
+    rebuild_chain_summary_from_receipts,
+)
 
 _PF_CMD_RE = re.compile(
     r"(?:^|[;&|(\n]\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+|env\s+(?:\S+=\S+\s+)*))*(?:/\S*/)?pf(?=$|\s|[;&|)])"
@@ -363,8 +368,10 @@ def _collect_worker_session_dirs(run_dir: Path) -> list[tuple[str, Path]]:
 # ---------------------------------------------------------------------------
 
 
-def _load_offline_multi_step_summary(run_dir: Path) -> dict[str, Any] | None:
-    """Load persisted multi-step chain summary from `steps/chain_report.json` or `verifier/verification.json`."""
+def _load_offline_multi_step_summary(
+    run_dir: Path,
+) -> tuple[dict[str, Any] | None, list[IntegrityWarning]]:
+    """Load persisted multi-step chain summary, falling back to verified receipts when ledger is missing."""
     for candidate in (
         run_dir / "steps" / "chain_report.json",
         run_dir / VERIFIER_DIRNAME / "steps" / "chain_report.json",
@@ -373,15 +380,20 @@ def _load_offline_multi_step_summary(run_dir: Path) -> dict[str, Any] | None:
             with contextlib.suppress(ValueError, OSError):
                 parsed = json.loads(candidate.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict) and ("steps" in parsed or "total_steps" in parsed):
-                    return parsed
+                    return parsed, []
 
     ver_json = run_dir / VERIFIER_DIRNAME / "verification.json"
     if ver_json.is_file():
         with contextlib.suppress(ValueError, OSError):
             parsed = json.loads(ver_json.read_text(encoding="utf-8"))
             if isinstance(parsed, dict) and isinstance(parsed.get("multi_step"), dict):
-                return dict(parsed["multi_step"])
-    return None
+                return dict(parsed["multi_step"]), []
+
+    # Fallback: rebuild multi-step ledger directly from verified per-step receipts on disk.
+    rebuilt, warns = rebuild_chain_summary_from_receipts(run_dir)
+    if rebuilt is not None:
+        return rebuilt, warns
+    return None, warns
 
 
 def _compute_outcome_metrics(
@@ -396,18 +408,42 @@ def _compute_outcome_metrics(
         base_outcome = verification.to_outcome_metrics(cap_reached=cap_reached)
     else:
         verifier_dir = run_dir / VERIFIER_DIRNAME
+        current_ptr = verifier_dir / CURRENT_POINTER_FILENAME
+        quarantined_pending = False
+        if current_ptr.is_file():
+            compat_ws = (
+                run_dir / "final-workspace"
+                if (run_dir / "final-workspace").exists()
+                else (verifier_dir / "trunk-export")
+            )
+            _rec_doc, loaded_ver, _mcheck, status_reason = load_verified_receipt_for_dir(
+                verifier_dir,
+                verifier_root=verifier_dir,
+                compat_workspace_path=compat_ws,
+                verify_live_snapshot=True,
+            )
+            if status_reason == "ok" and loaded_ver is not None:
+                base_outcome = loaded_ver.to_outcome_metrics(cap_reached=cap_reached)
+            elif status_reason == "quarantined_pending":
+                quarantined_pending = True
+                base_outcome = OutcomeMetrics(reward=None, verified=False, cap_reached=cap_reached)
+
         ver_json = verifier_dir / "verification.json"
-        if ver_json.is_file():
+        if base_outcome is None and not quarantined_pending and ver_json.is_file():
             with contextlib.suppress(ValueError, OSError):
                 data = json.loads(ver_json.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    om = data.get("outcome_metrics")
-                    if isinstance(om, dict):
-                        base_outcome = OutcomeMetrics.from_dict(
-                            {**om, "cap_reached": bool(om.get("cap_reached") or cap_reached)}
-                        )
+                    if data.get("quarantined") or data.get("status") == "verification_pending":
+                        quarantined_pending = True
+                        base_outcome = OutcomeMetrics(reward=None, verified=False, cap_reached=cap_reached)
+                    else:
+                        om = data.get("outcome_metrics")
+                        if isinstance(om, dict):
+                            base_outcome = OutcomeMetrics.from_dict(
+                                {**om, "cap_reached": bool(om.get("cap_reached") or cap_reached)}
+                            )
 
-        if base_outcome is None:
+        if base_outcome is None and not quarantined_pending:
             logs_dir = verifier_dir / "logs"
             if logs_dir.is_dir() and any(logs_dir.iterdir()):
                 with contextlib.suppress(Exception):
@@ -1444,11 +1480,11 @@ def collect_summary_metrics(
     run_cfg = load_run_config(root)
 
     # Group 1: Outcome (+ optional Multi-step-SWE chain summary)
-    resolved_multi_step = (
-        dict(multi_step_summary)
-        if isinstance(multi_step_summary, Mapping)
-        else _load_offline_multi_step_summary(root)
-    )
+    receipt_rebuild_warnings: list[IntegrityWarning] = []
+    if isinstance(multi_step_summary, Mapping):
+        resolved_multi_step: dict[str, Any] | None = dict(multi_step_summary)
+    else:
+        resolved_multi_step, receipt_rebuild_warnings = _load_offline_multi_step_summary(root)
     cap_reached = state.status == RunStatus.CAP_REACHED
     outcome = _compute_outcome_metrics(
         root,
@@ -2114,7 +2150,7 @@ def collect_summary_metrics(
 
     merged_warnings: list[IntegrityWarning] = list(state.warnings)
     seen_warning_keys = {(w.code, w.message, w.expected, w.actual) for w in merged_warnings}
-    for w in (*worker_warnings, *extra_warnings):
+    for w in (*worker_warnings, *receipt_rebuild_warnings, *extra_warnings):
         k = (w.code, w.message, w.expected, w.actual)
         if k not in seen_warning_keys:
             merged_warnings.append(w)
