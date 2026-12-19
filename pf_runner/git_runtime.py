@@ -76,7 +76,7 @@ from pf_runner.contracts import (
     container_prefix_for_run_id,
     utc_now_iso,
 )
-from pf_runner.free_board import FinalizeGateResult
+from pf_runner.free_board import FinalizeGateResult, render_free_board_compaction_status
 from pf_runner.host_archive import CliExecRecorderHub
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
@@ -2419,9 +2419,12 @@ class GitRuntime:
             return bounded
 
         def _board_list() -> str:
-            argv = ["status"] if is_free else ["list"]
-            board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
-            raw = board_resp.stdout.strip()
+            if is_free and isinstance(self.board, FreeCollabBoardService):
+                raw = render_free_board_compaction_status(self.board, worker_id=worker_id).strip()
+            else:
+                argv = ["status"] if is_free else ["list"]
+                board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
+                raw = board_resp.stdout.strip()
             bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
             return bounded
 

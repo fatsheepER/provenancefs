@@ -107,7 +107,7 @@ from pf_runner.contracts import (
     IntegrityWarning,
     container_prefix_for_run_id,
 )
-from pf_runner.free_board import FinalizeGateResult
+from pf_runner.free_board import FinalizeGateResult, render_free_board_compaction_status
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
     _chown_container_paths_best_effort,
@@ -2088,9 +2088,12 @@ class PFRuntime:
             return bounded
 
         def _board_list() -> str:
-            argv = ["status"] if is_free else ["list"]
-            board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
-            raw = board_resp.stdout.strip()
+            if is_free and isinstance(self.board, FreeCollabBoardService):
+                raw = render_free_board_compaction_status(self.board, worker_id=worker_id).strip()
+            else:
+                argv = ["status"] if is_free else ["list"]
+                board_resp = dispatch_board_cli(self.board, argv, worker_id=worker_id)
+                raw = board_resp.stdout.strip()
             bounded, _ = truncate_head_tail(raw, max_chars=_COMPACTION_SNAPSHOT_SECTION_MAX_CHARS)
             return bounded
 

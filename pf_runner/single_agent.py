@@ -195,8 +195,7 @@ from pf_runner.run_lock import (
     upsert_step_result,
 )
 from pf_runner.single_prompts import (
-    ORIGINAL_TASK_HEADER,
-    build_single_agent_pinned_context,
+    build_single_agent_persistent_context,
     build_single_agent_step_prompt,
     build_single_agent_system_prompt,
     build_single_agent_task_prompt,
@@ -2820,15 +2819,22 @@ class _SingleAgentRunner:
                     pinned_step is not None
                     and not (getattr(self.spec, "instruction_text", "") or "").strip()
                 ):
+                    pinned_step_instr = pinned_step.read_instruction()
                     task_prompt = build_single_agent_task_prompt(
                         self.spec,
                         step_index=pinned_step.index,
                         step_name=pinned_step.name,
-                        instruction_text=pinned_step.read_instruction(),
+                        instruction_text=pinned_step_instr,
+                    )
+                    pinned_task_context = build_single_agent_persistent_context(
+                        self.spec,
+                        step_index=pinned_step.index,
+                        step_name=pinned_step.name,
+                        instruction_text=pinned_step_instr,
                     )
                 else:
                     task_prompt = build_single_agent_task_prompt(self.spec)
-                pinned_task_context = f"{ORIGINAL_TASK_HEADER}\n\n{task_prompt}"
+                    pinned_task_context = build_single_agent_persistent_context(self.spec)
 
                 has_saved_ckpt = self.config.resume and _has_saved_session_checkpoint(self.session_db)
                 session_task: str | None = None if has_saved_ckpt else task_prompt
@@ -3283,8 +3289,11 @@ class _SingleAgentRunner:
                                 instruction_text=step_instruction,
                                 workdir_updated=workdir_updated,
                             )
-                        pinned_ctx = build_single_agent_pinned_context(
-                            step_prompt,
+                        pinned_ctx = build_single_agent_persistent_context(
+                            self.spec,
+                            step_index=step.index,
+                            step_name=step.name,
+                            instruction_text=step_instruction if (step_instruction.strip() or step.index > 1) else None,
                             prior_steps=prior_revealed_steps,
                         )
 

@@ -2070,6 +2070,7 @@ class FreeCollabBoardService:
         since_seq: int | None = None,
         full: bool = False,
         record_call: bool = True,
+        current_step_only: bool = False,
     ) -> dict[str, Any]:
         """Return compact coherent snapshot for `board [status]` (never auto-acks deliveries)."""
         if notes_limit < 0:
@@ -2118,6 +2119,8 @@ class FreeCollabBoardService:
                 phase = self._get_meta("global_phase") or str(BoardGlobalPhase.RUNNING)
                 step_index = int(self._get_meta("step_index") or "1")
                 step_name = self._get_meta("step_name") or ""
+                step_start_seq = int(self._get_meta("step_start_seq") or "0")
+                scope_to_step = bool(current_step_only and (step_index > 1 or step_start_seq > 0))
                 verifier_id = self._get_meta("verifier_id") or None
                 epoch = int(self._get_meta("acceptance_epoch") or "0")
                 bound_trunk = self._get_meta("bound_trunk_version") or None
@@ -2142,6 +2145,10 @@ class FreeCollabBoardService:
                     member_row = next((m for m in members if m.worker_id == clean_worker), None)
                     last_acked = member_row.last_acked_seq if member_row is not None else 0
                     unacked = self._relevant_events_in_tx(clean_worker, after_seq=last_acked, only_unacked=True)
+                    if scope_to_step:
+                        unacked = [
+                            e for e in unacked if e.step_index == step_index and e.id >= step_start_seq
+                        ]
                     unread_count = len(unacked)
                     earliest_unread_seq = unacked[0].id if unacked else None
                     unacked_by_seq = {e.id: e for e in unacked}
@@ -2149,34 +2156,69 @@ class FreeCollabBoardService:
                     unacked_non_note_events = [e for e in unacked if e.action != str(FreeBoardEventAction.NOTE)]
 
                 notes_total_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM notes").fetchone()
-                notes_total = int(notes_total_row["cnt"] or 0) if notes_total_row is not None else 0
+                history_notes_total = int(notes_total_row["cnt"] or 0) if notes_total_row is not None else 0
+                if scope_to_step:
+                    step_notes_total_row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM notes WHERE step_index = ? AND event_seq >= ?",
+                        (step_index, step_start_seq),
+                    ).fetchone()
+                    notes_total = (
+                        int(step_notes_total_row["cnt"] or 0) if step_notes_total_row is not None else 0
+                    )
+                    prior_step_notes_count = max(0, history_notes_total - notes_total)
+                else:
+                    notes_total = history_notes_total
+                    prior_step_notes_count = 0
 
                 if notes_limit == 0:
                     note_rows: list[sqlite3.Row] = []
                     notes_matching_total = 0
                 elif since_seq is not None:
-                    cnt_row = self._conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM notes WHERE event_seq > ?",
-                        (since_seq,),
-                    ).fetchone()
-                    notes_matching_total = int(cnt_row["cnt"] or 0) if cnt_row is not None else 0
-                    note_rows = self._conn.execute(
-                        "SELECT * FROM notes WHERE event_seq > ? ORDER BY event_seq ASC LIMIT ?",
-                        (since_seq, notes_limit),
-                    ).fetchall()
+                    if scope_to_step:
+                        cnt_row = self._conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM notes WHERE event_seq > ? AND step_index = ? AND event_seq >= ?",
+                            (since_seq, step_index, step_start_seq),
+                        ).fetchone()
+                        notes_matching_total = int(cnt_row["cnt"] or 0) if cnt_row is not None else 0
+                        note_rows = self._conn.execute(
+                            "SELECT * FROM notes WHERE event_seq > ? AND step_index = ? AND event_seq >= ? ORDER BY event_seq ASC LIMIT ?",
+                            (since_seq, step_index, step_start_seq, notes_limit),
+                        ).fetchall()
+                    else:
+                        cnt_row = self._conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM notes WHERE event_seq > ?",
+                            (since_seq,),
+                        ).fetchone()
+                        notes_matching_total = int(cnt_row["cnt"] or 0) if cnt_row is not None else 0
+                        note_rows = self._conn.execute(
+                            "SELECT * FROM notes WHERE event_seq > ? ORDER BY event_seq ASC LIMIT ?",
+                            (since_seq, notes_limit),
+                        ).fetchall()
                 elif clean_worker is not None and unacked_notes:
                     # Strictly advance from the oldest unacked note forward (never stall `last_acked_seq`).
                     notes_matching_total = notes_total
-                    note_rows = self._conn.execute(
-                        "SELECT * FROM notes WHERE event_seq >= ? ORDER BY event_seq ASC LIMIT ?",
-                        (unacked_notes[0].id, notes_limit),
-                    ).fetchall()
+                    if scope_to_step:
+                        note_rows = self._conn.execute(
+                            "SELECT * FROM notes WHERE event_seq >= ? AND step_index = ? AND event_seq >= ? ORDER BY event_seq ASC LIMIT ?",
+                            (unacked_notes[0].id, step_index, step_start_seq, notes_limit),
+                        ).fetchall()
+                    else:
+                        note_rows = self._conn.execute(
+                            "SELECT * FROM notes WHERE event_seq >= ? ORDER BY event_seq ASC LIMIT ?",
+                            (unacked_notes[0].id, notes_limit),
+                        ).fetchall()
                 else:
                     notes_matching_total = notes_total
-                    raw_rows = self._conn.execute(
-                        "SELECT * FROM notes ORDER BY event_seq DESC LIMIT ?",
-                        (notes_limit,),
-                    ).fetchall()
+                    if scope_to_step:
+                        raw_rows = self._conn.execute(
+                            "SELECT * FROM notes WHERE step_index = ? AND event_seq >= ? ORDER BY event_seq DESC LIMIT ?",
+                            (step_index, step_start_seq, notes_limit),
+                        ).fetchall()
+                    else:
+                        raw_rows = self._conn.execute(
+                            "SELECT * FROM notes ORDER BY event_seq DESC LIMIT ?",
+                            (notes_limit,),
+                        ).fetchall()
                     note_rows = list(reversed(raw_rows))
 
                 formatted_notes: list[dict[str, Any]] = []
@@ -2218,6 +2260,12 @@ class FreeCollabBoardService:
                     ]
                 else:
                     relevant_non_note_events = [_row_to_event(r) for r in all_non_note_rows]
+                if scope_to_step:
+                    relevant_non_note_events = [
+                        ev
+                        for ev in relevant_non_note_events
+                        if ev.step_index == step_index and ev.id >= step_start_seq
+                    ]
                 events_total = len(relevant_non_note_events)
 
                 if effective_events_limit == 0:
@@ -2305,6 +2353,9 @@ class FreeCollabBoardService:
                     "notes": formatted_notes,
                     "notes_shown": len(formatted_notes),
                     "notes_total": notes_total,
+                    "history_notes_total": history_notes_total,
+                    "prior_step_notes_count": prior_step_notes_count,
+                    "current_step_only": bool(current_step_only),
                     "events": formatted_events,
                     "events_shown": len(formatted_events),
                     "events_total": events_total,
@@ -4909,8 +4960,16 @@ def _format_status_text(state: dict[str, Any], *, rows: dict[int, str] | None = 
 
     notes: list[dict[str, Any]] = state["notes"]
     notes_total = int(state.get("notes_total", len(notes)))
+    prior_step_notes = int(state.get("prior_step_notes_count") or 0)
+    scoped_step = bool(state.get("current_step_only"))
     if not notes:
-        lines.append("notes: 0 notes on the board")
+        if scoped_step and prior_step_notes > 0:
+            lines.append(
+                f"notes: 0 notes in step {step} ({prior_step_notes} earlier in history; "
+                "run `board status --since 0` to inspect)"
+            )
+        else:
+            lines.append("notes: 0 notes on the board")
     else:
         lines.append(f"notes[{len(notes)}]{{seq,worker_id,body}}:")
         for n in notes:
@@ -4922,6 +4981,10 @@ def _format_status_text(state: dict[str, Any], *, rows: dict[int, str] | None = 
                 rows[n["seq"]] = lines[-1]
         if notes_total > len(notes):
             lines.append(f"notes_showing: {len(notes)} of {notes_total} total")
+        if scoped_step and prior_step_notes > 0:
+            lines.append(
+                f"prior_step_notes: {prior_step_notes} earlier in history (run `board status --since 0` to inspect)"
+            )
 
     events: list[dict[str, Any]] = state.get("events") or []
     events_total = int(state.get("events_total", len(events)))
@@ -4979,6 +5042,47 @@ def _format_status_text(state: dict[str, Any], *, rows: dict[int, str] | None = 
         for h in help_hints:
             lines.append(f"  {h}")
     return "\n".join(lines) + "\n"
+
+
+def render_free_board_compaction_status(
+    board: FreeCollabBoardService,
+    *,
+    worker_id: str | None = None,
+    notes_limit: int = DEFAULT_STATUS_NOTES_LIMIT,
+) -> str:
+    """Render live current-step board state for Tier-2 compaction snapshots without leaking prior steps."""
+    state = board.status_snapshot(
+        worker_id=worker_id,
+        notes_limit=notes_limit,
+        current_step_only=True,
+        record_call=False,
+    )
+    rendered_rows: dict[int, str] = {}
+    text = _format_status_text(state, rows=rendered_rows)
+    if worker_id:
+        status_review_epoch = (
+            int(state.get("acceptance_epoch") or 0)
+            if (
+                state.get("verifier_id") == worker_id
+                and state.get("global_phase") == str(BoardGlobalPhase.VERIFYING)
+                and state.get("review_dir")
+            )
+            else 0
+        )
+        if state.get("delivered_event_seqs") or state.get("truncated_seqs") or status_review_epoch > 0:
+            board._stage_cli_delivery(
+                worker_id,
+                {
+                    "subcmd": "status",
+                    "delivered_event_seqs": list(state.get("delivered_event_seqs") or ()),
+                    "truncated_seqs": list(state.get("truncated_seqs") or ()),
+                    "stdout_notice_ids": [],
+                    "verifier_review_epoch": status_review_epoch,
+                    "stdout": text.rstrip("\n"),
+                    "rows": rendered_rows,
+                },
+            )
+    return text
 
 
 def _apply_notices_to_response(

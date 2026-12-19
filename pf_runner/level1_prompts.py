@@ -367,7 +367,11 @@ def build_pinned_step_context(
     *,
     prior_steps: Sequence[tuple[int, str]] = (),
 ) -> str:
-    """Pin ONLY the active step prompt plus a 1-line list of already-disclosed prior step titles."""
+    """Pin ONLY the static active-step requirements plus already-disclosed prior step titles.
+
+    Callers should prefer `build_persistent_task_context()` so dynamic board snapshots
+    and one-shot step-transition notices can never enter the persistent block.
+    """
     cleaned = (step_prompt or "").strip()
     if not cleaned:
         return ""
@@ -381,6 +385,47 @@ def build_pinned_step_context(
         prior_line = "Previously disclosed steps: " + "; ".join(prior_labels) + "."
         return f"{ORIGINAL_TASK_HEADER}\n\n{prior_line}\n\n{body}"
     return f"{ORIGINAL_TASK_HEADER}\n\n{body}"
+
+
+def build_persistent_task_context(
+    spec: Any,
+    *,
+    workers_count: int = 3,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
+    prior_steps: Sequence[tuple[int, str]] = (),
+) -> str:
+    """Build the persistent `[Original Task Requirements]` block from structured revealed task inputs.
+
+    Generates strictly static, arm-identical content:
+    - Previously disclosed step titles (never future steps),
+    - Active step/task original title, verbatim instruction text, and expected deliverables,
+    - Static Level 1 peer collaboration boundary when `workers_count > 1` (direct delivery for N=1).
+
+    Dynamic collaboration state (live board status, notes, events, active review epochs) and
+    one-shot step-transition notices are intentionally excluded so they never persist across
+    steps or Tier-2 compactions.
+    """
+    static_prompt = (
+        build_single_task_prompt(
+            spec,
+            step_index=step_index,
+            step_name=step_name,
+            instruction_text=instruction_text,
+        )
+        if int(workers_count) <= 1
+        else build_free_collab_task_prompt(
+            spec,
+            workers_count=workers_count,
+            step_index=step_index,
+            step_name=step_name,
+            instruction_text=instruction_text,
+        )
+    )
+    if step_index is not None or prior_steps:
+        return build_pinned_step_context(static_prompt, prior_steps=prior_steps)
+    return build_pinned_task_context(static_prompt)
 
 
 def assemble_group_initial_messages(
@@ -408,11 +453,16 @@ def assemble_group_initial_messages(
 # ---------------------------------------------------------------------------
 
 
-def _format_board_status_block(board_snapshot: str) -> str:
+def build_live_board_state_block(board_snapshot: str) -> str:
+    """Format the dynamic current-collaboration-state block constructed from the live board."""
     clean = (board_snapshot or "").strip()
     if not clean:
         return ""
     return f"\n\nCurrent board status (`board status`):\n```text\n{clean}\n```"
+
+
+def _format_board_status_block(board_snapshot: str) -> str:
+    return build_live_board_state_block(board_snapshot)
 
 
 def _format_event_summary_line(ev: Mapping[str, Any]) -> str:
@@ -526,7 +576,12 @@ def build_free_collab_step_prompt(
     workdir_updated: bool = False,
     unsynced_trunk_notice: bool = False,
 ) -> str:
-    """Build the sequential-step disclosure prompt for Multi-step-SWE continuous collaboration."""
+    """Build the one-shot sequential-step disclosure & transition prompt for Multi-step-SWE.
+
+    Sent once per member when entering `step_index`. Appends dynamic current-step board state
+    separately via `build_live_board_state_block()` and must NEVER be passed to
+    `build_pinned_step_context()`; use `build_persistent_task_context()` for the persistent block.
+    """
     heading = f"# Step {int(step_index)}" + (f": {step_name.strip()}" if step_name.strip() else "")
     sections = [heading]
     clean_instr = (instruction_text or "").strip()
@@ -544,4 +599,4 @@ def build_free_collab_step_prompt(
             "so those files were not automatically merged into your view."
         )
     sections.append(" ".join(carry_sentences))
-    return "\n\n".join(sections) + _format_board_status_block(board_snapshot)
+    return "\n\n".join(sections) + build_live_board_state_block(board_snapshot)

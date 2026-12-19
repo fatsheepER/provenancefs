@@ -144,8 +144,7 @@ from pf_runner.level1_prompts import (
     build_free_collab_task_prompt,
     build_free_collab_wakeup_prompt,
     build_level1_system_prompt,
-    build_pinned_step_context,
-    build_pinned_task_context,
+    build_persistent_task_context,
 )
 from pf_runner.metrics import collect_step_accounting, write_summary_metrics
 from pf_runner.pf_runtime import PFRuntime
@@ -2525,6 +2524,7 @@ class MultiWorkerOrchestrator:
                 snap = self._board.status_snapshot(
                     worker_id=None,
                     notes_limit=notes_limit,
+                    current_step_only=True,
                     record_call=False,
                 )
                 rows: dict[int, str] = {}
@@ -3519,7 +3519,38 @@ class MultiWorkerOrchestrator:
                 ack_notice_ids: tuple[int, ...] = ()
                 review_prompt_epoch: int | None = None
                 task_prompt: str | None
-                pinned_ctx: str | None = None
+                # Always construct the persistent `[Original Task Requirements]` block purely
+                # from structured revealed task inputs (never from rendered board snapshots or
+                # one-shot transition messages), so both fresh steps and legacy resumes stay clean.
+                if step_spec is not None:
+                    raw_step_instr = step_spec.read_instruction()
+                    eff_step_instr = raw_step_instr if (raw_step_instr.strip() or step_spec.index > 1) else None
+                    pinned_ctx: str | None = build_persistent_task_context(
+                        self.spec,
+                        workers_count=self.config.workers_count,
+                        step_index=step_spec.index,
+                        step_name=step_spec.name,
+                        instruction_text=eff_step_instr,
+                        prior_steps=prior_revealed_steps,
+                    )
+                elif (
+                    self._pinned_single_step is not None
+                    and not (getattr(self.spec, "instruction_text", "") or "").strip()
+                ):
+                    pinned_ctx = build_persistent_task_context(
+                        self.spec,
+                        workers_count=self.config.workers_count,
+                        step_index=self._pinned_single_step.index,
+                        step_name=self._pinned_single_step.name,
+                        instruction_text=self._pinned_single_step.read_instruction(),
+                        prior_steps=(),
+                    )
+                else:
+                    pinned_ctx = build_persistent_task_context(
+                        self.spec,
+                        workers_count=self.config.workers_count,
+                    )
+
                 if step_prompt_pending:
                     assert step_spec is not None
                     step_prompt_pending = False
@@ -3531,10 +3562,6 @@ class MultiWorkerOrchestrator:
                         board_snapshot=self._render_compact_board_snapshot(delivery=delivery),
                         workdir_updated=workdir_updated,
                         unsynced_trunk_notice=unsynced_trunk_notice,
-                    )
-                    pinned_ctx = build_pinned_step_context(
-                        task_prompt,
-                        prior_steps=prior_revealed_steps,
                     )
                     if step_opened_seq > 0:
                         ack_event_seqs = (int(step_opened_seq),)
@@ -3549,7 +3576,6 @@ class MultiWorkerOrchestrator:
                             step_name=step_spec.name,
                             instruction_text=eff_instr,
                         )
-                        pinned_ctx = build_pinned_step_context(base_initial, prior_steps=())
                     elif (
                         self._pinned_single_step is not None
                         and not (getattr(self.spec, "instruction_text", "") or "").strip()
@@ -3561,13 +3587,11 @@ class MultiWorkerOrchestrator:
                             step_name=self._pinned_single_step.name,
                             instruction_text=self._pinned_single_step.read_instruction(),
                         )
-                        pinned_ctx = build_pinned_task_context(base_initial)
                     else:
                         base_initial = _build_free_collab_initial_prompt(
                             self.spec,
                             workers_count=self.config.workers_count,
                         )
-                        pinned_ctx = build_pinned_task_context(base_initial)
                     if pending_wakeup is not None:
                         wake_obj = pending_wakeup
                         pending_wakeup = None

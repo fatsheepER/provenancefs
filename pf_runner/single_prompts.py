@@ -23,6 +23,7 @@ from pf_runner.level1_prompts import (
     ORIGINAL_TASK_HEADER,
     build_level1_system_prompt,
     build_level1_workspace_reference,
+    build_persistent_task_context,
     build_pinned_step_context,
     build_single_step_prompt,
     build_single_task_prompt,
@@ -85,6 +86,25 @@ def build_single_agent_pinned_context(
 ) -> str:
     """Pin ONLY the active step prompt plus already-disclosed prior step titles for Tier-2 compaction."""
     return build_pinned_step_context(step_prompt, prior_steps=prior_steps)
+
+
+def build_single_agent_persistent_context(
+    spec: HarborTaskSpec | Any,
+    *,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
+    prior_steps: Sequence[tuple[int, str]] = (),
+) -> str:
+    """Build the N=1 persistent `[Original Task Requirements]` block from structured revealed inputs."""
+    return build_persistent_task_context(
+        spec,
+        workers_count=1,
+        step_index=step_index,
+        step_name=step_name,
+        instruction_text=instruction_text,
+        prior_steps=prior_steps,
+    )
 
 
 def build_single_agent_workspace_prompt(arm: Arm | str) -> str:

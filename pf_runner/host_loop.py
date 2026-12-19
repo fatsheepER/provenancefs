@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -66,6 +67,7 @@ from pf_runner.compaction import (
     compact_tier1,
     compact_tier2,
     estimate_messages_tokens,
+    replace_compacted_pinned_context,
     should_run_tier1_fold,
     truncate_head_tail,
     truncate_tool_result,
@@ -1868,8 +1870,12 @@ def run_session(
         ws_identity = getattr(workspace, "identity", {"kind": type(workspace).__name__})
 
         resume_handoff = False
+        prev_pinned_ctx: str | None = None
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            raw_prev_pinned = state.get("pinned_task_context")
+            if isinstance(raw_prev_pinned, str) and raw_prev_pinned.strip():
+                prev_pinned_ctx = raw_prev_pinned
             if turn_delivery:
                 receipt = last_turn_delivery(db, state)
                 if receipt:
@@ -2002,6 +2008,46 @@ def run_session(
             if isinstance(state.get("pinned_task_context"), str) and state["pinned_task_context"].strip()
             else None
         )
+
+        if (
+            row
+            and not resume_handoff
+            and effective_pinned_task_context is not None
+            and not state.get("turn_request")
+        ):
+            rebuilt_indices: list[int] = []
+            staged_map = state.get("delivery_staged")
+            for idx, msg in enumerate(state.get("messages") or ()):
+                if not isinstance(msg, dict) or msg.get("role") != "user":
+                    continue
+                old_content = msg.get("content")
+                if not isinstance(old_content, str):
+                    continue
+                new_content, changed = replace_compacted_pinned_context(
+                    old_content,
+                    effective_pinned_task_context,
+                    previous_pinned=prev_pinned_ctx,
+                )
+                if not changed:
+                    continue
+                msg["content"] = new_content
+                rebuilt_indices.append(idx)
+                if isinstance(staged_map, dict) and staged_map:
+                    old_digest = hashlib.sha256(old_content.encode()).hexdigest()
+                    new_digest = hashlib.sha256(new_content.encode()).hexdigest()
+                    for proof in staged_map.values():
+                        if isinstance(proof, list) and len(proof) >= 2 and proof[1] == old_digest:
+                            proof[1] = new_digest
+            if rebuilt_indices:
+                state["last_prompt_tokens"] = 0
+                state["last_prompt_msg_count"] = 0
+            if task is None and (rebuilt_indices or (pinned_task_context is not None and prev_pinned_ctx != effective_pinned_task_context)):
+                checkpoint(
+                    db,
+                    state,
+                    "pinned_context_rebuilt",
+                    {"message_indices": rebuilt_indices},
+                )
 
         if task is not None:
             if provider.protocol == "chat_completions":
