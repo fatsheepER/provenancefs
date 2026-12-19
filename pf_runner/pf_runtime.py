@@ -101,6 +101,8 @@ from pf_runner.contracts import (
     WORKERS_DIRNAME,
     Arm,
     BoardProtocol,
+    CliExecFamily,
+    CliExecResult,
     IntegrityWarning,
     container_prefix_for_run_id,
 )
@@ -111,6 +113,7 @@ from pf_runner.git_runtime import (
     inspect_image_default_path,
     is_container_running,
 )
+from pf_runner.host_archive import CliExecRecorderHub
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -861,6 +864,22 @@ def _prepare_pf_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
         os.chmod(dst, 0o755)
 
 
+def _pf_rpc_subcommand_label(argv: Sequence[str], subcmd: str, is_help: bool) -> str:
+    """Return canonical subcommand label for host PF RPC execution evidence."""
+    if subcmd:
+        return subcmd
+    if is_help:
+        for tok in argv:
+            if tok == "--":
+                break
+            if tok in ("-v", "-V", "--version"):
+                return "version"
+            if tok in ("-h", "--help"):
+                return "help"
+        return "help"
+    return "bare"
+
+
 class _LockedDispatcher:
     """Serialize RPC requests targeting a single worker's dedicated `Store` connection."""
 
@@ -877,6 +896,7 @@ class _LockedDispatcher:
         publish_order_lock: threading.Lock | None = None,
         on_trunk_writes_drained: Callable[[str], None] | None = None,
         current_trunk_version_fn: Callable[[], str] | None = None,
+        cli_recorder: CliExecRecorderHub | None = None,
     ) -> None:
         self._dispatcher = dispatcher
         self.lock = lock if lock is not None else threading.RLock()
@@ -888,6 +908,7 @@ class _LockedDispatcher:
         self._publish_order_lock = publish_order_lock
         self._on_trunk_writes_drained = on_trunk_writes_drained
         self._current_trunk_version_fn = current_trunk_version_fn
+        self._cli_recorder = cli_recorder
 
     def _latest_session_pub_id(self) -> int:
         row = self._dispatcher.store.db.execute(
@@ -903,31 +924,47 @@ class _LockedDispatcher:
         cancel_event: threading.Event | None = None,
     ) -> RpcResponseFrame:
         subcmd, json_mode, is_help = _detect_pf_subcommand(req.argv)
+        subcmd_label = _pf_rpc_subcommand_label(req.argv, subcmd, is_help)
         is_publish = subcmd == "publish" and not is_help
-        actor = self._worker_id or self._dispatcher.session
+        actor = self._worker_id or req.worker_id or req.session_id or self._dispatcher.session
+        recorder = self._cli_recorder
+        inv = (
+            recorder.begin_invocation(
+                family=str(CliExecFamily.PF),
+                subcommand=subcmd_label,
+                worker_id=actor,
+                attempt_id=req.attempt_id,
+            )
+            if recorder is not None
+            else None
+        )
+        rec_result: CliExecResult = CliExecResult.ERROR
+        rec_exit_code: int | None = None
 
         write_op_id: str | None = None
-        if is_publish and self._write_tracker is not None:
-            write_op_id, reject_reason = self._write_tracker.begin_write(actor, "publish")
-            if write_op_id is None:
-                reason = (
-                    reject_reason
-                    or (self._freeze_reason_fn() if self._freeze_reason_fn is not None else "trunk_frozen")
-                    or "trunk_frozen"
-                )
-                msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
-                if json_mode:
-                    return RpcResponseFrame(
-                        exit_code=1,
-                        stdout=format_cli_error(msg, json_mode=True),
-                    )
-                return RpcResponseFrame(
-                    exit_code=1,
-                    stderr=f"{msg}\n",
-                )
-
         latest_published_ver: str | None = None
         try:
+            if is_publish and self._write_tracker is not None:
+                write_op_id, reject_reason = self._write_tracker.begin_write(actor, "publish")
+                if write_op_id is None:
+                    reason = (
+                        reject_reason
+                        or (self._freeze_reason_fn() if self._freeze_reason_fn is not None else "trunk_frozen")
+                        or "trunk_frozen"
+                    )
+                    msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
+                    rec_result = CliExecResult.REJECTED
+                    rec_exit_code = 1
+                    if json_mode:
+                        return RpcResponseFrame(
+                            exit_code=1,
+                            stdout=format_cli_error(msg, json_mode=True),
+                        )
+                    return RpcResponseFrame(
+                        exit_code=1,
+                        stderr=f"{msg}\n",
+                    )
+
             pub_lock_ctx: Any = (
                 self._publish_order_lock
                 if (is_publish and self._publish_order_lock is not None)
@@ -947,6 +984,8 @@ class _LockedDispatcher:
                         else "trunk_frozen"
                     ) or "trunk_frozen"
                     msg = f"pf {subcmd}: rejected because trunk is frozen ({reason})"
+                    rec_result = CliExecResult.REJECTED
+                    rec_exit_code = 1
                     if json_mode:
                         return RpcResponseFrame(
                             exit_code=1,
@@ -968,6 +1007,15 @@ class _LockedDispatcher:
                             exc_info=True,
                         )
                 resp = self._dispatcher.dispatch_request(req, cancel_event=cancel_event)
+                rec_exit_code = int(resp.exit_code)
+                if resp.cancelled or (
+                    cancel_event is not None and cancel_event.is_set() and resp.exit_code in (130, 143)
+                ):
+                    rec_result = CliExecResult.CANCELLED
+                elif resp.exit_code == 0:
+                    rec_result = CliExecResult.OK
+                else:
+                    rec_result = CliExecResult.NONZERO
                 if track_publish and resp.exit_code == 0 and self._on_trunk_publish is not None:
                     pub_row = None
                     try:
@@ -1012,6 +1060,45 @@ class _LockedDispatcher:
                             actor,
                             exc_info=True,
                         )
+            # Strictly OUTSIDE `pub_lock_ctx` and `self.lock` so recorder never waits inside trunk lock.
+            if recorder is not None and inv is not None:
+                recorder.finish_invocation(
+                    inv,
+                    result=rec_result,
+                    exit_code=rec_exit_code,
+                )
+
+
+class _CallContextActivityRecorder:
+    """Thin activity-recorder wrapper binding `scope.act_id` -> active `(logical_id, call_id)` for PF RPCs."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        worker_id: str,
+        cli_recorder: CliExecRecorderHub,
+        call_ctx: threading.local,
+    ) -> None:
+        self._inner = inner
+        self._worker_id = str(worker_id)
+        self._cli_recorder = cli_recorder
+        self._call_ctx = call_ctx
+
+    def begin_activity(self, *args: Any, **kwargs: Any) -> Any:
+        scope = self._inner.begin_activity(*args, **kwargs)
+        act_id = getattr(scope, "act_id", None)
+        lid = getattr(self._call_ctx, "logical_id", None)
+        cid = getattr(self._call_ctx, "call_id", None)
+        if act_id and lid and cid:
+            self._cli_recorder.bind_call_context(self._worker_id, str(act_id), str(lid), str(cid))
+            active_ids = getattr(self._call_ctx, "active_attempt_ids", None)
+            if isinstance(active_ids, list):
+                active_ids.append(str(act_id))
+        return scope
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class PFAnnotatedToolWorkspace:
@@ -1023,17 +1110,23 @@ class PFAnnotatedToolWorkspace:
         store: Store,
         session_id: str,
         workdir: str,
+        *,
+        worker_id: str | None = None,
+        cli_recorder: CliExecRecorderHub | None = None,
+        call_ctx: threading.local | None = None,
     ) -> None:
         self._inner = inner
         self._store = store
         self._session_id = session_id
         self._workdir = workdir
+        self._worker_id = str(worker_id or session_id)
+        self._cli_recorder = cli_recorder
         self._queries = FileQueries(store, session_id)
-        self._call_ctx = threading.local()
+        self._call_ctx = call_ctx if call_ctx is not None else threading.local()
         self.identity = {**inner.identity, "arm": "pf", "pf_session_id": session_id}
 
     def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
-        """Bind deterministic `(logical_id, call_id)` for anchoring `pf_notice_deliveries`."""
+        """Bind deterministic `(logical_id, call_id)` for anchoring `pf_notice_deliveries` and RPC evidence."""
         self._call_ctx.logical_id = logical_id
         self._call_ctx.call_id = call_id
 
@@ -1055,7 +1148,15 @@ class PFAnnotatedToolWorkspace:
             touch = self._queries.before_tool(name, arguments, root=self._workdir)
         except Exception:
             logger.debug("PF before_tool hook failed for %s", name, exc_info=True)
-        receipt = self._inner.call(name, arguments)
+        active_attempt_ids: list[str] = []
+        self._call_ctx.active_attempt_ids = active_attempt_ids
+        try:
+            receipt = self._inner.call(name, arguments)
+        finally:
+            self._call_ctx.active_attempt_ids = None
+            if self._cli_recorder is not None:
+                for act_id in active_attempt_ids:
+                    self._cli_recorder.unbind_call_context(self._worker_id, act_id)
         if isinstance(receipt, dict):
             try:
                 lid = getattr(self._call_ctx, "logical_id", None)
@@ -1468,6 +1569,7 @@ class PFRuntime:
         fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
         agent_image: str | None = None,
         enable_shared_dir: bool | None = None,
+        cli_recorder: CliExecRecorderHub | None = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
@@ -1476,6 +1578,7 @@ class PFRuntime:
         self.board = board
         self.board_rpc_dir = Path(board_rpc_dir).resolve()
         self.network_policy = network_policy
+        self._cli_recorder = cli_recorder
         self.allow_internet = bool(
             resolve_spec_allow_internet(
                 spec,
@@ -2218,12 +2321,24 @@ class PFRuntime:
                     publish_order_lock=self._publish_order_lock,
                     on_trunk_writes_drained=self._on_trunk_writes_drained,
                     current_trunk_version_fn=self.current_trunk_version,
+                    cli_recorder=self._cli_recorder,
                 )
                 self._rpc_server.register_session(session_id, dispatcher)
 
                 def _snap_cb(wid: str = worker_id) -> str:
                     return self.compaction_snapshot(wid)
 
+                call_ctx = threading.local()
+                effective_recorder: Any = (
+                    _CallContextActivityRecorder(
+                        tool_runner.recorder,
+                        worker_id=worker_id,
+                        cli_recorder=self._cli_recorder,
+                        call_ctx=call_ctx,
+                    )
+                    if self._cli_recorder is not None
+                    else tool_runner.recorder
+                )
                 base_ws = ContainerToolWorkspace(
                     ctr.container_id,
                     workdir=self.spec.workdir,
@@ -2237,7 +2352,7 @@ class PFRuntime:
                     trace_skip_prefixes=trace_skip_prefixes,
                     bash_timeout_sec=self.bash_timeout_sec,
                     fsop_timeout_sec=self.fsop_timeout_sec,
-                    activity_recorder=tool_runner.recorder,
+                    activity_recorder=effective_recorder,
                     boundary=mounted,
                     snapshot_callback=_snap_cb,
                     expose_act_id=True,
@@ -2248,6 +2363,9 @@ class PFRuntime:
                     tool_store,
                     session_id,
                     self.spec.workdir,
+                    worker_id=worker_id,
+                    cli_recorder=self._cli_recorder,
+                    call_ctx=call_ctx,
                 )
 
                 handle = PFWorkerHandle(

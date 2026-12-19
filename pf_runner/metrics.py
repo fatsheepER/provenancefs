@@ -27,6 +27,12 @@ from pf_plugins.harbor.results import VerificationResult, parse_breakdown_json, 
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
     BOARD_SCHEMA_VERSION_V2,
+    CLI_EXEC_UNCOVERED_SCOPE,
+    CLI_LEGACY_HEURISTIC_FIELDS,
+    CLI_MEASUREMENT_LEGACY_VERSION,
+    CLI_MEASUREMENT_SCHEMA_VERSION,
+    CLI_MEASUREMENT_SOURCE_HOST_RPC,
+    CLI_MEASUREMENT_SOURCE_LEGACY,
     PF_STATE_DIRNAME,
     RUN_STATE_FILENAME,
     SESSION_DB_FILENAME,
@@ -519,6 +525,7 @@ def _analyze_worker_session(
     arm: Arm,
     worker_id: str = "",
     step_index: int | None = None,
+    force_host_rpc_mode: bool = False,
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {
         "usage": SessionUsageSummary(),
@@ -653,8 +660,238 @@ def _analyze_worker_session(
         db_path,
         worker_id=worker_id or db_path.parent.name,
         step_index=step_index,
+        force_host_rpc_mode=force_host_rpc_mode,
     )
     return stats
+
+
+def _aggregate_team_cli_metrics(
+    worker_stats_by_id: Mapping[str, dict[str, Any]],
+    *,
+    expected_worker_ids: Sequence[str],
+    run_cfg: Mapping[str, Any] | None,
+    step_index: int | None = None,
+) -> dict[str, Any]:
+    """Aggregate team-level CLI execution counts/timings with coverage & legacy-mode separation.
+
+    - New runs (`host_rpc_evidence` / `pf.cli_exec.v1`): uses real host RPC execution events ONLY.
+      Missing sessions, recorder write failures, unattributed worker records, or expected/observed
+      mismatches emit structured `IntegrityWarning` items and leave uncovered totals `None`.
+    - Historical runs (`legacy_shell_receipt_heuristic` / `legacy.v0`): remains readable without
+      rewriting old runs, clearly tagged as legacy.
+    - Host RPC subcommand timings (`cli_exec_ms_by_family`) are NEVER added to `tool_exec_ms_total`.
+    """
+    cfg_is_host_rpc = (
+        isinstance(run_cfg, Mapping)
+        and run_cfg.get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
+    )
+    any_worker_host_rpc = any(
+        (ws.get("traceability") or {}).get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
+        for ws in worker_stats_by_id.values()
+    )
+    is_host_rpc = cfg_is_host_rpc or any_worker_host_rpc
+
+    if not is_host_rpc:
+        legacy_calls: dict[str, int] = {}
+        legacy_ms: dict[str, int] = {}
+        for ws in worker_stats_by_id.values():
+            tr = ws.get("traceability") or {}
+            for k, v in (tr.get("cli_calls_by_family") or {}).items():
+                legacy_calls[k] = legacy_calls.get(k, 0) + int(v)
+            for k, v in (tr.get("cli_exec_ms_by_family") or {}).items():
+                legacy_ms[k] = legacy_ms.get(k, 0) + int(v)
+        return {
+            "cli_calls_by_family": dict(sorted(legacy_calls.items())),
+            "cli_exec_ms_by_family": dict(sorted(legacy_ms.items())),
+            "cli_measurement_source": CLI_MEASUREMENT_SOURCE_LEGACY,
+            "cli_measurement_version": CLI_MEASUREMENT_LEGACY_VERSION,
+            "cli_measurement_legacy": True,
+            "cli_coverage": {
+                "status": "legacy_heuristic",
+                "complete": False,
+                "source": CLI_MEASUREMENT_SOURCE_LEGACY,
+                "version": CLI_MEASUREMENT_LEGACY_VERSION,
+                "legacy": True,
+                "legacy_heuristic_fields": list(CLI_LEGACY_HEURISTIC_FIELDS),
+                "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
+            },
+            "warnings": [],
+        }
+
+    warnings: list[IntegrityWarning] = []
+    covered_workers: list[str] = []
+    missing_workers: list[str] = []
+    degraded_workers: list[str] = []
+    mismatched_workers: list[str] = []
+    calls_by_family: dict[str, int] = {}
+    exec_ms_by_family: dict[str, int] = {}
+    result_counts_by_family: dict[str, dict[str, int]] = {}
+    total_write_failures = 0
+
+    all_expected = list(dict.fromkeys([*expected_worker_ids, *sorted(worker_stats_by_id.keys())]))
+    cfg_cov = (
+        run_cfg.get("cli_exec_coverage")
+        if isinstance(run_cfg, Mapping) and isinstance(run_cfg.get("cli_exec_coverage"), Mapping)
+        else {}
+    )
+    cfg_workers = cfg_cov.get("workers") if isinstance(cfg_cov.get("workers"), Mapping) else {}
+    hub_write_failures = int(cfg_cov.get("write_failures") or 0)
+    hub_unattributed = int(cfg_cov.get("unattributed_worker_records") or 0)
+
+    for wid in all_expected:
+        ws = worker_stats_by_id.get(wid)
+        cfg_w = cfg_workers.get(wid) if isinstance(cfg_workers.get(wid), Mapping) else {}
+        if ws is None:
+            cfg_w_expected = cfg_w.get("expected_total_count") if cfg_w else None
+            cfg_w_failures = int(cfg_w.get("write_failures") or 0) if cfg_w else 0
+            if cfg_w and cfg_w_expected == 0 and cfg_w_failures == 0:
+                # Worker never started a session DB and host RPC recorder observed 0 calls with 0 failures.
+                covered_workers.append(wid)
+                continue
+            if cfg_w_failures > 0:
+                total_write_failures += cfg_w_failures
+            missing_workers.append(wid)
+            warnings.append(
+                IntegrityWarning(
+                    code="cli_exec_missing_worker_session",
+                    message=(
+                        f"worker {wid}: session archive missing for host RPC CLI evidence; "
+                        "leaving uncovered team CLI totals null."
+                    ),
+                    expected="present",
+                    actual="missing",
+                )
+            )
+            continue
+
+        tr = ws.get("traceability") or {}
+        w_cov = tr.get("cli_coverage") if isinstance(tr.get("cli_coverage"), Mapping) else {}
+        warnings.extend(tr.get("cli_integrity_warnings") or ())
+        w_failures = int(w_cov.get("write_failures") or 0)
+        total_write_failures += w_failures
+
+        # Cross-check against persisted hub coverage snapshot (catches total SQLite write failure!).
+        cfg_w_failures = int(cfg_w.get("write_failures") or 0)
+        if cfg_w_failures > w_failures:
+            total_write_failures += cfg_w_failures - w_failures
+            warnings.append(
+                IntegrityWarning(
+                    code="cli_exec_recorder_write_failure",
+                    message=(
+                        f"worker {wid}: host CLI recorder snapshot reported {cfg_w_failures} write failure(s) "
+                        f"({cfg_w.get('last_error') or 'unknown'}); leaving uncovered team CLI totals null."
+                    ),
+                    expected="0",
+                    actual=str(cfg_w_failures),
+                )
+            )
+            if wid not in degraded_workers:
+                degraded_workers.append(wid)
+
+        if step_index is None and isinstance(cfg_w.get("expected_total_count"), int):
+            hub_expected = int(cfg_w["expected_total_count"])
+            db_observed = int(w_cov.get("observed_total_count") or 0)
+            if db_observed < hub_expected:
+                mismatched_workers.append(wid)
+                warnings.append(
+                    IntegrityWarning(
+                        code="cli_exec_missing_records",
+                        message=(
+                            f"worker {wid}: host CLI recorder expected {hub_expected} record(s) "
+                            f"but session.sqlite3 contains {db_observed}; leaving uncovered team CLI totals null."
+                        ),
+                        expected=str(hub_expected),
+                        actual=str(db_observed),
+                    )
+                )
+
+        if tr.get("cli_measurement_source") != CLI_MEASUREMENT_SOURCE_HOST_RPC or not w_cov.get("complete"):
+            if w_cov.get("status") == "missing":
+                if wid not in missing_workers:
+                    missing_workers.append(wid)
+            else:
+                if wid not in degraded_workers:
+                    degraded_workers.append(wid)
+            continue
+
+        if wid not in degraded_workers and wid not in mismatched_workers:
+            covered_workers.append(wid)
+
+        for k, v in (tr.get("cli_calls_by_family") or {}).items():
+            calls_by_family[k] = calls_by_family.get(k, 0) + int(v)
+        for k, v in (tr.get("cli_exec_ms_by_family") or {}).items():
+            exec_ms_by_family[k] = exec_ms_by_family.get(k, 0) + int(v)
+        for fam, res_map in (w_cov.get("result_counts_by_family") or {}).items():
+            if isinstance(res_map, Mapping):
+                dst = result_counts_by_family.setdefault(str(fam), {})
+                for rk, rv in res_map.items():
+                    dst[str(rk)] = dst.get(str(rk), 0) + int(rv)
+
+    effective_write_failures = max(total_write_failures, hub_write_failures)
+    if effective_write_failures > 0 and not any(w.code == "cli_exec_recorder_write_failure" for w in warnings):
+        warnings.append(
+            IntegrityWarning(
+                code="cli_exec_recorder_write_failure",
+                message=(
+                    f"host CLI execution recorder reported {effective_write_failures} write failure(s); "
+                    "leaving uncovered team CLI totals null."
+                ),
+                expected="0",
+                actual=str(effective_write_failures),
+            )
+        )
+    if hub_unattributed > 0:
+        warnings.append(
+            IntegrityWarning(
+                code="cli_exec_unattributed_worker_records",
+                message=(
+                    f"host CLI execution recorder observed {hub_unattributed} RPC(s) with unregistered worker_id; "
+                    "leaving uncovered team CLI totals null."
+                ),
+                expected="0",
+                actual=str(hub_unattributed),
+            )
+        )
+
+    coverage_complete = (
+        not missing_workers
+        and not degraded_workers
+        and not mismatched_workers
+        and effective_write_failures == 0
+        and hub_unattributed == 0
+    )
+    status_label = (
+        "covered"
+        if coverage_complete
+        else ("missing" if (missing_workers and not covered_workers) else "degraded")
+    )
+    return {
+        "cli_calls_by_family": dict(sorted(calls_by_family.items())) if coverage_complete else None,
+        "cli_exec_ms_by_family": dict(sorted(exec_ms_by_family.items())) if coverage_complete else None,
+        "cli_measurement_source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
+        "cli_measurement_version": CLI_MEASUREMENT_SCHEMA_VERSION,
+        "cli_measurement_legacy": False,
+        "cli_coverage": {
+            "status": status_label,
+            "complete": coverage_complete,
+            "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
+            "version": CLI_MEASUREMENT_SCHEMA_VERSION,
+            "legacy": False,
+            "expected_workers": sorted(set(expected_worker_ids)),
+            "covered_workers": sorted(set(covered_workers)),
+            "missing_workers": sorted(set(missing_workers)),
+            "degraded_workers": sorted(set(degraded_workers)),
+            "mismatched_workers": sorted(set(mismatched_workers)),
+            "write_failures": effective_write_failures,
+            "unattributed_worker_records": hub_unattributed,
+            "result_counts_by_family": {
+                k: dict(sorted(v.items())) for k, v in sorted(result_counts_by_family.items())
+            },
+            "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
+            "subcommand_timing_excluded_from_tool_exec_ms_total": True,
+        },
+        "warnings": warnings,
+    }
 
 
 def _opt_str_field(cfg: dict[str, Any] | None, key: str) -> str | None:
@@ -786,6 +1023,11 @@ def collect_step_accounting(
     double-counting across crashes or `--resume`, and unknown usage/cost remains `None`.
     """
     root = Path(run_dir).resolve()
+    run_cfg = load_run_config(root)
+    cfg_is_host_rpc = (
+        isinstance(run_cfg, dict)
+        and run_cfg.get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
+    )
     worker_sessions = _collect_worker_session_dirs(root)
     worker_stats_by_id: dict[str, dict[str, Any]] = {}
 
@@ -836,11 +1078,15 @@ def collect_step_accounting(
     git_conflicts_from_receipts = 0
     tool_calls_by_name: dict[str, int] = {}
     tool_exec_ms_by_name: dict[str, int] = {}
-    cli_calls_by_family: dict[str, int] = {}
-    cli_exec_ms_by_family: dict[str, int] = {}
 
     for wid, db_path in worker_sessions:
-        ws = _analyze_worker_session(db_path, arm=arm, worker_id=wid, step_index=step_index)
+        ws = _analyze_worker_session(
+            db_path,
+            arm=arm,
+            worker_id=wid,
+            step_index=step_index,
+            force_host_rpc_mode=cfg_is_host_rpc,
+        )
         worker_stats_by_id[wid] = ws
         u: SessionUsageSummary = ws["usage"]
         tr: dict[str, Any] = ws["traceability"]
@@ -902,10 +1148,13 @@ def collect_step_accounting(
             tool_calls_by_name[k] = tool_calls_by_name.get(k, 0) + int(v)
         for k, v in (tr.get("tool_exec_ms_by_name") or {}).items():
             tool_exec_ms_by_name[k] = tool_exec_ms_by_name.get(k, 0) + int(v)
-        for k, v in (tr.get("cli_calls_by_family") or {}).items():
-            cli_calls_by_family[k] = cli_calls_by_family.get(k, 0) + int(v)
-        for k, v in (tr.get("cli_exec_ms_by_family") or {}).items():
-            cli_exec_ms_by_family[k] = cli_exec_ms_by_family.get(k, 0) + int(v)
+
+    step_cli = _aggregate_team_cli_metrics(
+        worker_stats_by_id,
+        expected_worker_ids=expected_worker_ids,
+        run_cfg=run_cfg,
+        step_index=step_index,
+    )
 
     present_worker_ids = set(worker_stats_by_id.keys())
     all_expected_sessions_present = (
@@ -1080,8 +1329,12 @@ def collect_step_accounting(
         "tool_exec_ms_total": sum(tool_exec_ms_by_name.values()),
         "tool_calls_by_name": dict(sorted(tool_calls_by_name.items())),
         "tool_exec_ms_by_name": dict(sorted(tool_exec_ms_by_name.items())),
-        "cli_calls_by_family": dict(sorted(cli_calls_by_family.items())),
-        "cli_exec_ms_by_family": dict(sorted(cli_exec_ms_by_family.items())),
+        "cli_calls_by_family": step_cli["cli_calls_by_family"],
+        "cli_exec_ms_by_family": step_cli["cli_exec_ms_by_family"],
+        "cli_measurement_source": step_cli["cli_measurement_source"],
+        "cli_measurement_version": step_cli["cli_measurement_version"],
+        "cli_measurement_legacy": step_cli["cli_measurement_legacy"],
+        "cli_coverage": step_cli["cli_coverage"],
         "compaction_tier1_count": comp_t1,
         "compaction_tier2_count": comp_t2,
     }
@@ -1302,16 +1555,23 @@ def collect_summary_metrics(
 
     tool_calls_by_name: dict[str, int] = {}
     tool_exec_ms_by_name: dict[str, int] = {}
-    cli_calls_by_family: dict[str, int] = {}
-    cli_exec_ms_by_family: dict[str, int] = {}
     all_cli_invocations: list[dict[str, Any]] = []
     receipt_pf_context_index: dict[tuple[str, str, str], str] = {}
     session_archives_meta: list[dict[str, Any]] = []
 
+    cfg_is_host_rpc = (
+        isinstance(run_cfg, dict)
+        and run_cfg.get("cli_measurement_source") == CLI_MEASUREMENT_SOURCE_HOST_RPC
+    )
     worker_sessions = _collect_worker_session_dirs(root)
     worker_stats_by_id: dict[str, dict[str, Any]] = {}
     for wid, db_path in worker_sessions:
-        ws = _analyze_worker_session(db_path, arm=state.arm, worker_id=wid)
+        ws = _analyze_worker_session(
+            db_path,
+            arm=state.arm,
+            worker_id=wid,
+            force_host_rpc_mode=cfg_is_host_rpc,
+        )
         worker_stats_by_id[wid] = ws
         u: SessionUsageSummary = ws["usage"]
         tr: dict[str, Any] = ws["traceability"]
@@ -1395,10 +1655,6 @@ def collect_summary_metrics(
             tool_calls_by_name[k] = tool_calls_by_name.get(k, 0) + int(v)
         for k, v in (tr.get("tool_exec_ms_by_name") or {}).items():
             tool_exec_ms_by_name[k] = tool_exec_ms_by_name.get(k, 0) + int(v)
-        for k, v in (tr.get("cli_calls_by_family") or {}).items():
-            cli_calls_by_family[k] = cli_calls_by_family.get(k, 0) + int(v)
-        for k, v in (tr.get("cli_exec_ms_by_family") or {}).items():
-            cli_exec_ms_by_family[k] = cli_exec_ms_by_family.get(k, 0) + int(v)
         all_cli_invocations.extend(tr.get("cli_invocations") or ())
         receipt_pf_context_index.update(tr.get("pf_context_index") or {})
         session_archives_meta.append(
@@ -1431,6 +1687,13 @@ def collect_summary_metrics(
         len(present_worker_ids) >= state.workers_count
         and all(wid in present_worker_ids for wid in expected_worker_ids)
     )
+    team_cli = _aggregate_team_cli_metrics(
+        worker_stats_by_id,
+        expected_worker_ids=expected_worker_ids,
+        run_cfg=run_cfg,
+        step_index=None,
+    )
+    worker_warnings.extend(team_cli["warnings"])
 
     # Team-level deduplicated token & billing completeness (TB4-R3-1.1 §2.2–2.3)
     exact_sum = retained_in + retained_out + comp_tokens + failed_exact_in + failed_exact_out
@@ -1804,8 +2067,12 @@ def collect_summary_metrics(
         tool_exec_ms_total=sum(tool_exec_ms_by_name.values()),
         tool_calls_by_name=dict(sorted(tool_calls_by_name.items())),
         tool_exec_ms_by_name=dict(sorted(tool_exec_ms_by_name.items())),
-        cli_calls_by_family=dict(sorted(cli_calls_by_family.items())),
-        cli_exec_ms_by_family=dict(sorted(cli_exec_ms_by_family.items())),
+        cli_calls_by_family=team_cli["cli_calls_by_family"],
+        cli_exec_ms_by_family=team_cli["cli_exec_ms_by_family"],
+        cli_measurement_source=team_cli["cli_measurement_source"],
+        cli_measurement_version=team_cli["cli_measurement_version"],
+        cli_measurement_legacy=team_cli["cli_measurement_legacy"],
+        cli_coverage=team_cli["cli_coverage"],
         pf_trace_overhead_ms=pf_trace_overhead_ms if state.arm == Arm.PF else None,
         retry_counts_by_code=dict(sorted(retry_counts_by_code.items())),
         rate_limit_429_count=rate_limit_429_count,
@@ -1917,6 +2184,10 @@ def collect_summary_metrics(
             )
             and attempts_total > 0
         ),
+        "cli_measurement_source": team_cli["cli_measurement_source"],
+        "cli_measurement_version": team_cli["cli_measurement_version"],
+        "cli_measurement_legacy": team_cli["cli_measurement_legacy"],
+        "cli_coverage": team_cli["cli_coverage"],
         "cli_invocations": all_cli_invocations,
         "board_anchors": {
             "present": bool(board_trace.get("present")),

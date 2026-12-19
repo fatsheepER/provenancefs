@@ -40,6 +40,23 @@ BOARD_SCHEMA_VERSION_V2 = "pf.board.v2"
 BOARD_PROTOCOL_ENV = "PF_BOARD_PROTOCOL"
 RECOVERY_TAX_SCHEMA_VERSION = "pf.recovery_tax.v1"
 CHAIN_STATE_SCHEMA_VERSION = "pf.chain_state.v1"
+CLI_MEASUREMENT_SCHEMA_VERSION = "pf.cli_exec.v1"
+CLI_MEASUREMENT_LEGACY_VERSION = "legacy.v0"
+CLI_MEASUREMENT_SOURCE_HOST_RPC = "host_rpc_evidence"
+CLI_MEASUREMENT_SOURCE_LEGACY = "legacy_shell_receipt_heuristic"
+CLI_EXEC_EVENT_KIND = "cli_rpc_exec"
+CLI_EXEC_META_EVENT_KIND = "cli_exec_meta"
+CLI_EXEC_UNCOVERED_SCOPE: tuple[str, ...] = (
+    "native_binary_bypassing_shim",
+    "client_local_fast_path",
+    "pre_rpc_connect_failure",
+    "host_internal_dispatch",
+)
+CLI_LEGACY_HEURISTIC_FIELDS: tuple[str, ...] = (
+    "cli_error",
+    "exit_code_masked",
+    "duration_attributed",
+)
 
 RUN_STATE_FILENAME = "run_state.json"
 RUN_CONFIG_FILENAME = "run_config.json"
@@ -148,6 +165,25 @@ class Arm(StrEnum):
 
     GIT = "git"
     PF = "pf"
+
+
+class CliExecFamily(StrEnum):
+    """Managed host RPC CLI families covered by execution evidence."""
+
+    BOARD = "board"
+    GIT = "git"
+    PF = "pf"
+
+
+class CliExecResult(StrEnum):
+    """Objective completion classification for a host-received managed CLI RPC."""
+
+    OK = "ok"
+    NONZERO = "nonzero"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    ERROR = "error"
+    NO_RESPONSE = "no_response"
 
 
 class RunMode(StrEnum):
@@ -1046,8 +1082,12 @@ class CostTimingMetrics:
     tool_exec_ms_total: int = 0
     tool_calls_by_name: dict[str, int] = field(default_factory=dict)
     tool_exec_ms_by_name: dict[str, int] = field(default_factory=dict)
-    cli_calls_by_family: dict[str, int] = field(default_factory=dict)
-    cli_exec_ms_by_family: dict[str, int] = field(default_factory=dict)
+    cli_calls_by_family: dict[str, int] | None = field(default_factory=dict)
+    cli_exec_ms_by_family: dict[str, int] | None = field(default_factory=dict)
+    cli_measurement_source: str | None = None
+    cli_measurement_version: str | None = None
+    cli_measurement_legacy: bool = False
+    cli_coverage: dict[str, Any] = field(default_factory=dict)
     pf_trace_overhead_ms: int | None = None
     retry_counts_by_code: dict[str, int] = field(default_factory=dict)
     rate_limit_429_count: int = 0
@@ -1119,8 +1159,16 @@ class CostTimingMetrics:
             "tool_exec_ms_total": self.tool_exec_ms_total,
             "tool_calls_by_name": dict(self.tool_calls_by_name),
             "tool_exec_ms_by_name": dict(self.tool_exec_ms_by_name),
-            "cli_calls_by_family": dict(self.cli_calls_by_family),
-            "cli_exec_ms_by_family": dict(self.cli_exec_ms_by_family),
+            "cli_calls_by_family": (
+                dict(self.cli_calls_by_family) if self.cli_calls_by_family is not None else None
+            ),
+            "cli_exec_ms_by_family": (
+                dict(self.cli_exec_ms_by_family) if self.cli_exec_ms_by_family is not None else None
+            ),
+            "cli_measurement_source": self.cli_measurement_source,
+            "cli_measurement_version": self.cli_measurement_version,
+            "cli_measurement_legacy": self.cli_measurement_legacy,
+            "cli_coverage": dict(self.cli_coverage),
             "pf_trace_overhead_ms": self.pf_trace_overhead_ms,
             "retry_counts_by_code": dict(self.retry_counts_by_code),
             "rate_limit_429_count": self.rate_limit_429_count,
@@ -1194,8 +1242,20 @@ class CostTimingMetrics:
             tool_exec_ms_total=int(data.get("tool_exec_ms_total", 0)),
             tool_calls_by_name={str(k): int(v) for k, v in (data.get("tool_calls_by_name") or {}).items()},
             tool_exec_ms_by_name={str(k): int(v) for k, v in (data.get("tool_exec_ms_by_name") or {}).items()},
-            cli_calls_by_family={str(k): int(v) for k, v in (data.get("cli_calls_by_family") or {}).items()},
-            cli_exec_ms_by_family={str(k): int(v) for k, v in (data.get("cli_exec_ms_by_family") or {}).items()},
+            cli_calls_by_family=(
+                None
+                if ("cli_calls_by_family" in data and data["cli_calls_by_family"] is None)
+                else {str(k): int(v) for k, v in (data.get("cli_calls_by_family") or {}).items()}
+            ),
+            cli_exec_ms_by_family=(
+                None
+                if ("cli_exec_ms_by_family" in data and data["cli_exec_ms_by_family"] is None)
+                else {str(k): int(v) for k, v in (data.get("cli_exec_ms_by_family") or {}).items()}
+            ),
+            cli_measurement_source=data.get("cli_measurement_source"),
+            cli_measurement_version=data.get("cli_measurement_version"),
+            cli_measurement_legacy=bool(data.get("cli_measurement_legacy", False)),
+            cli_coverage=dict(data.get("cli_coverage") or {}),
             pf_trace_overhead_ms=_opt_int(data.get("pf_trace_overhead_ms")),
             retry_counts_by_code={str(k): int(v) for k, v in (data.get("retry_counts_by_code") or {}).items()},
             rate_limit_429_count=int(data.get("rate_limit_429_count", 0)),

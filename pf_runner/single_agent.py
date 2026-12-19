@@ -85,6 +85,8 @@ from pf_runner.compaction import (
     truncate_head_tail,
 )
 from pf_runner.contracts import (
+    CLI_MEASUREMENT_SCHEMA_VERSION,
+    CLI_MEASUREMENT_SOURCE_HOST_RPC,
     DEFAULT_COMPACT_TAIL_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_RUNNER_NETWORK_POLICY,
@@ -123,6 +125,7 @@ from pf_runner.git_runtime import (
     GIT_RPC_SOCK,
     GIT_SHIM_MARKER,
     GIT_STATE_DIRNAME,
+    GitContextToolWorkspace,
     GitRpcServer,
     _chown_container_paths_best_effort,
     _chown_worktree_owner_best_effort,
@@ -133,7 +136,7 @@ from pf_runner.git_runtime import (
     apply_single_git_step_workdir,
     inspect_image_default_path,
 )
-from pf_runner.host_archive import summarize_session_usage
+from pf_runner.host_archive import CliExecRecorderHub, summarize_session_usage
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -167,6 +170,7 @@ from pf_runner.orchestrator import (
 )
 from pf_runner.pf_runtime import (
     PFAnnotatedToolWorkspace,
+    _CallContextActivityRecorder,
     _chown_root_owned_best_effort,
     _LockedDispatcher,
     _short_control_sock_path,
@@ -889,6 +893,7 @@ class _SingleAgentRunner:
         self._cancel_event = threading.Event()
         self._stop_reason: PauseReason | None = None
         self._signal_stop_requested = False
+        self._cli_recorder: CliExecRecorderHub | None = None
 
         self._worker_snapshot = WorkerStateSnapshot(
             worker_id=self.worker_id,
@@ -1147,6 +1152,10 @@ class _SingleAgentRunner:
                 if self._last_resume_wall_timeout_sec is not None
                 else max(1, int(math.ceil(float(self.config.wall_timeout_sec))))
             )
+        if self._cli_recorder is not None:
+            cfg_payload["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_HOST_RPC
+            cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
+            cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -1707,6 +1716,21 @@ class _SingleAgentRunner:
         # Resources tracked for guaranteed zero-leak teardown.
         pf_rpc_server: PFRpcServer | None = None
         git_rpc_server: GitRpcServer | None = None
+        has_host_rpc = self.config.arm == Arm.PF or not self.config.use_local_workspace
+        if has_host_rpc:
+            init_cli_step = (
+                selected_steps[0].index
+                if (self._is_multi_step_chain and selected_steps)
+                else self._resolve_active_step_index()
+            )
+            self._cli_recorder = CliExecRecorderHub(
+                run_dir=self.run_dir,
+                run_id=self.config.run_id,
+                worker_ids=(self.worker_id,),
+                step_index=init_cli_step,
+            )
+        else:
+            self._cli_recorder = None
         mounted: MountedSession | None = None
         tool_store: Store | None = None
         rpc_store: Store | None = None
@@ -1998,6 +2022,8 @@ class _SingleAgentRunner:
                         PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
+                        worker_id=self.worker_id,
+                        cli_recorder=self._cli_recorder,
                     )
                     pf_rpc_lock = dispatcher.lock
                     pf_rpc_server.register_session(self.session_id, dispatcher)
@@ -2019,6 +2045,17 @@ class _SingleAgentRunner:
                             PF_RPC_SOCK_ENV: rpc_sock_env_val,
                             PF_WORKSPACE_ROOT_ENV: str(mountpoint),
                         }
+                        call_ctx_local = threading.local()
+                        eff_rec_local: Any = (
+                            _CallContextActivityRecorder(
+                                tool_runner.recorder,
+                                worker_id=self.worker_id,
+                                cli_recorder=self._cli_recorder,
+                                call_ctx=call_ctx_local,
+                            )
+                            if self._cli_recorder is not None
+                            else tool_runner.recorder
+                        )
                         base_ws: Any = LocalToolWorkspace(
                             mountpoint,
                             fsop_bin=bin_dir / "pf-fsop",
@@ -2028,13 +2065,21 @@ class _SingleAgentRunner:
                             trace_skip_prefixes=trace_skip_prefixes,
                             bash_timeout_sec=self.config.bash_timeout_sec,
                             fsop_timeout_sec=self.config.fsop_timeout_sec,
-                            activity_recorder=tool_runner.recorder,
+                            activity_recorder=eff_rec_local,
                             boundary=mounted,
                             snapshot_callback=_pf_snap_local,
                             expose_act_id=True,
                             extra_env=local_env,
                         )
-                        workspace = PFAnnotatedToolWorkspace(base_ws, tool_store, self.session_id, str(mountpoint))
+                        workspace = PFAnnotatedToolWorkspace(
+                            base_ws,
+                            tool_store,
+                            self.session_id,
+                            str(mountpoint),
+                            worker_id=self.worker_id,
+                            cli_recorder=self._cli_recorder,
+                            call_ctx=call_ctx_local,
+                        )
                 else:
                     assert agent_image is not None
                     ac_mounts = seed_info.anti_cheat_mounts if seed_info is not None else ()
@@ -2198,6 +2243,8 @@ class _SingleAgentRunner:
                         PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
+                        worker_id=self.worker_id,
+                        cli_recorder=self._cli_recorder,
                     )
                     pf_rpc_lock = dispatcher.lock
                     pf_rpc_server.register_session(self.session_id, dispatcher)
@@ -2212,6 +2259,17 @@ class _SingleAgentRunner:
                     if self._workspace_override is not None:
                         workspace = self._workspace_override
                     else:
+                        call_ctx_docker = threading.local()
+                        eff_rec_docker: Any = (
+                            _CallContextActivityRecorder(
+                                tool_runner.recorder,
+                                worker_id=self.worker_id,
+                                cli_recorder=self._cli_recorder,
+                                call_ctx=call_ctx_docker,
+                            )
+                            if self._cli_recorder is not None
+                            else tool_runner.recorder
+                        )
                         base_ws = ContainerToolWorkspace(
                             container.container_id,
                             workdir=self.spec.workdir,
@@ -2225,7 +2283,7 @@ class _SingleAgentRunner:
                             trace_skip_prefixes=trace_skip_prefixes,
                             bash_timeout_sec=self.config.bash_timeout_sec,
                             fsop_timeout_sec=self.config.fsop_timeout_sec,
-                            activity_recorder=tool_runner.recorder,
+                            activity_recorder=eff_rec_docker,
                             boundary=mounted,
                             snapshot_callback=_pf_snap_docker,
                             expose_act_id=True,
@@ -2236,6 +2294,9 @@ class _SingleAgentRunner:
                             tool_store,
                             self.session_id,
                             self.spec.workdir,
+                            worker_id=self.worker_id,
+                            cli_recorder=self._cli_recorder,
+                            call_ctx=call_ctx_docker,
                         )
 
                 active_export_root = mountpoint
@@ -2328,6 +2389,7 @@ class _SingleAgentRunner:
                         worktrees_repo_dir=worktrees_repo_dir,
                         run_dir=self.run_dir,
                         socket_mode=0o666,
+                        cli_recorder=self._cli_recorder,
                     ).start()
                     git_rpc_server.register_worker(self.worker_id, wt_dir)
 
@@ -2489,7 +2551,7 @@ class _SingleAgentRunner:
                     if self._workspace_override is not None:
                         workspace = self._workspace_override
                     else:
-                        workspace = ContainerToolWorkspace(
+                        base_git_ws = ContainerToolWorkspace(
                             container.container_id,
                             workdir=self.spec.workdir,
                             user=effective_user,
@@ -2501,6 +2563,15 @@ class _SingleAgentRunner:
                             fsop_timeout_sec=self.config.fsop_timeout_sec,
                             snapshot_callback=_git_snap,
                             allowed_bind_mounts=tuple(m.target for m in ac_mounts),
+                        )
+                        workspace = (
+                            GitContextToolWorkspace(
+                                base_git_ws,
+                                worker_id=self.worker_id,
+                                cli_recorder=self._cli_recorder,
+                            )
+                            if self._cli_recorder is not None
+                            else base_git_ws
                         )
 
             if self.config.on_workspace_ready is not None:
@@ -2629,6 +2700,9 @@ class _SingleAgentRunner:
                     with contextlib.suppress(Exception):
                         git_rpc_server.close()
                     git_rpc_server = None
+                if self._cli_recorder is not None:
+                    with contextlib.suppress(Exception):
+                        self._cli_recorder.close()
 
                 _cleanup_at_base_containers()
                 _reclaim_and_remove_agent_container()
@@ -2847,6 +2921,8 @@ class _SingleAgentRunner:
                         self._active_step_index = step.index
                         self._active_step_name = step.name
                         self._completed_steps = len(step_results)
+                        if self._cli_recorder is not None:
+                            self._cli_recorder.set_step_index(step.index)
 
                         cs_step = self._chain_state.get_step(step.index)
                         saved_lifecycle = str(cs_step.get("lifecycle") or "")
@@ -3250,6 +3326,9 @@ class _SingleAgentRunner:
                         wm_start = cs_now.get("watermarks_start") if isinstance(cs_now, dict) else None
                         wm_end = cs_now.get("watermarks_end") if isinstance(cs_now, dict) else None
                         verifier_dur_ms = int(step_ver.duration_ms) if step_ver is not None else 0
+                        if self._cli_recorder is not None:
+                            with contextlib.suppress(Exception):
+                                self._cli_recorder.flush()
                         acc = collect_step_accounting(
                             self.run_dir,
                             arm=self.config.arm,
@@ -3402,6 +3481,9 @@ class _SingleAgentRunner:
                     with contextlib.suppress(Exception):
                         git_rpc_server.close()
                     git_rpc_server = None
+                if self._cli_recorder is not None:
+                    with contextlib.suppress(Exception):
+                        self._cli_recorder.close()
 
                 _cleanup_at_base_containers()
                 _reclaim_and_remove_agent_container()
@@ -3531,6 +3613,9 @@ class _SingleAgentRunner:
             if git_rpc_server is not None:
                 with contextlib.suppress(Exception):
                     git_rpc_server.close()
+            if self._cli_recorder is not None:
+                with contextlib.suppress(Exception):
+                    self._cli_recorder.close()
             _cleanup_at_base_containers()
             _reclaim_and_remove_agent_container()
             if mounted is not None:

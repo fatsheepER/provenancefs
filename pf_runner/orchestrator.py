@@ -69,6 +69,8 @@ from pf_runner.board import (
 from pf_runner.compaction import truncate_head_tail
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
+    CLI_MEASUREMENT_SCHEMA_VERSION,
+    CLI_MEASUREMENT_SOURCE_HOST_RPC,
     DEFAULT_COMPACT_TAIL_TOKENS,
     DEFAULT_MAX_ALL_WAITING_NUDGES,
     DEFAULT_MAX_TOTAL_TOKENS,
@@ -110,7 +112,12 @@ from pf_runner.free_board import (
     render_team_updates,
 )
 from pf_runner.git_runtime import GitRuntime, _clean_git_env
-from pf_runner.host_archive import last_turn_delivery, summarize_session_usage
+from pf_runner.host_archive import (
+    CliExecRecorderHub,
+    has_saved_session_checkpoint,
+    last_turn_delivery,
+    summarize_session_usage,
+)
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -1438,6 +1445,7 @@ class MultiWorkerOrchestrator:
         )
         self._board: BoardService | FreeCollabBoardService | None = None
         self._board_rpc: BoardRpcServer | PerWorkerBoardRpcPool | None = None
+        self._cli_recorder: CliExecRecorderHub | None = None
         self._cached_free_board_meta: dict[str, Any] | None = None
         self._cached_free_board_step_name: str | None = None
         self._resumed_step_index: int | None = None
@@ -2150,6 +2158,10 @@ class MultiWorkerOrchestrator:
                 if self._last_resume_wall_timeout_sec is not None
                 else self.config.wall_timeout_sec
             )
+        if self._cli_recorder is not None:
+            cfg_payload["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_HOST_RPC
+            cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
+            cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -3147,7 +3159,7 @@ class MultiWorkerOrchestrator:
         if is_continuation_step:
             expected_task_id = f"step:{step_spec.index}:{step_spec.name}" if step_spec is not None else None
             already_received_step_prompt = False
-            if resuming_active_step and session_db.is_file() and session_db.stat().st_size > 0:
+            if resuming_active_step and has_saved_session_checkpoint(session_db):
                 saved_tid = _read_saved_session_task_id(session_db)
                 has_acked_open = bool(step_opened_seq > 0 and board.has_acked_event(worker_id, step_opened_seq))
                 has_saved_tid = bool(expected_task_id is not None and saved_tid == expected_task_id)
@@ -3169,7 +3181,7 @@ class MultiWorkerOrchestrator:
                 prompt_sent = True
                 step_prompt_pending = True
         else:
-            has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
+            has_saved_session = self.config.resume and has_saved_session_checkpoint(session_db)
             saved_session_phase = _read_saved_session_phase(session_db) if has_saved_session else None
             has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
             prompt_sent = has_saved_session
@@ -3858,7 +3870,7 @@ class MultiWorkerOrchestrator:
         with self._lock:
             self._guarded_workspaces[worker_id] = guarded_ws
 
-        has_saved_session = self.config.resume and session_db.is_file() and session_db.stat().st_size > 0
+        has_saved_session = self.config.resume and has_saved_session_checkpoint(session_db)
         saved_session_phase = _read_saved_session_phase(session_db) if has_saved_session else None
         has_unfinished_saved_session = has_saved_session and saved_session_phase != "complete"
         prompt_sent = has_saved_session
@@ -4479,6 +4491,9 @@ class MultiWorkerOrchestrator:
                 self._runtime.close()
             with contextlib.suppress(Exception):
                 self._runtime.checkpoint_state()
+        if self._cli_recorder is not None:
+            with contextlib.suppress(Exception):
+                self._cli_recorder.close()
         if self.config.arm == Arm.PF:
             _checkpoint_sqlite_wal(self.run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
         for wid in self.worker_ids:
@@ -4732,6 +4747,9 @@ class MultiWorkerOrchestrator:
                     self._merge_warnings([warn])
                     wm_start = cs_entry.get("watermarks_start") if isinstance(cs_entry, dict) else None
                     wm_end = cs_entry.get("watermarks_end") if isinstance(cs_entry, dict) else None
+                    if self._cli_recorder is not None:
+                        with contextlib.suppress(Exception):
+                            self._cli_recorder.flush()
                     acc = collect_step_accounting(
                         self.run_dir,
                         arm=self.config.arm,
@@ -4882,6 +4900,9 @@ class MultiWorkerOrchestrator:
         wm_start = cs_latest.get("watermarks_start") if isinstance(cs_latest, dict) else None
         wm_end = cs_latest.get("watermarks_end") if isinstance(cs_latest, dict) else None
         verifier_dur_ms = int(verification.duration_ms) if verification is not None else 0
+        if self._cli_recorder is not None:
+            with contextlib.suppress(Exception):
+                self._cli_recorder.flush()
         acc = collect_step_accounting(
             self.run_dir,
             arm=self.config.arm,
@@ -5066,6 +5087,8 @@ class MultiWorkerOrchestrator:
                     continue
 
                 self._multi_step_active_step = step
+                if self._cli_recorder is not None:
+                    self._cli_recorder.set_step_index(step.index)
                 is_continuation_step = step_pos > 0
                 has_potential_next_step = (step_pos + 1) < len(selected_steps)
                 prior_revealed = tuple(
@@ -5665,6 +5688,8 @@ class MultiWorkerOrchestrator:
                     self._sync_runtime_idle(wid)
 
                 self._multi_step_active_step = next_step
+                if self._cli_recorder is not None:
+                    self._cli_recorder.set_step_index(next_step.index)
                 self._segment_start_mono = time.monotonic()
                 self._set_step_phase(
                     StepPhase.RUNNING,
@@ -6071,6 +6096,22 @@ class MultiWorkerOrchestrator:
                 **board_open_kwargs,
             )
 
+            cli_init_step = (
+                self._multi_step_active_step.index
+                if self._multi_step_active_step is not None
+                else (
+                    self.config.step_index
+                    if self.config.step_index is not None
+                    else self._resumed_step_index
+                )
+            )
+            self._cli_recorder = CliExecRecorderHub(
+                run_dir=self.run_dir,
+                run_id=self.config.run_id,
+                worker_ids=self.worker_ids,
+                step_index=cli_init_step,
+            )
+
             if isinstance(self._board, FreeCollabBoardService):
                 self._effective_protocol = BoardProtocol.FREE_COLLAB
                 self._effective_mode = RunMode.FREE_COLLAB
@@ -6079,6 +6120,7 @@ class MultiWorkerOrchestrator:
                     board_rpc_dir,
                     self.worker_ids,
                     socket_mode=0o666,
+                    cli_recorder=self._cli_recorder,
                 ).start()
                 # Restore persisted member logical states on `--resume` (never blindly overwrite READY/ISOLATED).
                 for wid in self.worker_ids:
@@ -6102,7 +6144,12 @@ class MultiWorkerOrchestrator:
                 self._effective_protocol = BoardProtocol.CLAIM_BOARD
                 self._effective_mode = RunMode.TRACK_A
                 self._board.register_integration_unlock_listener(self._on_integration_unlocked)
-                self._board_rpc = BoardRpcServer(self._board, board_rpc_sock, socket_mode=0o666).start()
+                self._board_rpc = BoardRpcServer(
+                    self._board,
+                    board_rpc_sock,
+                    socket_mode=0o666,
+                    cli_recorder=self._cli_recorder,
+                ).start()
 
                 # Recover any orphan `in_progress` tasks (e.g. `--resume` with fewer workers or prior
                 # ungraceful crash) and ensure `[INTEGRATION]` is unlocked if all normal tasks are closed.
@@ -6149,34 +6196,40 @@ class MultiWorkerOrchestrator:
 
             # 3. Start arm runtime (`GitRuntime` or `PFRuntime`).
             if self.config.arm == Arm.GIT:
-                self._runtime = GitRuntime(
-                    run_dir=self.run_dir,
-                    run_id=self.config.run_id,
-                    spec=self.spec,
-                    adapter=self.adapter,
-                    board=self._board,
-                    board_rpc_dir=board_rpc_dir,
-                    allow_internet=self._network.agent_allow_internet,
-                    host_user_fallback=self.config.host_user_fallback,
-                    native_bin_dir=self.config.native_bin_dir,
-                    bash_timeout_sec=self.config.bash_timeout_sec,
-                    fsop_timeout_sec=self.config.fsop_timeout_sec,
-                )
+                git_rt_kwargs: dict[str, Any] = {
+                    "run_dir": self.run_dir,
+                    "run_id": self.config.run_id,
+                    "spec": self.spec,
+                    "adapter": self.adapter,
+                    "board": self._board,
+                    "board_rpc_dir": board_rpc_dir,
+                    "allow_internet": self._network.agent_allow_internet,
+                    "host_user_fallback": self.config.host_user_fallback,
+                    "native_bin_dir": self.config.native_bin_dir,
+                    "bash_timeout_sec": self.config.bash_timeout_sec,
+                    "fsop_timeout_sec": self.config.fsop_timeout_sec,
+                }
+                if _callable_accepts_kwarg(GitRuntime.__init__, "cli_recorder"):
+                    git_rt_kwargs["cli_recorder"] = self._cli_recorder
+                self._runtime = GitRuntime(**git_rt_kwargs)
             else:
-                self._runtime = PFRuntime(
-                    run_dir=self.run_dir,
-                    run_id=self.config.run_id,
-                    spec=self.spec,
-                    adapter=self.adapter,
-                    board=self._board,
-                    board_rpc_dir=board_rpc_dir,
-                    allow_internet=self._network.agent_allow_internet,
-                    host_user_fallback=self.config.host_user_fallback,
-                    host_task_policy_path=self.config.host_task_policy_path,
-                    native_bin_dir=self.config.native_bin_dir,
-                    bash_timeout_sec=self.config.bash_timeout_sec,
-                    fsop_timeout_sec=self.config.fsop_timeout_sec,
-                )
+                pf_rt_kwargs: dict[str, Any] = {
+                    "run_dir": self.run_dir,
+                    "run_id": self.config.run_id,
+                    "spec": self.spec,
+                    "adapter": self.adapter,
+                    "board": self._board,
+                    "board_rpc_dir": board_rpc_dir,
+                    "allow_internet": self._network.agent_allow_internet,
+                    "host_user_fallback": self.config.host_user_fallback,
+                    "host_task_policy_path": self.config.host_task_policy_path,
+                    "native_bin_dir": self.config.native_bin_dir,
+                    "bash_timeout_sec": self.config.bash_timeout_sec,
+                    "fsop_timeout_sec": self.config.fsop_timeout_sec,
+                }
+                if _callable_accepts_kwarg(PFRuntime.__init__, "cli_recorder"):
+                    pf_rt_kwargs["cli_recorder"] = self._cli_recorder
+                self._runtime = PFRuntime(**pf_rt_kwargs)
 
             if isinstance(self._board, FreeCollabBoardService):
                 rt = self._runtime
@@ -6561,6 +6614,9 @@ class MultiWorkerOrchestrator:
                 self._board_rpc = None
             with contextlib.suppress(Exception):
                 self._runtime.close()
+            if self._cli_recorder is not None:
+                with contextlib.suppress(Exception):
+                    self._cli_recorder.close()
 
             # 6. Determine terminal/paused RunStatus and normalize worker snapshots (never leave "running").
             # Capture `agent_wall_clock_ms` right alongside `ended_at` BEFORE Harbor verifier runs
@@ -6818,6 +6874,9 @@ class MultiWorkerOrchestrator:
                 with contextlib.suppress(Exception):
                     self._board_rpc.close()
                 self._board_rpc = None
+            if self._cli_recorder is not None:
+                with contextlib.suppress(Exception):
+                    self._cli_recorder.close()
             if self._board is not None:
                 with contextlib.suppress(Exception):
                     self._board.close()

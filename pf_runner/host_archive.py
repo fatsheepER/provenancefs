@@ -14,21 +14,34 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import itertools
 import json
 import logging
 import os
+import queue
 import sqlite3
+import threading
 import time
-from collections.abc import Iterator
+import uuid
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pf_runner.contracts import (
+    CLI_EXEC_EVENT_KIND,
+    CLI_EXEC_META_EVENT_KIND,
+    CLI_EXEC_UNCOVERED_SCOPE,
+    CLI_MEASUREMENT_SCHEMA_VERSION,
+    CLI_MEASUREMENT_SOURCE_HOST_RPC,
     RUNNER_REQUIRED_TABLES,
     SESSION_DB_FILENAME,
+    WORKERS_DIRNAME,
+    CliExecResult,
     IntegrityWarning,
+    utc_now_iso,
 )
 from pf_runner.host_provider import ModelUsage
 
@@ -215,6 +228,91 @@ def store_body(db: sqlite3.Connection, digest: str, body: str, parsed: Any = Non
     )
 
 
+_SESSION_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS checkpoint(
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attempts(
+    id INTEGER PRIMARY KEY,
+    logical_id TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    started REAL NOT NULL,
+    latency_s REAL,
+    status TEXT NOT NULL,
+    observed TEXT,
+    usage TEXT,
+    cost REAL,
+    charge_for_fuse INTEGER NOT NULL,
+    response TEXT,
+    error TEXT,
+    purpose TEXT NOT NULL DEFAULT 'turn',
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cached_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    usage_estimated INTEGER NOT NULL DEFAULT 0,
+    billing_source TEXT,
+    opencode_list_cost REAL,
+    opencode_allowance REAL,
+    step_index INTEGER
+);
+CREATE TABLE IF NOT EXISTS receipts(
+    id INTEGER PRIMARY KEY,
+    logical_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    arguments TEXT NOT NULL,
+    result TEXT NOT NULL,
+    step_index INTEGER,
+    UNIQUE(logical_id, call_id)
+);
+CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    step_index INTEGER
+);
+"""
+
+
+def init_session_db_schema(db: sqlite3.Connection) -> None:
+    """Idempotently initialize all required `session.sqlite3` tables and migrations."""
+    db.executescript(_SESSION_SCHEMA_SQL)
+    with db:
+        _ensure_attempt_columns(db)
+        _ensure_body_storage(db)
+
+
+def has_saved_session_checkpoint(session_db: Path | str) -> bool:
+    """Return True iff `session.sqlite3` has a saved `checkpoint` row (`id = 1`) or is an unreadable non-empty file.
+
+    - Missing or 0-byte file -> `False`.
+    - Readable SQLite DB with a `checkpoint` row (`id = 1`) -> `True`.
+    - Readable SQLite DB lacking a `checkpoint` table or row (e.g. events-only CLI telemetry) -> `False`.
+    - Corrupt/unreadable non-empty file -> `True` (conservatively treated as an unfinished saved
+      session so `--resume` passes `task=None` without silently discarding it).
+    """
+    path = Path(session_db)
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+    except (sqlite3.Error, OSError):
+        return True
+    try:
+        row = conn.execute("SELECT 1 FROM checkpoint WHERE id = 1").fetchone()
+        return row is not None
+    except sqlite3.OperationalError as exc:
+        return "no such table" not in str(exc).lower()
+    except sqlite3.Error:
+        return True
+    finally:
+        conn.close()
+
+
 @contextmanager
 def archive(directory: str | Path) -> Iterator[sqlite3.Connection]:
     """Open and exclusively lock `session.sqlite3` under `directory`."""
@@ -234,59 +332,7 @@ def archive(directory: str | Path) -> Iterator[sqlite3.Connection]:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA busy_timeout=30000")
-            db.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS checkpoint(
-                    id INTEGER PRIMARY KEY CHECK(id=1),
-                    state TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS attempts(
-                    id INTEGER PRIMARY KEY,
-                    logical_id TEXT NOT NULL,
-                    body_hash TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    started REAL NOT NULL,
-                    latency_s REAL,
-                    status TEXT NOT NULL,
-                    observed TEXT,
-                    usage TEXT,
-                    cost REAL,
-                    charge_for_fuse INTEGER NOT NULL,
-                    response TEXT,
-                    error TEXT,
-                    purpose TEXT NOT NULL DEFAULT 'turn',
-                    input_tokens INTEGER,
-                    output_tokens INTEGER,
-                    cached_tokens INTEGER,
-                    cache_write_tokens INTEGER,
-                    reasoning_tokens INTEGER,
-                    usage_estimated INTEGER NOT NULL DEFAULT 0,
-                    billing_source TEXT,
-                    opencode_list_cost REAL,
-                    opencode_allowance REAL,
-                    step_index INTEGER
-                );
-                CREATE TABLE IF NOT EXISTS receipts(
-                    id INTEGER PRIMARY KEY,
-                    logical_id TEXT NOT NULL,
-                    call_id TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    arguments TEXT NOT NULL,
-                    result TEXT NOT NULL,
-                    step_index INTEGER,
-                    UNIQUE(logical_id, call_id)
-                );
-                CREATE TABLE IF NOT EXISTS events(
-                    id INTEGER PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    detail TEXT NOT NULL,
-                    step_index INTEGER
-                );
-                """
-            )
-            with db:
-                _ensure_attempt_columns(db)
-                _ensure_body_storage(db)
+            init_session_db_schema(db)
             yield db
         finally:
             with suppress(sqlite3.Error):
@@ -1392,3 +1438,716 @@ def summarize_session_usage(
         retry_counts_by_code=tuple(sorted(retry_counts_by_code.items())),
         rate_limit_429_count=rate_limit_429_count,
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-member isolated host RPC CLI execution evidence recorder (L1)
+# ---------------------------------------------------------------------------
+
+_TERMINAL_CLI_EXEC_RESULTS = frozenset(str(r) for r in CliExecResult)
+_CLI_EXEC_BATCH_MAX_SIZE = 128
+_CLI_EXEC_BATCH_MAX_WAIT_S = 0.05
+
+
+def _format_wall_ns_iso(wall_ns: int) -> str:
+    """Format an epoch wall-clock nanosecond timestamp as ISO-8601 UTC (`...Z`)."""
+    sec, rem_ns = divmod(wall_ns, 1_000_000_000)
+    return datetime.fromtimestamp(sec, tz=UTC).replace(microsecond=rem_ns // 1_000).isoformat().replace("+00:00", "Z")
+
+
+_RawCliExecEvent = tuple[
+    str,          # invocation_id
+    str,          # run_id
+    int | None,   # step_index
+    str | None,   # worker_id
+    str,          # family
+    str,          # subcommand
+    int,          # started_wall_ns
+    int,          # ended_wall_ns
+    int,          # duration_ms
+    str,          # result
+    int | None,   # exit_code
+    str | None,   # logical_id
+    str | None,   # call_id
+]
+
+
+def _materialize_raw_cli_exec(item: _RawCliExecEvent) -> dict[str, Any]:
+    (
+        inv_id,
+        run_id,
+        step_index,
+        worker_id,
+        family,
+        subcommand,
+        started_wall_ns,
+        ended_wall_ns,
+        duration_ms,
+        result_str,
+        exit_code,
+        logical_id,
+        call_id,
+    ) = item
+    return {
+        "schema_version": CLI_MEASUREMENT_SCHEMA_VERSION,
+        "invocation_id": inv_id,
+        "run_id": run_id,
+        "step_index": step_index,
+        "worker_id": worker_id,
+        "family": family,
+        "subcommand": subcommand,
+        "started_at": _format_wall_ns_iso(started_wall_ns),
+        "ended_at": _format_wall_ns_iso(ended_wall_ns),
+        "duration_ms": duration_ms,
+        "result": result_str,
+        "exit_code": exit_code,
+        "logical_id": logical_id,
+        "call_id": call_id,
+    }
+
+
+class CliExecCallContextRegistry:
+    """Thread-safe active-token attribution registry mapping `(worker_id, attempt_id)` -> `(logical_id, call_id)`.
+
+    Only resolves when an RPC frame explicitly carries a currently active `attempt_id`
+    bound by the worker's in-flight tool call. Detached background processes or RPCs
+    lacking a matching active token resolve to `(None, None)` — NEVER guessed via time windows.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+
+    def bind(
+        self,
+        worker_id: str,
+        attempt_id: str,
+        logical_id: str | None,
+        call_id: str | None,
+    ) -> None:
+        wid = str(worker_id or "").strip()
+        aid = str(attempt_id or "").strip()
+        if not wid or not aid:
+            return
+        lid = str(logical_id).strip() if logical_id else None
+        cid = str(call_id).strip() if call_id else None
+        if not lid or not cid:
+            return
+        with self._lock:
+            self._active[(wid, aid)] = (lid, cid)
+
+    def unbind(self, worker_id: str, attempt_id: str) -> None:
+        wid = str(worker_id or "").strip()
+        aid = str(attempt_id or "").strip()
+        if not wid or not aid:
+            return
+        with self._lock:
+            self._active.pop((wid, aid), None)
+
+    def resolve(
+        self,
+        worker_id: str | None,
+        attempt_id: str | None,
+    ) -> tuple[str | None, str | None]:
+        if not worker_id or not attempt_id or not self._active:
+            return (None, None)
+        wid = worker_id.strip() if isinstance(worker_id, str) else str(worker_id).strip()
+        aid = attempt_id.strip() if isinstance(attempt_id, str) else str(attempt_id).strip()
+        if not wid or not aid:
+            return (None, None)
+        with self._lock:
+            return self._active.get((wid, aid), (None, None))
+
+
+@dataclass(frozen=True, slots=True)
+class CliExecInvocationHandle:
+    """Stable entry handle created when a host RPC server receives a managed CLI request."""
+
+    invocation_id: str
+    run_id: str
+    step_index: int | None
+    worker_id: str | None
+    family: str
+    subcommand: str
+    started_wall_ns: int
+    started_mono_ns: int
+    logical_id: str | None = None
+    call_id: str | None = None
+
+    @property
+    def started_at(self) -> str:
+        return _format_wall_ns_iso(self.started_wall_ns)
+
+
+class WorkerCliExecRecorder:
+    """Per-member isolated host recorder persisting `cli_rpc_exec` rows into `workers/<wid>/session.sqlite3`.
+
+    Concurrency & safety guarantees:
+    - Owns a single dedicated background writer thread (`check_same_thread=True` SQLite connection);
+      active SQLite connections are NEVER shared across threads.
+    - RPC threads call `enqueue()` / `enqueue_raw()` which performs an O(1) wait-free `SimpleQueue.put()`
+      strictly outside trunk locks and never waits on SQLite I/O.
+    - Micro-batches WAL writes with `PRAGMA synchronous=NORMAL` (flushing immediately on `flush`/`close`)
+      and idempotently deduplicates by `invocation_id`.
+    - All SQLite/OS write errors are caught, counted, logged as warnings, and NEVER propagate to
+      RPC return values, publish, HOLD, or `--resume`.
+    """
+
+    def __init__(
+        self,
+        session_dir: Path | str,
+        *,
+        run_id: str,
+        worker_id: str,
+        step_index: int | None = None,
+        write_observer: Callable[[dict[str, Any]], None] | None = None,
+        batch_max_size: int = _CLI_EXEC_BATCH_MAX_SIZE,
+        batch_max_wait_s: float = _CLI_EXEC_BATCH_MAX_WAIT_S,
+    ) -> None:
+        self.session_dir = Path(session_dir)
+        self.db_path = self.session_dir / SESSION_DB_FILENAME
+        self.run_id = str(run_id)
+        self.worker_id = str(worker_id)
+        self._step_index = int(step_index) if step_index is not None else None
+        self._write_observer = write_observer
+        self._batch_max_size = max(1, int(batch_max_size))
+        self._batch_max_wait_s = max(0.0, float(batch_max_wait_s))
+
+        self._queue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
+        self._stats_lock = threading.Lock()
+        self._closed = False
+        self._prior_count = 0
+        self._enqueued_count = 0
+        self._committed_count = 0
+        self._dedup_skipped_count = 0
+        self._write_failures = 0
+        self._last_error: str | None = None
+        self._init_done = threading.Event()
+
+        self._thread = threading.Thread(
+            target=self._writer_loop,
+            name=f"pf-cli-rec-{self.worker_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def set_step_index(self, step_index: int | None) -> None:
+        with self._stats_lock:
+            self._step_index = int(step_index) if step_index is not None else None
+
+    def enqueue(self, record: dict[str, Any]) -> None:
+        """Non-blocking wait-free enqueue for a materialized CLI RPC event dict (never raises)."""
+        self._enqueue_item("event", record)
+
+    def enqueue_raw(self, raw_record: _RawCliExecEvent) -> None:
+        """Non-blocking wait-free hot-path enqueue deferring ISO formatting & JSON dict build to writer thread."""
+        self._enqueue_item("raw", raw_record)
+
+    def _enqueue_item(self, kind: str, payload: Any) -> None:
+        try:
+            with self._stats_lock:
+                if self._closed:
+                    self._write_failures += 1
+                    self._last_error = "recorder_closed"
+                    return
+                self._enqueued_count += 1
+            self._queue.put((kind, payload))
+        except Exception as exc:
+            with self._stats_lock:
+                self._write_failures += 1
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "CLI execution recorder enqueue failed for worker %s: %s",
+                self.worker_id,
+                exc,
+            )
+
+    def flush(self, *, timeout: float = 5.0) -> bool:
+        """Wait until all previously enqueued events are written and checkpointed (never raises)."""
+        with self._stats_lock:
+            if self._closed:
+                return True
+        done = threading.Event()
+        try:
+            self._queue.put(("flush", done))
+            return done.wait(timeout=max(0.1, float(timeout)))
+        except Exception as exc:
+            logger.warning("CLI execution recorder flush failed for worker %s: %s", self.worker_id, exc)
+            return False
+
+    def close(self, *, timeout: float = 5.0) -> None:
+        """Drain remaining events, write final coverage metadata, and close writer connection."""
+        with self._stats_lock:
+            if self._closed:
+                return
+            self._closed = True
+        done = threading.Event()
+        with suppress(Exception):
+            self._queue.put(("close", done))
+        done.wait(timeout=max(0.1, float(timeout)))
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=max(0.1, float(timeout)))
+
+    def stats_snapshot(self) -> dict[str, Any]:
+        with self._stats_lock:
+            expected_total = max(0, self._prior_count + self._enqueued_count - self._dedup_skipped_count)
+            return {
+                "worker_id": self.worker_id,
+                "prior_count": self._prior_count,
+                "enqueued_count": self._enqueued_count,
+                "committed_count": self._committed_count,
+                "dedup_skipped_count": self._dedup_skipped_count,
+                "expected_total_count": expected_total,
+                "write_failures": self._write_failures,
+                "last_error": self._last_error,
+            }
+
+    def _open_writer_db(self) -> tuple[sqlite3.Connection | None, dict[str, str]]:
+        seen_results: dict[str, str] = {}
+        try:
+            self.session_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+            conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=True)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            init_session_db_schema(conn)
+            for row in conn.execute(
+                "SELECT detail FROM events WHERE kind = ? ORDER BY id ASC",
+                (CLI_EXEC_EVENT_KIND,),
+            ).fetchall():
+                raw = row[0]
+                if not isinstance(raw, str) or not raw:
+                    continue
+                with suppress(ValueError):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        inv_id = str(parsed.get("invocation_id") or "").strip()
+                        res_val = str(parsed.get("result") or "").strip()
+                        if inv_id and (inv_id not in seen_results or res_val in _TERMINAL_CLI_EXEC_RESULTS):
+                            seen_results[inv_id] = res_val
+            with self._stats_lock:
+                self._prior_count = len(seen_results)
+            return conn, seen_results
+        except Exception as exc:
+            with self._stats_lock:
+                self._write_failures += 1
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "CLI execution recorder failed to open %s for worker %s: %s",
+                self.db_path,
+                self.worker_id,
+                exc,
+            )
+            return None, seen_results
+
+    def _write_meta(self, conn: sqlite3.Connection | None, phase: str) -> None:
+        if conn is None:
+            return
+        snap = self.stats_snapshot()
+        with self._stats_lock:
+            step_idx = self._step_index
+        payload: dict[str, Any] = {
+            "schema_version": CLI_MEASUREMENT_SCHEMA_VERSION,
+            "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
+            "phase": phase,
+            "run_id": self.run_id,
+            "worker_id": self.worker_id,
+            "ts": utc_now_iso(),
+            "prior_count": snap["prior_count"],
+            "enqueued_count": snap["enqueued_count"],
+            "committed_count": snap["committed_count"],
+            "dedup_skipped_count": snap["dedup_skipped_count"],
+            "expected_total_count": snap["expected_total_count"],
+            "write_failures": snap["write_failures"],
+            "last_error": snap["last_error"],
+            "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
+        }
+        try:
+            with conn:
+                event(conn, CLI_EXEC_META_EVENT_KIND, payload, step_index=step_idx)
+        except Exception as exc:
+            with self._stats_lock:
+                self._write_failures += 1
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "CLI execution recorder failed to write meta (%s) for worker %s: %s",
+                phase,
+                self.worker_id,
+                exc,
+            )
+
+    def _commit_batch(
+        self,
+        conn: sqlite3.Connection | None,
+        seen_results: dict[str, str],
+        batch: list[tuple[str, Any]],
+    ) -> sqlite3.Connection | None:
+        if not batch:
+            return conn
+        if conn is None:
+            conn, reloaded = self._open_writer_db()
+            if reloaded:
+                seen_results.update(reloaded)
+        if conn is None:
+            with self._stats_lock:
+                self._write_failures += len(batch)
+                if not self._last_error:
+                    self._last_error = "session_db_unavailable"
+            return None
+
+        rows_to_insert: list[tuple[str, str, int | None]] = []
+        pending_seen: list[tuple[str, str]] = []
+        dedup_skipped = 0
+        for item_kind, item_payload in batch:
+            rec = _materialize_raw_cli_exec(item_payload) if item_kind == "raw" else item_payload
+            inv_id = str(rec.get("invocation_id") or "").strip()
+            res_val = str(rec.get("result") or "").strip()
+            if inv_id and inv_id in seen_results and seen_results[inv_id] in _TERMINAL_CLI_EXEC_RESULTS:
+                dedup_skipped += 1
+                continue
+            if self._write_observer is not None:
+                try:
+                    self._write_observer(rec)
+                except Exception as exc:
+                    with self._stats_lock:
+                        self._write_failures += 1
+                        self._last_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "CLI execution recorder write observer failed for worker %s: %s",
+                        self.worker_id,
+                        exc,
+                    )
+                    continue
+            raw_step = rec.get("step_index")
+            step_val = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+            rows_to_insert.append((CLI_EXEC_EVENT_KIND, encode(rec), step_val))
+            if inv_id:
+                pending_seen.append((inv_id, res_val))
+
+        if dedup_skipped:
+            with self._stats_lock:
+                self._dedup_skipped_count += dedup_skipped
+
+        if not rows_to_insert:
+            return conn
+
+        try:
+            with conn:
+                conn.executemany(
+                    "INSERT INTO events(kind, detail, step_index) VALUES(?, ?, ?)",
+                    rows_to_insert,
+                )
+            for inv_id, res_val in pending_seen:
+                seen_results[inv_id] = res_val
+            with self._stats_lock:
+                self._committed_count += len(rows_to_insert)
+        except Exception as exc:
+            with self._stats_lock:
+                self._write_failures += len(rows_to_insert)
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "CLI execution recorder failed to persist %d event(s) for worker %s: %s",
+                len(rows_to_insert),
+                self.worker_id,
+                exc,
+            )
+            with suppress(sqlite3.Error):
+                conn.close()
+            return None
+        return conn
+
+    def _writer_loop(self) -> None:
+        # Lazy DB open: never create an empty/metadata-only `session.sqlite3` on `__init__`
+        # for workers that have not started or recorded any CLI RPC yet.
+        conn: sqlite3.Connection | None = None
+        seen_results: dict[str, str] = {}
+        self._init_done.set()
+
+        pending: list[tuple[str, Any]] = []
+        batch_deadline: float | None = None
+        try:
+            while True:
+                flush_events: list[threading.Event] = []
+                close_events: list[threading.Event] = []
+
+                if not pending:
+                    kind, payload = self._queue.get()
+                    if kind in ("raw", "event"):
+                        pending.append((kind, payload))
+                        batch_deadline = time.monotonic() + self._batch_max_wait_s
+                    elif kind == "flush":
+                        flush_events.append(payload)
+                    elif kind == "close":
+                        close_events.append(payload)
+                else:
+                    assert batch_deadline is not None
+                    remaining = batch_deadline - time.monotonic()
+                    if remaining > 0.0 and len(pending) < self._batch_max_size:
+                        try:
+                            kind, payload = self._queue.get(timeout=remaining)
+                        except queue.Empty:
+                            pass
+                        else:
+                            if kind in ("raw", "event"):
+                                pending.append((kind, payload))
+                            elif kind == "flush":
+                                flush_events.append(payload)
+                            elif kind == "close":
+                                close_events.append(payload)
+
+                while True:
+                    try:
+                        nk, np = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nk in ("raw", "event"):
+                        if not pending:
+                            batch_deadline = time.monotonic() + self._batch_max_wait_s
+                        pending.append((nk, np))
+                    elif nk == "flush":
+                        flush_events.append(np)
+                    elif nk == "close":
+                        close_events.append(np)
+
+                should_commit = bool(pending) and (
+                    bool(flush_events)
+                    or bool(close_events)
+                    or len(pending) >= self._batch_max_size
+                    or (batch_deadline is not None and time.monotonic() >= batch_deadline)
+                )
+                if should_commit:
+                    conn = self._commit_batch(conn, seen_results, pending)
+                    pending.clear()
+                    batch_deadline = None
+
+                if flush_events:
+                    if conn is None and self.db_path.is_file():
+                        conn, reloaded = self._open_writer_db()
+                        if reloaded:
+                            seen_results.update(reloaded)
+                    if conn is not None:
+                        self._write_meta(conn, "flush")
+                    for ev in flush_events:
+                        ev.set()
+                if close_events:
+                    if conn is None and self.db_path.is_file():
+                        conn, reloaded = self._open_writer_db()
+                        if reloaded:
+                            seen_results.update(reloaded)
+                    if conn is not None:
+                        self._write_meta(conn, "close")
+                        with suppress(sqlite3.Error):
+                            conn.close()
+                        conn = None
+                    for ev in close_events:
+                        ev.set()
+                    return
+        finally:
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.close()
+
+
+class CliExecRecorderHub:
+    """Host coordinator for per-member isolated CLI RPC execution recorders and call-context attribution."""
+
+    def __init__(
+        self,
+        *,
+        run_dir: Path | str,
+        run_id: str,
+        worker_ids: Sequence[str] = (),
+        step_index: int | None = None,
+        write_observer: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.run_dir = Path(run_dir)
+        self.run_id = str(run_id)
+        self._boot_id = uuid.uuid4().hex[:12]
+        self._inv_prefix = f"inv_{self._boot_id}_"
+        self._inv_counter = itertools.count(1)
+        self._step_index = int(step_index) if step_index is not None else None
+        self._write_observer = write_observer
+        self._lock = threading.RLock()
+        self._workers: dict[str, WorkerCliExecRecorder] = {}
+        self._call_ctx = CliExecCallContextRegistry()
+        self._unattributed_worker_records = 0
+        self._hub_write_failures = 0
+
+        for wid in worker_ids:
+            self.register_worker(str(wid))
+
+    def register_worker(
+        self,
+        worker_id: str,
+        *,
+        session_dir: Path | str | None = None,
+    ) -> WorkerCliExecRecorder:
+        wid = str(worker_id or "").strip()
+        if not wid:
+            raise ValueError("worker_id must be non-empty")
+        with self._lock:
+            existing = self._workers.get(wid)
+            if existing is not None:
+                return existing
+            sdir = (
+                Path(session_dir)
+                if session_dir is not None
+                else (self.run_dir / WORKERS_DIRNAME / wid)
+            )
+            rec = WorkerCliExecRecorder(
+                sdir,
+                run_id=self.run_id,
+                worker_id=wid,
+                step_index=self._step_index,
+                write_observer=self._write_observer,
+            )
+            self._workers[wid] = rec
+            return rec
+
+    def set_step_index(self, step_index: int | None) -> None:
+        norm = int(step_index) if step_index is not None else None
+        with self._lock:
+            self._step_index = norm
+            workers = list(self._workers.values())
+        for rec in workers:
+            rec.set_step_index(norm)
+
+    def current_step_index(self) -> int | None:
+        with self._lock:
+            return self._step_index
+
+    def bind_call_context(
+        self,
+        worker_id: str,
+        attempt_id: str,
+        logical_id: str | None,
+        call_id: str | None,
+    ) -> None:
+        self._call_ctx.bind(worker_id, attempt_id, logical_id, call_id)
+
+    def unbind_call_context(self, worker_id: str, attempt_id: str) -> None:
+        self._call_ctx.unbind(worker_id, attempt_id)
+
+    def begin_invocation(
+        self,
+        *,
+        family: str,
+        subcommand: str,
+        worker_id: str | None,
+        attempt_id: str | None = None,
+    ) -> CliExecInvocationHandle:
+        """Allocate a stable `invocation_id` at host RPC entry (O(1), wait-free, never raises)."""
+        inv_id = f"{self._inv_prefix}{next(self._inv_counter)}"
+        eff_wid = (
+            worker_id.strip() if isinstance(worker_id, str) else str(worker_id).strip()
+        ) if worker_id else None
+        lid, cid = self._call_ctx.resolve(eff_wid, attempt_id)
+        return CliExecInvocationHandle(
+            invocation_id=inv_id,
+            run_id=self.run_id,
+            step_index=self._step_index,
+            worker_id=eff_wid,
+            family=family if isinstance(family, str) else str(family),
+            subcommand=subcommand if isinstance(subcommand, str) and subcommand else str(subcommand or "bare"),
+            started_wall_ns=time.time_ns(),
+            started_mono_ns=time.monotonic_ns(),
+            logical_id=lid,
+            call_id=cid,
+        )
+
+    def finish_invocation(
+        self,
+        handle: CliExecInvocationHandle,
+        *,
+        result: str | CliExecResult,
+        exit_code: int | None,
+        subcommand: str | None = None,
+        worker_id: str | None = None,
+    ) -> None:
+        """Record completed RPC execution evidence (strictly outside trunk locks; never raises)."""
+        try:
+            ended_mono_ns = time.monotonic_ns()
+            ended_wall_ns = time.time_ns()
+            duration_ms = max(0, round((ended_mono_ns - handle.started_mono_ns) / 1_000_000.0))
+            eff_wid = (
+                (worker_id.strip() if isinstance(worker_id, str) else str(worker_id).strip()) or handle.worker_id
+                if worker_id
+                else handle.worker_id
+            )
+            eff_subcmd = (
+                subcommand
+                if isinstance(subcommand, str) and subcommand
+                else (str(subcommand) if subcommand else (handle.subcommand or "bare"))
+            )
+            eff_ec = int(exit_code) if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+            rec = self._workers.get(eff_wid) if eff_wid else None
+            if rec is None:
+                with self._lock:
+                    if eff_wid:
+                        rec = self._workers.get(eff_wid)
+                    if rec is None:
+                        self._unattributed_worker_records += 1
+                if rec is None:
+                    logger.warning(
+                        "CLI execution recorder received RPC (%s/%s inv=%s) with unregistered worker_id=%r",
+                        handle.family,
+                        eff_subcmd,
+                        handle.invocation_id,
+                        eff_wid,
+                    )
+                    return
+            rec.enqueue_raw(
+                (
+                    handle.invocation_id,
+                    handle.run_id,
+                    handle.step_index,
+                    eff_wid,
+                    handle.family,
+                    eff_subcmd,
+                    handle.started_wall_ns,
+                    ended_wall_ns,
+                    duration_ms,
+                    str(result),
+                    eff_ec,
+                    handle.logical_id,
+                    handle.call_id,
+                )
+            )
+        except Exception as exc:
+            with self._lock:
+                self._hub_write_failures += 1
+            logger.warning("CLI execution recorder finish_invocation failed: %s", exc)
+
+    def flush(self, *, timeout: float = 5.0) -> None:
+        with self._lock:
+            workers = list(self._workers.values())
+        for rec in workers:
+            rec.flush(timeout=timeout)
+
+    def close(self, *, timeout: float = 5.0) -> None:
+        with self._lock:
+            workers = list(self._workers.values())
+        for rec in workers:
+            rec.close(timeout=timeout)
+
+    def coverage_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            workers = dict(self._workers)
+            unattr = self._unattributed_worker_records
+            hub_fail = self._hub_write_failures
+        per_worker: dict[str, dict[str, Any]] = {}
+        total_failures = hub_fail
+        for wid, rec in sorted(workers.items()):
+            st = rec.stats_snapshot()
+            per_worker[wid] = st
+            total_failures += int(st.get("write_failures") or 0)
+        return {
+            "schema_version": CLI_MEASUREMENT_SCHEMA_VERSION,
+            "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
+            "write_failures": total_failures,
+            "unattributed_worker_records": unattr,
+            "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
+            "workers": per_worker,
+        }

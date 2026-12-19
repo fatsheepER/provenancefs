@@ -47,6 +47,7 @@ from pf_core.contracts import (
     CONTAINER_FSOP_BIN,
     CONTAINER_TRACE_BIN,
     MAX_RPC_REQUEST_BYTES,
+    PF_ATTEMPT_ENV,
     PF_SESSION_ENV,
     RpcCancelFrame,
     RpcRequestFrame,
@@ -70,10 +71,13 @@ from pf_runner.contracts import (
     CONTAINER_REVIEW_DIR,
     Arm,
     BoardProtocol,
+    CliExecFamily,
+    CliExecResult,
     container_prefix_for_run_id,
     utc_now_iso,
 )
 from pf_runner.free_board import FinalizeGateResult
+from pf_runner.host_archive import CliExecRecorderHub
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -608,6 +612,24 @@ def _detect_git_subcommand(git_argv: Sequence[str]) -> str:
     return _find_git_subcommand(git_argv)[1]
 
 
+def _detect_git_rpc_subcommand(raw_argv: Sequence[str]) -> str:
+    """Return canonical subcommand label for host RPC execution evidence."""
+    argv = list(raw_argv)
+    if argv and argv[0] == GIT_SHIM_MARKER:
+        argv = argv[1:]
+    subcmd = _detect_git_subcommand(argv)
+    if subcmd:
+        return subcmd
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            return "help"
+        if tok in ("-v", "-V", "--version"):
+            return "version"
+    return "bare"
+
+
 def _rewrite_container_dash_c(
     git_argv: Sequence[str],
     *,
@@ -781,6 +803,7 @@ class GitRpcServer:
         on_trunk_publish: Callable[[str, str, str], None] | None = None,
         write_tracker: InFlightWriteTracker | None = None,
         on_trunk_writes_drained: Callable[[str], None] | None = None,
+        cli_recorder: CliExecRecorderHub | None = None,
     ) -> None:
         self.sock_path = Path(sock_path)
         self.container_workdir = posixpath.normpath(container_workdir)
@@ -793,6 +816,8 @@ class GitRpcServer:
         self._on_trunk_publish = on_trunk_publish
         self._write_tracker = write_tracker if write_tracker is not None else InFlightWriteTracker()
         self._on_trunk_writes_drained = on_trunk_writes_drained
+        self._cli_recorder = cli_recorder
+        self._last_exec_result = threading.local()
 
         self._worktrees: dict[str, Path] = {}
         self._worktree_variants: dict[str, tuple[str, ...]] = {}
@@ -1055,16 +1080,27 @@ class GitRpcServer:
             fh.write(line)
 
     def _execute_git(self, frame: RpcRequestFrame) -> RpcResponseFrame:
+        resp, outcome = self._execute_git_with_outcome(frame)
+        self._last_exec_result.value = outcome
+        return resp
+
+    def _execute_git_with_outcome(self, frame: RpcRequestFrame) -> tuple[RpcResponseFrame, CliExecResult]:
         worker_id = frame.worker_id or frame.session_id
         if not worker_id:
-            return RpcResponseFrame(exit_code=2, stderr="git-rpc: missing PF_WORKER_ID\n")
+            return (
+                RpcResponseFrame(exit_code=2, stderr="git-rpc: missing PF_WORKER_ID\n"),
+                CliExecResult.REJECTED,
+            )
         with self._registry_lock:
             worktree_dir = self._worktrees.get(worker_id)
             reclaim_cb = self._reclaim_callbacks.get(worker_id)
             grant_cb = self._grant_callbacks.get(worker_id)
             exclude_rels = self._exclude_relpaths.get(worker_id, frozenset())
         if worktree_dir is None or not worktree_dir.is_dir():
-            return RpcResponseFrame(exit_code=1, stderr=f"git-rpc: unknown worktree for worker {worker_id!r}\n")
+            return (
+                RpcResponseFrame(exit_code=1, stderr=f"git-rpc: unknown worktree for worker {worker_id!r}\n"),
+                CliExecResult.REJECTED,
+            )
 
         raw_argv = list(frame.argv)
         if raw_argv and raw_argv[0] == GIT_SHIM_MARKER:
@@ -1113,7 +1149,7 @@ class GitRpcServer:
                     reject_record["trunk_head_changed"] = False
                     reject_record["effective_publish"] = False
                 self._append_event(reject_record)
-                return RpcResponseFrame(exit_code=1, stderr=msg)
+                return RpcResponseFrame(exit_code=1, stderr=msg), CliExecResult.REJECTED
 
         host_uid = os.getuid()
         reclaimed = False
@@ -1181,7 +1217,7 @@ class GitRpcServer:
                         reject_record["trunk_head_changed"] = False
                         reject_record["effective_publish"] = False
                     self._append_event(reject_record)
-                    return RpcResponseFrame(exit_code=1, stderr=msg)
+                    return RpcResponseFrame(exit_code=1, stderr=msg), CliExecResult.REJECTED
                 head_before: str | None = None
                 origin_main_before: str | None = None
                 trunk_head_before: str | None = None
@@ -1304,7 +1340,7 @@ class GitRpcServer:
                 timeout_record["trunk_head_changed"] = False
                 timeout_record["effective_publish"] = False
             self._append_event(timeout_record)
-            return RpcResponseFrame(exit_code=124, stderr="git: command timed out\n")
+            return RpcResponseFrame(exit_code=124, stderr="git: command timed out\n"), CliExecResult.ERROR
         finally:
             if (
                 grant_cb is not None
@@ -1363,50 +1399,149 @@ class GitRpcServer:
             worker_id=worker_id,
             bare_repo_dir=bare_repo or effective_bare,
         )
-        return RpcResponseFrame.from_raw_bytes(
-            exit_code=int(raw_proc.returncode),
-            stdout=projected_stdout,
-            stderr=projected_stderr,
+        rc = int(raw_proc.returncode)
+        return (
+            RpcResponseFrame.from_raw_bytes(
+                exit_code=rc,
+                stdout=projected_stdout,
+                stderr=projected_stderr,
+            ),
+            CliExecResult.OK if rc == 0 else CliExecResult.NONZERO,
         )
 
     def _handle_conn(self, conn: socket.socket) -> None:
         cur = threading.current_thread()
+        recorder = self._cli_recorder
         try:
             with conn:
                 conn.settimeout(5.0)
                 try:
                     raw_line = _read_jsonl_line(conn)
-                except (TimeoutError, OSError, ValueError):
+                except (TimeoutError, OSError):
+                    return
+                except ValueError as exc:
+                    inv = (
+                        recorder.begin_invocation(
+                            family=str(CliExecFamily.GIT),
+                            subcommand="invalid",
+                            worker_id=None,
+                        )
+                        if recorder is not None
+                        else None
+                    )
+                    resp = RpcResponseFrame(exit_code=2, stderr=f"git-rpc: invalid request: {exc}\n")
+                    send_ok = True
+                    try:
+                        conn.sendall(resp.to_jsonl())
+                    except OSError:
+                        send_ok = False
+                    if recorder is not None and inv is not None:
+                        recorder.finish_invocation(
+                            inv,
+                            result=CliExecResult.REJECTED if send_ok else CliExecResult.NO_RESPONSE,
+                            exit_code=resp.exit_code,
+                        )
                     return
                 if not raw_line:
                     return
                 try:
                     frame = parse_rpc_client_frame(raw_line)
                 except ValueError as exc:
+                    inv = (
+                        recorder.begin_invocation(
+                            family=str(CliExecFamily.GIT),
+                            subcommand="invalid",
+                            worker_id=None,
+                        )
+                        if recorder is not None
+                        else None
+                    )
                     resp = RpcResponseFrame(exit_code=2, stderr=f"git-rpc: invalid request: {exc}\n")
-                    with contextlib.suppress(OSError):
+                    send_ok = True
+                    try:
                         conn.sendall(resp.to_jsonl())
+                    except OSError:
+                        send_ok = False
+                    if recorder is not None and inv is not None:
+                        recorder.finish_invocation(
+                            inv,
+                            result=CliExecResult.REJECTED if send_ok else CliExecResult.NO_RESPONSE,
+                            exit_code=resp.exit_code,
+                        )
                     return
                 if isinstance(frame, RpcCancelFrame):
+                    inv = (
+                        recorder.begin_invocation(
+                            family=str(CliExecFamily.GIT),
+                            subcommand="cancel",
+                            worker_id=None,
+                        )
+                        if recorder is not None
+                        else None
+                    )
                     resp = RpcResponseFrame(exit_code=130, cancelled=True)
-                else:
-                    assert isinstance(frame, RpcRequestFrame)
+                    send_ok = True
                     try:
-                        resp = self._execute_git(frame)
-                    except Exception as exc:
-                        logger.exception("Unhandled error in git-rpc execution for argv=%r", frame.argv)
-                        resp = RpcResponseFrame(exit_code=1, stderr=f"git-rpc: internal error: {exc}\n")
+                        conn.sendall(resp.to_jsonl())
+                    except OSError:
+                        send_ok = False
+                    if recorder is not None and inv is not None:
+                        recorder.finish_invocation(
+                            inv,
+                            result=CliExecResult.CANCELLED if send_ok else CliExecResult.NO_RESPONSE,
+                            exit_code=resp.exit_code,
+                        )
+                    return
+
+                assert isinstance(frame, RpcRequestFrame)
+                inv = (
+                    recorder.begin_invocation(
+                        family=str(CliExecFamily.GIT),
+                        subcommand=_detect_git_rpc_subcommand(frame.argv),
+                        worker_id=frame.worker_id or frame.session_id,
+                        attempt_id=frame.attempt_id,
+                    )
+                    if recorder is not None
+                    else None
+                )
+                rec_result: CliExecResult
+                self._last_exec_result.value = None
+                try:
+                    resp = self._execute_git(frame)
+                except Exception as exc:
+                    logger.exception("Unhandled error in git-rpc execution for argv=%r", frame.argv)
+                    resp = RpcResponseFrame(exit_code=1, stderr=f"git-rpc: internal error: {exc}\n")
+                    rec_result = CliExecResult.ERROR
+                else:
+                    recorded = getattr(self._last_exec_result, "value", None)
+                    if isinstance(recorded, CliExecResult):
+                        rec_result = recorded
+                    elif resp.cancelled:
+                        rec_result = CliExecResult.CANCELLED
+                    else:
+                        rec_result = CliExecResult.OK if resp.exit_code == 0 else CliExecResult.NONZERO
                 try:
                     payload = resp.to_jsonl()
                 except Exception as exc:
                     logger.exception("Failed to serialize git-rpc response")
-                    payload = RpcResponseFrame(
+                    resp = RpcResponseFrame(
                         exit_code=1,
                         stderr=f"git-rpc: response serialization error: {exc}\n",
-                    ).to_jsonl()
-                with contextlib.suppress(OSError):
+                    )
+                    rec_result = CliExecResult.ERROR
+                    payload = resp.to_jsonl()
+                send_ok = True
+                try:
                     conn.settimeout(30.0)
                     conn.sendall(payload)
+                except OSError:
+                    send_ok = False
+                if recorder is not None and inv is not None:
+                    recorder.finish_invocation(
+                        inv,
+                        result=rec_result if send_ok else CliExecResult.NO_RESPONSE,
+                        exit_code=resp.exit_code,
+                    )
         finally:
             with self._conn_lock:
                 self._conn_threads.discard(cur)
@@ -1550,6 +1685,85 @@ def _chown_container_paths_best_effort(
     return False
 
 
+class GitContextToolWorkspace:
+    """Thin Git-arm workspace wrapper binding per-call `PF_ATTEMPT_ID` tokens for provable RPC attribution.
+
+    Does NOT add `pf-trace` to Git, does NOT alter CLI arguments, and does NOT modify model-visible
+    tool outputs. Background processes detached after the tool call ends lose active token binding
+    and are never attributed via time windows.
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        worker_id: str,
+        cli_recorder: CliExecRecorderHub | None = None,
+    ) -> None:
+        self._inner = inner
+        self._worker_id = str(worker_id)
+        self._cli_recorder = cli_recorder
+        self._call_ctx = threading.local()
+        self._exec_lock = threading.Lock()
+        self.identity = dict(getattr(inner, "identity", {}))
+
+    def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
+        self._call_ctx.logical_id = logical_id
+        self._call_ctx.call_id = call_id
+        inner_setter = getattr(self._inner, "set_call_context", None)
+        if callable(inner_setter):
+            inner_setter(logical_id=logical_id, call_id=call_id)
+
+    def compaction_status(self) -> str:
+        return str(self._inner.compaction_status())
+
+    def configure_cancellation(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        wall_deadline: float | None = None,
+    ) -> None:
+        cfg = getattr(self._inner, "configure_cancellation", None)
+        if callable(cfg):
+            cfg(cancel_event=cancel_event, wall_deadline=wall_deadline)
+
+    def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        recorder = self._cli_recorder
+        lid = getattr(self._call_ctx, "logical_id", None)
+        cid = getattr(self._call_ctx, "call_id", None)
+        if name != "bash" or recorder is None or not lid or not cid:
+            return self._inner.call(name, arguments)
+
+        call_token = f"gcall-{uuid.uuid4().hex[:16]}"
+        exec_prefix = getattr(self._inner, "exec_prefix", None)
+        can_inject_docker_env = (
+            isinstance(exec_prefix, list)
+            and len(exec_prefix) >= 3
+            and exec_prefix[0] == "docker"
+            and exec_prefix[1] == "exec"
+        )
+        if not can_inject_docker_env:
+            return self._inner.call(name, arguments)
+
+        recorder.bind_call_context(self._worker_id, call_token, str(lid), str(cid))
+        try:
+            with self._exec_lock:
+                saved_prefix = list(exec_prefix)
+                # Insert `-e PF_ATTEMPT_ID=<call_token>` immediately before `<container_id>`.
+                self._inner.exec_prefix = [
+                    *saved_prefix[:-1],
+                    "-e",
+                    f"{PF_ATTEMPT_ENV}={call_token}",
+                    saved_prefix[-1],
+                ]
+                try:
+                    return self._inner.call(name, arguments)
+                finally:
+                    self._inner.exec_prefix = saved_prefix
+        finally:
+            recorder.unbind_call_context(self._worker_id, call_token)
+
+
 @dataclass
 class GitWorkerHandle:
     """Live runtime handle for one Git-arm worker container and its private worktree."""
@@ -1559,7 +1773,7 @@ class GitWorkerHandle:
     worktree_dir: Path
     container: AgentContainer
     container_name: str
-    workspace: ContainerToolWorkspace
+    workspace: ContainerToolWorkspace | GitContextToolWorkspace
     compaction_snapshot: Callable[[], str]
     docker_bin: str = "docker"
     runs_as_root: bool = False
@@ -1710,6 +1924,7 @@ class GitRuntime:
         bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
         fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
         agent_image: str | None = None,
+        cli_recorder: CliExecRecorderHub | None = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
@@ -1718,6 +1933,7 @@ class GitRuntime:
         self.board = board
         self.board_rpc_dir = Path(board_rpc_dir).resolve()
         self.network_policy = network_policy
+        self._cli_recorder = cli_recorder
         self.allow_internet = bool(
             resolve_spec_allow_internet(
                 spec,
@@ -2170,6 +2386,7 @@ class GitRuntime:
                     on_trunk_publish=self._on_trunk_publish,
                     write_tracker=self._write_tracker,
                     on_trunk_writes_drained=self._on_trunk_writes_drained,
+                    cli_recorder=self._cli_recorder,
                 ).start()
                 if self._trunk_frozen.is_set() or self._write_tracker.is_frozen:
                     self._rpc_server.freeze_trunk(
@@ -2384,7 +2601,7 @@ class GitRuntime:
             def _snap_cb(wid: str = worker_id) -> str:
                 return self.compaction_snapshot(wid)
 
-            workspace = ContainerToolWorkspace(
+            base_ws = ContainerToolWorkspace(
                 ctr.container_id,
                 workdir=self.spec.workdir,
                 user=effective_user,
@@ -2396,6 +2613,15 @@ class GitRuntime:
                 fsop_timeout_sec=self.fsop_timeout_sec,
                 snapshot_callback=_snap_cb,
                 allowed_bind_mounts=tuple(m.target for m in ac_mounts),
+            )
+            workspace: ContainerToolWorkspace | GitContextToolWorkspace = (
+                GitContextToolWorkspace(
+                    base_ws,
+                    worker_id=worker_id,
+                    cli_recorder=self._cli_recorder,
+                )
+                if self._cli_recorder is not None
+                else base_ws
             )
             handle = GitWorkerHandle(
                 worker_id=worker_id,

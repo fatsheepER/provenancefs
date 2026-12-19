@@ -29,11 +29,21 @@ from pf_core.contracts import STORE_DB_FILENAME, PassiveNoticeKind
 from pf_runner.contracts import (
     BOARD_DB_FILENAME,
     BOARD_SCHEMA_VERSION_V2,
+    CLI_EXEC_EVENT_KIND,
+    CLI_EXEC_META_EVENT_KIND,
+    CLI_EXEC_UNCOVERED_SCOPE,
+    CLI_LEGACY_HEURISTIC_FIELDS,
+    CLI_MEASUREMENT_LEGACY_VERSION,
+    CLI_MEASUREMENT_SCHEMA_VERSION,
+    CLI_MEASUREMENT_SOURCE_HOST_RPC,
+    CLI_MEASUREMENT_SOURCE_LEGACY,
     PF_STATE_DIRNAME,
     VERIFIER_DIRNAME,
     WORKERS_DIRNAME,
     Arm,
     BoardProtocol,
+    CliExecResult,
+    IntegrityWarning,
     RunKind,
     RunMode,
     RunState,
@@ -444,14 +454,10 @@ def _extract_segment_command(seg: Sequence[str]) -> tuple[str | None, str | None
 
 
 def _analyze_shell_cli_command(command: str) -> dict[str, Any]:
-    """Lexically parse a shell command into CLI invocations, purity, and exit-masking metadata.
+    """LEGACY ONLY: Lexically parse a shell command into CLI invocations for historical runs.
 
-    A receipt is considered a *pure single-family CLI command* when:
-    - POSIX `shlex` tokenization succeeds cleanly (no unclosed-quote fallback),
-    - at least one CLI invocation (`git` / `board` / `pf`) is present and all CLI invocations
-      belong to the same single family, and
-    - every other non-empty segment is either a trivial shell builtin (`cd`, `echo`, `true`, ...)
-      or a piped output sink (`head`, `tail`, `wc` preceded by `|` or `|&`).
+    Not used for new runs with `host_rpc_evidence` (`pf.cli_exec.v1`). Kept read-only so
+    historical ledgers without host RPC execution events remain readable without rewriting.
     """
     if not command or not command.strip():
         return {
@@ -588,12 +594,9 @@ def _detect_masked_cli_error(
     *,
     multi_cli_in_receipt: bool,
 ) -> bool:
-    """Deterministically detect a CLI error whose exit code was masked by shell piping/chaining.
+    """LEGACY ONLY: Heuristic/text error detection for historical pre-L1 runs without host RPC evidence.
 
-    Only called for pure single-family CLI receipts when the segment's exit status is structurally
-    masked (e.g. `board note "..." 2>&1 | tail -2` or `pf diff bad; pf diff good`) and bash
-    returned `exit_code == 0`. Uses ONLY the CLI's own deterministic error prefixes / JSON error
-    schema — zero free-text heuristics.
+    Never invoked when real `host_rpc_evidence` (`pf.cli_exec.v1`) is active.
     """
     if not output:
         return False
@@ -636,13 +639,262 @@ def _detect_masked_cli_error(
 
 
 def extract_shell_cli_invocations(command: str) -> list[tuple[str, str]]:
-    """Lexically extract `(family, subcommand)` invocations of `git`, `board`, and `pf` from a shell command.
+    """LEGACY ONLY: Lexically extract `(family, subcommand)` invocations from shell text.
 
-    Uses POSIX `shlex` tokenization rather than intent heuristics; never inspects arguments
-    to infer causality or agent intent.
+    Retained for historical ledger compatibility only; new runs measure CLI executions from
+    real host RPC evidence (`cli_rpc_exec` events) rather than shell text parsing.
     """
     analysis = _analyze_shell_cli_command(command)
     return [(item["family"], item["subcommand"]) for item in analysis["invocations"]]
+
+
+# ---------------------------------------------------------------------------
+# Real Host RPC CLI Execution Evidence Collector & Idempotent Merger (L1)
+# ---------------------------------------------------------------------------
+
+_TERMINAL_CLI_RESULTS = frozenset(str(r) for r in CliExecResult)
+
+
+def deduplicate_cli_exec_events(
+    raw_records: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Idempotently merge and deduplicate host RPC `cli_rpc_exec` records by `invocation_id`.
+
+    - Repeated identical or replayed records for the same `invocation_id` collapse to one record.
+    - Terminal completion records supersede non-terminal (`entry`/`in_flight`) records.
+    - Any orphaned non-terminal record without completion resolves to `result="no_response"`,
+      `exit_code=None`.
+    """
+    ordered_ids: list[str] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    fallback_idx = 0
+
+    for raw in raw_records:
+        if not isinstance(raw, Mapping):
+            continue
+        inv_id = str(raw.get("invocation_id") or "").strip()
+        if not inv_id:
+            fallback_idx += 1
+            inv_id = f"_anon_{fallback_idx}"
+
+        family = str(raw.get("family") or "").strip().lower()
+        if family not in _CLI_FAMILIES:
+            continue
+
+        raw_ec = raw.get("exit_code")
+        exit_code = int(raw_ec) if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) else None
+        raw_dur = raw.get("duration_ms")
+        duration_ms = (
+            max(0, round(float(raw_dur)))
+            if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool)
+            else 0
+        )
+        raw_step = raw.get("step_index")
+        step_val = int(raw_step) if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+        res_str = str(raw.get("result") or "").strip().lower()
+        lid = str(raw.get("logical_id")).strip() if raw.get("logical_id") else None
+        cid = str(raw.get("call_id")).strip() if raw.get("call_id") else None
+
+        normalized: dict[str, Any] = {
+            "invocation_id": inv_id,
+            "run_id": str(raw.get("run_id") or ""),
+            "step_index": step_val,
+            "worker_id": str(raw.get("worker_id") or ""),
+            "family": family,
+            "subcommand": str(raw.get("subcommand") or "bare"),
+            "started_at": str(raw.get("started_at") or ""),
+            "ended_at": str(raw.get("ended_at") or ""),
+            "duration_ms": duration_ms,
+            "result": res_str,
+            "exit_code": exit_code,
+            "logical_id": lid or None,
+            "call_id": cid or None,
+            "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
+            "schema_version": str(raw.get("schema_version") or CLI_MEASUREMENT_SCHEMA_VERSION),
+        }
+
+        if inv_id not in by_id:
+            ordered_ids.append(inv_id)
+            by_id[inv_id] = normalized
+            continue
+
+        existing = by_id[inv_id]
+        existing_term = existing["result"] in _TERMINAL_CLI_RESULTS
+        new_term = normalized["result"] in _TERMINAL_CLI_RESULTS
+        if not existing_term and new_term:
+            # Completion supersedes entry record while preserving entry timestamps/context if missing.
+            merged = dict(normalized)
+            if not merged["started_at"] and existing["started_at"]:
+                merged["started_at"] = existing["started_at"]
+            if not merged["logical_id"] and existing["logical_id"]:
+                merged["logical_id"] = existing["logical_id"]
+            if not merged["call_id"] and existing["call_id"]:
+                merged["call_id"] = existing["call_id"]
+            if merged["step_index"] is None and existing["step_index"] is not None:
+                merged["step_index"] = existing["step_index"]
+            by_id[inv_id] = merged
+        elif existing_term and new_term:
+            # Duplicate terminal replay: idempotently preserve first complete record.
+            continue
+
+    out: list[dict[str, Any]] = []
+    for inv_id in ordered_ids:
+        rec = by_id[inv_id]
+        if rec["result"] not in _TERMINAL_CLI_RESULTS:
+            rec = {**rec, "result": str(CliExecResult.NO_RESPONSE), "exit_code": None}
+        out.append(rec)
+    return out
+
+
+def collect_cli_execution_evidence(
+    conn: sqlite3.Connection,
+    *,
+    worker_id: str,
+    step_index: int | None = None,
+) -> dict[str, Any]:
+    """Read real host RPC CLI execution evidence (`cli_rpc_exec` + `cli_exec_meta`) from `session.sqlite3`."""
+    evidence: dict[str, Any] = {
+        "has_real_evidence": False,
+        "has_meta": False,
+        "source": CLI_MEASUREMENT_SOURCE_LEGACY,
+        "version": CLI_MEASUREMENT_LEGACY_VERSION,
+        "legacy": True,
+        "invocations": [],
+        "cli_calls_by_family": {},
+        "cli_exec_ms_by_family": {},
+        "result_counts_by_family": {},
+        "observed_total_count": 0,
+        "expected_total_count": None,
+        "write_failures": 0,
+        "last_error": None,
+        "coverage_complete": False,
+        "warnings": [],
+    }
+    if not _has_table(conn, "events"):
+        return evidence
+
+    ev_cols = _table_columns(conn, "events")
+    has_step_col = "step_index" in ev_cols
+    sel_step = "step_index" if has_step_col else "NULL AS step_index"
+
+    meta_rows = conn.execute(
+        f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
+        (CLI_EXEC_META_EVENT_KIND,),
+    ).fetchall()
+    has_meta = False
+    write_failures = 0
+    expected_total_count: int | None = None
+    last_error: str | None = None
+    for mr in meta_rows:
+        raw_d = mr[0]
+        if not isinstance(raw_d, str) or not raw_d:
+            continue
+        with contextlib.suppress(ValueError):
+            d = json.loads(raw_d)
+            if not isinstance(d, dict):
+                continue
+            if d.get("source") == CLI_MEASUREMENT_SOURCE_HOST_RPC:
+                has_meta = True
+            wf = d.get("write_failures")
+            if isinstance(wf, int) and not isinstance(wf, bool):
+                write_failures = max(write_failures, wf)
+            exp = d.get("expected_total_count")
+            if isinstance(exp, int) and not isinstance(exp, bool):
+                expected_total_count = max(expected_total_count or 0, exp)
+            if isinstance(d.get("last_error"), str) and d["last_error"]:
+                last_error = d["last_error"]
+
+    exec_rows = conn.execute(
+        f"SELECT detail, {sel_step} FROM events WHERE kind = ? ORDER BY id ASC",
+        (CLI_EXEC_EVENT_KIND,),
+    ).fetchall()
+    all_raw: list[dict[str, Any]] = []
+    for er in exec_rows:
+        raw_d = er[0]
+        if not isinstance(raw_d, str) or not raw_d:
+            continue
+        with contextlib.suppress(ValueError):
+            d = json.loads(raw_d)
+            if isinstance(d, dict):
+                if d.get("step_index") is None and er[1] is not None:
+                    d = {**d, "step_index": int(er[1])}
+                if not d.get("worker_id"):
+                    d = {**d, "worker_id": worker_id}
+                all_raw.append(d)
+
+    all_dedup = deduplicate_cli_exec_events(all_raw)
+    observed_total_count = len(all_dedup)
+    has_real = has_meta or observed_total_count > 0
+
+    if not has_real:
+        return evidence
+
+    if step_index is not None:
+        scoped = [rec for rec in all_dedup if rec.get("step_index") == int(step_index)]
+    else:
+        scoped = all_dedup
+
+    calls_by_family: dict[str, int] = {}
+    exec_ms_by_family: dict[str, int] = {}
+    result_counts_by_family: dict[str, dict[str, int]] = {}
+    for rec in scoped:
+        fam = str(rec["family"])
+        res = str(rec["result"])
+        calls_by_family[fam] = calls_by_family.get(fam, 0) + 1
+        exec_ms_by_family[fam] = exec_ms_by_family.get(fam, 0) + int(rec["duration_ms"])
+        fam_res = result_counts_by_family.setdefault(fam, {})
+        fam_res[res] = fam_res.get(res, 0) + 1
+
+    warnings: list[IntegrityWarning] = []
+    if write_failures > 0:
+        warnings.append(
+            IntegrityWarning(
+                code="cli_exec_recorder_write_failure",
+                message=(
+                    f"worker {worker_id}: host CLI execution recorder reported {write_failures} write failure(s) "
+                    f"({last_error or 'unknown'}); leaving uncovered CLI totals null."
+                ),
+                expected="0",
+                actual=str(write_failures),
+            )
+        )
+    mismatch = expected_total_count is not None and observed_total_count < expected_total_count
+    if mismatch:
+        warnings.append(
+            IntegrityWarning(
+                code="cli_exec_missing_records",
+                message=(
+                    f"worker {worker_id}: expected {expected_total_count} CLI RPC execution record(s) "
+                    f"but observed {observed_total_count}; leaving uncovered CLI totals null."
+                ),
+                expected=str(expected_total_count),
+                actual=str(observed_total_count),
+            )
+        )
+
+    coverage_complete = write_failures == 0 and not mismatch
+    evidence.update(
+        {
+            "has_real_evidence": True,
+            "has_meta": has_meta,
+            "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
+            "version": CLI_MEASUREMENT_SCHEMA_VERSION,
+            "legacy": False,
+            "invocations": scoped,
+            "cli_calls_by_family": dict(sorted(calls_by_family.items())),
+            "cli_exec_ms_by_family": dict(sorted(exec_ms_by_family.items())),
+            "result_counts_by_family": {
+                k: dict(sorted(v.items())) for k, v in sorted(result_counts_by_family.items())
+            },
+            "observed_total_count": observed_total_count,
+            "expected_total_count": expected_total_count,
+            "write_failures": write_failures,
+            "last_error": last_error,
+            "coverage_complete": coverage_complete,
+            "warnings": warnings,
+        }
+    )
+    return evidence
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +907,7 @@ def collect_session_traceability(
     *,
     worker_id: str,
     step_index: int | None = None,
+    force_host_rpc_mode: bool = False,
 ) -> dict[str, Any]:
     """Collect deterministic input, receipt, tool-timing, and CLI-invocation anchors for one worker."""
     result: dict[str, Any] = {
@@ -676,16 +929,52 @@ def collect_session_traceability(
         "tool_exec_ms_total": 0,
         "tool_calls_by_name": {},
         "tool_exec_ms_by_name": {},
-        "cli_calls_by_family": {},
-        "cli_exec_ms_by_family": {},
+        "cli_calls_by_family": None if force_host_rpc_mode else {},
+        "cli_exec_ms_by_family": None if force_host_rpc_mode else {},
         "cli_invocations": [],
+        "cli_measurement_source": (
+            CLI_MEASUREMENT_SOURCE_HOST_RPC if force_host_rpc_mode else CLI_MEASUREMENT_SOURCE_LEGACY
+        ),
+        "cli_measurement_version": (
+            CLI_MEASUREMENT_SCHEMA_VERSION if force_host_rpc_mode else CLI_MEASUREMENT_LEGACY_VERSION
+        ),
+        "cli_measurement_legacy": not force_host_rpc_mode,
+        "cli_coverage": {
+            "status": "missing" if force_host_rpc_mode else "legacy_heuristic",
+            "complete": False,
+            "source": (
+                CLI_MEASUREMENT_SOURCE_HOST_RPC if force_host_rpc_mode else CLI_MEASUREMENT_SOURCE_LEGACY
+            ),
+            "version": (
+                CLI_MEASUREMENT_SCHEMA_VERSION if force_host_rpc_mode else CLI_MEASUREMENT_LEGACY_VERSION
+            ),
+            "legacy": not force_host_rpc_mode,
+            "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
+            "result_counts_by_family": {},
+        },
+        "cli_integrity_warnings": [],
         "pf_context_index": {},
     }
     conn = _open_ro_sqlite(db_path)
     if conn is None:
+        if force_host_rpc_mode:
+            result["cli_integrity_warnings"] = [
+                IntegrityWarning(
+                    code="cli_exec_missing_session_recorder",
+                    message=(
+                        f"worker {worker_id}: session database unavailable for host RPC CLI evidence; "
+                        "leaving uncovered CLI totals null."
+                    ),
+                    expected="readable_session_db",
+                    actual="missing_or_unreadable",
+                )
+            ]
         return result
 
     try:
+        cli_ev = collect_cli_execution_evidence(conn, worker_id=worker_id, step_index=step_index)
+        use_host_rpc = bool(cli_ev["has_real_evidence"] or force_host_rpc_mode)
+
         logical_id_to_turn: dict[str, int] = {}
         if _has_table(conn, "attempts"):
             att_cols = _table_columns(conn, "attempts")
@@ -798,9 +1087,9 @@ def collect_session_traceability(
             seen_lids: set[str] = set()
             tool_calls_by_name: dict[str, int] = {}
             tool_exec_ms_by_name: dict[str, int] = {}
-            cli_calls_by_family: dict[str, int] = {}
-            cli_exec_ms_by_family: dict[str, int] = {}
-            cli_invocations: list[dict[str, Any]] = []
+            legacy_cli_calls_by_family: dict[str, int] = {}
+            legacy_cli_exec_ms_by_family: dict[str, int] = {}
+            legacy_cli_invocations: list[dict[str, Any]] = []
             pf_context_index: dict[tuple[str, str, str], str] = {}
             error_receipts = 0
 
@@ -845,7 +1134,8 @@ def collect_session_traceability(
                     tool_calls_by_name[tname] = tool_calls_by_name.get(tname, 0) + 1
                     tool_exec_ms_by_name[tname] = tool_exec_ms_by_name.get(tname, 0) + dur_ms
 
-                if tname == "bash":
+                # LEGACY FALLBACK ONLY: Never parse shell text when real host RPC evidence is active!
+                if not use_host_rpc and tname == "bash":
                     cmd = str(args_obj.get("command") or "")
                     analysis = _analyze_shell_cli_command(cmd)
                     invocations = analysis["invocations"]
@@ -883,8 +1173,8 @@ def collect_session_traceability(
                             else:
                                 cli_error = False
 
-                            cli_calls_by_family[family] = cli_calls_by_family.get(family, 0) + 1
-                            cli_invocations.append(
+                            legacy_cli_calls_by_family[family] = legacy_cli_calls_by_family.get(family, 0) + 1
+                            legacy_cli_invocations.append(
                                 {
                                     "worker_id": worker_id,
                                     "turn_idx": turn_idx,
@@ -898,13 +1188,14 @@ def collect_session_traceability(
                                     "duration_ms": dur_ms,
                                     "duration_attributed": dur_attributed,
                                     "stdout_bytes": stdout_bytes,
+                                    "source": CLI_MEASUREMENT_SOURCE_LEGACY,
+                                    "legacy": True,
                                 }
                             )
-                        # Attribute receipt duration ONLY when the bash command is a pure single-family
-                        # CLI command (excluding compound commands mixed with python/pytest/cat/diff or
-                        # multiple CLI families).
                         if pure_family is not None:
-                            cli_exec_ms_by_family[pure_family] = cli_exec_ms_by_family.get(pure_family, 0) + dur_ms
+                            legacy_cli_exec_ms_by_family[pure_family] = (
+                                legacy_cli_exec_ms_by_family.get(pure_family, 0) + dur_ms
+                            )
 
             result["receipts_count"] = len(seen_rc_ids)
             result["distinct_logical_ids"] = len(seen_lids)
@@ -913,10 +1204,71 @@ def collect_session_traceability(
             result["tool_exec_ms_total"] = sum(tool_exec_ms_by_name.values())
             result["tool_calls_by_name"] = dict(sorted(tool_calls_by_name.items()))
             result["tool_exec_ms_by_name"] = dict(sorted(tool_exec_ms_by_name.items()))
-            result["cli_calls_by_family"] = dict(sorted(cli_calls_by_family.items()))
-            result["cli_exec_ms_by_family"] = dict(sorted(cli_exec_ms_by_family.items()))
-            result["cli_invocations"] = cli_invocations
             result["pf_context_index"] = pf_context_index
+            if not use_host_rpc:
+                result["cli_calls_by_family"] = dict(sorted(legacy_cli_calls_by_family.items()))
+                result["cli_exec_ms_by_family"] = dict(sorted(legacy_cli_exec_ms_by_family.items()))
+                result["cli_invocations"] = legacy_cli_invocations
+
+        if use_host_rpc:
+            result["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_HOST_RPC
+            result["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
+            result["cli_measurement_legacy"] = False
+            cli_warnings: list[IntegrityWarning] = list(cli_ev["warnings"])
+            if not cli_ev["has_real_evidence"]:
+                cli_warnings.append(
+                    IntegrityWarning(
+                        code="cli_exec_missing_session_recorder",
+                        message=(
+                            f"worker {worker_id}: host RPC CLI evidence expected but missing in session.sqlite3; "
+                            "leaving uncovered CLI totals null."
+                        ),
+                        expected=CLI_MEASUREMENT_SOURCE_HOST_RPC,
+                        actual="missing",
+                    )
+                )
+            coverage_ok = bool(cli_ev["has_real_evidence"] and cli_ev["coverage_complete"])
+            status_label = (
+                "covered"
+                if coverage_ok
+                else ("missing" if not cli_ev["has_real_evidence"] else "degraded")
+            )
+            result["cli_invocations"] = list(cli_ev["invocations"])
+            result["cli_calls_by_family"] = (
+                dict(cli_ev["cli_calls_by_family"]) if coverage_ok else None
+            )
+            result["cli_exec_ms_by_family"] = (
+                dict(cli_ev["cli_exec_ms_by_family"]) if coverage_ok else None
+            )
+            result["cli_integrity_warnings"] = cli_warnings
+            result["cli_coverage"] = {
+                "status": status_label,
+                "complete": coverage_ok,
+                "source": CLI_MEASUREMENT_SOURCE_HOST_RPC,
+                "version": CLI_MEASUREMENT_SCHEMA_VERSION,
+                "legacy": False,
+                "observed_total_count": int(cli_ev["observed_total_count"]),
+                "expected_total_count": cli_ev["expected_total_count"],
+                "write_failures": int(cli_ev["write_failures"]),
+                "last_error": cli_ev["last_error"],
+                "result_counts_by_family": dict(cli_ev["result_counts_by_family"]),
+                "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
+                "subcommand_timing_excluded_from_tool_exec_ms_total": True,
+            }
+        else:
+            result["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_LEGACY
+            result["cli_measurement_version"] = CLI_MEASUREMENT_LEGACY_VERSION
+            result["cli_measurement_legacy"] = True
+            result["cli_integrity_warnings"] = []
+            result["cli_coverage"] = {
+                "status": "legacy_heuristic",
+                "complete": False,
+                "source": CLI_MEASUREMENT_SOURCE_LEGACY,
+                "version": CLI_MEASUREMENT_LEGACY_VERSION,
+                "legacy": True,
+                "legacy_heuristic_fields": list(CLI_LEGACY_HEURISTIC_FIELDS),
+                "uncovered_scope": list(CLI_EXEC_UNCOVERED_SCOPE),
+            }
     finally:
         conn.close()
 
@@ -1623,12 +1975,14 @@ def init_segment_tracking(
 
 __all__ = [
     "collect_board_traceability",
+    "collect_cli_execution_evidence",
     "collect_container_cpu_ms",
     "collect_host_load_snapshot",
     "collect_pf_side_channel_evidence",
     "collect_session_traceability",
     "collect_storage_bytes",
     "collect_trunk_provenance",
+    "deduplicate_cli_exec_events",
     "extract_shell_cli_invocations",
     "host_process_cpu_ms",
     "init_segment_tracking",
