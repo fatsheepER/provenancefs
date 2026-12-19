@@ -300,20 +300,40 @@ def event(
     detail: Any,
     *,
     step_index: int | None = None,
-) -> None:
+) -> int:
     """Append an event row to `events`."""
     if step_index is None:
-        db.execute("INSERT INTO events(kind, detail) VALUES(?, ?)", (kind, encode(detail)))
+        cur = db.execute("INSERT INTO events(kind, detail) VALUES(?, ?)", (kind, encode(detail)))
     else:
-        db.execute(
+        cur = db.execute(
             "INSERT INTO events(kind, detail, step_index) VALUES(?, ?, ?)",
             (kind, encode(detail), int(step_index)),
         )
+    assert cur.lastrowid is not None
+    return cur.lastrowid
 
 
 def save(db: sqlite3.Connection, state: dict[str, Any]) -> None:
     """Persist the latest serialized checkpoint state."""
     db.execute("INSERT OR REPLACE INTO checkpoint(id, state) VALUES(1, ?)", (encode(state),))
+
+
+def last_turn_delivery(db: sqlite3.Connection, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Only the latest committed turn can still need reconciliation.
+
+    The event is immutable evidence. Pending work is its difference against
+    the board's confirmed keys, never a second durable acknowledgement flag.
+    """
+    event_id = state.get("last_delivery_event_id")
+    if not event_id:
+        return None
+    row = db.execute(
+        "SELECT detail FROM events WHERE id=? AND kind='delivery_received'", (event_id,)
+    ).fetchone()
+    if row:
+        return json.loads(row[0])
+    logger.warning("Missing delivery event %s; keeping board events unread", event_id)
+    return None
 
 
 def _strip_body_encrypted_content(parsed: Any) -> Any | None:
@@ -376,6 +396,17 @@ def fuse_charge_from_usage(usage: dict[str, Any] | None) -> int | None:
         or usage.get("total_tokens") is not None
     ):
         return mu.fuse_charge
+    return None
+
+
+def load_frozen_body(db: sqlite3.Connection, digest: str) -> str | None:
+    """Reconstruct an exact retry from the archive; damaged history is advisory."""
+    try:
+        row = db.execute("SELECT json FROM bodies WHERE hash=?", (digest,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row and isinstance(row[0], str) and hashlib.sha256(row[0].encode()).hexdigest() == digest:
+        return row[0]
     return None
 
 

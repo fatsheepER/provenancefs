@@ -28,6 +28,13 @@ from typing import Any
 from pf_runner.contracts import DEFAULT_BOARD_NOTE_MAX_CHARS, Arm
 from pf_runner.host_loop import SYSTEM
 
+TEAM_DELIVERY_VERSION = "team-updates.v1"
+TEAM_DELIVERY_GUIDE = (
+    "Working peers receive new team notes and trunk versions on their next turn, in order and in bounded batches. "
+    "Updates do not interrupt tools or wake ready peers. Use board status for team history. "
+    "A publication does not update your private workspace."
+)
+
 LEVEL1_PROMPT_VERSION = "tb4-r3-level1.v1"
 ORIGINAL_TASK_HEADER = "[Original Task Requirements]"
 FORK_CONTINUATION_HEADER = "[Session Continuation Handoff]"
@@ -221,9 +228,12 @@ def build_level1_system_prompt(
     *,
     workers_count: int = 3,
     base_system: str = SYSTEM,
+    team_delivery: bool = True,
 ) -> str:
     """Build the unified system prompt (`SYSTEM` + Level 1 Tool Reference) for any of the 4 groups."""
     ws_ref = build_level1_workspace_reference(arm, workers_count=workers_count)
+    if team_delivery and workers_count == 3:
+        ws_ref += "\n\n" + TEAM_DELIVERY_GUIDE
     return f"{base_system.rstrip()}\n\n{ws_ref}"
 
 

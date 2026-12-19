@@ -1517,6 +1517,36 @@ class FreeCollabBoardService:
             raw = self._get_meta("step_start_seq")
             return int(raw) if raw and raw.isdigit() else 0
 
+    def team_event_seqs(
+        self,
+        worker: str,
+        step: int,
+        seqs: Sequence[int] | set[int],
+        *,
+        unread_only: bool = False,
+    ) -> set[int]:
+        """Restrict staged session references to genuine peer data for this step."""
+        if not seqs:
+            return set()
+        unread = (
+            """AND NOT EXISTS (
+            SELECT 1 FROM event_deliveries d WHERE d.worker_id=:worker AND d.event_seq=e.id
+            AND d.status='acked' AND d.truncated=0
+        )"""
+            if unread_only
+            else ""
+        )
+        params = dict(worker=worker, step=step, ids=json.dumps(list(seqs)), exclude="[]")
+        with self._lock:
+            return {
+                r[0]
+                for r in self._conn.execute(
+                    f"SELECT e.id FROM events e WHERE e.id IN (SELECT value FROM json_each(:ids)) "
+                    f"AND {_TEAM_FILTER} {unread}",
+                    params,
+                )
+            }
+
     def peek_team_updates(
         self,
         worker_id: str,
@@ -1749,6 +1779,8 @@ class FreeCollabBoardService:
         message_id: str = "",
         request_id: str = "",
         truncated_seqs: Sequence[int] = (),
+        expected_step: int | None = None,
+        expected_run: str | None = None,
     ) -> int:
         """Persist confirmed full delivery into `event_deliveries` and advance contiguous `last_acked_seq`.
 
@@ -1762,6 +1794,15 @@ class FreeCollabBoardService:
         with self._cond:
             self._begin_immediate()
             try:
+                if expected_step is not None:
+                    if int(self._get_meta("step_index")) != expected_step or self._get_meta("run_id") != expected_run:
+                        self._conn.execute("ROLLBACK")
+                        return 0
+                    # A retried model confirmation must never overwrite CLI provenance.
+                    full_set = self.team_event_seqs(clean_worker, expected_step, full_set, unread_only=True)
+                    if not full_set:
+                        self._conn.execute("ROLLBACK")
+                        return 0
                 now = utc_now_iso()
                 self._ensure_member_in_tx(clean_worker, now=now)
                 for seq in sorted(full_set):
@@ -4802,7 +4843,7 @@ def _parse_free_subcommand_args(
     return positionals, values
 
 
-def _format_status_text(state: dict[str, Any]) -> str:
+def _format_status_text(state: dict[str, Any], *, rows: dict[int, str] | None = None) -> str:
     phase = state["global_phase"]
     step = state["step_index"]
     seq = state["latest_seq"]
@@ -4852,6 +4893,8 @@ def _format_status_text(state: dict[str, Any]) -> str:
             if n.get("truncated"):
                 body_text = f"{body_text} (truncated, {n['total_chars']} chars total)"
             lines.append(f"  {n['seq']},{_toon_cell(n['worker_id'])},{_toon_cell(body_text)}")
+            if rows is not None and not n.get("truncated"):
+                rows[n["seq"]] = lines[-1]
         if notes_total > len(notes):
             lines.append(f"notes_showing: {len(notes)} of {notes_total} total")
 
@@ -4865,6 +4908,8 @@ def _format_status_text(state: dict[str, Any]) -> str:
                 f"  {ev['seq']},{_toon_cell(str(ev.get('action') or ''))},"
                 f"{_toon_cell(str(ev.get('worker_id') or ''))},{_toon_cell(ev_summary)}"
             )
+            if rows is not None:
+                rows[ev["seq"]] = lines[-1]
         if events_total > len(events):
             lines.append(f"events_showing: {len(events)} of {events_total} total")
 
@@ -4955,6 +5000,10 @@ def dispatch_free_collab_cli(
     """
     _ = session_id
     json_mode = "--json" in argv
+    staged_items: list[dict[str, Any]] = []
+
+    rendered_rows: dict[int, str] = {}
+
     try:
         tokens, json_mode, help_requested, version_requested = _extract_free_global_flags(argv)
 
@@ -5084,8 +5133,7 @@ def dispatch_free_collab_cli(
                 or state.get("truncated_seqs")
                 or status_review_epoch > 0
             ):
-                board._stage_cli_delivery(
-                    auth_worker,
+                staged_items.append(
                     {
                         "subcmd": "status",
                         "delivered_event_seqs": list(state.get("delivered_event_seqs") or ()),
@@ -5094,7 +5142,7 @@ def dispatch_free_collab_cli(
                         "verifier_review_epoch": status_review_epoch,
                     },
                 )
-            resp = _format_ok_json(state) if json_mode else RpcResponseFrame(exit_code=0, stdout=_format_status_text(state))
+            resp = _format_ok_json(state) if json_mode else RpcResponseFrame(exit_code=0, stdout=_format_status_text(state, rows=rendered_rows))
 
         elif subcmd == str(FreeBoardAction.NOTE):
             pos, opts = _parse_free_subcommand_args(
@@ -5165,8 +5213,7 @@ def dispatch_free_collab_cli(
             actor = _require_auth_worker("wait")
             res = board.register_wait(actor, reason=opts.get("reason", ""), since_seq=since_val)
             if res.get("immediate_wakeup"):
-                board._stage_cli_delivery(
-                    actor,
+                staged_items.append(
                     {
                         "subcmd": "wait",
                         "delivered_event_seqs": list(res.get("delivered_event_seqs") or ()),
@@ -5184,6 +5231,7 @@ def dispatch_free_collab_cli(
                 lines = [f"wait: immediate_wakeup ({res['state']}, {len(res['events'])} event(s))"]
                 for ev in res["events"]:
                     lines.append(f"  {_format_event_oneliner(ev)}")
+                    rendered_rows[ev["seq"]] = lines[-1]
                 for notice in res.get("notices", ()):
                     lines.append(f"  [notice] {notice['message']}")
                 if res.get("has_more"):
@@ -5225,8 +5273,7 @@ def dispatch_free_collab_cli(
                 and res.get("review_ready")
                 and int(res.get("acceptance_epoch") or 0) > 0
             ):
-                board._stage_cli_delivery(
-                    actor,
+                staged_items.append(
                     {
                         "subcmd": "ready",
                         "delivered_event_seqs": [],
@@ -5394,8 +5441,7 @@ def dispatch_free_collab_cli(
             if notices:
                 notice_ids = [int(n["id"]) for n in notices if isinstance(n, dict) and int(n.get("id") or 0) > 0]
                 if notice_ids:
-                    board._stage_cli_delivery(
-                        auth_worker,
+                    staged_items.append(
                         {
                             "subcmd": subcmd,
                             "delivered_event_seqs": [],
@@ -5404,6 +5450,16 @@ def dispatch_free_collab_cli(
                         },
                     )
                 resp = _apply_notices_to_response(resp, notices, json_mode=json_mode)
+        if auth_worker and resp.exit_code == 0:
+            for item in staged_items:
+                board._stage_cli_delivery(
+                    auth_worker,
+                    {
+                        **item,
+                        "stdout": resp.stdout.rstrip("\n"),
+                        "rows": rendered_rows,
+                    },
+                )
         return resp
     except FreeBoardError as err:
         # Never prematurely consume `worker_notices` on error: orchestrator attaches undelivered

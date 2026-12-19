@@ -107,9 +107,10 @@ from pf_runner.free_board import (
     FreeBoardSummary,
     _format_event_oneliner,
     _format_status_text,
+    render_team_updates,
 )
 from pf_runner.git_runtime import GitRuntime, _clean_git_env
-from pf_runner.host_archive import summarize_session_usage
+from pf_runner.host_archive import last_turn_delivery, summarize_session_usage
 from pf_runner.host_loop import (
     DEFAULT_BASH_TIMEOUT_SEC,
     DEFAULT_FSOP_TIMEOUT_SEC,
@@ -127,6 +128,7 @@ from pf_runner.ledger import (
     normalize_run_kind,
 )
 from pf_runner.level1_prompts import (
+    TEAM_DELIVERY_VERSION,
     build_free_collab_all_waiting_nudge_prompt,
     build_free_collab_empty_reply_prompt,
     build_free_collab_review_prompt,
@@ -864,6 +866,137 @@ class _SignalSafeEvent(threading.Event):
         self._cond = threading.Condition(threading.RLock())
 
 
+class _TeamDelivery:
+    """Bind one worker and step to the host loop without giving it board access."""
+
+    def __init__(
+        self,
+        board: FreeCollabBoardService,
+        run_id: str,
+        worker: str,
+        step: int,
+        workspace: _LivenessGuardedWorkspace | None = None,
+    ):
+        self.board = board
+        self.worker = worker
+        self.step = step
+        self.scope = dict(run_id=run_id, worker_id=worker, step_index=step, version=TEAM_DELIVERY_VERSION)
+        self.workspace = workspace
+        self.task_seqs: tuple[int, ...] = ()
+        self.snapshot_rows: dict[int, str] = {}
+
+    def stage(self, state: dict, message: dict, source: str) -> None:
+        # Persist references BEFORE the ordinary CLI / wake acknowledgement. A
+        # folded, redirected or clipped receipt must remain eligible via recheck.
+        content = message["content"]
+        visible: set[int] = set()
+        pending: set[int] = set()
+        if source == "task":
+            pending.update(self.task_seqs)
+            visible.update(self.task_seqs)
+            lines = set(content.split("\n"))
+            visible.update(seq for seq, row in self.snapshot_rows.items() if row in lines)
+        else:
+            if source == "tool":
+                frames = self.workspace.pending_cli_frames() if self.workspace else []
+                if not frames:
+                    return
+                result = json.loads(content)
+                output = result.get("output") or result.get("stdout") or ""
+                if result.get("tier1_truncated") or result.get("truncated"):
+                    output = ""
+            else:
+                frames = self.board.drain_staged_cli_deliveries(self.worker)
+                output = content
+            lines = set(output.split("\n"))
+            for frame in frames:
+                seqs = frame.get("delivered_event_seqs", ())
+                if source == "tool":
+                    pending.update(seqs)
+                if frame.get("stdout") and frame["stdout"] in output:
+                    visible.update(seqs)
+                elif output:
+                    visible.update(seq for seq in seqs if frame.get("rows", {}).get(seq) in lines)
+        if not pending and not visible:
+            return
+        staged = state.setdefault("delivery_staged", {})
+        digest = _sha256_bytes(content.encode())
+        for seq in self.board.team_event_seqs(self.worker, self.step, pending | visible):
+            key = str(seq)
+            if seq in visible:
+                staged[key] = [source, digest, message.get("tool_call_id")]
+            else:
+                staged.setdefault(key, None)
+
+    def prepare(self, state: dict, limit: int) -> tuple[str, dict]:
+        staged = state.get("delivery_staged", {})
+        sources = {}
+        if staged:
+            # Both provider formats preserve tool content and user text verbatim.
+            retained = {
+                (_sha256_bytes(m["content"].encode()), m.get("tool_call_id"))
+                for m in state["messages"]
+                if m.get("role") in ("user", "tool")
+            }
+            sources = {seq: proof[0] for seq, proof in staged.items() if proof and tuple(proof[1:]) in retained}
+        batch = self.board.peek_team_updates(
+            self.worker,
+            self.step,
+            expected_run=self.scope["run_id"],
+            pending=[int(seq) for seq in staged if seq not in sources],
+            exclude=[*map(int, sources), *state.get("delivery_oversize", ())],
+        )
+        block = ""
+        truncated = []
+        if batch:
+            if len(batch.items) > limit:
+                batch = replace(batch, items=batch.items[:limit], has_more=True)
+            block = render_team_updates(batch)
+            for item in batch.items:
+                if item.truncated:
+                    truncated.append(item.seq)
+                else:
+                    sources[str(item.seq)] = "team_updates"
+        return block, dict(
+            **self.scope,
+            sources=sources,
+            truncated=truncated,
+            bytes=len(block.encode()),
+            count=len(batch.items) if batch else 0,
+            has_more=bool(batch and batch.has_more),
+        )
+
+    def reconcile_before_wakeup(self, session_db: Path) -> None:
+        """Wake prompts may select unread events before run_session starts."""
+        try:
+            with contextlib.closing(sqlite3.connect(f"{session_db.resolve().as_uri()}?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
+                state = json.loads(row[0]) if row else None
+                receipt = last_turn_delivery(db, state) if isinstance(state, dict) else None
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("Unable to reconcile prior delivery for %s: %s", self.worker, exc)
+            return
+        if receipt:
+            self.acknowledge(receipt)
+
+    def acknowledge(self, receipt: dict) -> None:
+        if any(receipt.get(k) != v for k, v in self.scope.items()):
+            return
+        pending = self.board.team_event_seqs(
+            self.worker, self.step, [int(seq) for seq in receipt["sources"]], unread_only=True
+        )
+        if not pending:
+            return
+        self.board.acknowledge_events(
+            self.worker,
+            sorted(pending),
+            request_id=receipt["logical_id"],
+            message_id=f"attempt:{receipt['attempt_id']}",
+            expected_step=self.step,
+            expected_run=self.scope["run_id"],
+        )
+
+
 class _LivenessGuardedWorkspace:
     """Wrap a worker tool workspace to detect killed containers, track tool activity, and deliver board notices."""
 
@@ -901,6 +1034,10 @@ class _LivenessGuardedWorkspace:
     def last_observed_board_event_id(self) -> int:
         with self._state_lock:
             return self._last_observed_board_event_id
+
+    def pending_cli_frames(self) -> list[dict]:
+        with self._state_lock:
+            return (self._pending_free_acks or {}).get("cli_frames", [])
 
     def pop_pending_free_board_acks(self) -> dict[str, Any] | None:
         with self._state_lock:
@@ -1066,6 +1203,9 @@ class _LivenessGuardedWorkspace:
                     for item in staged:
                         delivered_seqs.extend(int(s) for s in item.get("delivered_event_seqs") or () if int(s) > 0)
                         truncated_seqs.extend(int(s) for s in item.get("truncated_seqs") or () if int(s) > 0)
+                        if item.get("stdout") and item["stdout"] not in bash_output:
+                            # Redirected notices still need the normal board_notice attachment.
+                            continue
                         stdout_notice_ids.extend(int(n) for n in item.get("stdout_notice_ids") or () if int(n) > 0)
                         rev_ep = int(item.get("verifier_review_epoch") or 0)
                         if rev_ep > 0:
@@ -1096,6 +1236,7 @@ class _LivenessGuardedWorkspace:
                 ):
                     with self._state_lock:
                         self._pending_free_acks = {
+                            "cli_frames": staged if bash_stdout_ok else [],
                             "delivered_event_seqs": tuple(sorted(set(delivered_seqs))),
                             "truncated_seqs": tuple(sorted(set(truncated_seqs))),
                             "stdout_notice_ids": tuple(sorted(stdout_notice_set)),
@@ -1289,6 +1430,7 @@ class MultiWorkerOrchestrator:
             if config.mode == RunMode.FREE_COLLAB
             else BoardProtocol.CLAIM_BOARD
         )
+        self._team_delivery = config.mode == RunMode.FREE_COLLAB and config.workers_count == 3
         self._effective_mode: RunMode = (
             RunMode.FREE_COLLAB
             if self._effective_protocol == BoardProtocol.FREE_COLLAB
@@ -1616,6 +1758,18 @@ class MultiWorkerOrchestrator:
                     )
                 )
 
+            version = (saved_cfg or {}).get("team_delivery_version")
+            eligible = self._effective_protocol == BoardProtocol.FREE_COLLAB and len(self.worker_ids) == 3
+            self._team_delivery = eligible and version == TEAM_DELIVERY_VERSION
+            if eligible and not self._team_delivery:
+                warnings.append(
+                    IntegrityWarning(
+                        code="team_delivery_legacy",
+                        message="Resuming without automatic team updates. Saved delivery version missing or unsupported.",
+                        expected=TEAM_DELIVERY_VERSION,
+                        actual=str(version),
+                    )
+                )
         self._resume_saved_state = saved_state
         seg_info = init_segment_tracking(
             resume=self.config.resume,
@@ -1633,6 +1787,8 @@ class MultiWorkerOrchestrator:
         self._prev_host_runner_cpu_ms = int(seg_info["prev_host_runner_cpu_ms"])
         self._segment_host_cpu_baseline_ms = int(seg_info["segment_host_cpu_baseline_ms"])
         self._resume_segments = list(seg_info["resume_segments"])
+        if self._team_delivery and self._resume_segments:
+            self._resume_segments[-1]["team_delivery_version"] = TEAM_DELIVERY_VERSION
 
         if warnings:
             _emit_warnings(warnings)
@@ -1969,6 +2125,8 @@ class MultiWorkerOrchestrator:
         }
         if self._effective_protocol == BoardProtocol.FREE_COLLAB:
             cfg_payload["board_protocol"] = str(BoardProtocol.FREE_COLLAB)
+            if self._team_delivery:
+                cfg_payload["team_delivery_version"] = TEAM_DELIVERY_VERSION
             cfg_payload["max_all_waiting_nudges"] = int(self.config.max_all_waiting_nudges)
         if self._multi_step_chain_mode:
             cfg_payload["multi_step_chain"] = True
@@ -2321,6 +2479,7 @@ class MultiWorkerOrchestrator:
         *,
         max_chars: int = _AMBIENT_BOARD_SNAPSHOT_MAX_CHARS,
         notes_limit: int = 10,
+        delivery: _TeamDelivery | None = None,
     ) -> str:
         if self._board is None:
             return ""
@@ -2331,7 +2490,12 @@ class MultiWorkerOrchestrator:
                     notes_limit=notes_limit,
                     record_call=False,
                 )
-                raw = _format_status_text(snap).strip()
+                rows: dict[int, str] = {}
+                raw = _format_status_text(snap, rows=rows).strip()
+                if delivery:
+                    delivery.snapshot_rows = {
+                        seq: line for seq, line in rows.items() if not self._board.has_acked_event(delivery.worker, seq)
+                    }
             else:
                 resp = dispatch_board_cli(self._board, ["list"])
                 raw = resp.stdout.strip()
@@ -3043,6 +3207,14 @@ class MultiWorkerOrchestrator:
             cur_member = board.get_member(worker_id)
             if cur_member is None:
                 return False
+            # The watchdog can wake a parked member before its wait receipt
+            # commits. Return to the wake prompt before requesting another turn.
+            if (
+                self._team_delivery
+                and cur_member.state == MemberLogicalState.WORKING
+                and cur_member.last_deadlock_nudge_seq > member.last_deadlock_nudge_seq
+            ):
+                return True
             return cur_member.state in (
                 MemberLogicalState.WAITING,
                 MemberLogicalState.READY,
@@ -3066,6 +3238,17 @@ class MultiWorkerOrchestrator:
                 self._trigger_team_stop(PauseReason.TOKEN_FUSE, summary="Global token fuse reached")
 
         try:
+            delivery = None
+            if self._team_delivery:
+                delivery = _TeamDelivery(
+                    board,
+                    self.config.run_id,
+                    worker_id,
+                    step_spec.index if step_spec else (self.config.step_index or self._resumed_step_index or 1),
+                    guarded_ws,
+                )
+                if has_saved_session:
+                    delivery.reconcile_before_wakeup(session_db)
             while (
                 not self._signal_stop_requested
                 and not self._stop_event.is_set()
@@ -3193,6 +3376,8 @@ class MultiWorkerOrchestrator:
                         if probe_wake.delivered_event_seqs or probe_wake.notices:
                             consecutive_empty_replies = 0
 
+                if delivery:
+                    delivery.snapshot_rows.clear()
                 ack_event_seqs: tuple[int, ...] = ()
                 ack_notice_ids: tuple[int, ...] = ()
                 review_prompt_epoch: int | None = None
@@ -3206,7 +3391,7 @@ class MultiWorkerOrchestrator:
                         step_index=step_spec.index,
                         step_name=step_spec.name,
                         instruction_text=step_instr,
-                        board_snapshot=self._render_compact_board_snapshot(),
+                        board_snapshot=self._render_compact_board_snapshot(delivery=delivery),
                         workdir_updated=workdir_updated,
                         unsynced_trunk_notice=unsynced_trunk_notice,
                     )
@@ -3266,7 +3451,7 @@ class MultiWorkerOrchestrator:
                         wake_text = _build_free_collab_wakeup_prompt(
                             wake_obj,
                             worker_id=worker_id,
-                            board_snapshot=self._render_compact_board_snapshot(notes_limit=snap_notes),
+                            board_snapshot=self._render_compact_board_snapshot(notes_limit=snap_notes, delivery=delivery),
                             max_all_waiting_nudges=self.config.max_all_waiting_nudges,
                         )
                         task_prompt = f"{base_initial.rstrip()}\n\n## Resumed Wakeup Context\n{wake_text}"
@@ -3302,7 +3487,7 @@ class MultiWorkerOrchestrator:
                     task_prompt = _build_free_collab_wakeup_prompt(
                         wake_obj,
                         worker_id=worker_id,
-                        board_snapshot=self._render_compact_board_snapshot(notes_limit=snap_notes),
+                        board_snapshot=self._render_compact_board_snapshot(notes_limit=snap_notes, delivery=delivery),
                         max_all_waiting_nudges=self.config.max_all_waiting_nudges,
                     )
                 else:
@@ -3331,7 +3516,7 @@ class MultiWorkerOrchestrator:
                         member_state=member.state,
                         summary=bs_now,
                         notices=pending_notices,
-                        board_snapshot=self._render_compact_board_snapshot(),
+                        board_snapshot=self._render_compact_board_snapshot(delivery=delivery),
                         review_dir=review_dir,
                     )
 
@@ -3427,6 +3612,7 @@ class MultiWorkerOrchestrator:
                     self.config.arm,
                     workers_count=self.config.workers_count,
                     base_system=SYSTEM,
+                    team_delivery=bool(delivery),
                 )
                 session_kwargs: dict[str, Any] = {
                     "task": task_prompt,
@@ -3460,6 +3646,10 @@ class MultiWorkerOrchestrator:
                     session_kwargs["on_task_persisted"] = _on_task_persisted
                 if _callable_accepts_kwarg(run_session, "on_tool_recorded"):
                     session_kwargs["on_tool_recorded"] = _on_tool_recorded
+
+                if delivery and _callable_accepts_kwarg(run_session, "turn_delivery"):
+                    delivery.task_seqs = ack_event_seqs
+                    session_kwargs["turn_delivery"] = delivery
 
                 state = run_session(
                     session_dir,

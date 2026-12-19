@@ -32,7 +32,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 import pf_runner.host_provider as host_provider
 from pf_core.active_trace import (
@@ -82,6 +82,8 @@ from pf_runner.host_archive import (
     encode,
     event,
     finish_attempt,
+    last_turn_delivery,
+    load_frozen_body,
     redact,
     save,
     start_attempt,
@@ -1211,6 +1213,44 @@ def _needs_tier2_compaction(
     return _estimate_input_tokens(state) >= threshold
 
 
+class TurnDelivery(Protocol):
+    """Session boundary. Callbacks access the external store only outside SQLite writes."""
+
+    scope: dict[str, Any]
+
+    def stage(self, state: dict, message: dict, source: str) -> None: ...
+    def prepare(self, state: dict, limit: int) -> tuple[str, dict]: ...
+    def acknowledge(self, receipt: dict) -> None: ...
+
+
+def _with_turn_updates(messages: list[dict], block: str) -> tuple[list[dict], str]:
+    if not block:
+        return messages, ""
+    last = messages[-1]
+    if last.get("role") == "tool":
+        try:
+            payload = json.loads(last["content"])
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and "team_updates" not in payload:
+            result = encode({**payload, "team_updates": block})
+            return [*messages[:-1], {**last, "content": result}], "tool"
+    return [*messages, {"role": "user", "content": block}], "context"
+
+
+def _restore_turn(body: str, frozen: dict, messages: list[dict]) -> list[dict]:
+    """Reuse the archived wire body, including the decision to send no updates."""
+    carrier = frozen["carrier"]
+    if carrier:
+        parsed = json.loads(body)
+        last = (parsed.get("messages") or parsed["input"])[-1]
+        if carrier == "tool":
+            messages = [*messages[:-1], {**messages[-1], "content": last.get("output", last.get("content"))}]
+        else:
+            messages = [*messages, {"role": "user", "content": last["content"]}]
+    return messages
+
+
 def _execute_next_tool(
     db: Any,
     state: dict[str, Any],
@@ -1223,6 +1263,7 @@ def _execute_next_tool(
     cancellation_pause_reason: Callable[[], str] | None = None,
     finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
     on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
 ) -> None:
     call = state["queue"][0]
     name = call["function"]["name"]
@@ -1292,6 +1333,7 @@ def _execute_next_tool(
         tool_elapsed_ms=tool_elapsed_ms,
         finish_after_tool_cancel_message=finish_after_tool_cancel_message,
         on_tool_recorded=on_tool_recorded,
+        turn_delivery=turn_delivery,
     )
 
 
@@ -1305,11 +1347,14 @@ def _record_tool(
     tool_elapsed_ms: int | None = None,
     finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
     on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
 ) -> None:
     call = state["active_tool"]
     name, raw = call["function"]["name"], call["function"]["arguments"]
     encoded_res = encode(result)
     state["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": encoded_res})
+    if turn_delivery:
+        turn_delivery.stage(state, state["messages"][-1], "tool")
     # Lightweight per-session record of files written via file tools (`write_file`/`edit_file`).
     # Authoritative workspace drafts live in Git status or PF `store.sqlite3` (not this list).
     if name in ("write_file", "edit_file") and isinstance(result, dict) and "path" in result and "error" not in result:
@@ -1477,6 +1522,7 @@ def _apply_tier2_compaction(
     reason: str,
     should_stop: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
     pinned_task_context: str | None = None,
 ) -> None:
     effective_snap_cb = snapshot_callback
@@ -1500,6 +1546,8 @@ def _apply_tier2_compaction(
         step_index=_state_step_index(state),
     )
     state["messages"] = res.messages
+    if turn_delivery:
+        turn_delivery.stage(state, res.messages[1], "snapshot")
     state["last_prompt_tokens"] = 0
     state["last_prompt_msg_count"] = 0
     state["tier1_fold_frontier"] = 0
@@ -1586,6 +1634,7 @@ def run_session(
     finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
     on_task_persisted: Callable[[dict[str, Any]], None] | None = None,
     on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
     retry_tool: Callable[[dict[str, Any]], bool] | None = None,
     task_id: str | None = None,
     system: str = SYSTEM,
@@ -1678,6 +1727,11 @@ def run_session(
         resume_handoff = False
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            if turn_delivery:
+                receipt = last_turn_delivery(db, state)
+                if receipt:
+                    turn_delivery.acknowledge(receipt)
+                    state.pop("last_delivery_event_id")
             if step_index is not None:
                 state["step_index"] = int(step_index)
             # A silent prefix can have finished its last tool turn but still need
@@ -1733,7 +1787,7 @@ def run_session(
                 has_pending_tools = bool(
                     state.get("active_tool") or state.get("queue") or state.get("phase") == "tools"
                 )
-                if has_pending_tools:
+                if has_pending_tools or state.get("turn_request"):
                     state["pending_resume_notice"] = resume_notice
                 else:
                     state["messages"].append({"role": "user", "content": resume_notice})
@@ -1795,6 +1849,11 @@ def run_session(
                     state["task_id"] = task_id
                 checkpoint(db, state, "fork_resume", {"initial_messages": len(seed_messages)})
 
+        if turn_delivery and state.get("delivery_scope") != turn_delivery.scope:
+            state["delivery_scope"] = turn_delivery.scope
+            for key in ("delivery_staged", "delivery_oversize", "turn_request"):
+                state.pop(key, None)
+
         effective_pinned_task_context: str | None = (
             str(state["pinned_task_context"])
             if isinstance(state.get("pinned_task_context"), str) and state["pinned_task_context"].strip()
@@ -1816,6 +1875,8 @@ def run_session(
             if task_id is not None:
                 state["task_id"] = task_id
             state.update(phase="model", logical_id=new_id(), answer=None, pause=None)
+            if turn_delivery:
+                turn_delivery.stage(state, state["messages"][-1], "task")
             checkpoint(db, state, "task", clean_task)
             if on_task_persisted is not None:
                 msg_idx = len(state["messages"]) - 1
@@ -1947,6 +2008,7 @@ def run_session(
                     should_stop=_should_stop,
                     on_progress=on_progress,
                     pinned_task_context=effective_pinned_task_context,
+                    turn_delivery=turn_delivery,
                 )
             except GoUsageLimitError as err:
                 state["pause"] = str(PauseReason.USAGE_LIMIT)
@@ -2028,6 +2090,7 @@ def run_session(
                     cancellation_pause_reason=_cancellation_pause_reason,
                     finish_after_tool_cancel_message=finish_after_tool_cancel_message,
                     on_tool_recorded=on_tool_recorded,
+                    turn_delivery=turn_delivery,
                 )
                 if state.get("active_tool"):
                     return state
@@ -2052,7 +2115,24 @@ def run_session(
                 continue
 
             # Flush any deferred container-recreation resume notice now that tool calls are drained.
-            pending_notice = state.pop("pending_resume_notice", None)
+            frozen = state.get("turn_request") if turn_delivery else None
+            if frozen and (frozen["logical_id"] != state["logical_id"] or state["provider"] != provider.identity):
+                frozen = None
+                state.pop("turn_request")
+            frozen_body = load_frozen_body(db, frozen["body_hash"]) if frozen else None
+            if frozen and frozen_body is None:
+                warning = IntegrityWarning(
+                    code="delivery_body_unavailable",
+                    message="Frozen request missing or damaged. Rebuilding from the session and unread events.",
+                    expected=frozen["body_hash"],
+                    actual="unavailable",
+                )
+                logger.warning("[%s] %s", warning.code, warning.message)
+                state.setdefault("warnings", []).append(warning.to_dict())
+                state["logical_id"] = new_id()
+                state.pop("turn_request")
+                frozen = None
+            pending_notice = None if frozen else state.pop("pending_resume_notice", None)
             if isinstance(pending_notice, str) and pending_notice:
                 state["messages"].append({"role": "user", "content": pending_notice})
                 with db:
@@ -2089,7 +2169,7 @@ def run_session(
             # so gating historical folding avoids busting the provider KV prefix cache every turn.
             frontier = max(0, int(state.get("tier1_fold_frontier") or 0))
             prompt_tokens_est = _estimate_input_tokens(state)
-            if should_run_tier1_fold(
+            if not frozen and should_run_tier1_fold(
                 state["messages"],
                 estimated_prompt_tokens=prompt_tokens_est,
                 trigger_tokens=effective_tier1_trigger_tokens,
@@ -2138,7 +2218,11 @@ def run_session(
                     )
 
             # Step B: Tier 2 provider-driven structured 5-section compaction if over threshold.
-            if _needs_tier2_compaction(state, provider, compact_threshold_tokens=compact_threshold_tokens):
+            compacted = False
+            if not frozen and _needs_tier2_compaction(
+                state, provider, compact_threshold_tokens=compact_threshold_tokens
+            ):
+                compacted = True
                 if not _run_tier2("tier2_threshold", portable=False):
                     return state
                 if wall_deadline is not None and time.monotonic() >= wall_deadline:
@@ -2165,7 +2249,39 @@ def run_session(
                     return state
 
             effective_provider = _effective_provider()
-            body = encode(effective_provider.body(state["messages"], tools))
+            messages = state["messages"]
+            if frozen:
+                body = frozen_body
+                messages = _restore_turn(body, frozen, messages)
+                refs = frozen
+            else:
+                refs = {}
+                if turn_delivery:
+                    # Shrink before requesting a summary. A summary may itself make
+                    # previously staged CLI receipts disappear, so select again.
+                    limit = 8
+                    while True:
+                        block, refs = turn_delivery.prepare(state, limit)
+                        messages, carrier = _with_turn_updates(state["messages"], clean(block))
+                        refs["carrier"] = carrier
+                        if not block or not _needs_tier2_compaction(
+                            {**state, "messages": messages}, provider, compact_threshold_tokens=compact_threshold_tokens
+                        ):
+                            break
+                        if refs["count"] > 1:
+                            limit = refs["count"] - 1
+                        elif not compacted:
+                            if not _run_tier2("team_updates", portable=False):
+                                return state
+                            compacted = True
+                            limit = 8
+                            if _should_stop():
+                                state["pause"] = _cancellation_pause_reason()
+                                checkpoint(db, state, "delivery_paused", {"pause": state["pause"]})
+                                return state
+                        else:
+                            break
+                body = encode(effective_provider.body(messages, tools))
             observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
             start_ts = time.monotonic()
             with db:
@@ -2178,6 +2294,11 @@ def run_session(
                     purpose="turn",
                     step_index=_state_step_index(state),
                 )
+                if turn_delivery:
+                    refs.update(logical_id=state["logical_id"], attempt_id=number, body_hash=state["pending_hash"])
+                    state["turn_request"] = refs
+                    if refs["sources"] or refs["truncated"]:
+                        event(db, "delivery_prepared", refs, step_index=refs["step_index"])
                 state["pause"] = None
                 save(db, state)
 
@@ -2465,6 +2586,7 @@ def run_session(
             state["pending_hash"] = None
             transient_retries = 0
             incomplete_retries = 0
+            state["messages"] = messages
             state["messages"].append(message)
             state["turns"] = int(state.get("turns", 0)) + 1
 
@@ -2472,18 +2594,34 @@ def run_session(
                 usage_obj = finish_attempt(
                     db, number, time.monotonic() - start_ts, "ok", clean(observed), response=message
                 )
-            state["last_prompt_tokens"] = usage_obj.input_tokens
-            state["last_prompt_msg_count"] = (len(state["messages"]) - 1) if usage_obj.input_tokens > 0 else 0
-            state["queue"] = list(message.get("tool_calls") or [])
-            if state["queue"]:
-                state["phase"] = "tools"
-            else:
-                state.update(phase="complete", answer=message.get("content", ""))
+                state["last_prompt_tokens"] = usage_obj.input_tokens
+                state["last_prompt_msg_count"] = (len(state["messages"]) - 1) if usage_obj.input_tokens > 0 else 0
+                state["queue"] = list(message.get("tool_calls") or [])
+                if state["queue"]:
+                    state["phase"] = "tools"
+                else:
+                    state.update(phase="complete", answer=message.get("content", ""))
 
-            usage_summary = summarize_session_usage(db)
-            state["total_tokens"] = usage_summary.total_tokens
-            with db:
+                usage_summary = summarize_session_usage(db)
+                state["total_tokens"] = usage_summary.total_tokens
+                if turn_delivery:
+                    state.pop("turn_request")
+                    if refs["truncated"]:
+                        state.setdefault("delivery_oversize", []).extend(refs["truncated"])
+                        event(db, "delivery_oversize", refs["truncated"], step_index=refs["step_index"])
+                    if refs["sources"]:
+                        state["last_delivery_event_id"] = event(
+                            db, "delivery_received", refs, step_index=refs["step_index"]
+                        )
+                        staged = state.get("delivery_staged", {})
+                        for seq in refs["sources"]:
+                            staged.pop(str(seq), None)
                 save(db, state)
+            if turn_delivery and refs["sources"]:
+                # Board confirmation clears the pending set atomically. Retire
+                # the recovery pointer with the next ordinary checkpoint.
+                turn_delivery.acknowledge(refs)
+                state.pop("last_delivery_event_id")
             _notify_progress()
 
         return state
