@@ -578,3 +578,32 @@ def test_reconcile_before_resume_wakeup(tmp_path, board, monkeypatch):
     for _ in range(2):
         _TeamDelivery(board, "r", "w1", 1).reconcile_before_wakeup(tmp_path / "session.sqlite3")
         assert board.wait_for_member_wakeup("w1", timeout=0).delivered_event_seqs == (later,)
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+def test_step_clock_refreshes_without_reselecting_board_or_polluting_history(tmp_path, board, protocol):
+    raw = []
+    clock = iter([50.25, 46.5, 44.0])
+    board.post_note("first update", worker_id="w2")
+
+    def send(p, s, body, obs):
+        raw.append(json.loads(body))
+        if len(raw) == 1:
+            board.post_note("later update", worker_id="w2")
+            raise ProviderError("transient", "offline")
+        msg = answer(obs)
+        if len(raw) == 2:
+            return _tool_call_msg("a", "echo one")
+        return msg
+
+    state = session(tmp_path, board, send, protocol=protocol, step_index=1, step_remaining_sec=clock.__next__)
+    assert len(raw) == 3
+    assert "budget remaining at dispatch" not in json.dumps(state["messages"])
+    for i, (payload, secs) in enumerate(zip(raw, [50.25, 46.5, 44.0], strict=True), 1):
+        assert resolve_attempt_model_inputs(tmp_path / "session.sqlite3", i)["request_body"] == payload
+        items = payload.get("messages") or payload["input"]
+        assert json.dumps(items).count("budget remaining at dispatch") == 1
+        assert items.pop()["content"].startswith(f"Step 1 budget remaining at dispatch: {secs:.3f} s.")
+    assert raw[0] == raw[1]
+    assert "first update" in str(raw[0]) and "later update" not in str(raw[1])
+    assert "later update" in str(raw[2])

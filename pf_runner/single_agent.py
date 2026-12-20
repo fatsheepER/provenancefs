@@ -3701,6 +3701,8 @@ class _SingleAgentRunner:
                                 }
                                 if _callable_accepts_kwarg(run_session, "step_index"):
                                     run_session_kwargs["step_index"] = int(step.index)
+                                if _callable_accepts_kwarg(run_session, "step_remaining_sec"):
+                                    run_session_kwargs["step_remaining_sec"] = step_budget.step_remaining_sec
                                 if _callable_accepts_kwarg(run_session, "clock"):
                                     run_session_kwargs["clock"] = self._clock
                                 if _callable_accepts_kwarg(run_session, "on_task_persisted"):

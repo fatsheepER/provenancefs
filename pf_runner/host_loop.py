@@ -1257,12 +1257,11 @@ def _with_turn_updates(messages: list[dict], block: str) -> tuple[list[dict], st
     return [*messages, {"role": "user", "content": block}], "context"
 
 
-def _restore_turn(body: str, frozen: dict, messages: list[dict]) -> list[dict]:
+def _restore_turn(payload: dict, frozen: dict, messages: list[dict]) -> list[dict]:
     """Reuse the archived wire body, including the decision to send no updates."""
     carrier = frozen["carrier"]
     if carrier:
-        parsed = json.loads(body)
-        last = (parsed.get("messages") or parsed["input"])[-1]
+        last = (payload.get("messages") or payload["input"])[-1]
         if carrier == "tool":
             messages = [*messages[:-1], {**messages[-1], "content": last.get("output", last.get("content"))}]
         else:
@@ -1799,6 +1798,7 @@ def run_session(
     tools: list[dict[str, Any]] = TOOLS,
     pinned_task_context: str | None = None,
     step_index: int | None = None,
+    step_remaining_sec: Callable[[], float | None] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Run or resume a host-driven agent session against `workspace`.
@@ -2465,9 +2465,16 @@ def run_session(
             effective_provider = _effective_provider()
             messages = state["messages"]
             if frozen:
-                body = frozen_body
-                messages = _restore_turn(body, frozen, messages)
-                refs = frozen
+                payload = json.loads(frozen_body)
+                refs = frozen.copy()
+                # Only the clock is volatile. Replay the original board selection
+                # and carrier, including retries after a pause or provider error.
+                previous_clock = refs.pop("step_clock", None)
+                if previous_clock is not None:
+                    items = payload.get("messages") or payload["input"]
+                    if items[-1] == previous_clock:
+                        items.pop()
+                messages = _restore_turn(payload, refs, messages)
             else:
                 refs = {}
                 if turn_delivery:
@@ -2495,7 +2502,22 @@ def run_session(
                                 return state
                         else:
                             break
-                body = encode(effective_provider.body(messages, tools))
+                payload = effective_provider.body(messages, tools)
+            # Sample the official ledger at dispatch, after compaction and backoff.
+            # Keep the snapshot in the archived request only, never in history.
+            remaining = step_remaining_sec() if step_remaining_sec is not None else None
+            if remaining is not None and step_index is not None:
+                field = "messages" if "messages" in payload else "input"
+                snapshot = {
+                    "role": "user",
+                    "content": (
+                        f"Step {step_index} budget remaining at dispatch: {remaining:.3f} s. "
+                        "This host clock supersedes process timers. Tool timeouts and operator wall limits are separate."
+                    ),
+                }
+                payload[field] = [*payload[field], snapshot]
+                refs["step_clock"] = snapshot
+            body = encode(payload)
             observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
             start_ts = time.monotonic()
             with db:
