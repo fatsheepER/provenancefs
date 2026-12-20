@@ -802,7 +802,7 @@ def test_midrun_probe_rational_pass_preserves_worker_thread_survival(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Even with max_idle_completions=0, rational passes during mid-run probes NEVER kill
+    """Even with max_idle_completions=1, rational passes during mid-run probes NEVER kill
     the worker thread; when w1 later posts a new open task, w2 wakes and claims it.
     """
     task_dir = _make_fake_task_dir(tmp_path)
@@ -878,8 +878,7 @@ def test_midrun_probe_rational_pass_preserves_worker_thread_survival(
             # Turn 1: post t1 & t2, claim t2, wait until w2 completes t1 and passes 2 mid-run probes!
             if not board.list_tasks(limit=10):
                 t1, _ = board.post_task("Initial part 1", worker_id="w1")
-                t2, _ = board.post_task("Long part 2", worker_id="w1")
-                board.claim_task(t2.id, worker_id="w1")
+                t2, _ = board.post_task("Long part 2", worker_id="w1", claim=True)
                 assert t1.id == "t1"
                 # Wait for w2 to rationally pass 2 probes while w1 holds t2.
                 assert two_probes_done.wait(timeout=5.0), "Expected w2 to execute 2 mid-run probes"
@@ -906,8 +905,9 @@ def test_midrun_probe_rational_pass_preserves_worker_thread_survival(
             return {"turns": 1, "total_tokens": 20, "phase": "complete", "pause": None, "warnings": []}
 
         open_t = board.list_tasks(status=orch_mod.BoardTaskStatus.OPEN, limit=10)
-        if open_t:
-            claimed = board.claim_next_task("w2")
+        # w1 owns integration. w2 can wake again between unlock and w1's claim.
+        if open_t and not open_t[0].is_integration:
+            claimed = board.claim_task(open_t[0].id, worker_id="w2")
             board.complete_task(claimed.id, worker_id="w2", summary="done by w2")
             if claimed.title == "Late follow-up":
                 w2_claimed_late_task.set()
@@ -937,6 +937,7 @@ def test_midrun_probe_rational_pass_preserves_worker_thread_survival(
     assert res.run_state.status == RunStatus.COMPLETED
     assert len(w2_probes_seen) == 2
     assert w2_claimed_late_task.is_set()
+    assert all(w.status != orch_mod.WorkerStatus.ISOLATED for w in res.run_state.workers)
     # Mid-run wake prompt embeds live board snapshot with silent-wait as primary Option 1.
     assert "Current board snapshot (`board list`)" in w2_probes_seen[0]
     assert "Long part 2" in w2_probes_seen[0]
