@@ -69,7 +69,7 @@ from pf_runner.contracts import (
     StepPhase,
 )
 from pf_runner.ledger import compute_workspace_manifest_digest as ledger_compute_digest
-from pf_runner.metrics import collect_summary_metrics
+from pf_runner.metrics import _compute_outcome_metrics, collect_summary_metrics
 from pf_runner.orchestrator import MultiWorkerOrchestrator, RunConfig
 from pf_runner.run_lock import ChainStateStore
 from pf_runner.single_agent import SingleAgentConfig, _SingleAgentRunner
@@ -973,3 +973,133 @@ def test_l2_4arm_r05_never_backfill_earlier_submission_from_later_workspace(
         assert s1_rec["status"] == VERIFICATION_PENDING_STATUS
         assert s1_rec["score_quarantined"] is True
         assert any(w.code == "submission_snapshot_unrebuildable" for w in res3.run_state.warnings)
+
+
+@pytest.mark.parametrize(("workers_count", "arm"), [(1, Arm.GIT), (1, Arm.PF), (3, Arm.GIT), (3, Arm.PF)])
+@pytest.mark.parametrize("case", ["pointer", "missing", "clean", "pending"])
+def test_w5_current_attempt_recovery(tmp_path, monkeypatch, workers_count, arm, case):
+    """W5 must settle the same attempt online and offline before revealing the next step."""
+    calls = []
+
+    def grade(ws, name):
+        calls.append(name)
+        if case == "pending" and len(calls) == 2:
+            return VerificationResult(verified=False, reward=None, exit_code=1)
+        return _synthetic_3step_verifier(ws, name)
+
+    h = _setup_4arm_harness(
+        tmp_path, monkeypatch, workers_count=workers_count, arm=arm, label=case, verifier_fn_override=grade
+    )
+    root = h["run_dir"]
+    h["run"](resume=False, max_steps=1)
+    verifier = root / "steps/01-init/verifier"
+    current = verifier / "current.json"
+    pointer = json.loads(current.read_text())
+    old = verifier / "attempts/001/receipt.json"
+    original = old.read_bytes()
+    if case in ("pointer", "pending"):
+        pointer["active_attempt_id"] = 2
+        current.write_text(json.dumps(pointer))
+    elif case == "missing":
+        old.rename(tmp_path / "held-receipt.json")
+    _reopen_for_w5_resume(root, max_steps=3)
+    before = collect_summary_metrics(root).multi_step
+    assert before["completed_steps"] == int(case == "clean")
+    assert before["pending_steps"] == int(case != "clean")
+    result = h["run"](resume=True, max_steps=3)
+    if case == "pending":
+        assert calls == ["01-init", "01-init"]
+        assert not (root / "steps/02-feature").exists()
+        assert result.run_state.completed_steps == 0
+        for row in (result.summary.multi_step, collect_summary_metrics(root).multi_step):
+            assert row["pending_steps"] == 1
+            assert row["steps"][0]["reward"] is None
+            assert row["full_chain_pass"] is None
+        result = h["run"](resume=True, max_steps=3)
+
+    attempt = {"clean": 1, "pending": 3}.get(case, 2)
+    assert calls == ["01-init"] * attempt + ["02-feature", "03-finalize"]
+    first = result.summary.multi_step["steps"][0]["verification_provenance"]
+    assert first["action"] == ("reused" if case == "clean" else "reverified")
+    assert first["rebuild_count"] == 0
+    if case != "missing":
+        assert old.read_bytes() == original
+    if case != "clean":
+        evidence = json.loads((verifier / QUARANTINED_DIRNAME / "quarantine_001.json").read_text())
+        assert evidence["old_current"] == pointer
+        assert evidence["old_verification_json"]["attempt_id"] == 1
+    active = json.loads(current.read_text())
+    assert active["active_attempt_id"] == attempt
+    assert active["active_receipt_path"] == f"attempts/{attempt:03d}/receipt.json"
+    receipt = json.loads((verifier / active["active_receipt_path"]).read_text())
+    assert receipt["attempt_id"] == attempt
+    assert active["identity"] == receipt["identity"] == pointer["identity"]
+    for row in (result.run_state.chain_progress, result.summary.multi_step, collect_summary_metrics(root).multi_step):
+        assert row["completed_steps"] == 3
+        assert row["pending_steps"] == 0
+        assert row["score_integrity"] == "valid"
+        assert row["full_chain_pass"] is True
+
+
+@pytest.mark.parametrize(("field", "bad"), [
+    ("active_attempt_id", True),
+    ("active_attempt_id", 0),
+    ("active_receipt_path", "attempts/001/../001/receipt.json"),
+    ("active_receipt_path", "absolute"),
+    ("active_receipt_path", "symlink"),
+    ("attempt_id", 2),
+    ("attempt_id", True),
+    ("status", "unknown"),
+    ("submission_generation", 2),
+    ("submission_generation", 1),
+    ("submission_generation", True),
+    ("identity_digest", "stale"),
+    ("identity", {"step_index": "invalid"}),
+    ("workspace_relpath", "workspace"),
+    ("post_verify_digest", "other"),
+    ("current", None),
+])
+def test_rejected_attempt_cannot_fall_back_to_compat_score(tmp_path, field, bad):
+    src = _create_rich_tree(tmp_path / "src")
+    adapter = _SyntheticMultiStepAdapter(src)
+    spec = adapter.load_task(_create_synthetic_3step_harbor_task(tmp_path))
+    root = tmp_path / "trial"
+    verifier = root / "verifier"
+
+    def resolve(resume):
+        return resolve_or_verify_step_submission(
+            step_root=verifier, verifier_root=verifier, compat_workspace_path=root / "final-workspace",
+            run_id="attempt-test", task_slug=spec.slug, step_index=1, step_name="01-init",
+            submission_type=SubmissionType.OFFICIAL_FINALIZED,
+            verifier_identity=compute_verifier_identity(spec, step_name="01-init", adapter=adapter),
+            export_fn=None if resume else lambda dst: snapshot_workspace_clean(src, dst),
+            verify_fn=lambda ws, logs: VerificationResult(verified=True, reward=float(not resume), exit_code=0),
+            allow_saved_reuse=resume,
+        )
+
+    if field == "submission_generation" and bad is not True and bad == 1:
+        # A corrupt pointer can name an older, perfectly intact generation.
+        resolve(False)
+        (src / "new.txt").write_text("second submission")
+    initial = resolve(False)
+    assert _compute_outcome_metrics(root, verification=None, cap_reached=False).reward == 1.0
+    current = verifier / "current.json"
+    receipt = initial.receipt_path
+    if field == "current":
+        current.unlink()
+    elif bad == "symlink":
+        receipt.rename(verifier / "copy.json")
+        receipt.symlink_to(verifier / "copy.json")
+    else:
+        path = receipt if field in ("attempt_id", "identity", "post_verify_digest") else current
+        doc = json.loads(path.read_text())
+        doc[field] = str(receipt) if bad == "absolute" else bad
+        path.write_text(json.dumps(doc))
+    assert _compute_outcome_metrics(root, verification=None, cap_reached=False).reward is None
+    repaired = resolve(True)
+    assert repaired.action == "reverified"
+    assert repaired.attempt_id == initial.attempt_id + 1
+    assert repaired.manifest_digest == initial.manifest_digest
+    assert repaired.submission_generation == initial.submission_generation
+    assert repaired.score_quarantined
+    assert _compute_outcome_metrics(root, verification=None, cap_reached=False).reward == 0.0

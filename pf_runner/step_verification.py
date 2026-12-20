@@ -724,6 +724,76 @@ def _mark_verifier_quarantined_pending(
     _atomic_write_json_fsync(verifier_root / VERIFICATION_JSON_FILENAME, pending_ver)
 
 
+def _attempt_receipt_path(verifier_root: Path, pointer: Mapping[str, Any]) -> Path | None:
+    """Only follow the exact, local attempt path emitted by run_isolated_verification."""
+    attempt = pointer.get("active_attempt_id")
+    if type(attempt) is not int or attempt < 1:
+        return None
+    relative = Path(ATTEMPTS_DIRNAME) / f"{attempt:03d}" / RECEIPT_FILENAME
+    if pointer.get("active_receipt_path") != relative.as_posix():
+        return None
+    path = verifier_root / relative
+    if any(part.is_symlink() for part in (path.parent.parent, path.parent, path)):
+        return None
+    return path
+
+
+def _bound_generation(pointer: Mapping[str, Any]) -> int | None:
+    """A damaged generation number must not redirect regrading to an older snapshot."""
+    generation = pointer.get("submission_generation")
+    identity = pointer.get("identity")
+    if type(generation) is not int or generation < 0 or not isinstance(identity, Mapping):
+        return None
+    if type(identity.get("generation")) is not int or identity["generation"] != generation:
+        return None
+    if generation and pointer.get("workspace_relpath") != f"{SUBMISSIONS_DIRNAME}/{generation:03d}/workspace":
+        return None
+    return generation
+
+
+def _read_bound_receipt(
+    verifier_root: Path, pointer: dict[str, Any]
+) -> tuple[dict[str, Any], SubmissionIdentity | None, str]:
+    """Shared commit check for resume and offline accounting. Return evidence even on rejection."""
+    if pointer.get("quarantined") or pointer.get("status") == VERIFICATION_PENDING_STATUS:
+        return pointer, None, "quarantined_pending"
+    path = _attempt_receipt_path(verifier_root, pointer)
+    if path is None or pointer.get("status") != "verified":
+        return pointer, None, "pointer_mismatch"
+    receipt = _read_json_dict(path)
+    if receipt is None:
+        return pointer, None, "receipt_missing_or_corrupt"
+    if type(receipt.get("attempt_id")) is not int or receipt["attempt_id"] != pointer["active_attempt_id"]:
+        return receipt, None, "attempt_mismatch"
+    raw = receipt.get("identity")
+    if not isinstance(raw, Mapping):
+        return receipt, None, "identity_missing"
+    try:
+        identity = SubmissionIdentity.from_dict(raw)
+    except (ValueError, TypeError, OverflowError):
+        return receipt, None, "identity_invalid"
+    # Canonical JSON distinguishes booleans and floats from integer IDs (True == 1 in Python).
+    canonical = _canonical_json(identity.to_dict())
+    if _canonical_json(raw) != canonical:
+        return receipt, None, "identity_digest_corrupt"
+    if (
+        pointer.get("schema_version") != CURRENT_POINTER_SCHEMA_VERSION
+        or receipt.get("schema_version") != RECEIPT_SCHEMA_VERSION
+        or _bound_generation(pointer) != identity.generation
+        or pointer.get("identity_digest") != identity.identity_digest
+        or _canonical_json(pointer.get("identity")) != canonical
+        or any(
+            doc.get(key) != raw[key]
+            for doc in (pointer, receipt)
+            for key in ("step_index", "step_name", "manifest_algorithm", "manifest_digest")
+        )
+        or receipt.get("pre_verify_digest") != identity.manifest_digest
+        or receipt.get("post_verify_digest") != identity.manifest_digest
+    ):
+        return receipt, None, "pointer_mismatch"
+    return receipt, identity, "ok"
+
+
 def _inspect_candidate_receipt(
     verifier_root: Path,
     *,
@@ -732,7 +802,7 @@ def _inspect_candidate_receipt(
     expected_step_index: int,
     expected_step_name: str,
     expected_submission_type: SubmissionType,
-    expected_generation: int | None,
+    expected_generation: int,
     expected_manifest_algorithm: str,
     expected_manifest_digest: str,
     verifier_identity: VerifierIdentity,
@@ -751,41 +821,25 @@ def _inspect_candidate_receipt(
 
     # Path A: Structured `current.json` -> `attempts/<AAA>/receipt.json`
     if current_doc is not None:
-        if current_doc.get("status") == VERIFICATION_PENDING_STATUS or current_doc.get("quarantined"):
-            return False, None, current_doc, None, current_path, "current_pointer_quarantined_pending"
-
-        # If compat `verification.json` was removed or externally mutated to disagree, reject reuse!
-        if not ver_json_path.is_file() or ver_json_doc is None:
-            return False, None, current_doc, None, current_path, "compat_verification_json_missing"
-
-        raw_receipt_rel = current_doc.get("active_receipt_path")
-        if not isinstance(raw_receipt_rel, str) or not raw_receipt_rel.strip():
-            return False, None, current_doc, None, current_path, "current_missing_receipt_path"
-        receipt_path = Path(raw_receipt_rel)
-        if not receipt_path.is_absolute():
-            receipt_path = (verifier_root / receipt_path).resolve()
-        receipt_doc = _read_json_dict(receipt_path)
-        if receipt_doc is None:
-            return False, None, current_doc, None, receipt_path, "receipt_file_missing_or_corrupt"
-
-        raw_id = receipt_doc.get("identity")
-        if not isinstance(raw_id, Mapping):
-            return False, None, receipt_doc, None, receipt_path, "receipt_missing_identity"
-
-        # Cross-check compat verification.json against receipt so edits to verification.json are caught.
-        vj_id = ver_json_doc.get("identity")
-        if isinstance(vj_id, Mapping) and vj_id.get("identity_digest") != raw_id.get("identity_digest"):
+        receipt_doc, saved_id, reason = _read_bound_receipt(verifier_root, current_doc)
+        if saved_id is None:
+            return False, None, receipt_doc, None, current_path, reason
+        receipt_path = verifier_root / current_doc["active_receipt_path"]
+        attempt_id = receipt_doc["attempt_id"]
+        if ver_json_doc is None:
+            return False, None, receipt_doc, None, receipt_path, "compat_verification_json_missing"
+        if (
+            type(ver_json_doc.get("attempt_id")) is not int
+            or ver_json_doc["attempt_id"] != attempt_id
+            or ver_json_doc.get("identity") != receipt_doc["identity"]
+        ):
             return False, None, receipt_doc, None, receipt_path, "compat_verification_identity_mismatch"
         vj_fm = ver_json_doc.get("finalized_meta")
         if isinstance(vj_fm, Mapping):
-            if expected_acceptance_epoch is not None and int(vj_fm.get("epoch") or 0) != int(expected_acceptance_epoch):
+            if expected_acceptance_epoch is not None and vj_fm.get("epoch") != expected_acceptance_epoch:
                 return False, None, receipt_doc, None, receipt_path, "compat_verification_epoch_mismatch"
             if expected_trunk_version and str(vj_fm.get("bound_trunk_version") or "") != str(expected_trunk_version):
                 return False, None, receipt_doc, None, receipt_path, "compat_verification_trunk_mismatch"
-
-        saved_id = SubmissionIdentity.from_dict(raw_id)
-        if str(raw_id.get("identity_digest") or "") != saved_id.identity_digest:
-            return False, None, receipt_doc, None, receipt_path, "receipt_identity_digest_corrupt"
 
         expected_id = SubmissionIdentity(
             run_id=expected_run_id,
@@ -793,7 +847,7 @@ def _inspect_candidate_receipt(
             step_index=expected_step_index,
             step_name=expected_step_name,
             submission_type=str(expected_submission_type),
-            generation=int(expected_generation or saved_id.generation),
+            generation=expected_generation,
             manifest_algorithm=expected_manifest_algorithm,
             manifest_digest=expected_manifest_digest,
             verifier_image=verifier_identity.verifier_image,
@@ -801,43 +855,14 @@ def _inspect_candidate_receipt(
             bound_trunk_version=(expected_trunk_version if require_trunk_binding else None),
             acceptance_epoch=(expected_acceptance_epoch if require_trunk_binding else None),
         )
-        mismatches: list[str] = []
-        if saved_id.run_id != expected_id.run_id:
-            mismatches.append("run_id")
-        if saved_id.task_slug != expected_id.task_slug:
-            mismatches.append("task_slug")
-        if saved_id.step_index != expected_id.step_index:
-            mismatches.append("step_index")
-        if saved_id.step_name != expected_id.step_name:
-            mismatches.append("step_name")
-        if saved_id.submission_type != expected_id.submission_type:
-            mismatches.append("submission_type")
-        if expected_generation is not None and saved_id.generation != expected_generation:
-            mismatches.append("generation")
-        if saved_id.manifest_algorithm != expected_id.manifest_algorithm:
-            mismatches.append("manifest_algorithm")
-        if saved_id.manifest_digest != expected_id.manifest_digest:
-            mismatches.append("manifest_digest")
-        if saved_id.verifier_image != expected_id.verifier_image:
-            mismatches.append("verifier_image")
-        if saved_id.verifier_config_digest != expected_id.verifier_config_digest:
-            mismatches.append("verifier_config_digest")
-        if require_trunk_binding:
-            if saved_id.bound_trunk_version != expected_id.bound_trunk_version:
-                mismatches.append("bound_trunk_version")
-            if saved_id.acceptance_epoch != expected_id.acceptance_epoch:
-                mismatches.append("acceptance_epoch")
-        if str(receipt_doc.get("pre_verify_digest") or "") != expected_manifest_digest:
-            mismatches.append("pre_verify_digest")
-        if str(receipt_doc.get("post_verify_digest") or "") != expected_manifest_digest:
-            mismatches.append("post_verify_digest")
-
+        saved_fields = saved_id.canonical_payload()
+        mismatches = [key for key, value in expected_id.canonical_payload().items() if saved_fields[key] != value]
         if mismatches:
             return (
                 False,
                 None,
                 receipt_doc,
-                int(receipt_doc.get("attempt_id") or 0) or None,
+                attempt_id,
                 receipt_path,
                 "identity_mismatch:" + ",".join(mismatches),
             )
@@ -846,14 +871,13 @@ def _inspect_candidate_receipt(
         if ver_res is None:
             return False, None, receipt_doc, None, receipt_path, "receipt_verification_payload_invalid"
 
-        attempt_id = int(receipt_doc.get("attempt_id") or current_doc.get("active_attempt_id") or 1)
         return True, ver_res, receipt_doc, attempt_id, receipt_path, "ok"
 
     # Path B: Legacy pre-7.2 `verification.json` without `current.json`
     if ver_json_doc is None:
         return False, None, None, None, None, "receipt_missing"
 
-    if ver_json_doc.get("schema_version") == RECEIPT_SCHEMA_VERSION:
+    if current_path.exists() or ver_json_doc.get("schema_version") == RECEIPT_SCHEMA_VERSION:
         return False, None, ver_json_doc, None, ver_json_path, "current_pointer_missing"
     if ver_json_doc.get("quarantined") or ver_json_doc.get("status") == VERIFICATION_PENDING_STATUS:
         return False, None, ver_json_doc, None, ver_json_path, "legacy_verification_quarantined"
@@ -1263,8 +1287,8 @@ def resolve_or_verify_step_submission(
     cand_sub_meta: dict[str, Any] | None = None
 
     if allow_saved_reuse:
-        if current_doc is not None and isinstance(current_doc.get("submission_generation"), int):
-            g_num = int(current_doc["submission_generation"])
+        g_num = _bound_generation(current_doc or {})
+        if g_num:
             g_dir = step_root / SUBMISSIONS_DIRNAME / f"{g_num:03d}"
             g_meta = _read_json_dict(g_dir / SUBMISSION_META_FILENAME) if g_dir.is_dir() else None
             g_sub_type = str(g_meta.get("submission_type") or "") if isinstance(g_meta, Mapping) else ""
@@ -1435,7 +1459,7 @@ def resolve_or_verify_step_submission(
             expected_step_index=step_index,
             expected_step_name=step_name,
             expected_submission_type=submission_type,
-            expected_generation=(active_gen if active_gen > 0 else None),
+            expected_generation=active_gen,
             expected_manifest_algorithm=active_alg,
             expected_manifest_digest=active_digest,
             verifier_identity=verifier_identity,
@@ -1605,11 +1629,10 @@ def resolve_or_verify_step_submission(
     # Case 2: Prior export existed, but snapshot is missing or corrupted (W5/W6 tampering or disk corruption)!
     if prior_export_committed and not snapshot_valid:
         old_rec_for_q: dict[str, Any] | None = None
-        if current_doc is not None and isinstance(current_doc.get("active_receipt_path"), str):
-            rp = Path(current_doc["active_receipt_path"])
-            if not rp.is_absolute():
-                rp = (verifier_root / rp).resolve()
-            old_rec_for_q = _read_json_dict(rp)
+        if current_doc is not None:
+            rp = _attempt_receipt_path(verifier_root, current_doc)
+            if rp is not None:
+                old_rec_for_q = _read_json_dict(rp)
         quarantine_path = _write_quarantine_record(
             verifier_root,
             reason=f"snapshot_corrupted:{snap_check.reason if snap_check else 'snapshot_missing'}",
@@ -2106,32 +2129,11 @@ def load_verified_receipt_for_dir(
     expected_dig: str | None = None
 
     if current_doc is not None:
-        if current_doc.get("status") == VERIFICATION_PENDING_STATUS or current_doc.get("quarantined"):
-            return current_doc, None, None, "quarantined_pending"
-        raw_rp = current_doc.get("active_receipt_path")
-        if isinstance(raw_rp, str) and raw_rp.strip():
-            rp = Path(raw_rp)
-            if not rp.is_absolute():
-                rp = (v_root / rp).resolve()
-            receipt_doc = _read_json_dict(rp)
-        if receipt_doc is None:
-            return current_doc, None, None, "receipt_missing"
-        raw_id = receipt_doc.get("identity")
-        if isinstance(raw_id, Mapping):
-            try:
-                parsed_id = SubmissionIdentity.from_dict(raw_id)
-            except (ValueError, TypeError):
-                return receipt_doc, None, None, "identity_invalid"
-            if (current_doc.get("identity_digest") != parsed_id.identity_digest
-                    or current_doc.get("active_attempt_id") != receipt_doc.get("attempt_id")
-                    or current_doc.get("submission_generation") != parsed_id.generation):
-                return receipt_doc, None, None, "pointer_mismatch"
-            if str(raw_id.get("identity_digest") or "") != parsed_id.identity_digest:
-                return receipt_doc, None, None, "identity_digest_corrupt"
-            expected_alg = parsed_id.manifest_algorithm or None
-            expected_dig = parsed_id.manifest_digest or None
-        else:
-            return receipt_doc, None, None, "identity_missing"
+        receipt_doc, parsed_id, reason = _read_bound_receipt(v_root, current_doc)
+        if parsed_id is None:
+            return receipt_doc, None, None, reason
+        expected_alg = parsed_id.manifest_algorithm or None
+        expected_dig = parsed_id.manifest_digest or None
         raw_ws_rel = current_doc.get("workspace_relpath")
         if isinstance(raw_ws_rel, str) and raw_ws_rel.strip():
             cand = Path(raw_ws_rel)
@@ -2145,7 +2147,7 @@ def load_verified_receipt_for_dir(
             if raw_m is not None:
                 expected_manifest = DirectoryManifest.from_dict(raw_m)
     elif ver_json_doc is not None:
-        if ver_json_doc.get("schema_version") == RECEIPT_SCHEMA_VERSION:
+        if (v_root / CURRENT_POINTER_FILENAME).exists() or ver_json_doc.get("schema_version") == RECEIPT_SCHEMA_VERSION:
             return ver_json_doc, None, None, "current_pointer_missing"
         if ver_json_doc.get("quarantined") or ver_json_doc.get("status") == VERIFICATION_PENDING_STATUS:
             return ver_json_doc, None, None, "quarantined_pending"

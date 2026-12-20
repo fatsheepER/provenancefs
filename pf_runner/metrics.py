@@ -75,6 +75,7 @@ from pf_runner.ledger import (
 from pf_runner.run_lock import load_chain_state
 from pf_runner.step_verification import (
     CURRENT_POINTER_FILENAME,
+    RECEIPT_SCHEMA_VERSION,
     load_verified_receipt_for_dir,
     rebuild_chain_summary_from_receipts,
 )
@@ -429,7 +430,8 @@ def _compute_outcome_metrics(
             )
             if status_reason == "ok" and loaded_ver is not None:
                 base_outcome = loaded_ver.to_outcome_metrics(cap_reached=cap_reached)
-            elif status_reason == "quarantined_pending":
+            else:
+                # An invalid committed pointer cannot fall back to the old score in compatibility files or logs.
                 quarantined_pending = True
                 base_outcome = OutcomeMetrics(reward=None, verified=False, cap_reached=cap_reached)
 
@@ -438,7 +440,11 @@ def _compute_outcome_metrics(
             with contextlib.suppress(ValueError, OSError):
                 data = json.loads(ver_json.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    if data.get("quarantined") or data.get("status") == "verification_pending":
+                    if (
+                        data.get("schema_version") == RECEIPT_SCHEMA_VERSION
+                        or data.get("quarantined")
+                        or data.get("status") == "verification_pending"
+                    ):
                         quarantined_pending = True
                         base_outcome = OutcomeMetrics(reward=None, verified=False, cap_reached=cap_reached)
                     else:
