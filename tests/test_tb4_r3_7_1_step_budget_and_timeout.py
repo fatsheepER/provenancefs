@@ -1031,6 +1031,13 @@ def test_l2_r02_hold_10s_segment_cut_crash_and_resume_preserves_remaining_budget
         wall_timeout_sec: float,
         mode_tag: str,
     ) -> Any:
+        def check_clock(body: str, step: int) -> None:
+            # The operator cap may be shorter and a resume may replay an old board carrier.
+            messages = json.loads(body)["messages"]
+            assert body.count("budget remaining at dispatch") == 1
+            expected = {"hold": 5.0, "seg_cap": 3.0, "finish_remainder": 1.5}[mode_tag] if step == 1 else 3.0
+            assert messages[-1]["content"].startswith(f"Step {step} budget remaining at dispatch: {expected:.3f} s.")
+
         if workers_count == 1:
             def _t1(
                 prov: Provider,
@@ -1041,6 +1048,7 @@ def test_l2_r02_hold_10s_segment_cut_crash_and_resume_preserves_remaining_budget
                 should_cancel: Callable[[], bool] | None = None,
             ) -> dict[str, Any]:
                 step = _step_from_body(body)
+                check_clock(body, step)
                 if step == 1:
                     if mode_tag == "hold":
                         clk.advance(2.0)
@@ -1105,6 +1113,7 @@ def test_l2_r02_hold_10s_segment_cut_crash_and_resume_preserves_remaining_budget
                             first = not once["fired"]
                             once["fired"] = True
                         if first:
+                            check_clock(body, step)
                             if mode_tag == "hold":
                                 clk.advance(2.0)
                                 raise GoUsageLimitError("quota hold after 2.0s")

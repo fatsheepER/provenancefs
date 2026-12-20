@@ -3845,6 +3845,10 @@ class MultiWorkerOrchestrator:
                     session_kwargs["task_id"] = f"step:{step_spec.index}:{step_spec.name}"
                 if step_spec is not None and _callable_accepts_kwarg(run_session, "step_index"):
                     session_kwargs["step_index"] = int(step_spec.index)
+                if step_spec is not None and bud_turn is not None and _callable_accepts_kwarg(
+                    run_session, "step_remaining_sec"
+                ):
+                    session_kwargs["step_remaining_sec"] = bud_turn.step_remaining_sec
                 if pinned_ctx is not None and _callable_accepts_kwarg(run_session, "pinned_task_context"):
                     session_kwargs["pinned_task_context"] = pinned_ctx
                 if _callable_accepts_kwarg(run_session, "on_progress"):
