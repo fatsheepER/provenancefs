@@ -19,7 +19,7 @@ import pytest
 
 from pf_core.activity import ActivityRecorder
 from pf_core.contracts import (
-    PF_TRACE_SCHEMA_VERSION,
+    PF_TRACE_LEGACY_SCHEMA_VERSION,
     STORE_REQUIRED_TABLES,
     AccessMode,
     TraceEventFrame,
@@ -49,6 +49,8 @@ from pf_plugins.test_parsers.cargo_test import CargoTestParserPlugin
 from pf_plugins.test_parsers.go_test import GoTestParserPlugin
 from pf_plugins.test_parsers.js_tests import JestParserPlugin, VitestParserPlugin
 from pf_plugins.test_parsers.python_tests import PytestParserPlugin, UnittestParserPlugin
+
+pytestmark = pytest.mark.real_stack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
@@ -87,7 +89,7 @@ def _ev(
     extra: dict[str, object] | None = None,
 ) -> TraceEventFrame:
     return TraceEventFrame(
-        schema_version=PF_TRACE_SCHEMA_VERSION,
+        schema_version=PF_TRACE_LEGACY_SCHEMA_VERSION,
         kind=kind,
         ts_ns=ts_ns,
         pid=pid,

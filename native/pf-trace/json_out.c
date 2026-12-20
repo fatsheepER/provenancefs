@@ -316,7 +316,8 @@ int emit_cmd_start(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
 
 int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     const char *attempt_id, const char *syscall_name,
-                    const char *path, const char *mode, uint64_t flags) {
+                    const char *path, const char *mode, uint64_t flags,
+                    uint64_t open_id, int opened_fd) {
     jbuf_t b;
     jbuf_begin_frame(&b, "open", ts_ns, pid, ppid, tgid, attempt_id);
     jbuf_kv_str(&b, "syscall", syscall_name);
@@ -325,6 +326,49 @@ int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
         jbuf_kv_str(&b, "mode", mode);
     }
     jbuf_kv_u64(&b, "flags", flags);
+    jbuf_append_printf(&b, ",\"extra\":{\"open_id\":%" PRIu64 ",\"fd\":%d}", open_id, opened_fd);
+    return jbuf_flush_line(&b, fd);
+}
+
+static void jbuf_fd_identity(jbuf_t *b, uint64_t open_id, int fd, bool inherited, bool deleted) {
+    jbuf_append_printf(b, ",\"extra\":{\"open_id\":%" PRIu64 ",\"fd\":%d", open_id, fd);
+    if (inherited) {
+        jbuf_append_cstr(b, ",\"inherited\":true");
+    }
+    if (deleted) {
+        jbuf_append_cstr(b, ",\"deleted\":true");
+    }
+}
+
+int emit_read_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
+                    const char *attempt_id, const char *syscall_name, const char *path,
+                    uint64_t open_id, int read_fd, const char *result, int64_t bytes,
+                    int err, bool inherited, bool deleted) {
+    jbuf_t b;
+    jbuf_begin_frame(&b, "read", ts_ns, pid, ppid, tgid, attempt_id);
+    jbuf_kv_str(&b, "syscall", syscall_name);
+    jbuf_kv_str(&b, "path", path);
+    jbuf_fd_identity(&b, open_id, read_fd, inherited, deleted);
+    jbuf_kv_str(&b, "result", result);
+    jbuf_kv_i64(&b, "bytes", bytes);
+    if (err > 0) {
+        jbuf_kv_i64(&b, "errno", (int64_t)err);
+    }
+    jbuf_append_char(&b, '}');
+    return jbuf_flush_line(&b, fd);
+}
+
+int emit_map_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
+                   const char *attempt_id, const char *path, uint64_t open_id,
+                   int map_fd, uint64_t prot, uint64_t map_flags, bool inherited, bool deleted) {
+    jbuf_t b;
+    jbuf_begin_frame(&b, "map", ts_ns, pid, ppid, tgid, attempt_id);
+    jbuf_kv_str(&b, "syscall", "mmap");
+    jbuf_kv_str(&b, "path", path);
+    jbuf_fd_identity(&b, open_id, map_fd, inherited, deleted);
+    jbuf_kv_u64(&b, "prot", prot);
+    jbuf_kv_u64(&b, "map_flags", map_flags);
+    jbuf_append_char(&b, '}');
     return jbuf_flush_line(&b, fd);
 }
 

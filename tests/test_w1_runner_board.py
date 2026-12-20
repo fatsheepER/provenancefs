@@ -15,6 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from pf_runner.board import (
     BoardRpcServer,
     BoardService,
@@ -25,6 +27,8 @@ from pf_runner.contracts import BOARD_DB_FILENAME, DEFAULT_BOARD_NOTE_MAX_CHARS
 from pf_runner.git_runtime import build_git_workspace_prompt
 from pf_runner.orchestrator import _build_worker_initial_prompt
 from pf_runner.pf_runtime import build_pf_workspace_prompt
+
+pytestmark = pytest.mark.real_stack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"

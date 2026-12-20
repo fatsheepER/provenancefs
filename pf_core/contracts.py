@@ -27,7 +27,9 @@ from typing import Any
 
 STORE_SCHEMA_VERSION = "pf.store.v2"
 RPC_SCHEMA_VERSION = "pf.rpc.v2"
-PF_TRACE_SCHEMA_VERSION = "pf.trace.v2"
+PF_TRACE_SCHEMA_VERSION = "pf.trace.v3"
+PF_TRACE_LEGACY_SCHEMA_VERSION = "pf.trace.v2"
+PF_TRACE_SUPPORTED_SCHEMA_VERSIONS = frozenset({PF_TRACE_SCHEMA_VERSION, PF_TRACE_LEGACY_SCHEMA_VERSION})
 
 HANDLE_NUMBERING_MODE_META_KEY = "handle_numbering_mode"
 HANDLE_NUMBERING_MODE_SPLIT_V1 = "split_v1"
@@ -86,6 +88,9 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 # - pf_artifact_inputs(act_id, artifact_path, artifact_version, input_path, input_version) [legacy read-compat]
 # - pf_artifact_input_groups(act_id, input_group, input_path, input_version)
 # - pf_test_inputs(act_id, test_group, input_path, input_version)
+# - pf_activity_read_observations(act_id, path, kind, version, first_ts_ns) [TB4-R3-7.7]
+# - activities.read_evidence: `ReadEvidence` value; NULL on rows recorded before TB4-R3-7.7
+#   (those rows used legacy open-implies-read semantics and are never re-tagged).
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -523,16 +528,54 @@ def parse_rpc_client_frame(raw: bytes | str) -> RpcRequestFrame | RpcCancelFrame
 
 
 class TraceEventKind(StrEnum):
-    """Structured event kinds emitted by C11 `pf-trace`."""
+    """Structured event kinds emitted by C11 `pf-trace`.
+
+    `pf.trace.v3` adds `read` (a read syscall on a traced descriptor; `extra.result` is
+    `data` only when the syscall returned more than 0 bytes) and `map` (mmap of a traced
+    descriptor, an observation that never implies content was read).
+    """
 
     CMD_START = "cmd_start"
     OPEN = "open"
+    READ = "read"
+    MAP = "map"
     RENAME = "rename"
     UNLINK = "unlink"
     EXEC = "exec"
     PROC_EXIT = "proc_exit"
     CMD_END = "cmd_end"
     TRUNCATED = "truncated"
+
+
+class ReadEvidence(StrEnum):
+    """How a command's read edges were established (persisted in `activities.read_evidence`).
+
+    - `SYSCALL`: `pf.trace.v3`; a read edge requires a read syscall that returned > 0 bytes
+      (or an `exec`), attributed to the reading process through tracer-side fd identity.
+    - `LEGACY_OPEN`: `pf.trace.v2` (or a synthetic observation without a v3 trace); every
+      `O_RDONLY` / `O_RDWR` open counted as a read. Kept verbatim and never upgraded.
+    """
+
+    SYSCALL = "syscall"
+    LEGACY_OPEN = "legacy_open"
+
+
+class ReadObservationKind(StrEnum):
+    """Per-path evidence that did not produce an exact read edge (`pf_activity_read_observations`).
+
+    `OPEN`, `EOF` and `ERROR` prove no byte was consumed. `MAP` and `UNPROVEN` are partial:
+    content may have been consumed but neither the bytes nor the file identity at read time
+    can be proven, so artifacts of that command are marked incomplete (`exact_causal=0`).
+    """
+
+    OPEN = "open"
+    EOF = "eof"
+    ERROR = "error"
+    MAP = "map"
+    UNPROVEN = "unproven"
+
+
+PARTIAL_READ_OBSERVATION_KINDS = frozenset({ReadObservationKind.MAP, ReadObservationKind.UNPROVEN})
 
 
 class AccessMode(StrEnum):
@@ -566,7 +609,9 @@ class TraceEventFrame:
     cmd: str | None = None
     cwd: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
-    schema_version: str = PF_TRACE_SCHEMA_VERSION
+    # Frames built in Python without an explicit schema are legacy open-semantics frames;
+    # the C11 producer always stamps `PF_TRACE_SCHEMA_VERSION` on every line.
+    schema_version: str = PF_TRACE_LEGACY_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if self.ts_ns < 0:
@@ -575,7 +620,13 @@ class TraceEventFrame:
             raise ValueError(f"pid must be > 0: {self.pid}")
         if self.attempt_id is not None:
             validate_identifier(self.attempt_id, field_name="attempt_id")
-        if self.kind in (TraceEventKind.OPEN, TraceEventKind.UNLINK, TraceEventKind.EXEC) and not self.path:
+        if self.kind in (
+            TraceEventKind.OPEN,
+            TraceEventKind.READ,
+            TraceEventKind.MAP,
+            TraceEventKind.UNLINK,
+            TraceEventKind.EXEC,
+        ) and not self.path:
             raise ValueError(f"{self.kind} event requires 'path'")
         if self.kind == TraceEventKind.RENAME and (not self.path or not self.dst_path):
             raise ValueError("rename event requires both 'path' and 'dst_path'")
@@ -646,5 +697,5 @@ class TraceEventFrame:
             cmd=data.get("cmd") or None,
             cwd=data.get("cwd") or None,
             extra=extra,
-            schema_version=str(data.get("schema_version", PF_TRACE_SCHEMA_VERSION)),
+            schema_version=str(data.get("schema_version", PF_TRACE_LEGACY_SCHEMA_VERSION)),
         )

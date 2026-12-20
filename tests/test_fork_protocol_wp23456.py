@@ -83,6 +83,8 @@ from pf_runner.single_prompts import (
     build_post_fork_system_prompt as shared_build_post_fork_system_prompt,
 )
 
+pytestmark = pytest.mark.real_stack
+
 
 def _make_tool_call(call_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
     return {

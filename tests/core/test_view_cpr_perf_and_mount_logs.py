@@ -21,6 +21,8 @@ from pf_core.mount import MountedSession, Workspace, send_control_request
 from pf_core.store import Store
 from pf_core.view import EPHEMERAL_PRUNED_CAP, MISSING_PATHS_CAP, View
 
+pytestmark = pytest.mark.real_stack
+
 
 def _has_fuse3() -> bool:
     return bool(shutil.which("fusermount3")) and Path("/dev/fuse").exists()

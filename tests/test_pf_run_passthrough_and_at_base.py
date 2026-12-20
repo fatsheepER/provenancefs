@@ -53,6 +53,8 @@ from pf_runner.contracts import (
 from pf_runner.pf_runtime import PFRuntime, _at_base_container_name
 from tests.native.test_c11_cli import StubRpcServer
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
 BUILD_DIR = NATIVE_DIR / "build"

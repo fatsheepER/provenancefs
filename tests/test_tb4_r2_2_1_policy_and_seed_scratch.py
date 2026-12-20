@@ -41,6 +41,8 @@ from pf_runner.policy_gen import (
     write_effective_policy,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
 NATIVE_BIN_DIR = NATIVE_DIR / "build"

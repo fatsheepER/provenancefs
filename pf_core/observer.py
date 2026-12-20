@@ -34,13 +34,21 @@ from pf_core.contracts import (
     CONTAINER_TRACE_BIN,
     PF_EXEC_TOKEN_ENV,
     PF_TRACE_SCHEMA_VERSION,
+    PF_TRACE_SUPPORTED_SCHEMA_VERSIONS,
     AccessMode,
+    ReadEvidence,
     TraceEventFrame,
     TraceEventKind,
     normalize_relpath,
     validate_identifier,
 )
 from pf_core.policy import PolicyEngine
+from pf_core.read_evidence import (
+    RW_OPEN_MARKER,
+    NormalizedTrace,
+    normalize_read_evidence,
+    unexplained_observations,
+)
 
 PF_TRACE_OUT_ENV = "PF_TRACE_OUT"
 PF_TRACE_DIR_ENV = "PF_TRACE_DIR"
@@ -214,6 +222,19 @@ def _materialize_artifact_causal_inputs(
 
 
 @dataclass(frozen=True, slots=True)
+class InternalCausalInputEvidence:
+    """Per-input cross-exec causal evidence for a workspace path mutated during the same command."""
+
+    path: str
+    read_ts_ns: int
+    latest_prior_write_open_ns: int
+    latest_prior_write_done_ns: int | None
+    has_post_read_mutation: bool
+    renamed_to_paths: tuple[str, ...] = ()
+    status: str = "resolved"  # "resolved" | "ambiguous" | "excluded"
+
+
+@dataclass(frozen=True, slots=True)
 class CommandObservation:
     """Aggregated command execution and filesystem lineage summary from `pf-trace`."""
 
@@ -231,6 +252,7 @@ class CommandObservation:
     artifact_causal_inputs: tuple[tuple[str, tuple[str, ...]], ...] = ()
     artifact_input_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
     artifact_to_input_group: tuple[tuple[str, str], ...] = ()
+    artifact_internal_evidence: tuple[tuple[str, tuple[InternalCausalInputEvidence, ...]], ...] = ()
     exec_units: tuple[ExecutionUnitSummary, ...] = ()
     has_stdio_capture: bool = False
     exit_code: int | None = None
@@ -241,6 +263,11 @@ class CommandObservation:
     malformed_lines: int = 0
     event_count: int = 0
     warnings: tuple[str, ...] = ()
+    # How `read_paths` were established; manual observations without a v3 trace are legacy.
+    read_evidence: ReadEvidence | None = ReadEvidence.LEGACY_OPEN
+    # Workspace-relative paths without an exact read edge: (path, kind, first_ts_ns), where
+    # kind is a `ReadObservationKind` (open / eof / error / map / unproven).
+    read_observations: tuple[tuple[str, str, int], ...] = ()
 
     def __getattribute__(self, name: str) -> Any:
         val = object.__getattribute__(self, name)
@@ -329,6 +356,10 @@ class CommandObservation:
             "malformed_lines": self.malformed_lines,
             "event_count": self.event_count,
             "warnings": list(self.warnings),
+            "read_evidence": str(self.read_evidence) if self.read_evidence is not None else None,
+            "read_observations": [
+                {"path": p, "kind": k, "first_ts_ns": ts} for p, k, ts in self.read_observations
+            ],
         }
 
 
@@ -544,7 +575,7 @@ def parse_trace_lines(
             _warn(f"line {line_no}: malformed trace frame ({exc})")
             continue
 
-        if frame.schema_version != PF_TRACE_SCHEMA_VERSION:
+        if frame.schema_version not in PF_TRACE_SUPPORTED_SCHEMA_VERSIONS:
             _warn(
                 f"line {line_no}: unexpected schema_version {frame.schema_version!r} "
                 f"(expected {PF_TRACE_SCHEMA_VERSION!r})"
@@ -819,6 +850,7 @@ def _compute_exact_causal_graph(
     tuple[tuple[str, tuple[str, ...]], ...],
     tuple[tuple[str, str], ...],
     tuple[ExecutionUnitSummary, ...],
+    tuple[tuple[str, tuple[InternalCausalInputEvidence, ...]], ...],
 ]:
     """Reconstruct exact OS-level per-artifact causal inputs and per-exec execution units.
 
@@ -856,7 +888,7 @@ def _compute_exact_causal_graph(
          stitches `.stdio` frames matching `U`'s stdout/stderr `(dev, ino)` strictly.
     """
     if not events:
-        return (), (), ()
+        return (), (), (), ()
 
     base_is_scratch = is_scratch if is_scratch is not None else _default_is_scratch
     if is_shared is not None:
@@ -1006,6 +1038,34 @@ def _compute_exact_causal_graph(
             unit_has_syscall.add(u)
         return u
 
+    # Lazy lookahead index for post-exec reads, built ONLY when a pre-exec write open
+    # needs disambiguation between shell builtins and inherited child redirections.
+    pid_epoch_reads: dict[tuple[int, int], set[str]] | None = None
+    exec_epoch_by_eidx: dict[int, int] | None = None
+
+    def _get_post_exec_reads(exec_pid: int, exec_eidx: int) -> set[str]:
+        nonlocal pid_epoch_reads, exec_epoch_by_eidx
+        if pid_epoch_reads is None:
+            pid_epoch_reads = {}
+            exec_epoch_by_eidx = {}
+            cur_epoch: dict[int, int] = {}
+            for idx2, ev2 in enumerate(ordered):
+                if ev2.kind == TraceEventKind.EXEC:
+                    ep = cur_epoch.get(ev2.pid, 0) + 1
+                    cur_epoch[ev2.pid] = ep
+                    exec_epoch_by_eidx[idx2] = ep
+                elif (
+                    ev2.kind == TraceEventKind.OPEN
+                    and ev2.path is not None
+                    and ev2.mode in (AccessMode.READ, AccessMode.EXEC)
+                ):
+                    ep = cur_epoch.get(ev2.pid, 0)
+                    if ep > 0:
+                        pid_epoch_reads.setdefault((ev2.pid, ep), set()).add(_norm_path(ev2.path))
+        assert exec_epoch_by_eidx is not None
+        ep = exec_epoch_by_eidx.get(exec_eidx, 0)
+        return pid_epoch_reads.get((exec_pid, ep), set())
+
     # Pass 1: Assign execution units and bind cross-`execve` non-`O_CLOEXEC` descriptors.
     for eidx, ev in enumerate(ordered):
         if ev.kind == TraceEventKind.CMD_START:
@@ -1053,6 +1113,10 @@ def _compute_exact_causal_graph(
             if prev_u is not None and prev_u in unit_is_exec:
                 replaced_by_unit[prev_u] = new_u
                 replaces_unit[new_u] = prev_u
+                prev_ex = unit_exit_ns.get(prev_u)
+                if prev_ex is None or ev.ts_ns > prev_ex:
+                    unit_exit_ns[prev_u] = ev.ts_ns
+                unit_has_explicit_exit.add(prev_u)
 
             unit_exec_path[new_u] = posixpath.normpath(ev.path) if ev.path else ""
             raw_exe_realpath = ev.extra.get("exe_realpath")
@@ -1093,24 +1157,102 @@ def _compute_exact_causal_graph(
             resolved_unit[eidx] = new_u
 
             # Source B1: Same-pid non-O_CLOEXEC opens before execve (bash, pipelines, env, tail-call).
+            # Keep completed prior shell-builtin writes on `prev_u` instead of reassigning them to `new_u`.
             same_opens = pre_exec_non_cloexec_by_pid.get(pid, [])
-            for oeidx in same_opens:
-                resolved_unit[oeidx] = new_u
-                _touch_unit(new_u, ordered[oeidx].ts_ns)
+            kept_same: list[int] = []
+            child_has_own_write = False
+            if same_opens:
+                is_replaced_exec = prev_u is not None and prev_u in unit_is_exec
+                post_reads_b1: set[str] | None = None
+                same_read_max_pos: dict[str, int] = {}
+                if is_replaced_exec:
+                    for pos_s, oeidx in enumerate(same_opens):
+                        oev = ordered[oeidx]
+                        if oev.path is not None and oev.mode in (AccessMode.READ, AccessMode.EXEC):
+                            same_read_max_pos[_norm_path(oev.path)] = pos_s
+                for pos_s, oeidx in enumerate(same_opens):
+                    oev = ordered[oeidx]
+                    should_transfer = True
+                    if (
+                        is_replaced_exec
+                        and oev.path is not None
+                        and oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE)
+                        and oev.extra.get(RW_OPEN_MARKER) is not True
+                    ):
+                        raw_o = _norm_path(oev.path)
+                        scoped_o = scope_path(oev.path)
+                        if (
+                            write_mtime_ns is not None
+                            and scoped_o is not None
+                            and scoped_o in write_mtime_ns
+                            and oev.ts_ns < int(write_mtime_ns[scoped_o]) < ev.ts_ns
+                        ) or same_read_max_pos.get(raw_o, -1) > pos_s:
+                            should_transfer = False
+                        else:
+                            if post_reads_b1 is None:
+                                post_reads_b1 = _get_post_exec_reads(pid, eidx)
+                            if raw_o in post_reads_b1:
+                                should_transfer = False
+                    if should_transfer:
+                        resolved_unit[oeidx] = new_u
+                        _touch_unit(new_u, oev.ts_ns)
+                        kept_same.append(oeidx)
+                        if oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
+                            child_has_own_write = True
+            pre_exec_non_cloexec_by_pid[pid] = kept_same
             pending_parent_non_cloexec[pid] = []
 
             # Source B2: Parent-pid pending non-O_CLOEXEC redirections (dash / BusyBox ash).
+            # Keep completed prior parent-shell builtin writes on the parent unit.
             if ppid is not None and pending_parent_non_cloexec.get(ppid):
                 parent_opens = pending_parent_non_cloexec.pop(ppid)
                 parent_pre = pre_exec_non_cloexec_by_pid.get(ppid)
                 if parent_pre:
                     moved_set = set(parent_opens)
                     pre_exec_non_cloexec_by_pid[ppid] = [idx for idx in parent_pre if idx not in moved_set]
-                for oeidx in parent_opens:
+                post_reads_b2: set[str] | None = None
+                parent_read_max_pos: dict[str, int] = {}
+                for pos_p, oeidx in enumerate(parent_opens):
+                    oev = ordered[oeidx]
+                    if oev.path is not None and oev.mode in (AccessMode.READ, AccessMode.EXEC):
+                        parent_read_max_pos[_norm_path(oev.path)] = pos_p
+                child_same_read_raws = {
+                    _norm_path(ordered[oeidx].path)
+                    for oeidx in kept_same
+                    if ordered[oeidx].path is not None
+                    and ordered[oeidx].mode in (AccessMode.READ, AccessMode.EXEC)
+                }
+                for pos_p, oeidx in enumerate(parent_opens):
                     oev = ordered[oeidx]
                     if oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
-                        resolved_unit[oeidx] = new_u
-                        _touch_unit(new_u, oev.ts_ns)
+                        should_transfer = True
+                        if (
+                            oev.path is not None
+                            and oev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE)
+                            and oev.extra.get(RW_OPEN_MARKER) is not True
+                        ):
+                            raw_o = _norm_path(oev.path)
+                            scoped_o = scope_path(oev.path)
+                            if (
+                                child_has_own_write
+                                or (
+                                    write_mtime_ns is not None
+                                    and scoped_o is not None
+                                    and scoped_o in write_mtime_ns
+                                    and oev.ts_ns < int(write_mtime_ns[scoped_o]) < ev.ts_ns
+                                )
+                                or parent_read_max_pos.get(raw_o, -1) > pos_p
+                                or raw_o in child_same_read_raws
+                            ):
+                                should_transfer = False
+                            else:
+                                if post_reads_b2 is None:
+                                    post_reads_b2 = _get_post_exec_reads(pid, eidx)
+                                if raw_o in post_reads_b2:
+                                    should_transfer = False
+                        if should_transfer:
+                            resolved_unit[oeidx] = new_u
+                            _touch_unit(new_u, oev.ts_ns)
                     if oev.mode in (AccessMode.READ, AccessMode.READ_WRITE):
                         extra_read_bindings.setdefault(new_u, []).append(oeidx)
         elif ev.kind == TraceEventKind.PROC_EXIT:
@@ -1228,6 +1370,8 @@ def _compute_exact_causal_graph(
     file_write_eidxs: dict[str, list[int]] = {}
     # target_write_log[scoped_dst]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_elig, scoped_src)
     target_write_log: dict[str, list[tuple[int, int, int, bool, bool, str | None, str | None]]] = {}
+    # path_muts[scoped]: list of (kind, open_ts_ns, eidx, unit_id, is_overwrite, dst_scoped_or_None)
+    path_muts: dict[str, list[tuple[str, int, int, int, bool, str | None]]] = {}
 
     for eidx, ev in enumerate(ordered):
         u = resolved_unit.get(eidx)
@@ -1248,9 +1392,13 @@ def _compute_exact_causal_graph(
                     file_write_eidxs.setdefault(raw, []).append(eidx)
                 if scoped is not None:
                     target_write_log.setdefault(scoped, []).append((ev.ts_ns, eidx, u, is_ow, False, None, None))
+                    path_muts.setdefault(scoped, []).append(("write", ev.ts_ns, eidx, u, is_ow, None))
                     if not (root is None and (scoped in _PSEUDO_FS_EXACT or scoped.startswith(_PSEUDO_FS_PREFIXES))):
                         unit_writes.setdefault(u, set()).add(scoped)
-                        if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+                        if (
+                            ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE)
+                            and ev.extra.get(RW_OPEN_MARKER) is not True
+                        ):
                             unit_explicit_writes.setdefault(u, set()).add(scoped)
         elif ev.kind == TraceEventKind.RENAME:
             assert ev.path is not None and ev.dst_path is not None
@@ -1258,6 +1406,8 @@ def _compute_exact_causal_graph(
             raw_dst = _norm_path(ev.dst_path)
             scoped_src = scope_path(ev.path)
             scoped_dst = scope_path(ev.dst_path)
+            if scoped_src is not None and not (is_shared is not None and is_shared(scoped_src)):
+                path_muts.setdefault(scoped_src, []).append(("rename_from", ev.ts_ns, eidx, u, True, scoped_dst))
             if scoped_dst is not None and is_shared is not None and is_shared(scoped_dst):
                 continue
             src_elig = raw_src if _is_eligible_cached(raw_src, scoped_src) else None
@@ -1268,12 +1418,18 @@ def _compute_exact_causal_graph(
                 target_write_log.setdefault(scoped_dst, []).append(
                     (ev.ts_ns, eidx, u, True, True, src_elig, scoped_src)
                 )
+                path_muts.setdefault(scoped_dst, []).append(("rename_to", ev.ts_ns, eidx, u, True, None))
                 if not (
                     root is None
                     and (scoped_dst in _PSEUDO_FS_EXACT or scoped_dst.startswith(_PSEUDO_FS_PREFIXES))
                 ):
                     unit_writes.setdefault(u, set()).add(scoped_dst)
                     unit_explicit_writes.setdefault(u, set()).add(scoped_dst)
+        elif ev.kind == TraceEventKind.UNLINK:
+            assert ev.path is not None
+            scoped = scope_path(ev.path)
+            if scoped is not None and not (is_shared is not None and is_shared(scoped)):
+                path_muts.setdefault(scoped, []).append(("unlink", ev.ts_ns, eidx, u, True, None))
         elif ev.kind == TraceEventKind.EXEC:
             assert ev.path is not None
             raw = _norm_path(ev.path)
@@ -1403,11 +1559,147 @@ def _compute_exact_causal_graph(
                     collected.add(scoped_r)
         return collected
 
+    # Detect workspace paths that were BOTH mutated and read within this command.
+    # On non-triggered workloads (disjoint read/write sets), skip all internal-evidence work in O(1).
+    read_workspace_paths: set[str] = set()
+    for rs in unit_all_scoped_reads.values():
+        read_workspace_paths.update(rs)
+    overlap_paths: frozenset[str] = frozenset(path_muts.keys() & read_workspace_paths)
+
     # Pass 4: Deduplicated fixed-point causal closure for written/renamed workspace targets.
-    closure_cache: dict[tuple[tuple[int, int], ...], tuple[tuple[str, ...], frozenset[str]]] = {}
+    closure_cache: dict[
+        tuple[tuple[int, int], ...],
+        tuple[tuple[str, ...], frozenset[str], dict[int, int]],
+    ] = {}
     group_tuple_to_id: dict[tuple[str, ...], str] = {}
     artifact_groups: list[tuple[str, tuple[str, ...]]] = []
     artifact_to_group: list[tuple[str, str]] = []
+    artifact_internal_evidence: list[tuple[str, tuple[InternalCausalInputEvidence, ...]]] = []
+    # Cache per-seed_key overlap reads + max read timestamp and per-(seed_key, cutoff_key) evidence tuples.
+    seed_overlap_reads_cache: dict[
+        tuple[tuple[int, int], ...],
+        tuple[tuple[tuple[str, tuple[tuple[int, int, int], ...]], ...], int],
+    ] = {}
+    internal_ev_cache: dict[
+        tuple[tuple[tuple[int, int], ...], tuple[tuple[str, int], ...] | None],
+        tuple[InternalCausalInputEvidence, ...],
+    ] = {}
+
+    def _get_seed_overlap_reads(
+        s_key: tuple[tuple[int, int], ...],
+        c_bounds: Mapping[int, int],
+        c_frozenset: frozenset[str],
+    ) -> tuple[tuple[tuple[str, tuple[tuple[int, int, int], ...]], ...], int]:
+        cached_val = seed_overlap_reads_cache.get(s_key)
+        if cached_val is not None:
+            return cached_val
+        hit_paths = c_frozenset & overlap_paths
+        if not hit_paths:
+            empty_res: tuple[tuple[tuple[str, tuple[tuple[int, int, int], ...]], ...], int] = ((), -1)
+            seed_overlap_reads_cache[s_key] = empty_res
+            return empty_res
+        by_path: dict[str, list[tuple[int, int, int]]] = {}
+        max_r_ts = -1
+        for member_u, m_bound in c_bounds.items():
+            rlist = unit_reads.get(member_u)
+            if not rlist:
+                continue
+            for _raw_r, scoped_r, r_ts, r_idx in rlist:
+                if scoped_r is not None and scoped_r in hit_paths and r_ts <= m_bound:
+                    by_path.setdefault(scoped_r, []).append((r_ts, r_idx, member_u))
+                    if r_ts > max_r_ts:
+                        max_r_ts = r_ts
+        items = tuple((p, tuple(sorted(vals))) for p, vals in sorted(by_path.items()))
+        res_val = (items, max_r_ts)
+        seed_overlap_reads_cache[s_key] = res_val
+        return res_val
+
+    def _eval_internal_evidence_for_path(
+        in_p: str,
+        participating_reads: Sequence[tuple[int, int, int]],
+        art_w_done_precise: int,
+    ) -> InternalCausalInputEvidence | None:
+        if not participating_reads:
+            return InternalCausalInputEvidence(
+                path=in_p,
+                read_ts_ns=art_w_done_precise,
+                latest_prior_write_open_ns=0,
+                latest_prior_write_done_ns=None,
+                has_post_read_mutation=False,
+                status="excluded",
+            )
+        muts = path_muts[in_p]
+        cross_records: list[InternalCausalInputEvidence] = []
+        for r_ts, r_idx, u_cons in participating_reads:
+            prior_writes = [m for m in muts if m[0] in ("write", "rename_to") and m[2] < r_idx and m[1] <= r_ts]
+            if not prior_writes:
+                continue
+            ov_start = 0
+            for idx_w in range(len(prior_writes) - 1, -1, -1):
+                if prior_writes[idx_w][4]:
+                    ov_start = idx_w
+                    break
+            active_writes = prior_writes[ov_start:]
+            # Condition (b): producer and consumer execution units must differ.
+            if any(m[3] == u_cons for m in active_writes):
+                continue
+
+            post_read_muts = [m for m in muts if m[2] > r_idx]
+            has_post_read_write = any(m[0] in ("write", "rename_to") for m in post_read_muts)
+            has_post_read_mut = bool(post_read_muts)
+            renamed_to = tuple(
+                dict.fromkeys(m[5] for m in post_read_muts if m[0] == "rename_from" and m[5] is not None)
+            )
+
+            # Condition (c): write completion must strictly precede actual read.
+            all_done_before_read = True
+            max_done_ts: int | None = None
+            for m_kind, m_open_ts, _m_eidx, m_u, _m_ow, _m_dst in active_writes:
+                if m_kind == "rename_to":
+                    m_done = m_open_ts
+                elif (
+                    not has_post_read_write
+                    and write_mtime_ns is not None
+                    and in_p in write_mtime_ns
+                ):
+                    fuse_done = int(write_mtime_ns[in_p])
+                    u_ex = unit_exit_ns[m_u]
+                    if m_u in unit_has_explicit_exit or m_u in replaced_by_unit:
+                        if u_ex < r_ts:
+                            m_done = u_ex
+                        elif fuse_done < r_ts:
+                            m_done = fuse_done
+                        else:
+                            m_done = max(u_ex, fuse_done)
+                    else:
+                        m_done = max(u_ex, fuse_done)
+                else:
+                    m_done = unit_exit_ns[m_u]
+                if max_done_ts is None or m_done > max_done_ts:
+                    max_done_ts = m_done
+                if not (m_done < r_ts):
+                    all_done_before_read = False
+
+            cross_records.append(
+                InternalCausalInputEvidence(
+                    path=in_p,
+                    read_ts_ns=r_ts,
+                    latest_prior_write_open_ns=active_writes[-1][1],
+                    latest_prior_write_done_ns=max_done_ts,
+                    has_post_read_mutation=has_post_read_mut,
+                    renamed_to_paths=renamed_to,
+                    status="resolved" if all_done_before_read else "ambiguous",
+                )
+            )
+        if not cross_records:
+            return None
+        for rec in cross_records:
+            if rec.status == "ambiguous":
+                return rec
+        for rec in cross_records:
+            if rec.has_post_read_mutation:
+                return rec
+        return cross_records[0]
 
     for target_path, wlog in sorted(target_write_log.items()):
         # Start from the latest full overwrite of `target_path` (or all appends if none).
@@ -1419,12 +1711,15 @@ def _compute_exact_causal_graph(
 
         seed_bounds: dict[int, int] = {}
         direct_inputs: set[str] = set()
+        art_w_done_precise = -1
 
         for w_ts, w_idx, w_u, _is_ow, is_ren, src_elig, scoped_src in wlog[start_pos:]:
             if is_ren:
                 prev_b = seed_bounds.get(w_u)
                 if prev_b is None or w_ts > prev_b:
                     seed_bounds[w_u] = w_ts
+                if w_ts > art_w_done_precise:
+                    art_w_done_precise = w_ts
                 if scoped_src is not None and scoped_src != target_path:
                     direct_inputs.add(scoped_src)
                 if src_elig is not None:
@@ -1438,6 +1733,16 @@ def _compute_exact_causal_graph(
                 prev_b = seed_bounds.get(w_u)
                 if prev_b is None or wb > prev_b:
                     seed_bounds[w_u] = wb
+                if (
+                    write_mtime_ns is not None
+                    and target_path in write_mtime_ns
+                    and int(write_mtime_ns[target_path]) > w_ts
+                ):
+                    cand_done = int(write_mtime_ns[target_path])
+                else:
+                    cand_done = wb
+                if cand_done > art_w_done_precise:
+                    art_w_done_precise = cand_done
 
         seed_key = tuple(sorted(seed_bounds.items()))
         cached_closure = closure_cache.get(seed_key)
@@ -1488,10 +1793,10 @@ def _compute_exact_causal_graph(
                     _enqueue_unit(causal_bounds, downward_expanded, worklist, prod_u, prod_bound, True)
 
             closure_reads = _collect_reads_from_bounds(causal_bounds)
-            cached_closure = (tuple(sorted(closure_reads)), frozenset(closure_reads))
+            cached_closure = (tuple(sorted(closure_reads)), frozenset(closure_reads), causal_bounds)
             closure_cache[seed_key] = cached_closure
 
-        closure_tuple, closure_frozenset = cached_closure
+        closure_tuple, closure_frozenset, cached_bounds = cached_closure
         if not direct_inputs or direct_inputs.issubset(closure_frozenset):
             group_tuple = closure_tuple
             group_set = closure_frozenset
@@ -1508,6 +1813,60 @@ def _compute_exact_causal_graph(
                 group_tuple_to_id[group_tuple] = gid
                 artifact_groups.append((gid, group_tuple))
             artifact_to_group.append((target_path, gid))
+
+        if overlap_paths:
+            seed_ov_items, seed_ov_max_ts = _get_seed_overlap_reads(seed_key, cached_bounds, closure_frozenset)
+            if seed_ov_items:
+                if art_w_done_precise > seed_ov_max_ts:
+                    # O(1) fast path: all reads in `seed_ov_items` strictly precede `art_w_done_precise`.
+                    # Keep `target_path` inside the shared evidence tuple (activity.py skips `in_rel == art_rel`)
+                    # so W outputs from the same execution unit compute evidence ONCE, avoiding O(W^2).
+                    ev_cache_key: tuple[tuple[tuple[int, int], ...], tuple[tuple[str, int], ...] | None] = (
+                        seed_key,
+                        None,
+                    )
+                    ev_tuple = internal_ev_cache.get(ev_cache_key)
+                    if ev_tuple is None:
+                        ev_items: list[InternalCausalInputEvidence] = []
+                        for in_p, rlist_p in seed_ov_items:
+                            item = _eval_internal_evidence_for_path(
+                                in_p,
+                                rlist_p,
+                                art_w_done_precise,
+                            )
+                            if item is not None:
+                                ev_items.append(item)
+                        ev_tuple = tuple(ev_items)
+                        internal_ev_cache[ev_cache_key] = ev_tuple
+                else:
+                    cutoffs: list[tuple[str, int]] = []
+                    for in_p, rlist_p in seed_ov_items:
+                        if rlist_p[-1][0] < art_w_done_precise:
+                            cnt = len(rlist_p)
+                        else:
+                            cnt = 0
+                            for r_ts, _r_idx, _u_c in rlist_p:
+                                if r_ts < art_w_done_precise:
+                                    cnt += 1
+                                else:
+                                    break
+                        cutoffs.append((in_p, cnt))
+                    ev_cache_key = (seed_key, tuple(cutoffs))
+                    ev_tuple = internal_ev_cache.get(ev_cache_key)
+                    if ev_tuple is None:
+                        ev_items = []
+                        for (in_p, rlist_p), (_, cnt) in zip(seed_ov_items, cutoffs, strict=True):
+                            item = _eval_internal_evidence_for_path(
+                                in_p,
+                                rlist_p[:cnt],
+                                art_w_done_precise,
+                            )
+                            if item is not None:
+                                ev_items.append(item)
+                        ev_tuple = tuple(ev_items)
+                        internal_ev_cache[ev_cache_key] = ev_tuple
+                if ev_tuple:
+                    artifact_internal_evidence.append((target_path, ev_tuple))
 
     # Pass 5: Build ordered ExecutionUnitSummary list with per-unit causal read closures
     # and strict POSIX `(dev, ino)` stdio stitching.
@@ -1752,11 +2111,11 @@ def _compute_exact_causal_graph(
             )
         )
 
-    return tuple(artifact_groups), tuple(artifact_to_group), tuple(exec_summaries)
+    return tuple(artifact_groups), tuple(artifact_to_group), tuple(exec_summaries), tuple(artifact_internal_evidence)
 
 
 def summarize_trace(
-    source: TraceParseResult | Iterable[TraceEventFrame],
+    source: TraceParseResult | NormalizedTrace | Iterable[TraceEventFrame],
     *,
     workspace_root: str | Path | None = None,
     is_scratch: Callable[[str], bool] | None = None,
@@ -1775,13 +2134,18 @@ def summarize_trace(
     `events` into `finish_activity()` avoid duplicate causal graph computation.
     """
     if isinstance(source, TraceParseResult):
-        events = source.events
+        raw_events: Iterable[TraceEventFrame] | NormalizedTrace = source.events
         malformed_lines = source.malformed_lines
         warnings = source.warnings
     else:
-        events = tuple(source)
+        raw_events = source if isinstance(source, NormalizedTrace) else tuple(source)
         malformed_lines = 0
         warnings = ()
+    raw_event_count = len(raw_events.events) if isinstance(raw_events, NormalizedTrace) else len(raw_events)
+    # Single read-evidence boundary: v3 opens become observations, positive-byte reads become
+    # read frames at read time; legacy v2 streams pass through unchanged (idempotent).
+    normalized = normalize_read_evidence(raw_events)
+    events = normalized.events
 
     root = _normalize_workspace_root(workspace_root)
     scope_cache: dict[str, str | None] = {}
@@ -1892,7 +2256,12 @@ def summarize_trace(
         read_first_map = {p: ts for p, ts in read_first_map.items() if not is_shared(p)}
         write_done_map = {p: ts for p, ts in write_done_map.items() if not is_shared(p)}
     if compute_causal:
-        artifact_input_groups, artifact_to_input_group, exec_units = _compute_exact_causal_graph(
+        (
+            artifact_input_groups,
+            artifact_to_input_group,
+            exec_units,
+            artifact_internal_evidence,
+        ) = _compute_exact_causal_graph(
             events,
             root=root,
             is_scratch=is_scratch,
@@ -1905,6 +2274,16 @@ def summarize_trace(
         artifact_input_groups = ()
         artifact_to_input_group = ()
         exec_units = ()
+        artifact_internal_evidence = ()
+
+    read_observations: list[tuple[str, str, int]] = []
+    for raw_obs_path, kinds in unexplained_observations(normalized).items():
+        scoped_obs = scope_path(raw_obs_path)
+        if scoped_obs is None or (is_shared is not None and is_shared(scoped_obs)):
+            continue
+        for kind, first_ts in kinds.items():
+            read_observations.append((scoped_obs, str(kind), int(first_ts)))
+    read_observations.sort()
 
     return CommandObservation(
         attempt_id=attempt_id,
@@ -1921,6 +2300,7 @@ def summarize_trace(
         artifact_causal_inputs=(),
         artifact_input_groups=artifact_input_groups,
         artifact_to_input_group=artifact_to_input_group,
+        artifact_internal_evidence=artifact_internal_evidence,
         exec_units=exec_units,
         has_stdio_capture=bool(stdio_frames),
         exit_code=exit_code,
@@ -1929,8 +2309,10 @@ def summarize_trace(
         truncated=truncated,
         truncation_reason=truncation_reason,
         malformed_lines=malformed_lines,
-        event_count=len(events),
+        event_count=raw_event_count,
         warnings=warnings,
+        read_evidence=normalized.read_evidence,
+        read_observations=tuple(read_observations),
     )
 
 

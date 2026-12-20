@@ -650,6 +650,66 @@ def _is_synthetic_compaction_message(content: str) -> bool:
     )
 
 
+_COMPACTION_POST_PINNED_HEADERS: tuple[str, ...] = (
+    FORK_CONTINUATION_HEADER,
+    _COMPACTION_SUMMARY_HEADER,
+    _WORKSPACE_SNAPSHOT_HEADER,
+)
+
+
+def replace_compacted_pinned_context(
+    content: str,
+    pinned_task_context: str,
+    *,
+    previous_pinned: str | None = None,
+) -> tuple[str, bool]:
+    """Rebuild ONLY the leading `[Original Task Requirements]` block of a synthetic compaction message.
+
+    Uses exact prefix matching against `previous_pinned` or exact synthetic section header
+    boundaries — NEVER regex-strips or rewrites task instruction text.
+    """
+    if not isinstance(content, str) or not content:
+        return content, False
+    new_pinned = (pinned_task_context or "").strip()
+    if not new_pinned:
+        return content, False
+
+    if content.startswith(_COMPACTION_SUMMARY_HEADER):
+        updated = f"{new_pinned}\n\n{content}"
+        return updated, True
+
+    if not content.startswith(ORIGINAL_TASK_HEADER):
+        return content, False
+
+    if previous_pinned:
+        prev = previous_pinned.strip()
+        if prev and content.startswith(prev):
+            rest = content[len(prev) :]
+            if rest == "" or (rest.startswith("\n\n") and rest[2:].startswith(_COMPACTION_POST_PINNED_HEADERS)):
+                updated = f"{new_pinned}{rest}"
+                return updated, updated != content
+
+    candidates: list[int] = []
+    fork_idx = content.rfind(f"\n\n{FORK_CONTINUATION_HEADER}\n")
+    if fork_idx != -1:
+        candidates.append(fork_idx)
+    summary_idx = content.rfind(f"\n\n{_COMPACTION_SUMMARY_HEADER}\n")
+    if summary_idx != -1:
+        after_summary = content[summary_idx + len(f"\n\n{_COMPACTION_SUMMARY_HEADER}\n") :]
+        if after_summary.startswith("## "):
+            candidates.append(summary_idx)
+    if not candidates:
+        snap_idx = content.rfind(f"\n\n{_WORKSPACE_SNAPSHOT_HEADER}\n")
+        if snap_idx != -1:
+            candidates.append(snap_idx)
+    if not candidates:
+        return content, False
+
+    boundary = min(candidates)
+    updated = f"{new_pinned}{content[boundary:]}"
+    return updated, updated != content
+
+
 def _extract_prior_compaction_sections(messages: Sequence[dict[str, Any]]) -> dict[str, str] | None:
     """Return parsed 5 sections from the most recent prior compaction handoff message, if any."""
     for msg in reversed(messages):
@@ -945,6 +1005,7 @@ def compact_tier2(
     reason: str = "tier2_threshold",
     should_stop: Callable[[], bool] | None = None,
     pinned_task_context: str | None = None,
+    step_index: int | None = None,
 ) -> Tier2CompactionResult:
     """Run Tier 2 compaction using `provider`, accounting tokens in `attempts`, and rebuild messages.
 
@@ -987,6 +1048,7 @@ def compact_tier2(
                 compaction_provider.identity,
                 time.time(),
                 purpose="compaction",
+                step_index=step_index,
             )
 
     try:

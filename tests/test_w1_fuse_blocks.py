@@ -27,6 +27,8 @@ from pf_core.snapshot_view import MountedSnapshot
 from pf_core.store import Store
 from pf_core.view import View, compute_st_blocks
 
+pytestmark = pytest.mark.real_stack
+
 
 def _require_fuse3() -> None:
     if not (bool(shutil.which("fusermount3")) and Path("/dev/fuse").exists()):

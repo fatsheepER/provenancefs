@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from pf_core.contracts import PF_TRACE_SCHEMA_VERSION, AccessMode, TraceEventFrame, TraceEventKind
+from pf_core.contracts import PF_TRACE_LEGACY_SCHEMA_VERSION, AccessMode, TraceEventFrame, TraceEventKind
 from pf_core.observer import ExecutionUnitSummary, TimeoutBudget, run_observed_command, summarize_trace
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
@@ -20,6 +20,8 @@ from pf_core.plugin_api import (
 )
 from pf_plugins import build_default_registry
 from pf_plugins.test_parsers import StandaloneTestScriptPlugin, default_test_parsers
+
+pytestmark = pytest.mark.real_stack
 
 
 def _ev(
@@ -39,7 +41,7 @@ def _ev(
     extra: dict[str, object] | None = None,
 ) -> TraceEventFrame:
     return TraceEventFrame(
-        schema_version=PF_TRACE_SCHEMA_VERSION,
+        schema_version=PF_TRACE_LEGACY_SCHEMA_VERSION,
         kind=kind,
         ts_ns=ts_ns,
         pid=pid,

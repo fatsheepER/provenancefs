@@ -35,6 +35,8 @@ from pf_core.mount import MountedSession
 from pf_core.snapshot_view import MountedSnapshot
 from pf_core.store import Store
 
+pytestmark = pytest.mark.real_stack
+
 
 def _is_btrfs(path: Path) -> bool:
     proc = subprocess.run(["stat", "-f", "-c", "%T", str(path)], capture_output=True, text=True, check=False)

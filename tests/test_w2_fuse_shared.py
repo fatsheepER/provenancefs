@@ -39,6 +39,8 @@ from pf_core.publication import publish
 from pf_core.store import Store
 from pf_core.view import SHARED_CREATE_INODE_BASE, SHARED_INODE_BASE, View
 
+pytestmark = pytest.mark.real_stack
+
 
 def _assert_fuse3_available() -> None:
     assert shutil.which("fusermount3"), "fusermount3 must be installed for real libfuse3 tests"

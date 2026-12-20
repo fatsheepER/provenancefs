@@ -51,6 +51,8 @@ from pf_core.validation import DEFAULT_PF_TRACE_HOST_BIN, StatusReport, Validati
 from pf_core.view import View
 from pf_runner.metrics import _count_stale_mentions
 
+pytestmark = pytest.mark.real_stack
+
 PF_003_STORE_PATH = Path("/home/feiyang/codes/provenancefs/runs/TB4-R1-4.2-PF-003/pf-state/store.sqlite3")
 
 

@@ -38,6 +38,8 @@ from pf_runner.contracts import (
     CollaborationMetrics,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_DIR = REPO_ROOT / "native"
 BUILD_DIR = NATIVE_DIR / "build"

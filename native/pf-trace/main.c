@@ -19,7 +19,12 @@
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sched.h>
 #include <unistd.h>
+
+#ifndef CLONE_FILES
+#define CLONE_FILES 0x00000400
+#endif
 
 #ifndef PTRACE_O_EXITKILL
 #define PTRACE_O_EXITKILL (1 << 20)
@@ -120,6 +125,7 @@ static void table_remove(tracee_table_t *tbl, pid_t tid) {
             tracee_t *victim = *pp;
             *pp = victim->next;
             pending_clear(&victim->pending);
+            fdt_unref(victim->fdt);
             free(victim);
             tbl->count--;
             return;
@@ -134,6 +140,7 @@ static void table_clear(tracee_table_t *tbl) {
         while (cur) {
             tracee_t *next = cur->next;
             pending_clear(&cur->pending);
+            fdt_unref(cur->fdt);
             free(cur);
             cur = next;
         }
@@ -1055,7 +1062,12 @@ int main(int argc, char **argv) {
                         }
                     }
                     tracee_t *ct = table_find(&tbl, child_tid);
-                    if (ct) {
+                    if (!ct) {
+                        ct = table_insert(&tbl, child_tid, tid, child_tgid, child_spawn_ns, false);
+                        if (ct) {
+                            ct->unit_seq = t->unit_seq;
+                        }
+                    } else {
                         ct->ppid = tid;
                         ct->tgid = child_tgid;
                         if (ct->unit_seq == 0) {
@@ -1064,24 +1076,30 @@ int main(int argc, char **argv) {
                         if (ct->spawn_ns <= 0 || child_spawn_ns < ct->spawn_ns) {
                             ct->spawn_ns = child_spawn_ns;
                         }
-                        if (ct->early_stop) {
-                            ct->early_stop = false;
-                            if (abort_stage > 0) {
-                                int deliver = (abort_stage >= 2) ? SIGKILL : SIGTERM;
-                                (void)ptrace(PTRACE_CONT, child_tid, NULL, (void *)(uintptr_t)deliver);
-                            } else {
-                                (void)ptrace(PTRACE_SYSCALL, child_tid, NULL, NULL);
-                            }
-                        }
-                    } else {
-                        ct = table_insert(&tbl, child_tid, tid, child_tgid, child_spawn_ns, false);
-                        if (ct) {
-                            ct->unit_seq = t->unit_seq;
+                    }
+                    if (ct) {
+                        /* CLONE_FILES shares the parent's descriptor table (threads); fork,
+                         * vfork and plain clone copy it, sharing open file descriptions. */
+                        bool share_files = t->clone_flags_known
+                                               ? (t->clone_flags & (uint64_t)CLONE_FILES) != 0
+                                               : (event == PTRACE_EVENT_CLONE && child_tgid != child_tid);
+                        fd_table_t *parent_fdt = tracee_fdt(t);
+                        fdt_unref(ct->fdt);
+                        ct->fdt = share_files ? fdt_ref(parent_fdt) : fdt_clone(parent_fdt);
+                    }
+                    if (ct && ct->early_stop) {
+                        ct->early_stop = false;
+                        if (abort_stage > 0) {
+                            int deliver = (abort_stage >= 2) ? SIGKILL : SIGTERM;
+                            (void)ptrace(PTRACE_CONT, child_tid, NULL, (void *)(uintptr_t)deliver);
+                        } else {
+                            (void)ptrace(PTRACE_SYSCALL, child_tid, NULL, NULL);
                         }
                     }
                 }
                 t->clone_flags_known = false;
                 t->clone_is_thread = false;
+                t->clone_flags = 0;
                 if (abort_stage > 0) {
                     (void)ptrace(PTRACE_CONT, tid, NULL, NULL);
                 } else {

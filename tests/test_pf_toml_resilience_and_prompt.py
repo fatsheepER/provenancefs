@@ -37,6 +37,8 @@ from pf_core.view import View
 from pf_runner.git_runtime import build_git_workspace_prompt
 from pf_runner.pf_runtime import build_pf_workspace_prompt
 
+pytestmark = pytest.mark.real_stack
+
 
 def _has_fuse3() -> bool:
     return bool(shutil.which("fusermount3")) and Path("/dev/fuse").exists()

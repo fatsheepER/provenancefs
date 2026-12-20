@@ -63,6 +63,8 @@ from pf_runner.single_agent import (
     _prepare_git_single_bin_dir,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BUILD_DIR = REPO_ROOT / "native" / "build"
 PYTHONLESS_IMAGE = "swe-milestone-preflight/busybox:1.37.0"

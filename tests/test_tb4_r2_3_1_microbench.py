@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_SCRIPT = REPO_ROOT / "scripts" / "bench_micro.py"
 PF_TRACE_BIN = REPO_ROOT / "native" / "build" / "pf-trace"

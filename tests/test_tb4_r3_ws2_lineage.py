@@ -52,6 +52,8 @@ from pf_plugins.test_parsers.js_tests import JestParserPlugin, VitestParserPlugi
 from pf_plugins.test_parsers.python_tests import PytestParserPlugin, UnittestParserPlugin
 from pf_plugins.test_parsers.standalone_script import StandaloneTestScriptPlugin
 
+pytestmark = pytest.mark.real_stack
+
 
 def _trace_bin() -> Path:
     repo_root = Path(__file__).resolve().parents[1]

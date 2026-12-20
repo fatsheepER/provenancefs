@@ -50,6 +50,8 @@ from pf_runner.single_agent import (
 )
 from pf_runner.single_prompts import ORIGINAL_TASK_HEADER
 
+pytestmark = pytest.mark.real_stack
+
 REAL_NATIVE_BIN_DIR = Path("/home/feiyang/codes/provenancefs/native/build")
 
 

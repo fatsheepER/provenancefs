@@ -1135,6 +1135,15 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
         f"cmd: {act['cmd']} (cwd={act['cwd']})",
     ]
     _append_section_lines(lines, "READS", [r["handle"] for r in act.get("reads") or ()])
+    if act.get("read_evidence") == "legacy_open":
+        lines.append("read_evidence: legacy_open (recorded before read-syscall tracing; opens counted as reads)")
+    observed = act.get("read_observations") or ()
+    if observed:
+        _append_section_lines(
+            lines,
+            "NO READ EDGE",
+            [f"{o.get('handle') or o['path']} ({o['kind']}{', partial' if o.get('partial') else ''})" for o in observed],
+        )
     _append_section_lines(lines, "WRITES", [w["handle"] for w in act.get("writes") or ()])
     if data.get("stdout", "").strip():
         lines.append("STDOUT:")

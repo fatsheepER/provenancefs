@@ -29,6 +29,8 @@ from pf_runner.host_loop import (
 )
 from pf_runner.host_provider import GoUsageLimitError, Provider, ProviderError
 
+pytestmark = pytest.mark.real_stack
+
 
 def _make_tool_call(call_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
     return {

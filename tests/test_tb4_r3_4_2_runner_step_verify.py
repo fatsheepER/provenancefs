@@ -50,6 +50,8 @@ from pf_runner.ledger import compute_workspace_manifest_digest
 from pf_runner.orchestrator import MultiWorkerOrchestrator, RunConfig, _load_saved_verification
 from pf_runner.single_agent import run_single_agent
 
+pytestmark = pytest.mark.real_stack
+
 # ---------------------------------------------------------------------------
 # Shared lightweight fixtures (zero Docker, zero paid LLM calls)
 # ---------------------------------------------------------------------------

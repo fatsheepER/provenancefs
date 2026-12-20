@@ -34,7 +34,8 @@ PF_TRACE_SRCS := \
 	pf-trace/main.c \
 	pf-trace/json_out.c \
 	pf-trace/path_resolve.c \
-	pf-trace/syscall_decode.c
+	pf-trace/syscall_decode.c \
+	pf-trace/fd_table.c
 
 PF_TRACE_HDRS := pf-trace/pf_trace.h
 PF_TRACE_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(PF_TRACE_SRCS))

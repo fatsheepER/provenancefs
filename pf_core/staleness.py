@@ -45,6 +45,7 @@ from .plugin_api import (
     extract_explicit_check_unit_ids,
 )
 from .policy import PolicyEngine
+from .read_evidence import normalize_read_evidence
 from .store import Store, parent_path
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
@@ -229,6 +230,8 @@ class StaleArtifactDetail:
     in_trunk_dir: bool = True
     is_explicit_derived: bool = False
     is_draft: bool = False
+    # Producer's read-edge evidence (`ReadEvidence`); `legacy_open` for pre-TB4-R3-7.7 rows.
+    producer_read_evidence: str | None = None
 
     @property
     def handle(self) -> str:
@@ -301,6 +304,7 @@ class StaleArtifactDetail:
             "producer_act_id": self.producer_act_id,
             "producer_cmd": self.producer_cmd,
             "producer_exit_code": self.producer_exit_code,
+            "producer_read_evidence": self.producer_read_evidence,
             "is_transitive": self.is_transitive,
             "direct_drifts": [d.to_dict() for d in self.direct_drifts],
             "transitive_via": list(self.transitive_via),
@@ -586,6 +590,14 @@ class _ActivityInfo:
     test_inputs: dict[str, dict[str, tuple[int, int, Tier, bool]]] = field(default_factory=dict)
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
+    read_evidence: str | None = None
+
+
+def _producer_read_evidence(act: _ActivityInfo) -> str | None:
+    """Persisted `ReadEvidence`; NULL rows with read edges predate TB4-R3-7.7 (legacy open semantics)."""
+    if act.read_evidence is not None:
+        return act.read_evidence
+    return "legacy_open" if (act.ended_ns is not None and act.reads) else None
 
 
 def _causal_read_items_for_artifact(
@@ -920,6 +932,7 @@ class StalenessEngine:
                 read_first_ns=in_flight_read_ns,
                 write_done_ns={art_path: iw.ts_ns},
                 exact_artifact_inputs=in_flight_exact,
+                read_evidence=prior_prod.read_evidence if prior_prod is not None else None,
             )
 
     def _file_version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier, bool] | None:
@@ -1433,8 +1446,10 @@ class StalenessEngine:
         if not parsed.events:
             return True
 
+        # Same read-evidence boundary as `finish_activity()`: v3 open-only frames never count.
+        normalized = normalize_read_evidence(parsed.events)
         obs = summarize_trace(
-            parsed,
+            normalized,
             workspace_root=active_trace.workspace_root,
             is_scratch=policy.is_untracked,
             is_shared=policy.is_shared,
@@ -1442,7 +1457,7 @@ class StalenessEngine:
         )
         # Compute explicit --check unit IDs on unfiltered exec_units BEFORE dropping non-terminal `u_pf`.
         explicit_check_unit_ids = extract_explicit_check_unit_ids(obs.exec_units)
-        exited_units = self._filter_exited_terminal_units(parsed.events, obs.exec_units)
+        exited_units = self._filter_exited_terminal_units(normalized.events, obs.exec_units)
         if not exited_units:
             return True
 
@@ -1524,7 +1539,7 @@ class StalenessEngine:
         if parsed_test is None or not parsed_test.cases:
             return True
 
-        read_ts_by_path = self._extract_overlay_read_ts(parsed.events, active_trace.workspace_root)
+        read_ts_by_path = self._extract_overlay_read_ts(normalized.events, active_trace.workspace_root)
         for raw_p, first_ts in obs.read_first_ns:
             rel = _safe_relpath(raw_p)
             if rel:
@@ -1658,6 +1673,7 @@ class StalenessEngine:
             rowid=rowid,
             reads=combined_reads,
             writes={},
+            read_evidence=str(normalized.read_evidence) if normalized.read_evidence is not None else None,
             test_inputs=test_inputs,
             test_framework=parsed_test.framework,
             test_cases=list(parsed_test.cases),
@@ -1771,9 +1787,14 @@ class StalenessEngine:
                 known_paths.add(str(er["path"]))
 
             # 2. Load completed activities (ended_ns IS NOT NULL) along with their read/write edges.
+            act_cols = {
+                str(c["name"]) for c in self.store.db.execute("PRAGMA table_info(activities)").fetchall()
+            }
+            evidence_select = "read_evidence" if "read_evidence" in act_cols else "NULL AS read_evidence"
             act_rows = self.store.db.execute(
-                """
-                SELECT rowid, act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns
+                f"""
+                SELECT rowid, act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns,
+                       {evidence_select}
                 FROM activities
                 WHERE ended_ns IS NOT NULL
                 ORDER BY COALESCE(ended_ns, started_ns) ASC, rowid ASC
@@ -1795,6 +1816,7 @@ class StalenessEngine:
                     rowid=int(r["rowid"]),
                     reads={},
                     writes={},
+                    read_evidence=str(r["read_evidence"]) if r["read_evidence"] is not None else None,
                 )
 
             if activities:
@@ -1880,8 +1902,12 @@ class StalenessEngine:
                             if wr["exact_causal"]:
                                 info.exact_artifact_inputs.setdefault(wpath, {})
                             raw_group = wr["input_group"]
-                            if raw_group:
-                                info.artifact_input_group_by_path[wpath] = str(raw_group)
+                            if raw_group is not None:
+                                if raw_group:
+                                    info.artifact_input_group_by_path[wpath] = str(raw_group)
+                                else:
+                                    info.exact_artifact_inputs.setdefault(wpath, {})
+                                    info.artifact_input_group_by_path.pop(wpath, None)
                             else:
                                 info.artifact_input_group_by_path.pop(wpath, None)
 
@@ -2558,6 +2584,7 @@ class StalenessEngine:
                     in_trunk_dir=in_trunk_dir,
                     is_explicit_derived=is_explicit,
                     is_draft=node.is_draft,
+                    producer_read_evidence=_producer_read_evidence(prod_act),
                 )
 
         # Pass 2: Transitive artifact staleness propagation (fixed-point, happens-before filtered).
@@ -2592,6 +2619,7 @@ class StalenessEngine:
                         in_trunk_dir=in_trunk_dir,
                         is_explicit_derived=is_explicit,
                         is_draft=node.is_draft,
+                        producer_read_evidence=_producer_read_evidence(prod_act),
                     )
                     changed = True
 

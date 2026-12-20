@@ -28,6 +28,8 @@ from pf_core.store import Store
 from pf_core.validation import ValidationRunner
 from tests.native.test_c11_cli import StubRpcServer
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_DIR = REPO_ROOT / "native"
 BUILD_DIR = NATIVE_DIR / "build"

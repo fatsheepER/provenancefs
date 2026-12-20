@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -32,7 +33,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 import pf_runner.host_provider as host_provider
 from pf_core.active_trace import (
@@ -66,6 +67,7 @@ from pf_runner.compaction import (
     compact_tier1,
     compact_tier2,
     estimate_messages_tokens,
+    replace_compacted_pinned_context,
     should_run_tier1_fold,
     truncate_head_tail,
     truncate_tool_result,
@@ -82,6 +84,8 @@ from pf_runner.host_archive import (
     encode,
     event,
     finish_attempt,
+    last_turn_delivery,
+    load_frozen_body,
     redact,
     save,
     start_attempt,
@@ -99,6 +103,7 @@ from pf_runner.host_provider import (
     reasoning_summary_unsupported_error,
     send,
 )
+from pf_runner.step_budget import cap_provider_timeouts, cap_tool_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -163,9 +168,16 @@ def new_id() -> str:
     return str(uuid.uuid4())
 
 
+def _state_step_index(state: dict[str, Any]) -> int | None:
+    raw = state.get("step_index")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return int(raw)
+    return None
+
+
 def checkpoint(db: Any, state: dict[str, Any], kind: str, detail: Any) -> None:
     with db:
-        event(db, kind, detail)
+        event(db, kind, detail, step_index=_state_step_index(state))
         save(db, state)
 
 
@@ -824,6 +836,7 @@ class ContainerToolWorkspace:
         self._expose_act_id = bool(expose_act_id)
         self._cancel_event: threading.Event | None = cancel_event
         self._wall_deadline: float | None = float(wall_deadline) if wall_deadline is not None else None
+        self._clock: Callable[[], float] = time.monotonic
 
         if self._trace_enabled and self._host_trace_dir is None:
             raise ValueError("host_trace_dir is required when trace_enabled=True")
@@ -860,16 +873,23 @@ class ContainerToolWorkspace:
         *,
         cancel_event: threading.Event | None = None,
         wall_deadline: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
-        """Bind or update cooperative cancellation event and monotonic wall deadline."""
+        """Bind or update cooperative cancellation event, monotonic deadline, and clock."""
         self._cancel_event = cancel_event
         self._wall_deadline = float(wall_deadline) if wall_deadline is not None else None
+        if clock is not None:
+            self._clock = clock
 
     def _effective_timeout(self, base_timeout_sec: float) -> float:
         if self._wall_deadline is None:
             return base_timeout_sec
-        remaining_wall = self._wall_deadline - time.monotonic()
-        return min(base_timeout_sec, max(1.0, remaining_wall))
+        clock_fn = getattr(self, "_clock", time.monotonic)
+        remaining_wall = self._wall_deadline - clock_fn()
+        capped = cap_tool_timeout(base_timeout_sec, remaining_wall)
+        if capped is None:
+            raise ToolCancelled("Deadline reached before tool execution")
+        return capped
 
     def _tokenized_exec(self) -> tuple[list[str], Callable[[], None]]:
         token = uuid.uuid4().hex
@@ -1044,6 +1064,7 @@ class LocalToolWorkspace:
         )
         self._cancel_event: threading.Event | None = cancel_event
         self._wall_deadline: float | None = float(wall_deadline) if wall_deadline is not None else None
+        self._clock: Callable[[], float] = time.monotonic
         self._shell_bin = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
         self.identity: dict[str, Any] = {
             "kind": "local_native",
@@ -1056,15 +1077,22 @@ class LocalToolWorkspace:
         *,
         cancel_event: threading.Event | None = None,
         wall_deadline: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._cancel_event = cancel_event
         self._wall_deadline = float(wall_deadline) if wall_deadline is not None else None
+        if clock is not None:
+            self._clock = clock
 
     def _effective_timeout(self, base_timeout_sec: float) -> float:
         if self._wall_deadline is None:
             return base_timeout_sec
-        remaining_wall = self._wall_deadline - time.monotonic()
-        return min(base_timeout_sec, max(1.0, remaining_wall))
+        clock_fn = getattr(self, "_clock", time.monotonic)
+        remaining_wall = self._wall_deadline - clock_fn()
+        capped = cap_tool_timeout(base_timeout_sec, remaining_wall)
+        if capped is None:
+            raise ToolCancelled("Deadline reached before tool execution")
+        return capped
 
     def compaction_status(self) -> str:
         if self._snapshot_callback is not None:
@@ -1204,6 +1232,44 @@ def _needs_tier2_compaction(
     return _estimate_input_tokens(state) >= threshold
 
 
+class TurnDelivery(Protocol):
+    """Session boundary. Callbacks access the external store only outside SQLite writes."""
+
+    scope: dict[str, Any]
+
+    def stage(self, state: dict, message: dict, source: str) -> None: ...
+    def prepare(self, state: dict, limit: int) -> tuple[str, dict]: ...
+    def acknowledge(self, receipt: dict) -> None: ...
+
+
+def _with_turn_updates(messages: list[dict], block: str) -> tuple[list[dict], str]:
+    if not block:
+        return messages, ""
+    last = messages[-1]
+    if last.get("role") == "tool":
+        try:
+            payload = json.loads(last["content"])
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and "team_updates" not in payload:
+            result = encode({**payload, "team_updates": block})
+            return [*messages[:-1], {**last, "content": result}], "tool"
+    return [*messages, {"role": "user", "content": block}], "context"
+
+
+def _restore_turn(body: str, frozen: dict, messages: list[dict]) -> list[dict]:
+    """Reuse the archived wire body, including the decision to send no updates."""
+    carrier = frozen["carrier"]
+    if carrier:
+        parsed = json.loads(body)
+        last = (parsed.get("messages") or parsed["input"])[-1]
+        if carrier == "tool":
+            messages = [*messages[:-1], {**messages[-1], "content": last.get("output", last.get("content"))}]
+        else:
+            messages = [*messages, {"role": "user", "content": last["content"]}]
+    return messages
+
+
 def _execute_next_tool(
     db: Any,
     state: dict[str, Any],
@@ -1216,6 +1282,7 @@ def _execute_next_tool(
     cancellation_pause_reason: Callable[[], str] | None = None,
     finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
     on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
 ) -> None:
     call = state["queue"][0]
     name = call["function"]["name"]
@@ -1285,6 +1352,7 @@ def _execute_next_tool(
         tool_elapsed_ms=tool_elapsed_ms,
         finish_after_tool_cancel_message=finish_after_tool_cancel_message,
         on_tool_recorded=on_tool_recorded,
+        turn_delivery=turn_delivery,
     )
 
 
@@ -1298,11 +1366,14 @@ def _record_tool(
     tool_elapsed_ms: int | None = None,
     finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
     on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
 ) -> None:
     call = state["active_tool"]
     name, raw = call["function"]["name"], call["function"]["arguments"]
     encoded_res = encode(result)
     state["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": encoded_res})
+    if turn_delivery:
+        turn_delivery.stage(state, state["messages"][-1], "tool")
     # Lightweight per-session record of files written via file tools (`write_file`/`edit_file`).
     # Authoritative workspace drafts live in Git status or PF `store.sqlite3` (not this list).
     if name in ("write_file", "edit_file") and isinstance(result, dict) and "path" in result and "error" not in result:
@@ -1326,11 +1397,19 @@ def _record_tool(
             cancel_msg = finish_after_tool_cancel_message.strip()
     elif not state["queue"]:
         state.update(phase="model", logical_id=new_id())
+    step_idx = _state_step_index(state)
     with db:
-        db.execute(
-            "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
-            (group, call["id"], name, raw, encoded_res),
-        )
+        if step_idx is None:
+            db.execute(
+                "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
+                (group, call["id"], name, raw, encoded_res),
+            )
+        else:
+            db.execute(
+                "INSERT INTO receipts(logical_id, call_id, name, arguments, result, step_index) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (group, call["id"], name, raw, encoded_res, step_idx),
+            )
         if tool_elapsed_ms is not None and not (
             isinstance(result, dict)
             and isinstance(result.get("duration_ms"), (int, float))
@@ -1345,14 +1424,29 @@ def _record_tool(
                     "name": name,
                     "duration_ms": max(0, int(tool_elapsed_ms)),
                 },
+                step_index=step_idx,
             )
         for skipped in cancelled:
             receipt = encode({"error": cancel_msg})
             state["messages"].append({"role": "tool", "tool_call_id": skipped["id"], "content": receipt})
-            db.execute(
-                "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
-                (group, skipped["id"], skipped["function"]["name"], skipped["function"]["arguments"], receipt),
-            )
+            if step_idx is None:
+                db.execute(
+                    "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
+                    (group, skipped["id"], skipped["function"]["name"], skipped["function"]["arguments"], receipt),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO receipts(logical_id, call_id, name, arguments, result, step_index) "
+                    "VALUES(?, ?, ?, ?, ?, ?)",
+                    (
+                        group,
+                        skipped["id"],
+                        skipped["function"]["name"],
+                        skipped["function"]["arguments"],
+                        receipt,
+                        step_idx,
+                    ),
+                )
         if tier1_truncation_saved > 0:
             state["compaction_tier1_count"] = int(state.get("compaction_tier1_count", 0)) + 1
             event(
@@ -1367,6 +1461,7 @@ def _record_tool(
                     "chars_saved": tier1_truncation_saved,
                     "tokens_saved_est": (tier1_truncation_saved + 3) // 4,
                 },
+                step_index=step_idx,
             )
         save(db, state)
     if on_tool_recorded is not None:
@@ -1446,6 +1541,7 @@ def _apply_tier2_compaction(
     reason: str,
     should_stop: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
     pinned_task_context: str | None = None,
 ) -> None:
     effective_snap_cb = snapshot_callback
@@ -1466,8 +1562,11 @@ def _apply_tier2_compaction(
         reason=reason,
         should_stop=should_stop,
         pinned_task_context=pinned_task_context,
+        step_index=_state_step_index(state),
     )
     state["messages"] = res.messages
+    if turn_delivery:
+        turn_delivery.stage(state, res.messages[1], "snapshot")
     state["last_prompt_tokens"] = 0
     state["last_prompt_msg_count"] = 0
     state["tier1_fold_frontier"] = 0
@@ -1491,14 +1590,16 @@ def _resolve_pause_reason(
     *,
     wall_deadline: float | None,
     pause_reason_fn: Callable[[], str | None] | None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> str:
-    """Resolve the canonical pause reason, giving `wall_deadline` precedence over `pause_reason_fn`."""
-    if wall_deadline is not None and time.monotonic() >= wall_deadline:
+    """Resolve canonical pause reason: deadline takes precedence while preserving `step_timeout`."""
+    resolved = str(pause_reason_fn()) if (pause_reason_fn is not None and pause_reason_fn()) else None
+    if wall_deadline is not None and clock() >= wall_deadline:
+        if resolved == str(PauseReason.STEP_TIMEOUT):
+            return str(PauseReason.STEP_TIMEOUT)
         return str(PauseReason.WALL_TIMEOUT)
-    if pause_reason_fn is not None:
-        resolved = pause_reason_fn()
-        if resolved:
-            return str(resolved)
+    if resolved:
+        return resolved
     return str(PauseReason.OPERATOR_STOP)
 
 
@@ -1509,24 +1610,53 @@ def _sleep_interruptible(
     wall_deadline: float | None,
     pause_requested: Callable[[], bool] | None,
     pause_reason_fn: Callable[[], str | None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> str | None:
-    """Sleep `delay` seconds while respecting wall timeout and pause_requested."""
+    """Sleep `delay` seconds while respecting step/wall deadlines and pause_requested."""
     if delay <= 0:
         return None
     if wait is not time.sleep:
-        if wall_deadline is not None and time.monotonic() >= wall_deadline:
-            return str(PauseReason.WALL_TIMEOUT)
+        if wall_deadline is not None and clock() >= wall_deadline:
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         if pause_requested is not None and pause_requested():
-            return _resolve_pause_reason(wall_deadline=wall_deadline, pause_reason_fn=pause_reason_fn)
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         wait(delay)
-        return None
-    end = time.monotonic() + delay
-    while True:
-        now = time.monotonic()
-        if wall_deadline is not None and now >= wall_deadline:
-            return str(PauseReason.WALL_TIMEOUT)
+        if wall_deadline is not None and clock() >= wall_deadline:
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         if pause_requested is not None and pause_requested():
-            return _resolve_pause_reason(wall_deadline=wall_deadline, pause_reason_fn=pause_reason_fn)
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
+        return None
+    end = clock() + delay
+    while True:
+        now = clock()
+        if wall_deadline is not None and now >= wall_deadline:
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
+        if pause_requested is not None and pause_requested():
+            return _resolve_pause_reason(
+                wall_deadline=wall_deadline,
+                pause_reason_fn=pause_reason_fn,
+                clock=clock,
+            )
         rem = end - now
         if rem <= 0:
             return None
@@ -1534,6 +1664,94 @@ def _sleep_interruptible(
         if wall_deadline is not None:
             step = min(step, max(0.01, wall_deadline - now))
         wait(step)
+
+
+def close_pending_step_tools(
+    directory: str | Path,
+    *,
+    reason: str = "step_timeout",
+    step_index: int | None = None,
+) -> int:
+    """Close any interrupted tool calls in `session.sqlite3` before advancing to Step `k+1`.
+
+    Ensures the saved conversation ends cleanly (every assistant `tool_call` has a matching
+    `role="tool"` receipt) and clears `active_tool`, `queue`, and `step_timeout` pause state
+    so the next step can append its user prompt without hitting `uncertain_tool`.
+    """
+    session_dir = Path(directory)
+    db_path = session_dir / "session.sqlite3"
+    if not db_path.is_file():
+        return 0
+    with archive(session_dir) as db:
+        row = db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()
+        if not row or not row[0]:
+            return 0
+        try:
+            state = json.loads(str(row[0]))
+        except ValueError:
+            return 0
+        if not isinstance(state, dict):
+            return 0
+        pending_queue = list(state.get("queue") or [])
+        active_tool = state.get("active_tool")
+        if active_tool and not any(
+            isinstance(c, dict) and c.get("id") == active_tool.get("id") for c in pending_queue
+        ):
+            pending_queue.insert(0, active_tool)
+
+        closed_count = 0
+        eff_step_idx = step_index if step_index is not None else _state_step_index(state)
+        group = str(state.get("logical_id") or "")
+        cancel_payload = encode(
+            {
+                "outcome": "cancelled",
+                "reason": str(reason),
+                "message": f"Tool call cancelled because step closed ({reason}).",
+            }
+        )
+        dirty = False
+        with db:
+            for call in pending_queue:
+                if not isinstance(call, dict):
+                    continue
+                call_id = str(call.get("id") or "")
+                fn_obj = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = str(fn_obj.get("name") or "")
+                raw_args = str(fn_obj.get("arguments") or "")
+                state.setdefault("messages", []).append(
+                    {"role": "tool", "tool_call_id": call_id, "content": cancel_payload}
+                )
+                if eff_step_idx is None:
+                    db.execute(
+                        "INSERT INTO receipts(logical_id, call_id, name, arguments, result) VALUES(?, ?, ?, ?, ?)",
+                        (group, call_id, name, raw_args, cancel_payload),
+                    )
+                else:
+                    db.execute(
+                        "INSERT INTO receipts(logical_id, call_id, name, arguments, result, step_index) "
+                        "VALUES(?, ?, ?, ?, ?, ?)",
+                        (group, call_id, name, raw_args, cancel_payload, eff_step_idx),
+                    )
+                closed_count += 1
+                dirty = True
+
+            if state.get("active_tool") is not None or state.get("queue"):
+                state["active_tool"] = None
+                state["queue"] = []
+                dirty = True
+            if state.get("phase") != "complete" or state.get("pause") is not None:
+                state["phase"] = "complete"
+                state["pause"] = None
+                dirty = True
+            if dirty:
+                event(
+                    db,
+                    "step_closed_tools_flushed",
+                    {"reason": str(reason), "closed_tools": closed_count},
+                    step_index=eff_step_idx,
+                )
+                save(db, state)
+        return closed_count
 
 
 def _fork_trigger_reached(state: dict[str, Any], turns: int | None, tokens: int | None) -> bool:
@@ -1554,6 +1772,7 @@ def run_session(
     finish_after_tool_cancel_message: str | Callable[[dict[str, Any]], str] | None = None,
     on_task_persisted: Callable[[dict[str, Any]], None] | None = None,
     on_tool_recorded: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    turn_delivery: TurnDelivery | None = None,
     retry_tool: Callable[[dict[str, Any]], bool] | None = None,
     task_id: str | None = None,
     system: str = SYSTEM,
@@ -1579,6 +1798,8 @@ def run_session(
     git_commit_short: str | None = None,
     tools: list[dict[str, Any]] = TOOLS,
     pinned_task_context: str | None = None,
+    step_index: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Run or resume a host-driven agent session against `workspace`.
 
@@ -1619,10 +1840,15 @@ def run_session(
             max(int(tier1_fold_min_chars), effective_tier1_trigger_tokens),
         )
     )
-    wall_deadline = (time.monotonic() + float(wall_timeout_sec)) if wall_timeout_sec is not None else None
+    wall_deadline = (clock() + float(wall_timeout_sec)) if wall_timeout_sec is not None else None
+
+    def _remaining_budget_sec() -> float | None:
+        if wall_deadline is None:
+            return None
+        return max(0.0, wall_deadline - clock())
 
     def _should_stop() -> bool:
-        if wall_deadline is not None and time.monotonic() >= wall_deadline:
+        if wall_deadline is not None and clock() >= wall_deadline:
             return True
         return pause_requested is not None and pause_requested()
 
@@ -1630,6 +1856,7 @@ def run_session(
         return _resolve_pause_reason(
             wall_deadline=wall_deadline,
             pause_reason_fn=pause_reason_fn,
+            clock=clock,
         )
 
     cleaned_pinned_arg = (
@@ -1643,8 +1870,19 @@ def run_session(
         ws_identity = getattr(workspace, "identity", {"kind": type(workspace).__name__})
 
         resume_handoff = False
+        prev_pinned_ctx: str | None = None
         if row:
             state: dict[str, Any] = json.loads(row[0])
+            raw_prev_pinned = state.get("pinned_task_context")
+            if isinstance(raw_prev_pinned, str) and raw_prev_pinned.strip():
+                prev_pinned_ctx = raw_prev_pinned
+            if turn_delivery:
+                receipt = last_turn_delivery(db, state)
+                if receipt:
+                    turn_delivery.acknowledge(receipt)
+                    state.pop("last_delivery_event_id")
+            if step_index is not None:
+                state["step_index"] = int(step_index)
             # A silent prefix can have finished its last tool turn but still need
             # a summary/export. Retry that work on the original transcript. A
             # raised trigger still lets the operator continue the prefix.
@@ -1698,7 +1936,7 @@ def run_session(
                 has_pending_tools = bool(
                     state.get("active_tool") or state.get("queue") or state.get("phase") == "tools"
                 )
-                if has_pending_tools:
+                if has_pending_tools or state.get("turn_request"):
                     state["pending_resume_notice"] = resume_notice
                 else:
                     state["messages"].append({"role": "user", "content": resume_notice})
@@ -1753,16 +1991,63 @@ def run_session(
             }
             if cleaned_pinned_arg is not None:
                 state["pinned_task_context"] = cleaned_pinned_arg
+            if step_index is not None:
+                state["step_index"] = int(step_index)
             if initial_messages and task is None:
                 if task_id is not None:
                     state["task_id"] = task_id
                 checkpoint(db, state, "fork_resume", {"initial_messages": len(seed_messages)})
+
+        if turn_delivery and state.get("delivery_scope") != turn_delivery.scope:
+            state["delivery_scope"] = turn_delivery.scope
+            for key in ("delivery_staged", "delivery_oversize", "turn_request"):
+                state.pop(key, None)
 
         effective_pinned_task_context: str | None = (
             str(state["pinned_task_context"])
             if isinstance(state.get("pinned_task_context"), str) and state["pinned_task_context"].strip()
             else None
         )
+
+        if (
+            row
+            and not resume_handoff
+            and effective_pinned_task_context is not None
+            and not state.get("turn_request")
+        ):
+            rebuilt_indices: list[int] = []
+            staged_map = state.get("delivery_staged")
+            for idx, msg in enumerate(state.get("messages") or ()):
+                if not isinstance(msg, dict) or msg.get("role") != "user":
+                    continue
+                old_content = msg.get("content")
+                if not isinstance(old_content, str):
+                    continue
+                new_content, changed = replace_compacted_pinned_context(
+                    old_content,
+                    effective_pinned_task_context,
+                    previous_pinned=prev_pinned_ctx,
+                )
+                if not changed:
+                    continue
+                msg["content"] = new_content
+                rebuilt_indices.append(idx)
+                if isinstance(staged_map, dict) and staged_map:
+                    old_digest = hashlib.sha256(old_content.encode()).hexdigest()
+                    new_digest = hashlib.sha256(new_content.encode()).hexdigest()
+                    for proof in staged_map.values():
+                        if isinstance(proof, list) and len(proof) >= 2 and proof[1] == old_digest:
+                            proof[1] = new_digest
+            if rebuilt_indices:
+                state["last_prompt_tokens"] = 0
+                state["last_prompt_msg_count"] = 0
+            if task is None and (rebuilt_indices or (pinned_task_context is not None and prev_pinned_ctx != effective_pinned_task_context)):
+                checkpoint(
+                    db,
+                    state,
+                    "pinned_context_rebuilt",
+                    {"message_indices": rebuilt_indices},
+                )
 
         if task is not None:
             if provider.protocol == "chat_completions":
@@ -1778,7 +2063,13 @@ def run_session(
             state["messages"].append({"role": "user", "content": clean_task})
             if task_id is not None:
                 state["task_id"] = task_id
+                rev_ids = list(state.get("revealed_step_identities") or [])
+                if task_id not in rev_ids:
+                    rev_ids.append(task_id)
+                state["revealed_step_identities"] = rev_ids
             state.update(phase="model", logical_id=new_id(), answer=None, pause=None)
+            if turn_delivery:
+                turn_delivery.stage(state, state["messages"][-1], "task")
             checkpoint(db, state, "task", clean_task)
             if on_task_persisted is not None:
                 msg_idx = len(state["messages"]) - 1
@@ -1885,9 +2176,12 @@ def run_session(
             state["phase"] = "tools" if state.get("queue") else "model"
 
         def _effective_provider() -> Provider:
-            if state.get("reasoning_summary_disabled") and provider.reasoning_summary is not None:
-                return replace(provider, reasoning_summary=None)
-            return provider
+            base = (
+                replace(provider, reasoning_summary=None)
+                if (state.get("reasoning_summary_disabled") and provider.reasoning_summary is not None)
+                else provider
+            )
+            return cap_provider_timeouts(base, _remaining_budget_sec())
 
         def _notify_progress() -> None:
             if on_progress is not None:
@@ -1910,6 +2204,7 @@ def run_session(
                     should_stop=_should_stop,
                     on_progress=on_progress,
                     pinned_task_context=effective_pinned_task_context,
+                    turn_delivery=turn_delivery,
                 )
             except GoUsageLimitError as err:
                 state["pause"] = str(PauseReason.USAGE_LIMIT)
@@ -1940,7 +2235,12 @@ def run_session(
             state["pause"] = None
             checkpoint(db, state, "retry_tool", state["active_tool"])
         elif state.get("active_tool") and acknowledge_uncertain:
-            event(db, "operator_acknowledged_uncertain_tool", state["active_tool"])
+            event(
+                db,
+                "operator_acknowledged_uncertain_tool",
+                state["active_tool"],
+                step_index=_state_step_index(state),
+            )
             state["pause"] = None
             _record_tool(
                 db,
@@ -1961,14 +2261,20 @@ def run_session(
         incomplete_retries = 0
 
         while state["phase"] != "complete":
-            if wall_deadline is not None and time.monotonic() >= wall_deadline:
-                state["pause"] = str(PauseReason.WALL_TIMEOUT)
-                checkpoint(db, state, str(PauseReason.WALL_TIMEOUT), {"phase": state["phase"]})
+            if wall_deadline is not None and clock() >= wall_deadline:
+                stop_reason = _resolve_pause_reason(
+                    wall_deadline=wall_deadline,
+                    pause_reason_fn=pause_reason_fn,
+                    clock=clock,
+                )
+                state["pause"] = stop_reason
+                checkpoint(db, state, stop_reason, {"phase": state["phase"]})
                 return state
             if pause_requested is not None and pause_requested():
                 stop_reason = _resolve_pause_reason(
                     wall_deadline=wall_deadline,
                     pause_reason_fn=pause_reason_fn,
+                    clock=clock,
                 )
                 state["pause"] = stop_reason
                 checkpoint(db, state, stop_reason, {"phase": state["phase"]})
@@ -1986,6 +2292,7 @@ def run_session(
                     cancellation_pause_reason=_cancellation_pause_reason,
                     finish_after_tool_cancel_message=finish_after_tool_cancel_message,
                     on_tool_recorded=on_tool_recorded,
+                    turn_delivery=turn_delivery,
                 )
                 if state.get("active_tool"):
                     return state
@@ -2010,7 +2317,24 @@ def run_session(
                 continue
 
             # Flush any deferred container-recreation resume notice now that tool calls are drained.
-            pending_notice = state.pop("pending_resume_notice", None)
+            frozen = state.get("turn_request") if turn_delivery else None
+            if frozen and (frozen["logical_id"] != state["logical_id"] or state["provider"] != provider.identity):
+                frozen = None
+                state.pop("turn_request")
+            frozen_body = load_frozen_body(db, frozen["body_hash"]) if frozen else None
+            if frozen and frozen_body is None:
+                warning = IntegrityWarning(
+                    code="delivery_body_unavailable",
+                    message="Frozen request missing or damaged. Rebuilding from the session and unread events.",
+                    expected=frozen["body_hash"],
+                    actual="unavailable",
+                )
+                logger.warning("[%s] %s", warning.code, warning.message)
+                state.setdefault("warnings", []).append(warning.to_dict())
+                state["logical_id"] = new_id()
+                state.pop("turn_request")
+                frozen = None
+            pending_notice = None if frozen else state.pop("pending_resume_notice", None)
             if isinstance(pending_notice, str) and pending_notice:
                 state["messages"].append({"role": "user", "content": pending_notice})
                 with db:
@@ -2047,7 +2371,7 @@ def run_session(
             # so gating historical folding avoids busting the provider KV prefix cache every turn.
             frontier = max(0, int(state.get("tier1_fold_frontier") or 0))
             prompt_tokens_est = _estimate_input_tokens(state)
-            if should_run_tier1_fold(
+            if not frozen and should_run_tier1_fold(
                 state["messages"],
                 estimated_prompt_tokens=prompt_tokens_est,
                 trigger_tokens=effective_tier1_trigger_tokens,
@@ -2096,19 +2420,29 @@ def run_session(
                     )
 
             # Step B: Tier 2 provider-driven structured 5-section compaction if over threshold.
-            if _needs_tier2_compaction(state, provider, compact_threshold_tokens=compact_threshold_tokens):
+            compacted = False
+            if not frozen and _needs_tier2_compaction(
+                state, provider, compact_threshold_tokens=compact_threshold_tokens
+            ):
+                compacted = True
                 if not _run_tier2("tier2_threshold", portable=False):
                     return state
-                if wall_deadline is not None and time.monotonic() >= wall_deadline:
-                    state["pause"] = str(PauseReason.WALL_TIMEOUT)
+                if wall_deadline is not None and clock() >= wall_deadline:
+                    stop_reason = _resolve_pause_reason(
+                        wall_deadline=wall_deadline,
+                        pause_reason_fn=pause_reason_fn,
+                        clock=clock,
+                    )
+                    state["pause"] = stop_reason
                     checkpoint(
-                        db, state, str(PauseReason.WALL_TIMEOUT), {"phase": state["phase"], "after": "compaction"}
+                        db, state, stop_reason, {"phase": state["phase"], "after": "compaction"}
                     )
                     return state
                 if pause_requested is not None and pause_requested():
                     stop_reason = _resolve_pause_reason(
                         wall_deadline=wall_deadline,
                         pause_reason_fn=pause_reason_fn,
+                        clock=clock,
                     )
                     state["pause"] = stop_reason
                     checkpoint(db, state, stop_reason, {"phase": state["phase"], "after": "compaction"})
@@ -2122,14 +2456,63 @@ def run_session(
                     checkpoint(db, state, "token_fuse", {"tokens_for_fuse": charged, "limit": provider.token_fuse})
                     return state
 
+            # Pre-dispatch deadline & cancellation recheck right before invoking transport.
+            if _should_stop():
+                stop_reason = _cancellation_pause_reason()
+                state["pause"] = stop_reason
+                checkpoint(db, state, stop_reason, {"phase": state["phase"], "before": "model_request"})
+                return state
             effective_provider = _effective_provider()
-            body = encode(effective_provider.body(state["messages"], tools))
+            messages = state["messages"]
+            if frozen:
+                body = frozen_body
+                messages = _restore_turn(body, frozen, messages)
+                refs = frozen
+            else:
+                refs = {}
+                if turn_delivery:
+                    # Shrink before requesting a summary. A summary may itself make
+                    # previously staged CLI receipts disappear, so select again.
+                    limit = 8
+                    while True:
+                        block, refs = turn_delivery.prepare(state, limit)
+                        messages, carrier = _with_turn_updates(state["messages"], clean(block))
+                        refs["carrier"] = carrier
+                        if not block or not _needs_tier2_compaction(
+                            {**state, "messages": messages}, provider, compact_threshold_tokens=compact_threshold_tokens
+                        ):
+                            break
+                        if refs["count"] > 1:
+                            limit = refs["count"] - 1
+                        elif not compacted:
+                            if not _run_tier2("team_updates", portable=False):
+                                return state
+                            compacted = True
+                            limit = 8
+                            if _should_stop():
+                                state["pause"] = _cancellation_pause_reason()
+                                checkpoint(db, state, "delivery_paused", {"pause": state["pause"]})
+                                return state
+                        else:
+                            break
+                body = encode(effective_provider.body(messages, tools))
             observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
             start_ts = time.monotonic()
             with db:
                 number, state["pending_hash"] = start_attempt(
-                    db, state["logical_id"], body, effective_provider.identity, time.time(), purpose="turn"
+                    db,
+                    state["logical_id"],
+                    body,
+                    effective_provider.identity,
+                    time.time(),
+                    purpose="turn",
+                    step_index=_state_step_index(state),
                 )
+                if turn_delivery:
+                    refs.update(logical_id=state["logical_id"], attempt_id=number, body_hash=state["pending_hash"])
+                    state["turn_request"] = refs
+                    if refs["sources"] or refs["truncated"]:
+                        event(db, "delivery_prepared", refs, step_index=refs["step_index"])
                 state["pause"] = None
                 save(db, state)
 
@@ -2158,7 +2541,12 @@ def run_session(
                     )
                     usage_summary = summarize_session_usage(db)
                     state["total_tokens"] = usage_summary.total_tokens
-                    event(db, "usage_limit", {"physical_attempt": number, "message": clean(str(error))})
+                    event(
+                        db,
+                        "usage_limit",
+                        {"physical_attempt": number, "message": clean(str(error))},
+                        step_index=_state_step_index(state),
+                    )
                     save(db, state)
                 _notify_progress()
                 return state
@@ -2192,6 +2580,7 @@ def run_session(
                                 "pause": stop_reason,
                                 "message": clean(str(error)),
                             },
+                            step_index=_state_step_index(state),
                         )
                         save(db, state)
                     _notify_progress()
@@ -2218,7 +2607,12 @@ def run_session(
                     )
                     usage_summary = summarize_session_usage(db)
                     state["total_tokens"] = usage_summary.total_tokens
-                    event(db, kind, {"physical_attempt": number, "message": clean(str(error))})
+                    event(
+                        db,
+                        kind,
+                        {"physical_attempt": number, "message": clean(str(error))},
+                        step_index=_state_step_index(state),
+                    )
                     save(db, state)
                 _notify_progress()
 
@@ -2301,6 +2695,7 @@ def run_session(
                             wall_deadline=wall_deadline,
                             pause_requested=pause_requested,
                             pause_reason_fn=pause_reason_fn,
+                            clock=clock,
                         )
                     except KeyboardInterrupt:
                         actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
@@ -2315,6 +2710,7 @@ def run_session(
                                     "actual_wait_ms": actual_wait_ms,
                                     "interrupted": True,
                                 },
+                                step_index=_state_step_index(state),
                             )
                         state["pause"] = "interrupted"
                         checkpoint(db, state, "interrupted", {"during": "backoff", "physical_attempt": number})
@@ -2331,6 +2727,7 @@ def run_session(
                                 "actual_wait_ms": actual_wait_ms,
                                 "interrupted": stop_reason is not None,
                             },
+                            step_index=_state_step_index(state),
                         )
                     if stop_reason is not None:
                         state["pause"] = stop_reason
@@ -2359,6 +2756,7 @@ def run_session(
                             wall_deadline=wall_deadline,
                             pause_requested=pause_requested,
                             pause_reason_fn=pause_reason_fn,
+                            clock=clock,
                         )
                     except KeyboardInterrupt:
                         actual_wait_ms = max(0, round((time.monotonic() - wait_t0) * 1000.0))
@@ -2374,6 +2772,7 @@ def run_session(
                                     "reason": kind,
                                     "interrupted": True,
                                 },
+                                step_index=_state_step_index(state),
                             )
                         state["pause"] = "interrupted"
                         checkpoint(db, state, "interrupted", {"during": "backoff", "physical_attempt": number})
@@ -2391,6 +2790,7 @@ def run_session(
                                 "reason": kind,
                                 "interrupted": stop_reason is not None,
                             },
+                            step_index=_state_step_index(state),
                         )
                     if stop_reason is not None:
                         state["pause"] = stop_reason
@@ -2402,6 +2802,7 @@ def run_session(
             state["pending_hash"] = None
             transient_retries = 0
             incomplete_retries = 0
+            state["messages"] = messages
             state["messages"].append(message)
             state["turns"] = int(state.get("turns", 0)) + 1
 
@@ -2409,19 +2810,51 @@ def run_session(
                 usage_obj = finish_attempt(
                     db, number, time.monotonic() - start_ts, "ok", clean(observed), response=message
                 )
-            state["last_prompt_tokens"] = usage_obj.input_tokens
-            state["last_prompt_msg_count"] = (len(state["messages"]) - 1) if usage_obj.input_tokens > 0 else 0
-            state["queue"] = list(message.get("tool_calls") or [])
-            if state["queue"]:
-                state["phase"] = "tools"
-            else:
-                state.update(phase="complete", answer=message.get("content", ""))
+                state["last_prompt_tokens"] = usage_obj.input_tokens
+                state["last_prompt_msg_count"] = (len(state["messages"]) - 1) if usage_obj.input_tokens > 0 else 0
+                state["queue"] = list(message.get("tool_calls") or [])
+                if state["queue"]:
+                    state["phase"] = "tools"
+                else:
+                    state.update(phase="complete", answer=message.get("content", ""))
 
-            usage_summary = summarize_session_usage(db)
-            state["total_tokens"] = usage_summary.total_tokens
-            with db:
+                usage_summary = summarize_session_usage(db)
+                state["total_tokens"] = usage_summary.total_tokens
+                if turn_delivery:
+                    state.pop("turn_request")
+                    if refs["truncated"]:
+                        state.setdefault("delivery_oversize", []).extend(refs["truncated"])
+                        event(db, "delivery_oversize", refs["truncated"], step_index=refs["step_index"])
+                    if refs["sources"]:
+                        state["last_delivery_event_id"] = event(
+                            db, "delivery_received", refs, step_index=refs["step_index"]
+                        )
+                        staged = state.get("delivery_staged", {})
+                        for seq in refs["sources"]:
+                            staged.pop(str(seq), None)
                 save(db, state)
+            if turn_delivery and refs["sources"]:
+                # Board confirmation clears the pending set atomically. Retire
+                # the recovery pointer with the next ordinary checkpoint.
+                turn_delivery.acknowledge(refs)
+                state.pop("last_delivery_event_id")
             _notify_progress()
+
+            # Post-return deadline & cancellation recheck: never allow a request that finished
+            # at or past the step/segment deadline to silently complete without recording pause.
+            # Preserve `phase="tools"` when tool calls remain queued so `--resume` resumes cleanly.
+            if _should_stop():
+                stop_reason = _cancellation_pause_reason()
+                if state["phase"] == "complete":
+                    state["phase"] = "paused"
+                state["pause"] = stop_reason
+                checkpoint(
+                    db,
+                    state,
+                    stop_reason,
+                    {"phase": state["phase"], "after": "model", "had_tool_calls": bool(state["queue"])},
+                )
+                return state
 
         return state
 

@@ -86,6 +86,8 @@ from pf_runner.orchestrator import (
 )
 from pf_runner.pf_runtime import _LockedDispatcher
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"
 BOARD_BIN = NATIVE_DIR / "build" / "board"

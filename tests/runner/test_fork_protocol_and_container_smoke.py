@@ -43,6 +43,8 @@ from pf_runner.host_archive import archive, summarize_session_usage
 from pf_runner.host_loop import DEFAULT_HOST_NATIVE_BIN_DIR, ContainerToolWorkspace, run_session
 from pf_runner.host_provider import Provider, ProviderError
 
+pytestmark = pytest.mark.real_stack
+
 ZERO_PYTHON_IMAGE = "swe-milestone-preflight/busybox:1.37.0"
 
 

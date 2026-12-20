@@ -24,7 +24,7 @@ import stat
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +55,25 @@ SHARED_INODE_BASE = 1 << 52
 SHARED_CREATE_INODE_BASE = 1 << 53
 EPHEMERAL_PRUNED_CAP = 4096
 MISSING_PATHS_CAP = 16_384
+EXCLUSIVE_SCRATCH_DIR_FD_CAP = 256
+
+
+def _fast_path_key(path: str) -> str:
+    """Fast-path equivalent of `path_key` for canonical FUSE paths (`/a/b/c`)."""
+    if path == "/":
+        return "/"
+    if (
+        isinstance(path, str)
+        and len(path) > 1
+        and path[0] == "/"
+        and "\x00" not in path
+        and "//" not in path
+        and "/./" not in path
+        and "/../" not in path
+        and not path.endswith(("/", "/.", "/.."))
+    ):
+        return path[1:]
+    return path_key(path)
 
 
 @dataclass(slots=True)
@@ -247,10 +266,18 @@ class View:
         self.store.session(session)
 
         self._policy: PolicyEngine = self.store.resolve_policy(session)
+        self._policy_gen = 0
+        self._policy_has_tier3_negation = any(p.startswith("!") for p in self._policy._tier3_patterns)
         self._local_epoch = 0
         self._cached_dv: int | None = None
         self._cached_epoch: int | None = None
         self._cached_write_epoch: int | None = None
+
+        self._scratch_root: Path = self.store.session_scratch_dir(session)
+        self._scratch_root_str: str = str(self._scratch_root)
+        self._scratch_root_real: str | None = None
+        # Bounded LRU of proven exclusive whole-subtree scratch dirs: dir_key -> (dir_fd, host_dir_str)
+        self._exclusive_scratch_dirs: OrderedDict[str, tuple[int, str]] = OrderedDict()
 
         self._node_by_path: dict[str, dict[str, Any]] = {}
         self._node_by_inode_cache: dict[int, dict[str, Any]] = {}
@@ -301,6 +328,40 @@ class View:
     # Cache & transaction helpers
     # ------------------------------------------------------------------
 
+    def _set_policy(self, policy: PolicyEngine) -> None:
+        self._policy = policy
+        self._policy_gen += 1
+        self._policy_has_tier3_negation = any(p.startswith("!") for p in policy._tier3_patterns)
+        self._clear_exclusive_scratch_dirs()
+
+    def _clear_exclusive_scratch_dirs(self) -> None:
+        if not self._exclusive_scratch_dirs:
+            return
+        items = list(self._exclusive_scratch_dirs.values())
+        self._exclusive_scratch_dirs.clear()
+        for fd, _host_dir in items:
+            with suppress(OSError):
+                os.close(fd)
+
+    def _evict_exclusive_scratch_dir(self, key: str, *, include_descendants: bool = True) -> None:
+        if not self._exclusive_scratch_dirs:
+            return
+        if key == "/":
+            self._clear_exclusive_scratch_dirs()
+            return
+        removed = self._exclusive_scratch_dirs.pop(key, None)
+        if removed is not None:
+            with suppress(OSError):
+                os.close(removed[0])
+        if include_descendants and self._exclusive_scratch_dirs:
+            prefix = key + "/"
+            stale = [k for k in self._exclusive_scratch_dirs if k.startswith(prefix)]
+            for k in stale:
+                item = self._exclusive_scratch_dirs.pop(k, None)
+                if item is not None:
+                    with suppress(OSError):
+                        os.close(item[0])
+
     def _clear_cache(self) -> None:
         self._node_by_path.clear()
         self._node_by_inode_cache.clear()
@@ -309,6 +370,7 @@ class View:
         self._children_entries_by_path.clear()
         self._dir_links_by_path.clear()
         self._basis = None
+        self._clear_exclusive_scratch_dirs()
 
     def _adjust_dir_links_cache(self, parent: str | None, delta: int) -> None:
         if parent is None:
@@ -358,7 +420,7 @@ class View:
             self._cached_write_epoch = write_epoch
             if external:
                 self._kernel_cached_version.clear()
-                self._policy = self.store.resolve_policy(self.session)
+                self._set_policy(self.store.resolve_policy(self.session))
 
     @contextmanager
     def _mutation_tx(self, *, reload_policy: bool = False):
@@ -375,7 +437,7 @@ class View:
         self._cached_write_epoch = self.store._write_epoch
         self._cached_epoch = self._local_epoch
         if reload_policy or external:
-            self._policy = self.store.resolve_policy(self.session)
+            self._set_policy(self.store.resolve_policy(self.session))
 
     def _run_opportunistic_gc(self) -> CasGcResult | None:
         """Best-effort non-blocking CAS GC; isolates OSError from FUSE/command paths."""
@@ -388,7 +450,7 @@ class View:
     def reload_policy(self) -> PolicyEngine:
         """Reload `PolicyEngine` from BUILTIN < HOST_TASK < live repo `pf.toml`."""
         with self._lock:
-            self._policy = self.store.resolve_policy(self.session)
+            self._set_policy(self.store.resolve_policy(self.session))
             self._invalidate_cache()
             self._kernel_cached_version.clear()
             return self._policy
@@ -585,16 +647,132 @@ class View:
         self._scratch_inode_map[key] = ino
         return ino
 
+    def _scratch_host_path_str(self, key: str) -> str:
+        if key == "/":
+            return self._scratch_root_str
+        return f"{self._scratch_root_str}/{key}"
+
     def _scratch_host_path(self, key: str) -> Path:
-        return self.store.scratch_file_path(self.session, key)
+        if key == "/":
+            return self._scratch_root
+        return Path(f"{self._scratch_root_str}/{key}")
+
+    def _can_use_exclusive_scratch(self) -> bool:
+        if self._policy.shared_patterns or self._policy_has_tier3_negation:
+            return False
+        return not (self._cmd is not None and REPO_POLICY_RELPATH in self._cmd.entries)
+
+    def _ensure_scratch_root_real(self) -> str:
+        if self._scratch_root_real is None:
+            self._scratch_root_real = os.path.realpath(self._scratch_root_str)
+        return self._scratch_root_real
+
+    def _store_exclusive_scratch_dir(self, dir_key: str, fd: int, host_dir_str: str) -> int:
+        old = self._exclusive_scratch_dirs.pop(dir_key, None)
+        if old is not None:
+            with suppress(OSError):
+                os.close(old[0])
+        self._exclusive_scratch_dirs[dir_key] = (fd, host_dir_str)
+        while len(self._exclusive_scratch_dirs) > EXCLUSIVE_SCRATCH_DIR_FD_CAP:
+            _evicted_k, (evicted_fd, _evicted_p) = self._exclusive_scratch_dirs.popitem(last=False)
+            with suppress(OSError):
+                os.close(evicted_fd)
+        return fd
+
+    def _admit_exclusive_scratch_child_dir(self, dir_key: str, parent_fd: int, bname: str) -> int | None:
+        """Admit a direct child directory of an already-proven exclusive scratch directory."""
+        if not self._can_use_exclusive_scratch():
+            return None
+        existing = self._exclusive_scratch_dirs.get(dir_key)
+        if existing is not None:
+            return existing[0]
+        try:
+            fd = os.open(
+                bname,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+        except OSError:
+            return None
+        return self._store_exclusive_scratch_dir(dir_key, fd, self._scratch_host_path_str(dir_key))
+
+    def _try_admit_exclusive_scratch_dir(self, dir_key: str) -> int | None:
+        """Admit `dir_key` into the host `dir_fd` fast-path ONLY if whole-subtree scratch is provable."""
+        if dir_key == "/" or not self._can_use_exclusive_scratch():
+            return None
+        existing = self._exclusive_scratch_dirs.get(dir_key)
+        if existing is not None:
+            return existing[0]
+
+        parent = parent_path(dir_key)
+        if parent is not None and parent in self._exclusive_scratch_dirs:
+            return self._admit_exclusive_scratch_child_dir(
+                dir_key,
+                self._exclusive_scratch_dirs[parent][0],
+                dir_key.rsplit("/", 1)[1],
+            )
+
+        # Must be whole-subtree Tier 3 ignored (with zero `!` negations and zero `[shared]` patterns).
+        if not self._policy.is_scratch(dir_key, is_dir=True):
+            return None
+
+        # Must have zero active CPR entries at or under `dir_key`.
+        prefix = dir_key + "/"
+        if self._cmd is not None and self._cmd.entries:
+            if dir_key in self._cmd.entries:
+                return None
+            for k in self._cmd.entries:
+                if k.startswith(prefix):
+                    return None
+
+        # Must have zero tracked SQLite nodes at or under `dir_key` (one indexed probe on admission).
+        upper = dir_key + "0"
+        if (
+            self.db.execute(
+                "SELECT 1 FROM nodes WHERE session=? AND (path=? OR (path>=? AND path<?)) LIMIT 1",
+                (self.session, dir_key, prefix, upper),
+            ).fetchone()
+            is not None
+        ):
+            return None
+
+        host_dir_str = self._scratch_host_path_str(dir_key)
+        root_real = self._ensure_scratch_root_real()
+        real_dir = os.path.realpath(host_dir_str)
+        if real_dir != root_real and not real_dir.startswith(root_real + "/"):
+            return None
+
+        try:
+            fd = os.open(host_dir_str, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return None
+        return self._store_exclusive_scratch_dir(dir_key, fd, host_dir_str)
+
+    def _exclusive_scratch_parent(self, key: str) -> tuple[int, str, str] | None:
+        """Return `(parent_dir_fd, parent_key, basename)` if `key`'s parent is a cached exclusive scratch dir."""
+        if not self._exclusive_scratch_dirs or "/" not in key or not self._can_use_exclusive_scratch():
+            return None
+        parent, bname = key.rsplit("/", 1)
+        entry = self._exclusive_scratch_dirs.get(parent)
+        if entry is None:
+            return None
+        if len(self._exclusive_scratch_dirs) > (EXCLUSIVE_SCRATCH_DIR_FD_CAP // 2):
+            self._exclusive_scratch_dirs.move_to_end(parent)
+        return entry[0], parent, bname
 
     def _is_scratch_path(self, key: str, *, mode: int = stat.S_IFREG | 0o644) -> bool:
         if key == "/":
             return False
         return self._policy.is_scratch(key, mode=mode)
 
-    def _scratch_stat_row(self, key: str, host_path: Path, st: os.stat_result | None = None) -> dict[str, Any]:
+    def _scratch_stat_row(
+        self,
+        key: str,
+        host_path: Path | str | None,
+        st: os.stat_result | None = None,
+    ) -> dict[str, Any]:
         if st is None:
+            assert host_path is not None
             try:
                 st = os.lstat(host_path)
             except OSError as exc:
@@ -614,8 +792,12 @@ class View:
         }
 
     def _scratch_children(self, dir_key: str) -> list[str]:
-        host_dir = self._scratch_host_path(dir_key)
-        if not host_dir.is_dir() or host_dir.is_symlink():
+        host_dir = self._scratch_host_path_str(dir_key)
+        try:
+            st = os.lstat(host_dir)
+        except OSError:
+            return []
+        if not stat.S_ISDIR(st.st_mode):
             return []
         try:
             return sorted(os.listdir(host_dir))
@@ -725,6 +907,30 @@ class View:
         if sync and not self.db.in_transaction:
             self._sync_cache()
 
+        # Fast-path: proven exclusive whole-subtree scratch directory or direct child via host `dir_fd`.
+        if key != "/" and self._exclusive_scratch_dirs and self._can_use_exclusive_scratch():
+            p_info = self._exclusive_scratch_parent(key)
+            if p_info is not None:
+                p_fd, _p_key, bname = p_info
+                try:
+                    st = os.lstat(bname, dir_fd=p_fd)
+                except OSError:
+                    return None
+                if stat.S_ISDIR(st.st_mode):
+                    self._admit_exclusive_scratch_child_dir(key, p_fd, bname)
+                return self._scratch_stat_row(key, None, st)
+            self_entry = self._exclusive_scratch_dirs.get(key)
+            if self_entry is not None:
+                host_dir_str = self_entry[1]
+                try:
+                    st = os.lstat(host_dir_str)
+                except OSError:
+                    self._evict_exclusive_scratch_dir(key, include_descendants=True)
+                    return None
+                if stat.S_ISDIR(st.st_mode):
+                    return self._scratch_stat_row(key, host_dir_str, st)
+                self._evict_exclusive_scratch_dir(key, include_descendants=True)
+
         # 0. Trunk-global `[shared]` redirection takes precedence over _cmd / SQLite / scratch.
         partial_shared = False
         if key != "/" and self._policy.shared_patterns:
@@ -753,13 +959,13 @@ class View:
             if entry.mode == 0:
                 # Could still be a scratch entry if someone created a Tier 3 file at a tombstoned path.
                 if key != "/":
-                    host_p = self._scratch_host_path(key)
+                    host_p_str = self._scratch_host_path_str(key)
                     try:
-                        st = os.lstat(host_p)
+                        st = os.lstat(host_p_str)
                     except OSError:
                         return None
                     if self._is_scratch_path(key, mode=st.st_mode):
-                        return self._scratch_stat_row(key, host_p, st)
+                        return self._scratch_stat_row(key, host_p_str, st)
                 return None
             if partial_shared and self._policy.is_shared(key, mode=entry.mode):
                 return None
@@ -781,13 +987,15 @@ class View:
 
         # 3. Check Tier 3 scratch pass-through.
         if key != "/":
-            host_p = self._scratch_host_path(key)
+            host_p_str = self._scratch_host_path_str(key)
             try:
-                st = os.lstat(host_p)
+                st = os.lstat(host_p_str)
             except OSError:
                 return None
             if self._is_scratch_path(key, mode=st.st_mode):
-                return self._scratch_stat_row(key, host_p, st)
+                if stat.S_ISDIR(st.st_mode):
+                    self._try_admit_exclusive_scratch_dir(key)
+                return self._scratch_stat_row(key, host_p_str, st)
         return None
 
     def _lookup_node(self, key: str, *, sync: bool = True) -> dict[str, Any]:
@@ -935,7 +1143,7 @@ class View:
                 return self._cmd_entry_to_row(self._cmd.inodes[handle.inode])
             return self._overlay_dirty(self._db_node_by_inode(handle.inode, sync=sync))
         assert path is not None
-        return self._lookup_node(path_key(path), sync=sync)
+        return self._lookup_node(_fast_path_key(path), sync=sync)
 
     def node(self, path: str | None = None, fh: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -1027,9 +1235,25 @@ class View:
     def children_entries(self, path: str) -> list[tuple[str, int, int]]:
         """Return sorted `(name, inode, mode)` entries for `path` (non-zero `d_ino` for libfuse3)."""
         with self._lock:
-            key = path_key(path)
+            key = _fast_path_key(path)
             if not self.db.in_transaction:
                 self._sync_cache()
+            if key != "/" and self._exclusive_scratch_dirs and self._can_use_exclusive_scratch():
+                cached_dir = self._exclusive_scratch_dirs.get(key)
+                if cached_dir is not None:
+                    host_dir_str = cached_dir[1]
+                    out: list[tuple[str, int, int]] = []
+                    try:
+                        with os.scandir(host_dir_str) as it:
+                            for entry in sorted(it, key=lambda e: e.name):
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                out.append((entry.name, self._scratch_inode(st), st.st_mode))
+                        return out
+                    except OSError:
+                        self._evict_exclusive_scratch_dir(key, include_descendants=True)
             row = self._lookup_node(key, sync=False)
             if not stat.S_ISDIR(row["mode"]):
                 fail(errno.ENOTDIR, path)
@@ -1603,6 +1827,15 @@ class View:
 
     def _cmd_set_entry(self, key: str, entry: _CmdEntry) -> None:
         assert self._cmd is not None
+        if key == REPO_POLICY_RELPATH:
+            self._clear_exclusive_scratch_dirs()
+        elif self._exclusive_scratch_dirs:
+            self._evict_exclusive_scratch_dir(key, include_descendants=True)
+            cur_anc = parent_path(key)
+            while cur_anc is not None and cur_anc != "/":
+                if cur_anc in self._exclusive_scratch_dirs:
+                    self._evict_exclusive_scratch_dir(cur_anc, include_descendants=True)
+                cur_anc = parent_path(cur_anc)
         self._cmd.entries[key] = entry
         if entry.mode != 0:
             self._cmd.inodes[entry.inode] = entry
@@ -1795,6 +2028,65 @@ class View:
             cmd = self._cmd
             if command_id is not None and command_id != cmd.command_id:
                 raise ValueError(f"mismatched command_id {command_id!r} (active: {cmd.command_id!r})")
+
+            # Pure-scratch / read-only command fast exit: preserve warm policy & exclusive-scratch caches
+            # when no Tier 1/2 entries or folded ops occurred and SQLite has not changed externally.
+            if not cmd.entries and not cmd.inodes and cmd.folded_ops == 0:
+                dv = int(self.db.execute("PRAGMA data_version").fetchone()[0])
+                external = dv != self._cached_dv or self.store._write_epoch != self._cached_write_epoch
+                self._cmd = None
+                if external:
+                    self._cached_dv = dv
+                    self._cached_write_epoch = self.store._write_epoch
+                    self._kernel_cached_version.clear()
+                    self._invalidate_cache()
+                    self._set_policy(self.store.resolve_policy(self.session))
+                current_empty = CommandFreezeResult(
+                    command_id=cmd.command_id,
+                    folded_ops_count=cmd.folded_ops,
+                    ephemeral_pruned_paths=tuple(sorted(cmd.ephemeral_pruned)),
+                    ephemeral_pruned_count=cmd.ephemeral_pruned_count,
+                )
+                if not cmd.prior_flushes:
+                    return current_empty
+                merged_created: dict[str, int] = {}
+                merged_modified: dict[str, int] = {}
+                merged_rewritten: dict[str, int] = {}
+                merged_deleted: dict[str, int] = {}
+                merged_folded = 0
+                merged_ephemeral: set[str] = set()
+                merged_ephemeral_count = 0
+                merged_cas: dict[str, str] = {}
+                last_gc: CasGcResult | None = None
+                for part in (*cmd.prior_flushes, current_empty):
+                    merged_created.update(part.created_versions)
+                    merged_modified.update(part.modified_versions)
+                    merged_rewritten.update(part.rewritten_versions)
+                    merged_deleted.update(part.deleted_versions)
+                    merged_folded += part.folded_ops_count
+                    merged_ephemeral_count += part.ephemeral_pruned_count
+                    if len(merged_ephemeral) < EPHEMERAL_PRUNED_CAP:
+                        for ep in part.ephemeral_pruned_paths:
+                            if len(merged_ephemeral) >= EPHEMERAL_PRUNED_CAP:
+                                break
+                            merged_ephemeral.add(ep)
+                    merged_cas.update(part.cas_methods)
+                    if part.gc_result is not None:
+                        last_gc = part.gc_result
+                for p in (*merged_created, *merged_modified, *merged_deleted):
+                    merged_rewritten.pop(p, None)
+                return CommandFreezeResult(
+                    command_id=cmd.command_id,
+                    created_versions=merged_created,
+                    modified_versions=merged_modified,
+                    rewritten_versions=merged_rewritten,
+                    deleted_versions=merged_deleted,
+                    folded_ops_count=merged_folded,
+                    ephemeral_pruned_paths=tuple(sorted(merged_ephemeral)),
+                    ephemeral_pruned_count=merged_ephemeral_count,
+                    cas_methods=merged_cas,
+                    gc_result=last_gc,
+                )
 
             created_versions: dict[str, int] = {}
             modified_versions: dict[str, int] = {}
@@ -2223,7 +2515,7 @@ class View:
                             self._decr_open_file_handle(old_ino)
                             self._open_file_handle_counts[new_ino] = self._open_file_handle_counts.get(new_ino, 0) + 1
 
-                self._policy = effective_policy
+                self._set_policy(effective_policy)
             finally:
                 for entry in cmd.inodes.values():
                     entry.close_and_cleanup(delete_staging=True)
@@ -2300,7 +2592,53 @@ class View:
 
     def create(self, path: str, mode: int, pid: int, data: bytes = b"", *, flags: int = 0) -> int:
         with self._lock:
-            key = path_key(path)
+            key = _fast_path_key(path)
+            if not self.db.in_transaction:
+                self._sync_cache()
+
+            # Fast-path: creating directly inside a proven exclusive-scratch directory via cached `dir_fd`.
+            p_info = self._exclusive_scratch_parent(key)
+            if p_info is not None:
+                p_fd, _parent_key, bname = p_info
+                try:
+                    if stat.S_ISDIR(mode):
+                        os.mkdir(bname, stat.S_IMODE(mode) or 0o755, dir_fd=p_fd)
+                        st = os.lstat(bname, dir_fd=p_fd)
+                        self._admit_exclusive_scratch_child_dir(key, p_fd, bname)
+                        return self._scratch_inode(st)
+                    if stat.S_ISLNK(mode):
+                        os.symlink(os.fsdecode(data), bname, dir_fd=p_fd)
+                        st = os.lstat(bname, dir_fd=p_fd)
+                        return self._scratch_inode(st)
+                    if stat.S_ISREG(mode):
+                        fd = os.open(
+                            bname,
+                            os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            stat.S_IMODE(mode) or 0o644,
+                            dir_fd=p_fd,
+                        )
+                        try:
+                            if data:
+                                os.pwrite(fd, data, 0)
+                            ino = self._scratch_inode(os.fstat(fd))
+                        except BaseException:
+                            with suppress(OSError):
+                                os.close(fd)
+                            raise
+                        return self._alloc_handle(
+                            ino,
+                            writable=True,
+                            pid=pid,
+                            is_scratch=True,
+                            os_fd=fd,
+                            scratch_path=self._scratch_host_path(key),
+                            scratch_key=key,
+                        )
+                    fail(errno.EOPNOTSUPP, path)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, path)
+                    raise AssertionError from exc
+
             parent = self._verify_parent_dir_exists(key)
 
             # Trunk-global `[shared]` pass-through: direct host `shared_dir`, ZERO SQLite rows!
@@ -2401,7 +2739,9 @@ class View:
                 if stat.S_ISDIR(mode):
                     os.mkdir(host_p, stat.S_IMODE(mode) or 0o755)
                     self._dir_links_by_path.pop(parent, None)
-                    return self._scratch_inode(host_p.lstat())
+                    st = host_p.lstat()
+                    self._try_admit_exclusive_scratch_dir(key)
+                    return self._scratch_inode(st)
                 if stat.S_ISLNK(mode):
                     os.symlink(os.fsdecode(data), host_p)
                     return self._scratch_inode(host_p.lstat())
@@ -2523,8 +2863,43 @@ class View:
 
     def open_with_cache(self, path: str, flags: int, pid: int) -> tuple[int, bool]:
         with self._lock:
-            key = path_key(path)
-            row = self._lookup_node(key)
+            key = _fast_path_key(path)
+            if not self.db.in_transaction:
+                self._sync_cache()
+
+            p_info = self._exclusive_scratch_parent(key)
+            if p_info is not None:
+                p_fd, _parent_key, bname = p_info
+                writable = bool((flags & os.O_ACCMODE) != os.O_RDONLY or (flags & (os.O_TRUNC | os.O_APPEND)))
+                open_flags = (flags & ~(os.O_CREAT | os.O_EXCL)) | os.O_NOFOLLOW | os.O_CLOEXEC
+                try:
+                    fd = os.open(bname, open_flags, dir_fd=p_fd)
+                except OSError as exc:
+                    fail(exc.errno or errno.EIO, path)
+                    raise AssertionError from exc
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        fail(errno.EISDIR if stat.S_ISDIR(st.st_mode) else errno.ELOOP, path)
+                    ino = self._scratch_inode(st)
+                except BaseException:
+                    with suppress(OSError):
+                        os.close(fd)
+                    raise
+                return (
+                    self._alloc_handle(
+                        ino,
+                        writable=writable,
+                        pid=pid,
+                        is_scratch=True,
+                        os_fd=fd,
+                        scratch_path=self._scratch_host_path(key),
+                        scratch_key=key,
+                    ),
+                    False,
+                )
+
+            row = self._lookup_node(key, sync=False)
             if not stat.S_ISREG(row["mode"]):
                 fail(errno.EISDIR if stat.S_ISDIR(row["mode"]) else errno.ELOOP, path)
             writable = bool((flags & os.O_ACCMODE) != os.O_RDONLY or (flags & (os.O_TRUNC | os.O_APPEND)))
@@ -2880,7 +3255,26 @@ class View:
 
     def unlink(self, path: str, pid: int, *, directory: bool = False) -> None:
         with self._lock:
-            key = path_key(path)
+            key = _fast_path_key(path)
+            if not self.db.in_transaction:
+                self._sync_cache()
+
+            p_info = self._exclusive_scratch_parent(key)
+            if p_info is not None:
+                p_fd, _parent_key, bname = p_info
+                if directory:
+                    self._evict_exclusive_scratch_dir(key, include_descendants=True)
+                    try:
+                        os.rmdir(bname, dir_fd=p_fd)
+                    except OSError as exc:
+                        fail(exc.errno or errno.EIO, path)
+                else:
+                    try:
+                        os.unlink(bname, dir_fd=p_fd)
+                    except OSError as exc:
+                        fail(exc.errno or errno.EIO, path)
+                return
+
             parent = self._verify_parent_dir_exists(key)
             row = self._lookup_node(key, sync=False)
             if row.get("is_shared"):
@@ -2924,6 +3318,7 @@ class View:
             if row.get("is_scratch"):
                 host_p = self._scratch_host_path(key)
                 if directory:
+                    self._evict_exclusive_scratch_dir(key, include_descendants=True)
                     os.rmdir(host_p)
                     self._dir_links_by_path.pop(parent, None)
                 else:
@@ -3131,8 +3526,10 @@ class View:
 
     def rename(self, old: str, new: str, pid: int, *, noreplace: bool = False) -> None:
         with self._lock:
-            old_key = path_key(old)
-            new_key = path_key(new)
+            old_key = _fast_path_key(old)
+            new_key = _fast_path_key(new)
+            self._evict_exclusive_scratch_dir(old_key, include_descendants=True)
+            self._evict_exclusive_scratch_dir(new_key, include_descendants=True)
             old_parent = self._verify_parent_dir_exists(old_key)
             new_parent = self._verify_parent_dir_exists(new_key)
 
@@ -3259,6 +3656,8 @@ class View:
 
             # Case 1: Scratch -> Scratch (zero SQLite!)
             if src_is_scratch and dst_is_scratch:
+                self._evict_exclusive_scratch_dir(old_key, include_descendants=True)
+                self._evict_exclusive_scratch_dir(new_key, include_descendants=True)
                 src_host = self._scratch_host_path(old_key)
                 dst_host = self._scratch_host_path(new_key)
                 _ensure_parent_dirs(dst_host)
@@ -3274,6 +3673,8 @@ class View:
 
             # Case 2: Scratch -> Tier 1/2 (promote scratch file into tracked/CPR space)
             if src_is_scratch and not dst_is_scratch:
+                self._evict_exclusive_scratch_dir(old_key, include_descendants=True)
+                self._evict_exclusive_scratch_dir(new_key, include_descendants=True)
                 src_host = self._scratch_host_path(old_key)
                 if stat.S_ISDIR(src_row["mode"]):
                     if dst_row is not None:
@@ -3302,6 +3703,8 @@ class View:
 
             # Case 3: Tier 1/2 -> Scratch (demote to host scratch and remove Tier 1/2 source)
             if not src_is_scratch and dst_is_scratch:
+                self._evict_exclusive_scratch_dir(old_key, include_descendants=True)
+                self._evict_exclusive_scratch_dir(new_key, include_descendants=True)
                 dst_host = self._scratch_host_path(new_key)
                 _ensure_parent_dirs(dst_host)
                 if stat.S_ISDIR(src_row["mode"]):
@@ -3858,6 +4261,7 @@ class View:
                         os.close(state.os_fd)
             self._open_shared_create.clear()
             self._open_shared_create_by_ino.clear()
+            self._clear_exclusive_scratch_dirs()
             self._handles.clear()
             self._open_file_handle_counts.clear()
             self._coalesce_created.clear()

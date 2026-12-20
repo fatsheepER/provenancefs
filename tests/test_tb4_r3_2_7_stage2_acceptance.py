@@ -67,6 +67,8 @@ from pf_runner.single_agent import (
 )
 from pf_runner.trunk_gate import diff_workspace_manifests
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BUILD_DIR = REPO_ROOT / "native" / "build"
 WATCH_REPO = REPO_ROOT.parent / "swe-milestone-watch"

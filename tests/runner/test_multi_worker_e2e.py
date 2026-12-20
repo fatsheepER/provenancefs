@@ -52,6 +52,8 @@ from pf_runner.contracts import (
 from pf_runner.host_provider import GoUsageLimitError, Provider
 from pf_runner.orchestrator import RunConfig, run_multi_worker
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_DIR = REPO_ROOT / "native"
 TB4_TASKS_ROOT = Path.home() / "codes" / "terminal-bench" / "tasks"

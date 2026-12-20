@@ -13,6 +13,8 @@ import stat
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from pf_core.cli import PFCliDispatcher
 from pf_core.contracts import PF_RPC_SOCK_ENV, PF_SESSION_ENV, PassiveNoticeKind
 from pf_core.dead_ends import discard
@@ -25,6 +27,8 @@ from pf_core.rpc import PFRpcServer
 from pf_core.store import Store
 from pf_core.validation import ValidationRunner
 from pf_core.view import View
+
+pytestmark = pytest.mark.real_stack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "native"

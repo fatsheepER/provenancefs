@@ -52,6 +52,8 @@ from pf_runner.orchestrator import (
     _compute_cold_start_barrier_hard_cap,
 )
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BOARD_BIN = REPO_ROOT / "native" / "build" / "board"
 

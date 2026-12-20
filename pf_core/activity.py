@@ -33,7 +33,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
 from .contracts import (
+    PARTIAL_READ_OBSERVATION_KINDS,
     AccessMode,
+    ReadEvidence,
+    ReadObservationKind,
     Tier,
     TraceEventFrame,
     TraceEventKind,
@@ -42,13 +45,20 @@ from .contracts import (
     validate_identifier,
 )
 from .mount import MountedSession, send_control_request
-from .observer import CommandObservation, ExecutionUnitSummary, StdioWriteFrame, summarize_trace
+from .observer import (
+    CommandObservation,
+    ExecutionUnitSummary,
+    InternalCausalInputEvidence,
+    StdioWriteFrame,
+    summarize_trace,
+)
 from .plugin_api import (
     PluginRegistry,
     TestParseContext,
     TestParseResult,
     extract_explicit_check_unit_ids,
 )
+from .read_evidence import RW_OPEN_MARKER, normalize_read_evidence
 from .store import Store
 from .view import CommandFreezeResult, View
 
@@ -320,6 +330,30 @@ def _parse_iso_to_ns(iso_str: str | None) -> int | None:
 
 
 @dataclass(frozen=True, slots=True)
+class ActivityReadObservation:
+    """Workspace path touched without an exact read edge (see `ReadObservationKind`)."""
+
+    path: str
+    kind: str
+    version_id: int | None = None
+    handle: str | None = None
+    first_ts_ns: int | None = None
+
+    @property
+    def is_partial(self) -> bool:
+        return self.kind in PARTIAL_READ_OBSERVATION_KINDS
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "kind": self.kind,
+            "handle": self.handle,
+            "partial": self.is_partial,
+            "first_ts_ns": self.first_ts_ns,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ActivityRecord:
     """Persisted first-class command activity with read/write version edges and LogGC stats."""
 
@@ -342,6 +376,8 @@ class ActivityRecord:
     warnings: tuple[str, ...] = ()
     test_result: TestParseResult | None = None
     resolved_read_paths: tuple[str, ...] = ()
+    read_evidence: str | None = None
+    read_observations: tuple[ActivityReadObservation, ...] = ()
 
     @property
     def read_handles(self) -> tuple[str, ...]:
@@ -368,6 +404,8 @@ class ActivityRecord:
             "linked_cross_command_artifacts": list(self.linked_cross_command_artifacts),
             "excluded_scratch_paths": list(self.excluded_scratch_paths),
             "resolved_read_paths": list(self.resolved_read_paths),
+            "read_evidence": self.read_evidence,
+            "read_observations": [o.to_dict() for o in self.read_observations],
             "freeze_result": self.freeze_result,
             "truncated": self.truncated,
             "warnings": list(self.warnings),
@@ -433,7 +471,10 @@ def _extract_event_access_sets(
             rel = _scope(ev.path)
             if rel is None:
                 continue
-            if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
+            if ev.mode == AccessMode.WRITE and ev.extra.get(RW_OPEN_MARKER) is True:
+                # v3 O_RDWR open normalized to its write side; reads come from read frames.
+                rw_seen.add(rel)
+            elif ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE):
                 explicit_writes.add(rel)
             elif ev.mode == AccessMode.READ_WRITE:
                 rw_seen.add(rel)
@@ -1251,17 +1292,22 @@ class ActivityRecorder:
         if scope.boundary_opened and self.boundary is not None:
             freeze_result = self.boundary.end_command(scope.act_id)
 
+        # Normalize read evidence exactly once: every downstream consumer sees read frames only for
+        # positive-byte reads (v3) or the verbatim legacy open frames (v2).
+        normalized_trace = normalize_read_evidence(events)
+        events = normalized_trace.events
+
         derived_observation = False
         if observation is None and events:
             if _SUMMARIZE_SUPPORTS_COMPUTE_CAUSAL:
                 observation = summarize_trace(
-                    events,
+                    normalized_trace,
                     workspace_root=workspace_root,
                     stdio_frames=stdio_frames,
                     compute_causal=False,
                 )
             else:
-                observation = summarize_trace(events, workspace_root=workspace_root, stdio_frames=stdio_frames)
+                observation = summarize_trace(normalized_trace, workspace_root=workspace_root, stdio_frames=stdio_frames)
             derived_observation = True
 
         eff_exit_code = exit_code
@@ -1334,10 +1380,10 @@ class ActivityRecorder:
         if events and not derived_observation:
             if _SUMMARIZE_SUPPORTS_COMPUTE_CAUSAL:
                 _merge_obs_timestamps(
-                    summarize_trace(events, workspace_root=workspace_root, compute_causal=False)
+                    summarize_trace(normalized_trace, workspace_root=workspace_root, compute_causal=False)
                 )
             else:
-                _merge_obs_timestamps(summarize_trace(events, workspace_root=workspace_root))
+                _merge_obs_timestamps(summarize_trace(normalized_trace, workspace_root=workspace_root))
 
         explicit_event_writes, rw_only_paths, event_execs, read_ts_by_path = _extract_event_access_sets(
             events, workspace_root
@@ -1466,18 +1512,27 @@ class ActivityRecorder:
             and max(all_trace_ts) <= (ended_ns + clock_slack_ns)
         )
 
+        anchor_max_ts_by_path: dict[str, int] = {}
+        if trace_uses_wall_clock:
+            for anchor in cmd_write_anchors:
+                prev_a = anchor_max_ts_by_path.get(anchor.path)
+                if prev_a is None or anchor.ts_ns > prev_a:
+                    anchor_max_ts_by_path[anchor.path] = anchor.ts_ns
+
         effective_write_done_ns: dict[str, int | None] = {}
         write_mtime_ns_map: dict[str, int] = {}
         for rel in sorted(write_candidates):
             post_node = post_snapshot[rel]
             w_done_ns = write_done_ns_by_path.get(rel)
             if trace_uses_wall_clock and (rel in cpr_created or rel in cpr_modified or rel in cpr_rewritten):
-                post_mtime = post_node.get("mtime_ns")
-                if post_mtime is not None:
-                    post_mtime_int = int(post_mtime)
-                    if scope.started_ns <= post_mtime_int <= ended_ns:
-                        w_done_ns = post_mtime_int if w_done_ns is None else max(w_done_ns, post_mtime_int)
-                        write_mtime_ns_map[rel] = post_mtime_int
+                cand_ts = anchor_max_ts_by_path.get(rel)
+                if cand_ts is None:
+                    post_mtime = post_node.get("mtime_ns")
+                    if post_mtime is not None:
+                        cand_ts = int(post_mtime)
+                if cand_ts is not None and scope.started_ns <= cand_ts <= ended_ns:
+                    w_done_ns = cand_ts if w_done_ns is None else max(w_done_ns, cand_ts)
+                    write_mtime_ns_map[rel] = cand_ts
             effective_write_done_ns[rel] = w_done_ns
 
         # Reconstruct exact per-artifact causal inputs using this session's resolved Tier-3 scratch policy.
@@ -1485,17 +1540,19 @@ class ActivityRecorder:
         # (guarding against synthetic tests that attach a partial 1-event fragment alongside manual
         # `CommandObservation(read_paths=..., exec_paths=...)`).
         exact_source_obs: CommandObservation | None = None
+        evidence_obs: CommandObservation | None = observation
         exec_units: tuple[ExecutionUnitSummary, ...] = ()
         has_stdio_capture = bool(observation.has_stdio_capture) if observation is not None else False
         if events:
             exact_obs = summarize_trace(
-                events,
+                normalized_trace,
                 workspace_root=workspace_root,
                 is_scratch=policy.is_untracked,
                 is_shared=policy.is_shared,
                 write_mtime_ns=write_mtime_ns_map if write_mtime_ns_map else None,
                 stdio_frames=stdio_frames,
             )
+            evidence_obs = exact_obs
             ev_inputs = {
                 rel
                 for raw_p in (*exact_obs.read_paths, *exact_obs.exec_paths)
@@ -1534,7 +1591,14 @@ class ActivityRecorder:
         # Normalize raw exact causal mappings into deduplicated raw groups without re-iterating W x R.
         art_to_raw_gid: dict[str, str] = {}
         raw_group_inputs_raw: dict[str, tuple[str, ...]] = {}
+        art_internal_ev_by_path: dict[str, tuple[InternalCausalInputEvidence, ...]] = {}
         if exact_source_obs is not None:
+            for raw_art, ev_tuple in getattr(exact_source_obs, "artifact_internal_evidence", ()):
+                if not ev_tuple:
+                    continue
+                art_rel = _safe_relpath(raw_art)
+                if art_rel:
+                    art_internal_ev_by_path[art_rel] = ev_tuple
             obs_art_to_group = getattr(exact_source_obs, "artifact_to_input_group", ())
             if obs_art_to_group:
                 for raw_gid, raw_inputs in getattr(exact_source_obs, "artifact_input_groups", ()):
@@ -1716,7 +1780,127 @@ class ActivityRecorder:
         group_key_to_id: dict[tuple[tuple[str, int], ...], str] = {}
         group_id_to_pairs: dict[str, tuple[tuple[str, int], ...]] = {}
         variant_cache: dict[tuple[str, tuple[tuple[str, int], ...]], str | None] = {}
+        # Cache cross-exec internal input resolution per shared evidence tuple so multi-output loads stay O(1).
+        internal_ev_meta_cache: dict[int, tuple[frozenset[str], frozenset[str]]] = {}
+        internal_ev_resolved_cache: dict[
+            tuple[int, str],
+            tuple[dict[str, int], frozenset[str], bool],
+        ] = {}
+        internal_variant_cache: dict[
+            tuple[str, int, str, tuple[tuple[str, int], ...]],
+            tuple[int, str | None],
+        ] = {}
         write_db_rows: list[tuple[str, str, int, int | None, int, str | None]] = []
+
+        def _ev_needs_art_key(art_rel: str, ev_tuple: tuple[InternalCausalInputEvidence, ...]) -> bool:
+            ev_id = id(ev_tuple)
+            meta = internal_ev_meta_cache.get(ev_id)
+            if meta is None:
+                ev_paths = frozenset(ev.path for ev in ev_tuple)
+                ev_renames = frozenset(dst for ev in ev_tuple for dst in ev.renamed_to_paths)
+                meta = (ev_paths, ev_renames)
+                internal_ev_meta_cache[ev_id] = meta
+            ev_paths, ev_renames = meta
+            return art_rel in ev_paths or art_rel in ev_renames
+
+        def _resolve_internal_evidence(
+            art_rel: str,
+            ev_tuple: tuple[InternalCausalInputEvidence, ...],
+            *,
+            art_key: str,
+        ) -> tuple[dict[str, int], frozenset[str], bool]:
+            ckey = (id(ev_tuple), art_key)
+            cached = internal_ev_resolved_cache.get(ckey)
+            if cached is not None:
+                return cached
+
+            internal_vids: dict[str, int] = {}
+            drop_paths: set[str] = set()
+            is_incomplete = False
+
+            for ev in ev_tuple:
+                in_rel = _safe_relpath(ev.path)
+                if not in_rel or in_rel == art_rel:
+                    continue
+                if in_rel in excluded_scratch or policy.is_untracked(in_rel):
+                    drop_paths.add(in_rel)
+                    continue
+                if ev.status == "excluded":
+                    drop_paths.add(in_rel)
+                    continue
+
+                pre_n = scope.pre_snapshot.get(in_rel)
+                post_n = post_snapshot.get(in_rel)
+                trs = transitions_by_path.get(in_rel, ())
+                has_persisted_tr = any(
+                    tr.node is not None and _is_file_mode(int(tr.node["mode"]))
+                    for tr in trs
+                )
+                renamed_to_surviving_other = any(
+                    (dst_rel := _safe_relpath(dst)) is not None
+                    and dst_rel != art_rel
+                    and dst_rel in post_snapshot
+                    and _is_file_mode(int(post_snapshot[dst_rel]["mode"]))
+                    for dst in ev.renamed_to_paths
+                )
+                if (
+                    pre_n is None
+                    and post_n is None
+                    and in_rel not in externally_introduced_paths
+                    and not has_persisted_tr
+                    and not renamed_to_surviving_other
+                ):
+                    # Pure ephemeral temp file (LogGC Rule 1): exclude without marking incomplete.
+                    drop_paths.add(in_rel)
+                    continue
+
+                # Attempt exact mid-command persisted version resolution (e.g. flushed via `pf publish`).
+                mid_vid: int | None = None
+                if trace_uses_wall_clock and trs and not any(tr.ts_ns is None for tr in trs):
+                    tr_before = None
+                    for tr in trs:
+                        if tr.ts_ns is not None and tr.ts_ns <= ev.read_ts_ns:
+                            tr_before = tr
+                    if (
+                        tr_before is not None
+                        and tr_before.node is not None
+                        and _is_file_mode(int(tr_before.node["mode"]))
+                        and tr_before.ts_ns is not None
+                        and ev.latest_prior_write_open_ns <= tr_before.ts_ns < ev.read_ts_ns
+                    ):
+                        mid_vid = int(tr_before.node["version_id"])
+
+                if ev.status == "ambiguous":
+                    if ev.has_post_read_mutation and mid_vid is not None:
+                        internal_vids[in_rel] = mid_vid
+                    else:
+                        drop_paths.add(in_rel)
+                        is_incomplete = True
+                    continue
+
+                has_post_read_tr = trace_uses_wall_clock and any(
+                    tr.ts_ns is not None and tr.ts_ns > ev.read_ts_ns for tr in trs
+                )
+                has_untimed_ext_tr = any(tr.ts_ns is None and tr.source != "self_write" for tr in trs)
+                if (
+                    not ev.has_post_read_mutation
+                    and not has_post_read_tr
+                    and not has_untimed_ext_tr
+                    and post_n is not None
+                    and _is_file_mode(int(post_n["mode"]))
+                ):
+                    internal_vids[in_rel] = int(post_n["version_id"])
+                elif mid_vid is not None:
+                    internal_vids[in_rel] = mid_vid
+                else:
+                    # CPR-collapsed overwrite, post-read delete, or post-read rename:
+                    # keep known dependencies and mark incomplete; never backfill final version.
+                    drop_paths.add(in_rel)
+                    is_incomplete = True
+
+            result = (internal_vids, frozenset(drop_paths), is_incomplete)
+            internal_ev_resolved_cache[ckey] = result
+            return result
 
         for art_rel, art_vid, _, _, _, _, art_w_ns in write_rows:
             raw_gid = art_to_raw_gid.get(art_rel)
@@ -1725,18 +1909,62 @@ class ActivityRecorder:
                 continue
 
             raw_info = prepared_raw_groups.get(raw_gid) if raw_gid else None
-            if (
-                raw_info is None
-                or not raw_info.base_pairs
-                or (len(raw_info.base_pairs) == 1 and art_rel in raw_info.base_set)
-            ):
-                write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 1, None))
+            ev_tuple = art_internal_ev_by_path.get(art_rel)
+
+            # Fast path when no cross-exec internal evidence applies to this artifact (0% overhead).
+            if ev_tuple is None:
+                if (
+                    raw_info is None
+                    or not raw_info.base_pairs
+                    or (len(raw_info.base_pairs) == 1 and art_rel in raw_info.base_set)
+                ):
+                    write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 1, None))
+                    continue
+
+                overrides_list: list[tuple[str, int]] = []
+                if art_w_ns is not None and raw_info.dynamic_inputs:
+                    for in_rel, in_ts_list in raw_info.dynamic_inputs:
+                        if in_rel == art_rel:
+                            continue
+                        idx = bisect_right(in_ts_list, art_w_ns)
+                        if idx > 0:
+                            eff_ts = in_ts_list[idx - 1]
+                            in_vid = _resolve_in_vid_at_ts(in_rel, eff_ts)
+                            if in_vid != read_vid_by_path[in_rel]:
+                                overrides_list.append((in_rel, in_vid))
+                overrides = tuple(overrides_list)
+
+                # Share the group intact across all artifacts with identical resolved pairs; readers
+                # (`staleness.py`, `reconcile.py`) project out `input_path == artifact_path`, preventing
+                # O(W^2) group shattering when one unit reads & rewrites W pre-existing files.
+                vkey = (raw_gid, overrides)
+                if vkey in variant_cache:
+                    assigned_group = variant_cache[vkey]
+                else:
+                    if not overrides:
+                        resolved_pairs = raw_info.base_pairs
+                    else:
+                        ovr_map = dict(overrides)
+                        resolved_pairs = tuple((p, ovr_map.get(p, v)) for p, v in raw_info.base_pairs)
+                    assigned_group = group_key_to_id.get(resolved_pairs)
+                    if assigned_group is None:
+                        assigned_group = f"g{len(group_key_to_id) + 1}"
+                        group_key_to_id[resolved_pairs] = assigned_group
+                        group_id_to_pairs[assigned_group] = resolved_pairs
+                    variant_cache[vkey] = assigned_group
+
+                write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 1, assigned_group))
                 continue
 
-            overrides_list: list[tuple[str, int]] = []
-            if art_w_ns is not None and raw_info.dynamic_inputs:
+            art_key = art_rel if _ev_needs_art_key(art_rel, ev_tuple) else ""
+            internal_vids, drop_paths, is_incomplete = _resolve_internal_evidence(
+                art_rel, ev_tuple, art_key=art_key
+            )
+
+            overrides_list = []
+            if raw_info is not None and art_w_ns is not None and raw_info.dynamic_inputs:
                 for in_rel, in_ts_list in raw_info.dynamic_inputs:
-                    if in_rel == art_rel:
+                    if in_rel == art_rel or in_rel in drop_paths or in_rel in internal_vids:
                         continue
                     idx = bisect_right(in_ts_list, art_w_ns)
                     if idx > 0:
@@ -1744,28 +1972,101 @@ class ActivityRecorder:
                         in_vid = _resolve_in_vid_at_ts(in_rel, eff_ts)
                         if in_vid != read_vid_by_path[in_rel]:
                             overrides_list.append((in_rel, in_vid))
-            overrides = tuple(overrides_list)
+            overrides_t = tuple(overrides_list)
 
-            # Share the group intact across all artifacts with identical resolved pairs; readers
-            # (`staleness.py`, `reconcile.py`) project out `input_path == artifact_path`, preventing
-            # O(W^2) group shattering when one unit reads & rewrites W pre-existing files.
-            vkey = (raw_gid, overrides)
-            if vkey in variant_cache:
-                assigned_group = variant_cache[vkey]
-            else:
-                if not overrides:
-                    resolved_pairs = raw_info.base_pairs
-                else:
-                    ovr_map = dict(overrides)
-                    resolved_pairs = tuple((p, ovr_map.get(p, v)) for p, v in raw_info.base_pairs)
-                assigned_group = group_key_to_id.get(resolved_pairs)
-                if assigned_group is None:
-                    assigned_group = f"g{len(group_key_to_id) + 1}"
-                    group_key_to_id[resolved_pairs] = assigned_group
-                    group_id_to_pairs[assigned_group] = resolved_pairs
-                variant_cache[vkey] = assigned_group
+            # Avoid O(W * R log R) when W outputs share the same (raw_gid, ev_tuple, overrides).
+            # Specialize key if `art_rel` itself is the sole entry in base_set/internal_vids.
+            ivkey = (
+                raw_gid,
+                id(ev_tuple),
+                art_key or (art_rel if (raw_info is not None and art_rel in raw_info.base_set and len(raw_info.base_set) <= 1) else ""),
+                overrides_t,
+            )
+            cached_iv = internal_variant_cache.get(ivkey)
+            if cached_iv is not None:
+                exact_flag, assigned_group = cached_iv
+                write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group))
+                continue
 
-            write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 1, assigned_group))
+            merged_map: dict[str, int] = {}
+            if raw_info is not None:
+                for p, v in raw_info.base_pairs:
+                    if p not in drop_paths:
+                        merged_map[p] = v
+            for p, v in overrides_t:
+                merged_map[p] = v
+            for p, v in internal_vids.items():
+                merged_map[p] = v
+
+            exact_flag = 0 if is_incomplete else 1
+            if not merged_map or (len(merged_map) == 1 and art_rel in merged_map):
+                # Empty known set: when incomplete, store input_group="" (non-NULL) so staleness
+                # and reconcile do not fall back to unrelated `pf_activity_reads` and report unknown.
+                assigned_group_out: str | None = "" if is_incomplete else None
+                internal_variant_cache[ivkey] = (exact_flag, assigned_group_out)
+                write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group_out))
+                continue
+
+            resolved_pairs = tuple(sorted(merged_map.items()))
+            assigned_group = group_key_to_id.get(resolved_pairs)
+            if assigned_group is None:
+                assigned_group = f"g{len(group_key_to_id) + 1}"
+                group_key_to_id[resolved_pairs] = assigned_group
+                group_id_to_pairs[assigned_group] = resolved_pairs
+            internal_variant_cache[ivkey] = (exact_flag, assigned_group)
+
+            write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group))
+
+        # Read evidence that produced no exact edge: open-only / EOF / failed reads are kept as
+        # observations; mmap-only or identity-unproven reads are partial evidence, so this
+        # command's artifacts are marked incomplete (known inputs kept, never fabricated).
+        if normalized_trace.read_evidence is not None:
+            act_read_evidence: str | None = str(normalized_trace.read_evidence)
+        elif evidence_obs is not None and getattr(evidence_obs, "read_evidence", None) is not None:
+            act_read_evidence = str(evidence_obs.read_evidence)
+        else:
+            act_read_evidence = None
+        read_paths_final = {rel for rel, *_ in read_rows}
+        observation_refs: list[ActivityReadObservation] = []
+        for raw_obs_path, obs_kind, obs_ts in getattr(evidence_obs, "read_observations", ()):
+            obs_rel = _safe_relpath(raw_obs_path)
+            if (
+                not obs_rel
+                or obs_rel in read_paths_final
+                or obs_rel in excluded_scratch
+                or obs_rel in pruned_ephemeral
+                or policy.is_untracked(obs_rel)
+                or policy.is_shared(obs_rel)
+            ):
+                continue
+            obs_pre = scope.pre_snapshot.get(obs_rel)
+            if obs_pre is None and obs_rel not in externally_introduced_paths:
+                # Created by this same command: not an input observation.
+                continue
+            obs_vid: int | None = None
+            obs_handle: str | None = None
+            if obs_pre is not None and _is_file_mode(int(obs_pre["mode"])):
+                obs_vid = int(obs_pre["version_id"])
+                o_vnum, o_draft = self.store.resolve_row_display_version(obs_pre)
+                obs_handle = format_version_handle(obs_rel, o_vnum, is_draft=o_draft)
+            observation_refs.append(
+                ActivityReadObservation(
+                    path=obs_rel,
+                    kind=str(ReadObservationKind(obs_kind)),
+                    version_id=obs_vid,
+                    handle=obs_handle,
+                    first_ts_ns=int(obs_ts),
+                )
+            )
+        observation_refs.sort(key=lambda o: (o.path, o.kind))
+        if any(o.is_partial for o in observation_refs):
+            write_db_rows = [
+                (a_id, a_rel, a_vid, a_ns, 0, "" if a_grp is None else a_grp)
+                for a_id, a_rel, a_vid, a_ns, _flag, a_grp in write_db_rows
+            ]
+        observation_db_rows = [
+            (scope.act_id, o.path, o.kind, o.version_id, o.first_ts_ns) for o in observation_refs
+        ]
 
         artifact_group_rows: list[tuple[str, str, str, int]] = [
             (scope.act_id, gid, in_rel, in_vid)
@@ -1877,11 +2178,20 @@ class ActivityRecorder:
             self.store.db.execute(
                 """
                 UPDATE activities
-                SET exit_code = ?, duration_ms = ?, trace_overhead_ms = ?, ended_ns = ?
+                SET exit_code = ?, duration_ms = ?, trace_overhead_ms = ?, ended_ns = ?, read_evidence = ?
                 WHERE act_id = ?
                 """,
-                (eff_exit_code, eff_duration_ms, eff_overhead_ms, ended_ns, scope.act_id),
+                (eff_exit_code, eff_duration_ms, eff_overhead_ms, ended_ns, act_read_evidence, scope.act_id),
             )
+            if observation_db_rows:
+                self.store.db.executemany(
+                    """
+                    INSERT OR IGNORE INTO pf_activity_read_observations(
+                        act_id, path, kind, version, first_ts_ns
+                    ) VALUES(?, ?, ?, ?, ?)
+                    """,
+                    observation_db_rows,
+                )
             if backfill_writes:
                 self.store.db.executemany(
                     "INSERT OR IGNORE INTO pf_activity_writes(act_id, path, version) VALUES(?, ?, ?)",
@@ -1937,6 +2247,8 @@ class ActivityRecorder:
             warnings=observation.warnings if observation is not None else (),
             test_result=parsed_test,
             resolved_read_paths=tuple(sorted(resolved_read_targets)),
+            read_evidence=act_read_evidence,
+            read_observations=tuple(observation_refs),
         )
 
     @contextmanager
@@ -1998,6 +2310,50 @@ def _load_activity_edges(store: Store, table: str, act_id: str) -> tuple[Activit
     return tuple(refs)
 
 
+def _load_read_observations(store: Store, act_id: str) -> tuple[ActivityReadObservation, ...]:
+    exists = store.db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pf_activity_read_observations'"
+    ).fetchone()
+    if exists is None:
+        return ()
+    v_cols = store.version_handle_cols("v")
+    rows = store.db.execute(
+        f"""
+        SELECT o.path, o.kind, o.version AS version_id, o.first_ts_ns, v.version, {v_cols}
+        FROM pf_activity_read_observations o
+        LEFT JOIN versions v ON v.id = o.version
+        WHERE o.act_id = ?
+        ORDER BY o.path ASC, o.kind ASC
+        """,
+        (act_id,),
+    ).fetchall()
+    out: list[ActivityReadObservation] = []
+    for r in rows:
+        handle: str | None = None
+        if r["version_id"] is not None and r["version"] is not None:
+            disp_ver, is_draft = store.resolve_row_display_version(r)
+            handle = format_version_handle(str(r["path"]), disp_ver, is_draft=is_draft)
+        out.append(
+            ActivityReadObservation(
+                path=str(r["path"]),
+                kind=str(r["kind"]),
+                version_id=int(r["version_id"]) if r["version_id"] is not None else None,
+                handle=handle,
+                first_ts_ns=int(r["first_ts_ns"]) if r["first_ts_ns"] is not None else None,
+            )
+        )
+    return tuple(out)
+
+
+def _row_read_evidence(row: sqlite3.Row, reads: tuple[ActivityFileRef, ...]) -> str | None:
+    """Persisted tag; NULL rows that carry reads predate TB4-R3-7.7 and used legacy open semantics."""
+    keys = row.keys()
+    raw = row["read_evidence"] if "read_evidence" in keys else None
+    if raw is not None:
+        return str(raw)
+    return str(ReadEvidence.LEGACY_OPEN) if reads else None
+
+
 def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
     """Load a single persisted `ActivityRecord` with its read/write version edges."""
     with store.read_transaction():
@@ -2007,6 +2363,7 @@ def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
         reads = _load_activity_edges(store, "pf_activity_reads", act_id)
         writes = _load_activity_edges(store, "pf_activity_writes", act_id)
         test_res = store.get_activity_test_cases(act_id)
+        read_obs = _load_read_observations(store, act_id)
     return ActivityRecord(
         act_id=str(row["act_id"]),
         session_id=str(row["session_id"]),
@@ -2019,6 +2376,8 @@ def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
         reads=reads,
         writes=writes,
         test_result=test_res,
+        read_evidence=_row_read_evidence(row, reads),
+        read_observations=read_obs,
     )
 
 
@@ -2068,6 +2427,8 @@ def list_activities(
                     reads=reads,
                     writes=writes,
                     test_result=test_res,
+                    read_evidence=_row_read_evidence(row, reads),
+                    read_observations=_load_read_observations(store, aid),
                 )
             )
     return result

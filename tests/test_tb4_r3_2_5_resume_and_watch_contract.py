@@ -91,6 +91,8 @@ from pf_runner.pf_runtime import PFRuntime, _LockedDispatcher
 from pf_runner.single_agent import SingleAgentConfig, _SingleAgentRunner
 from pf_runner.trunk_gate import diff_workspace_manifests
 
+pytestmark = pytest.mark.real_stack
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WATCH_REPO = REPO_ROOT.parent / "swe-milestone-watch"
 LEGACY_GIT_ARCHIVE = REPO_ROOT / "runs" / "TB4-R2-3.2-Git-010"

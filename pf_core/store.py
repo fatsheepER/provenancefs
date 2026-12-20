@@ -31,6 +31,7 @@ import zlib
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, overload
@@ -188,7 +189,8 @@ CREATE TABLE activities(
     duration_ms INTEGER,
     trace_overhead_ms INTEGER,
     started_ns INTEGER NOT NULL,
-    ended_ns INTEGER
+    ended_ns INTEGER,
+    read_evidence TEXT
 );
 CREATE INDEX activities_session ON activities(session_id, started_ns);
 
@@ -242,6 +244,17 @@ CREATE TABLE IF NOT EXISTS pf_test_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_test_inputs_input
     ON pf_test_inputs(input_path, input_version);
+
+-- Read evidence that did not produce an exact read edge (open-only, EOF, failed read, mmap,
+-- read with unprovable file identity); `version` is the pre-command version when known.
+CREATE TABLE IF NOT EXISTS pf_activity_read_observations(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    version INTEGER REFERENCES versions(id),
+    first_ts_ns INTEGER,
+    PRIMARY KEY(act_id, path, kind)
+) WITHOUT ROWID;
 
 CREATE TABLE pf_dead_ends(
     dead_end_id TEXT PRIMARY KEY,
@@ -523,6 +536,17 @@ CREATE TABLE IF NOT EXISTS pf_test_inputs(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pf_test_inputs_input
     ON pf_test_inputs(input_path, input_version);
+
+-- Read evidence that did not produce an exact read edge (open-only, EOF, failed read, mmap,
+-- read with unprovable file identity); `version` is the pre-command version when known.
+CREATE TABLE IF NOT EXISTS pf_activity_read_observations(
+    act_id TEXT NOT NULL REFERENCES activities(act_id),
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    version INTEGER REFERENCES versions(id),
+    first_ts_ns INTEGER,
+    PRIMARY KEY(act_id, path, kind)
+) WITHOUT ROWID;
 """
 
 
@@ -536,6 +560,38 @@ class CasObjectMissingError(FileNotFoundError):
         super().__init__(
             f"Tier 2 CAS object missing for version={version_id} path={path!r} sha256={sha256!r}"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class TrunkOverlayResult:
+    """Result of atomically overlaying a host directory onto PF trunk."""
+
+    applied: bool
+    applied_files: tuple[str, ...] = ()
+    overwritten_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    tracked_paths: tuple[str, ...] = ()
+    policy_changed: bool = False
+    publication_before: int | None = None
+    publication_after: int | None = None
+    trunk_advanced: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "applied": bool(self.applied),
+            "applied_files": list(self.applied_files),
+            "overwritten_files": list(self.overwritten_files),
+            "skipped_files": list(self.skipped_files),
+            "tracked_paths": list(self.tracked_paths),
+            "policy_changed": bool(self.policy_changed),
+            "publication_before": self.publication_before,
+            "publication_after": self.publication_after,
+            "trunk_advanced": bool(self.trunk_advanced),
+        }
+
+
+def _is_within_root(candidate: Path, root: Path) -> bool:
+    return candidate == root or root in candidate.parents
 
 
 def _utc_now_iso() -> str:
@@ -1050,6 +1106,7 @@ class Store:
         self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column, col_type in (
             ("activities", "trace_overhead_ms", "INTEGER"),
+            ("activities", "read_evidence", "TEXT"),
             ("pf_activity_reads", "first_read_ns", "INTEGER"),
             ("pf_activity_writes", "write_done_ns", "INTEGER"),
             ("pf_activity_writes", "exact_causal", "INTEGER"),
@@ -2530,6 +2587,396 @@ class Store:
         if run_gc:
             self.gc_cas()
         return int(pub)
+
+    def commit_trunk_overlay(
+        self,
+        source_dir: Path | str,
+        *,
+        reason: str,
+        origin: str = "step_workdir_overlay",
+        skip_gitkeep: bool = True,
+        skip_git: bool = True,
+        prefer_reflink: bool = True,
+    ) -> TrunkOverlayResult:
+        """Atomically overlay a host directory onto trunk as a system (`session=NULL`) publication.
+
+        Classifies entries using trunk's effective `PolicyEngine`:
+        - Tier 1 (`SOURCE`): chunked SQLite ingest + `versions(author=None, is_trunk=True)` + semantics.
+        - Tier 2 (`ARTIFACT`): CAS ingest (`prefer_reflink`) + `versions(author=None, is_trunk=True)`.
+        - Symlinks: validated relative symlinks stored as `S_IFLNK | 0o777`.
+        - Tier 3 (`SCRATCH`): cloned to `seed_scratch_dir` (manifest updated) and active session scratch dirs.
+        - `[shared]`: cloned to `shared_dir` when matched by trunk policy.
+
+        Never inserts an empty `publications` row when 0 tracked paths changed.
+        """
+        if self._read_only:
+            raise ValueError("cannot commit trunk overlay on read-only PF store")
+        clean_reason = reason.strip()
+        if not clean_reason:
+            raise ValueError("a trunk overlay reason is required")
+        clean_origin = origin.strip() or "step_workdir_overlay"
+
+        raw_src = Path(source_dir)
+        if not (raw_src.exists() or raw_src.is_symlink()):
+            raise FileNotFoundError(f"overlay source directory not found: {source_dir!r}")
+        source_root = raw_src.resolve()
+        if not source_root.is_dir():
+            raise ValueError(f"overlay source is not a directory: {source_dir!r}")
+
+        # Phase 1: Walk and validate all entries before mutating SQLite or host storage.
+        skipped_files: list[str] = []
+        scanned: list[tuple[str, str, Path, os.stat_result, str | None]] = []
+
+        for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
+            cur_dir = Path(dirpath)
+            rel_dir = cur_dir.relative_to(source_root)
+            rel_dir_posix = "" if str(rel_dir) == "." else rel_dir.as_posix()
+
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                sub_rel = f"{rel_dir_posix}/{dname}" if rel_dir_posix else dname
+                if skip_git and not rel_dir_posix and dname == ".git":
+                    skipped_files.append(sub_rel)
+                    continue
+                sub_path = cur_dir / dname
+                if sub_path.is_symlink():
+                    link_target = os.readlink(sub_path)
+                    if os.path.isabs(link_target):
+                        raise ValueError(
+                            f"absolute symlink rejected in trunk overlay: {sub_rel!r} -> {link_target!r}"
+                        )
+                    resolved_src = (sub_path.parent / link_target).resolve()
+                    if not _is_within_root(resolved_src, source_root):
+                        raise ValueError(
+                            f"symlink escapes trunk overlay root: {sub_rel!r} -> {link_target!r}"
+                        )
+                    norm_rel = path_key(sub_rel)
+                    scanned.append(("symlink", norm_rel, sub_path, os.lstat(sub_path), link_target))
+                    continue
+
+                if not _is_within_root(sub_path.resolve(), source_root):
+                    raise ValueError(f"directory escapes trunk overlay root: {sub_rel!r}")
+                path_key(sub_rel)
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                file_rel = f"{rel_dir_posix}/{fname}" if rel_dir_posix else fname
+                src_file = cur_dir / fname
+
+                if skip_git and not rel_dir_posix and fname == ".git":
+                    skipped_files.append(file_rel)
+                    continue
+                if skip_gitkeep and fname == ".gitkeep":
+                    skipped_files.append(file_rel)
+                    continue
+
+                if src_file.is_symlink():
+                    link_target = os.readlink(src_file)
+                    if os.path.isabs(link_target):
+                        raise ValueError(
+                            f"absolute symlink rejected in trunk overlay: {file_rel!r} -> {link_target!r}"
+                        )
+                    resolved_src = (src_file.parent / link_target).resolve()
+                    if not _is_within_root(resolved_src, source_root):
+                        raise ValueError(
+                            f"symlink escapes trunk overlay root: {file_rel!r} -> {link_target!r}"
+                        )
+                    norm_rel = path_key(file_rel)
+                    scanned.append(("symlink", norm_rel, src_file, os.lstat(src_file), link_target))
+                    continue
+
+                st = os.lstat(src_file)
+                if not stat.S_ISREG(st.st_mode):
+                    skipped_files.append(file_rel)
+                    continue
+                if not _is_within_root(src_file.resolve(), source_root):
+                    raise ValueError(f"file escapes trunk overlay root: {file_rel!r}")
+                norm_rel = path_key(file_rel)
+                scanned.append(("file", norm_rel, src_file, st, None))
+
+        scanned.sort(key=lambda item: item[1])
+
+        applied_files: list[str] = []
+        overwritten_files: list[str] = []
+        tracked_paths: list[str] = []
+        scratch_entries: list[tuple[str, Path]] = []
+        shared_entries: list[tuple[str, Path]] = []
+        policy_changed = False
+        active_sessions: list[str] = []
+        now_iso = _utc_now_iso()
+        root_mtime_ns = source_root.stat().st_mtime_ns
+
+        # Phase 2: Atomically ingest tracked Tier 1/2 entries and publish if any tracked path changed.
+        with self.cas_ingest_guard(), self.transaction():
+            head_row = self.db.execute("SELECT MAX(id) FROM publications").fetchone()
+            if head_row is None or head_row[0] is None:
+                raise ValueError("store has no publications")
+            head = int(head_row[0])
+
+            if not scanned:
+                return TrunkOverlayResult(
+                    applied=False,
+                    skipped_files=tuple(sorted(skipped_files)),
+                    publication_before=head,
+                    publication_after=head,
+                    trunk_advanced=False,
+                )
+
+            policy = self.resolve_policy(session=None)
+            trunk_live: dict[str, dict[str, Any]] = {
+                str(entry["path"]): entry for entry in self.publication_snapshot(head)
+            }
+            new_history: dict[str, int] = {}
+            created_dirs: set[str] = set()
+
+            def _latest_history_vid(rel: str) -> int | None:
+                live_entry = trunk_live.get(rel)
+                if live_entry is not None:
+                    return int(live_entry["version_id"])
+                row = self.db.execute(
+                    "SELECT version FROM history WHERE path = ? AND publication <= ? "
+                    "ORDER BY publication DESC LIMIT 1",
+                    (rel, head),
+                ).fetchone()
+                return int(row[0]) if row is not None else None
+
+            def _ensure_trunk_ancestors(rel_path: str) -> None:
+                missing: list[str] = []
+                cur = parent_path(rel_path)
+                while cur is not None and cur != "/":
+                    if cur in created_dirs:
+                        break
+                    live_cur = trunk_live.get(cur)
+                    if live_cur is not None:
+                        if not stat.S_ISDIR(int(live_cur["mode"])):
+                            raise NotADirectoryError(
+                                f"cannot create ancestor directory {cur!r}: occupied by non-directory on trunk"
+                            )
+                        break
+                    missing.append(cur)
+                    cur = parent_path(cur)
+                for anc in reversed(missing):
+                    anc_src = source_root / anc
+                    if anc_src.is_dir() and not anc_src.is_symlink():
+                        anc_st = anc_src.stat()
+                        anc_mode = stat.S_IFDIR | stat.S_IMODE(anc_st.st_mode)
+                        anc_mtime = anc_st.st_mtime_ns
+                    else:
+                        anc_mode = stat.S_IFDIR | 0o755
+                        anc_mtime = root_mtime_ns
+                    anc_vid = self.create_version(
+                        anc,
+                        Tier.SOURCE,
+                        anc_mode,
+                        anc_mtime,
+                        previous=_latest_history_vid(anc),
+                        author=None,
+                        is_trunk=True,
+                    )
+                    new_history[anc] = anc_vid
+                    created_dirs.add(anc)
+
+            for kind, rel, src_path, st, link_target in scanned:
+                if kind == "symlink":
+                    assert link_target is not None
+                    sym_mode = stat.S_IFLNK | 0o777
+                    if policy.is_shared(rel, mode=sym_mode):
+                        dst_shared = self.shared_file_path(rel)
+                        existed = dst_shared.exists() or dst_shared.is_symlink()
+                        shared_entries.append((rel, src_path))
+                        applied_files.append(rel)
+                        if existed:
+                            overwritten_files.append(rel)
+                        continue
+                    if policy.is_scratch(rel, mode=sym_mode):
+                        dst_scratch = self.seed_scratch_dir / rel
+                        existed = dst_scratch.exists() or dst_scratch.is_symlink()
+                        scratch_entries.append((rel, src_path))
+                        applied_files.append(rel)
+                        if existed:
+                            overwritten_files.append(rel)
+                        continue
+
+                    live = trunk_live.get(rel)
+                    if live is not None and stat.S_ISDIR(int(live["mode"])):
+                        raise IsADirectoryError(f"cannot overwrite directory with symlink: {rel!r}")
+                    raw_target = os.fsencode(link_target)
+                    sha, sz = self.ingest_tier1(raw_target)
+                    tracked_paths.append(rel)
+                    applied_files.append(rel)
+                    if live is not None:
+                        overwritten_files.append(rel)
+                    if (
+                        live is not None
+                        and int(live["tier"]) == int(Tier.SOURCE)
+                        and int(live["mode"]) == sym_mode
+                        and live["sha256"] == sha
+                    ):
+                        continue
+                    _ensure_trunk_ancestors(rel)
+                    vid = self.create_version(
+                        rel,
+                        Tier.SOURCE,
+                        sym_mode,
+                        st.st_mtime_ns,
+                        sha256=sha,
+                        size=sz,
+                        previous=_latest_history_vid(rel),
+                        author=None,
+                        is_trunk=True,
+                    )
+                    new_history[rel] = vid
+                    continue
+
+                decision = policy.classify_file(rel, src_path, mode=st.st_mode)
+                if decision.is_shared:
+                    dst_shared = self.shared_file_path(rel)
+                    existed = dst_shared.exists() or dst_shared.is_symlink()
+                    shared_entries.append((rel, src_path))
+                    applied_files.append(rel)
+                    if existed:
+                        overwritten_files.append(rel)
+                    continue
+                if decision.tier == Tier.SCRATCH:
+                    dst_scratch = self.seed_scratch_dir / rel
+                    existed = dst_scratch.exists() or dst_scratch.is_symlink()
+                    scratch_entries.append((rel, src_path))
+                    applied_files.append(rel)
+                    if existed:
+                        overwritten_files.append(rel)
+                    continue
+
+                live = trunk_live.get(rel)
+                if live is not None and stat.S_ISDIR(int(live["mode"])):
+                    raise IsADirectoryError(f"cannot overwrite directory with file: {rel!r}")
+                new_mode = stat.S_IFREG | stat.S_IMODE(st.st_mode)
+                tracked_paths.append(rel)
+                applied_files.append(rel)
+                if live is not None:
+                    overwritten_files.append(rel)
+
+                if decision.tier == Tier.ARTIFACT:
+                    put = self.cas.put_file(src_path, prefer_reflink=prefer_reflink)
+                    if (
+                        live is not None
+                        and int(live["tier"]) == int(Tier.ARTIFACT)
+                        and int(live["mode"]) == new_mode
+                        and live["sha256"] == put.sha256
+                    ):
+                        continue
+                    _ensure_trunk_ancestors(rel)
+                    vid = self.create_version(
+                        rel,
+                        Tier.ARTIFACT,
+                        new_mode,
+                        st.st_mtime_ns,
+                        sha256=put.sha256,
+                        size=put.size,
+                        previous=_latest_history_vid(rel),
+                        author=None,
+                        is_trunk=True,
+                    )
+                    new_history[rel] = vid
+                else:
+                    with src_path.open("rb") as fh:
+                        sha, sz = self.ingest_tier1(fh)
+                    if (
+                        live is not None
+                        and int(live["tier"]) == int(Tier.SOURCE)
+                        and int(live["mode"]) == new_mode
+                        and live["sha256"] == sha
+                    ):
+                        continue
+                    _ensure_trunk_ancestors(rel)
+                    prev_vid = _latest_history_vid(rel)
+                    vid = self.create_version(
+                        rel,
+                        Tier.SOURCE,
+                        new_mode,
+                        st.st_mtime_ns,
+                        sha256=sha,
+                        size=sz,
+                        previous=prev_vid,
+                        author=None,
+                        is_trunk=True,
+                    )
+                    self.refresh_version_semantics(vid)
+                    new_history[rel] = vid
+                    if rel == REPO_POLICY_RELPATH:
+                        policy_changed = True
+
+            pub_after = head
+            trunk_advanced = False
+            if new_history:
+                pub_id = self.db.execute(
+                    "INSERT INTO publications(session, reason, parent_pub, origin, created_at) "
+                    "VALUES(NULL, ?, ?, ?, ?)",
+                    (clean_reason, head, clean_origin, now_iso),
+                ).lastrowid
+                assert pub_id is not None
+                pub_after = int(pub_id)
+                self.db.executemany(
+                    "INSERT INTO history(publication, path, version, note) VALUES(?, ?, ?, NULL)",
+                    [(pub_after, p, vid) for p, vid in sorted(new_history.items())],
+                )
+                trunk_advanced = True
+
+            if scratch_entries:
+                active_sessions = [
+                    str(r[0])
+                    for r in self.db.execute(
+                        "SELECT id FROM sessions WHERE status = 'active' ORDER BY id ASC"
+                    ).fetchall()
+                ]
+
+        # Phase 3: Apply untracked Tier 3 scratch and `[shared]` entries on host filesystem.
+        if scratch_entries:
+            self.seed_scratch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            merged_entries = set(self.seed_scratch_entries())
+            for rel, src_path in scratch_entries:
+                _clone_entry_reflink(
+                    src_path,
+                    self.seed_scratch_dir / rel,
+                    prefer_reflink=prefer_reflink,
+                )
+                merged_entries.add(rel)
+                for sid in active_sessions:
+                    _clone_entry_reflink(
+                        src_path,
+                        self.scratch_file_path(sid, rel),
+                        prefer_reflink=prefer_reflink,
+                    )
+            tmp_manifest = self.state_dir / f".{SEED_SCRATCH_MANIFEST_FILENAME}.{os.getpid()}.tmp"
+            try:
+                tmp_manifest.write_text(
+                    json.dumps({"version": 1, "entries": sorted(merged_entries)}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(tmp_manifest, self.seed_scratch_manifest_path)
+            finally:
+                _unlink_force(tmp_manifest)
+
+        if shared_entries:
+            self.shared_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+            for rel, src_path in shared_entries:
+                _clone_entry_reflink(
+                    src_path,
+                    self.shared_file_path(rel),
+                    prefer_reflink=prefer_reflink,
+                )
+
+        return TrunkOverlayResult(
+            applied=bool(applied_files),
+            applied_files=tuple(sorted(applied_files)),
+            overwritten_files=tuple(sorted(overwritten_files)),
+            skipped_files=tuple(sorted(skipped_files)),
+            tracked_paths=tuple(sorted(tracked_paths)),
+            policy_changed=policy_changed,
+            publication_before=head,
+            publication_after=pub_after,
+            trunk_advanced=trunk_advanced,
+        )
 
     def referenced_cas_hashes(self) -> set[str]:
         """Return all Tier 2 SHA-256 hashes referenced by trunk publications or active session drafts."""

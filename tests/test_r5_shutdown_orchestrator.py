@@ -64,6 +64,8 @@ from pf_runner.orchestrator import (
 )
 from pf_runner.pf_runtime import PFRuntime, PFWorkerHandle, build_pf_workspace_prompt
 
+pytestmark = pytest.mark.real_stack
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -273,10 +275,15 @@ def test_container_workspace_clamps_timeout_to_remaining_wall(monkeypatch: pytes
     cws.call("bash", {"command": "echo hi"})
     assert 1.0 <= captured_timeouts[-1] <= 12.5
 
-    # When wall_deadline is already past, clamp floor is 1.0s.
-    cws.configure_cancellation(cancel_event=threading.Event(), wall_deadline=time.monotonic() - 5.0)
+    # Positive sub-second remaining budget is clamped tightly without a 1.0s free floor.
+    cws.configure_cancellation(cancel_event=threading.Event(), wall_deadline=time.monotonic() + 0.05)
     cws.call("bash", {"command": "echo hi"})
-    assert captured_timeouts[-1] == pytest.approx(1.0)
+    assert 0.001 <= captured_timeouts[-1] <= 0.1
+
+    # When wall_deadline is already past, refuse to dispatch new tools (TB4-R3-7.1).
+    cws.configure_cancellation(cancel_event=threading.Event(), wall_deadline=time.monotonic() - 5.0)
+    with pytest.raises(ToolCancelled):
+        cws.call("bash", {"command": "echo hi"})
 
 
 def test_host_loop_tool_cancelled_and_clean_resume_without_uncertain_tool(tmp_path: Path) -> None:

@@ -99,7 +99,10 @@ def _has_real_docker_and_fuse() -> tuple[bool, str]:
 
 
 _ENV_OK, _ENV_REASON = _has_real_docker_and_fuse()
-pytestmark = pytest.mark.skipif(not _ENV_OK, reason=f"real Docker + libfuse3 required: {_ENV_REASON}")
+pytestmark = [
+    pytest.mark.real_stack,
+    pytest.mark.skipif(not _ENV_OK, reason=f"real Docker + libfuse3 required: {_ENV_REASON}"),
+]
 
 
 def _mock_provider(*, model: str = "deepseek-v4.1-flash", tail_tokens: int = 0) -> Provider:

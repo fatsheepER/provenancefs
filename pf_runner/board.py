@@ -50,6 +50,8 @@ from pf_runner.contracts import (
     BoardAction,
     BoardProtocol,
     BoardTaskStatus,
+    CliExecFamily,
+    CliExecResult,
     CollaborationMetrics,
     IntegrityWarning,
     RunMode,
@@ -71,6 +73,7 @@ from pf_runner.free_board import (
     dispatch_free_collab_cli,
     format_free_help_text,
 )
+from pf_runner.host_archive import CliExecRecorderHub
 
 # ---------------------------------------------------------------------------
 # Enums, value types, and structured errors
@@ -3809,6 +3812,43 @@ def _read_jsonl_line(conn: socket.socket, *, max_bytes: int = MAX_RPC_REQUEST_BY
             raise ValueError(f"RPC request frame exceeds {max_bytes} bytes")
 
 
+_BOARD_RPC_OPTS_WITH_ARG = frozenset({"--worker", "--sock", "--format"})
+
+
+def _detect_board_rpc_subcommand(argv: Sequence[str], *, is_free: bool) -> str:
+    """Extract the managed `board` subcommand from RPC `argv` without altering arguments."""
+    idx = 0
+    tokens = [str(t) for t in argv]
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            if idx < len(tokens):
+                return tokens[idx]
+            break
+        if tok in _BOARD_RPC_OPTS_WITH_ARG:
+            idx += 2
+            continue
+        if tok in ("-h", "--help"):
+            return "help"
+        if tok in ("-v", "-V", "--version"):
+            return "version"
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok
+    return "status" if is_free else "list"
+
+
+def _board_argv_has_worker_override(argv: Sequence[str]) -> bool:
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok == "--worker" or tok.startswith("--worker="):
+            return True
+    return False
+
+
 class BoardRpcServer:
     """Host AF_UNIX JSONL RPC server backing the static C11 `board` binary (`v1` & `v2`).
 
@@ -3826,6 +3866,7 @@ class BoardRpcServer:
         bound_worker_id: str | None = None,
         socket_mode: int = 0o666,
         backlog: int = 64,
+        cli_recorder: CliExecRecorderHub | None = None,
     ) -> None:
         if isinstance(board, FreeCollabBoardService):
             if not bound_worker_id or not bound_worker_id.strip():
@@ -3842,6 +3883,7 @@ class BoardRpcServer:
         self.bound_worker_id = bound_worker_id
         self.socket_mode = socket_mode
         self.backlog = backlog
+        self._cli_recorder = cli_recorder
 
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
@@ -3918,6 +3960,7 @@ class BoardRpcServer:
 
     def _handle_connection(self, conn: socket.socket) -> None:
         current = threading.current_thread()
+        recorder = self._cli_recorder
         try:
             with conn:
                 conn.settimeout(5.0)
@@ -3926,12 +3969,30 @@ class BoardRpcServer:
                 except (TimeoutError, OSError):
                     return
                 except ValueError as exc:
+                    inv = (
+                        recorder.begin_invocation(
+                            family=str(CliExecFamily.BOARD),
+                            subcommand="invalid",
+                            worker_id=self.bound_worker_id,
+                        )
+                        if recorder is not None
+                        else None
+                    )
                     resp = _format_error_response(
                         BoardError(str(exc), code="invalid_rpc_frame", exit_code=2),
                         json_mode=False,
                     )
-                    with contextlib.suppress(OSError):
+                    send_ok = True
+                    try:
                         conn.sendall(resp.to_jsonl())
+                    except OSError:
+                        send_ok = False
+                    if recorder is not None and inv is not None:
+                        recorder.finish_invocation(
+                            inv,
+                            result=CliExecResult.REJECTED if send_ok else CliExecResult.NO_RESPONSE,
+                            exit_code=resp.exit_code,
+                        )
                     return
 
                 if not raw_line:
@@ -3940,19 +4001,76 @@ class BoardRpcServer:
                 try:
                     frame = parse_rpc_client_frame(raw_line)
                 except ValueError as exc:
+                    inv = (
+                        recorder.begin_invocation(
+                            family=str(CliExecFamily.BOARD),
+                            subcommand="invalid",
+                            worker_id=self.bound_worker_id,
+                        )
+                        if recorder is not None
+                        else None
+                    )
                     resp = _format_error_response(
                         BoardError(f"invalid RPC request: {exc}", code="invalid_rpc_frame", exit_code=2),
                         json_mode=False,
                     )
-                    with contextlib.suppress(OSError):
+                    send_ok = True
+                    try:
                         conn.sendall(resp.to_jsonl())
+                    except OSError:
+                        send_ok = False
+                    if recorder is not None and inv is not None:
+                        recorder.finish_invocation(
+                            inv,
+                            result=CliExecResult.REJECTED if send_ok else CliExecResult.NO_RESPONSE,
+                            exit_code=resp.exit_code,
+                        )
                     return
 
                 if isinstance(frame, RpcCancelFrame):
+                    inv = (
+                        recorder.begin_invocation(
+                            family=str(CliExecFamily.BOARD),
+                            subcommand="cancel",
+                            worker_id=self.bound_worker_id,
+                        )
+                        if recorder is not None
+                        else None
+                    )
                     resp = RpcResponseFrame(exit_code=130, cancelled=True)
+                    send_ok = True
+                    try:
+                        conn.sendall(resp.to_jsonl())
+                    except OSError:
+                        send_ok = False
+                    if recorder is not None and inv is not None:
+                        recorder.finish_invocation(
+                            inv,
+                            result=CliExecResult.CANCELLED if send_ok else CliExecResult.NO_RESPONSE,
+                            exit_code=resp.exit_code,
+                        )
+                    return
+
+                assert isinstance(frame, RpcRequestFrame)
+                is_free = isinstance(self.board, FreeCollabBoardService)
+                if recorder is not None:
+                    eff_worker = (
+                        self.bound_worker_id
+                        if self.bound_worker_id is not None
+                        else (frame.worker_id or frame.session_id)
+                    )
+                    inv = recorder.begin_invocation(
+                        family=str(CliExecFamily.BOARD),
+                        subcommand=_detect_board_rpc_subcommand(frame.argv, is_free=is_free),
+                        worker_id=eff_worker,
+                        attempt_id=frame.attempt_id,
+                    )
                 else:
-                    assert isinstance(frame, RpcRequestFrame)
-                    if isinstance(self.board, FreeCollabBoardService):
+                    inv = None
+                rec_result: CliExecResult
+                try:
+                    if is_free:
+                        assert isinstance(self.board, FreeCollabBoardService)
                         resp = dispatch_free_collab_cli(
                             self.board,
                             frame.argv,
@@ -3967,8 +4085,44 @@ class BoardRpcServer:
                             worker_id=frame.worker_id if self.bound_worker_id is None else self.bound_worker_id,
                             session_id=frame.session_id,
                         )
-                with contextlib.suppress(OSError):
+                except Exception as exc:
+                    resp = _format_error_response(
+                        BoardError(f"internal board RPC error: {exc}", code="internal_error", exit_code=1),
+                        json_mode=False,
+                    )
+                    rec_result = CliExecResult.ERROR
+                else:
+                    is_auth_reject = (
+                        is_free
+                        and resp.exit_code != 0
+                        and (
+                            _board_argv_has_worker_override(frame.argv)
+                            or (
+                                bool(frame.worker_id and frame.worker_id.strip())
+                                and frame.worker_id.strip() != self.bound_worker_id
+                            )
+                        )
+                    )
+                    if is_auth_reject:
+                        rec_result = CliExecResult.REJECTED
+                    elif resp.cancelled:
+                        rec_result = CliExecResult.CANCELLED
+                    elif resp.exit_code == 0:
+                        rec_result = CliExecResult.OK
+                    else:
+                        rec_result = CliExecResult.NONZERO
+
+                send_ok = True
+                try:
                     conn.sendall(resp.to_jsonl())
+                except OSError:
+                    send_ok = False
+                if recorder is not None and inv is not None:
+                    recorder.finish_invocation(
+                        inv,
+                        result=rec_result if send_ok else CliExecResult.NO_RESPONSE,
+                        exit_code=resp.exit_code,
+                    )
         finally:
             with self._conn_lock:
                 self._conn_threads.discard(current)
@@ -3985,12 +4139,14 @@ class PerWorkerBoardRpcPool:
         *,
         socket_mode: int = 0o666,
         backlog: int = 64,
+        cli_recorder: CliExecRecorderHub | None = None,
     ) -> None:
         self.board = board
         self.base_dir = Path(base_dir)
         self.worker_ids = tuple(validate_identifier(w, field_name="worker_id") for w in worker_ids)
         self.socket_mode = socket_mode
         self.backlog = backlog
+        self._cli_recorder = cli_recorder
         self._servers: dict[str, BoardRpcServer] = {}
 
     def worker_dir(self, worker_id: str) -> Path:
@@ -4013,6 +4169,7 @@ class PerWorkerBoardRpcPool:
                     bound_worker_id=wid,
                     socket_mode=self.socket_mode,
                     backlog=self.backlog,
+                    cli_recorder=self._cli_recorder,
                 ).start()
                 self._servers[wid] = srv
                 started.append(srv)

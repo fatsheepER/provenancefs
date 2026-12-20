@@ -62,6 +62,8 @@ from pf_runner.host_archive import archive, summarize_session_usage
 from pf_runner.host_provider import Provider
 from pf_runner.policy_gen import EFFECTIVE_POLICY_FILENAME
 
+pytestmark = pytest.mark.real_stack
+
 TB4_TASKS_ROOT = Path.home() / "codes" / "terminal-bench" / "tasks"
 PRODUCTION_PLANNING_TASK = TB4_TASKS_ROOT / "production-planning"
 CACHED_PROD_AGENT_IMAGE = "pf-harbor-agent/production-planning:dffb2489920b"

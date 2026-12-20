@@ -15,6 +15,8 @@ from pf_core.snapshot_view import EphemeralSnapshotView
 from pf_core.store import Store
 from pf_core.view import View
 
+pytestmark = pytest.mark.real_stack
+
 _HAS_FUSE = shutil.which("fusermount3") is not None and Path("/dev/fuse").exists()
 
 

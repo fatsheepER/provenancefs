@@ -28,6 +28,13 @@ from typing import Any
 from pf_runner.contracts import DEFAULT_BOARD_NOTE_MAX_CHARS, Arm
 from pf_runner.host_loop import SYSTEM
 
+TEAM_DELIVERY_VERSION = "team-updates.v1"
+TEAM_DELIVERY_GUIDE = (
+    "Working peers receive new team notes and trunk versions on their next turn, in order and in bounded batches. "
+    "Updates do not interrupt tools or wake ready peers. Use board status for team history. "
+    "A publication does not update your private workspace."
+)
+
 LEVEL1_PROMPT_VERSION = "tb4-r3-level1.v1"
 ORIGINAL_TASK_HEADER = "[Original Task Requirements]"
 FORK_CONTINUATION_HEADER = "[Session Continuation Handoff]"
@@ -221,9 +228,12 @@ def build_level1_system_prompt(
     *,
     workers_count: int = 3,
     base_system: str = SYSTEM,
+    team_delivery: bool = True,
 ) -> str:
     """Build the unified system prompt (`SYSTEM` + Level 1 Tool Reference) for any of the 4 groups."""
     ws_ref = build_level1_workspace_reference(arm, workers_count=workers_count)
+    if team_delivery and workers_count == 3:
+        ws_ref += "\n\n" + TEAM_DELIVERY_GUIDE
     return f"{base_system.rstrip()}\n\n{ws_ref}"
 
 
@@ -232,14 +242,28 @@ def build_level1_system_prompt(
 # ---------------------------------------------------------------------------
 
 
-def build_single_task_prompt(spec: Any) -> str:
+def build_single_task_prompt(
+    spec: Any,
+    *,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
+) -> str:
     """Build the N=1 single-agent task prompt (byte-for-byte identical across Git and PF)."""
-    slug, workdir, instruction, deliverables_block = _extract_spec_fields(spec)
+    slug, workdir, spec_instruction, deliverables_block = _extract_spec_fields(spec)
     boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=1)
+    effective_instruction = instruction_text.strip() if instruction_text is not None else spec_instruction
 
-    sections = [f"# Task: {slug}"]
-    if instruction:
-        sections.append(instruction)
+    if step_index is not None:
+        clean_step_name = (step_name or "").strip()
+        step_suffix = f" — Step {int(step_index)}: {clean_step_name}" if clean_step_name else f" — Step {int(step_index)}"
+        heading = f"# Task: {slug}{step_suffix}"
+    else:
+        heading = f"# Task: {slug}"
+
+    sections = [heading]
+    if effective_instruction:
+        sections.append(effective_instruction)
     sections.append(
         "## Expected Deliverables\n"
         f"Deliverables are verified directly from the active workspace upon completion: `{deliverables_block}` "
@@ -252,20 +276,70 @@ def build_single_task_prompt(spec: Any) -> str:
     return "\n\n".join(sections) + "\n"
 
 
+def build_single_step_prompt(
+    *,
+    slug: str,
+    workdir: str,
+    deliverables_block: str,
+    step_index: int,
+    step_name: str = "",
+    instruction_text: str = "",
+    workdir_updated: bool = False,
+) -> str:
+    """Build the N=1 continuation prompt for Multi-step-SWE step k >= 2 (arm-identical, zero board copy)."""
+    clean_slug = (slug or "task").strip()
+    clean_workdir = (workdir or "/app").strip() or "/app"
+    clean_deliverables = (deliverables_block or clean_workdir).strip() or clean_workdir
+    clean_step_name = (step_name or "").strip()
+    heading = f"# Task: {clean_slug} — Step {int(step_index)}" + (
+        f": {clean_step_name}" if clean_step_name else ""
+    )
+
+    sections = [heading]
+    clean_instr = (instruction_text or "").strip()
+    if clean_instr:
+        sections.append(clean_instr)
+
+    carry_lines = [
+        f"Your active workspace (`{clean_workdir}`), version history, and session context carry forward from prior steps.",
+        f"Evaluation for this step uses your active workspace directly upon completion (expected deliverables: `{clean_deliverables}`).",
+    ]
+    if workdir_updated:
+        carry_lines.append("Additional starter files for this step have been added to your workspace.")
+    sections.append(" ".join(carry_lines))
+    return "\n\n".join(sections) + "\n"
+
+
 def build_free_collab_task_prompt(
     spec: Any,
     *,
     workers_count: int = 3,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
 ) -> str:
     """Build the N>1 free-collaboration task prompt (byte-for-byte identical across Git and PF)."""
     if int(workers_count) <= 1:
-        return build_single_task_prompt(spec)
-    slug, workdir, instruction, deliverables_block = _extract_spec_fields(spec)
+        return build_single_task_prompt(
+            spec,
+            step_index=step_index,
+            step_name=step_name,
+            instruction_text=instruction_text,
+        )
+    slug, workdir, spec_instruction, deliverables_block = _extract_spec_fields(spec)
     boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=workers_count)
+    effective_instruction = instruction_text.strip() if instruction_text is not None else spec_instruction
 
-    sections = [f"# Task: {slug}"]
-    if instruction:
-        sections.append(instruction)
+    if step_index is not None:
+        clean_step_name = (step_name or "").strip()
+        step_suffix = f" — Step {int(step_index)}: {clean_step_name}" if clean_step_name else f" — Step {int(step_index)}"
+        heading = f"# Task: {slug}{step_suffix}"
+    else:
+        heading = f"# Task: {slug}"
+
+    sections = [heading]
+    if effective_instruction:
+        sections.append(effective_instruction)
     sections.append(
         "## Expected Deliverables\n"
         f"Deliverables are verified from the confirmed shared trunk upon completion: `{deliverables_block}` "
@@ -286,6 +360,72 @@ def build_pinned_task_context(task_prompt: str) -> str:
     if cleaned.startswith(ORIGINAL_TASK_HEADER):
         return cleaned
     return f"{ORIGINAL_TASK_HEADER}\n\n{cleaned}"
+
+
+def build_pinned_step_context(
+    step_prompt: str,
+    *,
+    prior_steps: Sequence[tuple[int, str]] = (),
+) -> str:
+    """Pin ONLY the static active-step requirements plus already-disclosed prior step titles.
+
+    Callers should prefer `build_persistent_task_context()` so dynamic board snapshots
+    and one-shot step-transition notices can never enter the persistent block.
+    """
+    cleaned = (step_prompt or "").strip()
+    if not cleaned:
+        return ""
+    body = cleaned[len(ORIGINAL_TASK_HEADER) :].strip() if cleaned.startswith(ORIGINAL_TASK_HEADER) else cleaned
+    prior_labels: list[str] = []
+    for idx, name in prior_steps:
+        clean_name = str(name or "").strip()
+        label = f"Step {int(idx)}: {clean_name}" if clean_name else f"Step {int(idx)}"
+        prior_labels.append(label)
+    if prior_labels:
+        prior_line = "Previously disclosed steps: " + "; ".join(prior_labels) + "."
+        return f"{ORIGINAL_TASK_HEADER}\n\n{prior_line}\n\n{body}"
+    return f"{ORIGINAL_TASK_HEADER}\n\n{body}"
+
+
+def build_persistent_task_context(
+    spec: Any,
+    *,
+    workers_count: int = 3,
+    step_index: int | None = None,
+    step_name: str | None = None,
+    instruction_text: str | None = None,
+    prior_steps: Sequence[tuple[int, str]] = (),
+) -> str:
+    """Build the persistent `[Original Task Requirements]` block from structured revealed task inputs.
+
+    Generates strictly static, arm-identical content:
+    - Previously disclosed step titles (never future steps),
+    - Active step/task original title, verbatim instruction text, and expected deliverables,
+    - Static Level 1 peer collaboration boundary when `workers_count > 1` (direct delivery for N=1).
+
+    Dynamic collaboration state (live board status, notes, events, active review epochs) and
+    one-shot step-transition notices are intentionally excluded so they never persist across
+    steps or Tier-2 compactions.
+    """
+    static_prompt = (
+        build_single_task_prompt(
+            spec,
+            step_index=step_index,
+            step_name=step_name,
+            instruction_text=instruction_text,
+        )
+        if int(workers_count) <= 1
+        else build_free_collab_task_prompt(
+            spec,
+            workers_count=workers_count,
+            step_index=step_index,
+            step_name=step_name,
+            instruction_text=instruction_text,
+        )
+    )
+    if step_index is not None or prior_steps:
+        return build_pinned_step_context(static_prompt, prior_steps=prior_steps)
+    return build_pinned_task_context(static_prompt)
 
 
 def assemble_group_initial_messages(
@@ -313,11 +453,16 @@ def assemble_group_initial_messages(
 # ---------------------------------------------------------------------------
 
 
-def _format_board_status_block(board_snapshot: str) -> str:
+def build_live_board_state_block(board_snapshot: str) -> str:
+    """Format the dynamic current-collaboration-state block constructed from the live board."""
     clean = (board_snapshot or "").strip()
     if not clean:
         return ""
     return f"\n\nCurrent board status (`board status`):\n```text\n{clean}\n```"
+
+
+def _format_board_status_block(board_snapshot: str) -> str:
+    return build_live_board_state_block(board_snapshot)
 
 
 def _format_event_summary_line(ev: Mapping[str, Any]) -> str:
@@ -428,15 +573,30 @@ def build_free_collab_step_prompt(
     step_name: str = "",
     instruction_text: str = "",
     board_snapshot: str = "",
+    workdir_updated: bool = False,
+    unsynced_trunk_notice: bool = False,
 ) -> str:
-    """Build the sequential-step disclosure prompt for Multi-step-SWE continuous collaboration."""
+    """Build the one-shot sequential-step disclosure & transition prompt for Multi-step-SWE.
+
+    Sent once per member when entering `step_index`. Appends dynamic current-step board state
+    separately via `build_live_board_state_block()` and must NEVER be passed to
+    `build_pinned_step_context()`; use `build_persistent_task_context()` for the persistent block.
+    """
     heading = f"# Step {int(step_index)}" + (f": {step_name.strip()}" if step_name.strip() else "")
     sections = [heading]
     clean_instr = (instruction_text or "").strip()
     if clean_instr:
         sections.append(clean_instr)
-    sections.append(
+    carry_sentences = [
         "Previous readiness and acceptance states have been cleared for this step. "
         "Your workspace, version history, and session context carry forward from prior steps."
-    )
-    return "\n\n".join(sections) + _format_board_status_block(board_snapshot)
+    ]
+    if workdir_updated:
+        carry_sentences.append("Additional starter files for this step have been added to the shared trunk.")
+    if unsynced_trunk_notice:
+        carry_sentences.append(
+            "Your private workspace has local edits overlapping the updated trunk files, "
+            "so those files were not automatically merged into your view."
+        )
+    sections.append(" ".join(carry_sentences))
+    return "\n\n".join(sections) + build_live_board_state_block(board_snapshot)

@@ -22,11 +22,63 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pf_plugins.harbor.artifacts import (
+    compute_workspace_manifest_digest as _canonical_compute_manifest_digest,
+)
 from pf_runner.contracts import utc_now_iso
 from pf_runner.free_board import FinalizeGateResult
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeStepOverlayResult:
+    """Symmetric result of applying a Multi-step-SWE step's `workdir/` overlay to Git or PF runtime."""
+
+    step_index: int
+    step_name: str
+    applied: bool
+    applied_files: tuple[str, ...] = ()
+    overwritten_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    trunk_version_before: str | None = None
+    trunk_version_after: str | None = None
+    trunk_advanced: bool = False
+    synced_workers: tuple[str, ...] = ()
+    unsynced_workers: tuple[str, ...] = ()
+    status: str = ""
+    trunk_adopted: bool = False
+    member_sync: dict[str, dict[str, Any]] = field(default_factory=dict)
+    conflict_evidence: dict[str, str] = field(default_factory=dict)
+    system_injection: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "step_index": int(self.step_index),
+            "step_name": self.step_name,
+            "applied": bool(self.applied),
+            "applied_files": list(self.applied_files),
+            "overwritten_files": list(self.overwritten_files),
+            "skipped_files": list(self.skipped_files),
+            "trunk_version_before": self.trunk_version_before,
+            "trunk_version_after": self.trunk_version_after,
+            "trunk_advanced": bool(self.trunk_advanced),
+            "synced_workers": list(self.synced_workers),
+            "unsynced_workers": list(self.unsynced_workers),
+        }
+        if self.status:
+            out["status"] = self.status
+        if self.trunk_adopted:
+            out["trunk_adopted"] = True
+        if self.member_sync:
+            out["member_sync"] = {k: dict(v) for k, v in sorted(self.member_sync.items())}
+        if self.conflict_evidence:
+            out["conflict_evidence"] = dict(sorted(self.conflict_evidence.items()))
+        if self.system_injection:
+            out["system_injection"] = dict(self.system_injection)
+        return out
 
 
 class InFlightWriteTracker:
@@ -92,11 +144,25 @@ class InFlightWriteTracker:
 
         Returns `True` iff this completion drained the active-write set to 0.
         """
-        with self._lock:
+        with self._gate_cond:
             removed = self._active_writes.pop(op_id, None)
             if removed is None:
                 return False
-            return len(self._active_writes) == 0
+            drained = len(self._active_writes) == 0
+            if drained:
+                self._gate_cond.notify_all()
+            return drained
+
+    def wait_until_drained(self, timeout_sec: float = 5.0) -> bool:
+        """Wait until all already-admitted in-flight trunk writes finish (or timeout expires)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        with self._gate_cond:
+            while self._active_writes:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return False
+                self._gate_cond.wait(timeout=min(rem, 0.05))
+            return True
 
     def acquire_finalize_gate(
         self,
@@ -207,54 +273,13 @@ def ensure_tree_readable(root: Path) -> None:
 
 
 def compute_workspace_manifest_digest(export_root: Path) -> str | None:
-    """Compute a deterministic SHA-256 manifest digest over a materialized workspace directory."""
+    """Compute the unified canonical `pf.manifest.v1` SHA-256 digest over a materialized workspace directory."""
     if not export_root.is_dir():
         return None
-    manifest = hashlib.sha256()
     try:
-        entries: list[tuple[str, Path]] = []
-        for dirpath, dirnames, filenames in os.walk(export_root, followlinks=False):
-            dirnames.sort()
-            filenames.sort()
-            cur = Path(dirpath)
-            rel_dir = cur.relative_to(export_root).as_posix()
-            if rel_dir != ".":
-                entries.append((rel_dir + "/", cur))
-            for dname in list(dirnames):
-                dp = cur / dname
-                if dp.is_symlink():
-                    dirnames.remove(dname)
-                    rel = dp.relative_to(export_root).as_posix()
-                    entries.append((rel, dp))
-            for fname in filenames:
-                fp = cur / fname
-                rel = fp.relative_to(export_root).as_posix()
-                entries.append((rel, fp))
-        entries.sort(key=lambda item: item[0])
-        for rel, path in entries:
-            st = os.lstat(path)
-            if stat.S_ISLNK(st.st_mode):
-                target = os.readlink(path)
-                manifest.update(f"L\t{rel}\t{target}\n".encode("utf-8", errors="surrogateescape"))
-            elif stat.S_ISDIR(st.st_mode):
-                manifest.update(f"D\t{rel}\n".encode("utf-8", errors="surrogateescape"))
-            elif stat.S_ISREG(st.st_mode):
-                file_h = hashlib.sha256()
-                with path.open("rb") as fh:
-                    while True:
-                        chunk = fh.read(65536)
-                        if not chunk:
-                            break
-                        file_h.update(chunk)
-                mode = stat.S_IMODE(st.st_mode) & 0o111
-                manifest.update(
-                    f"F\t{rel}\t{mode:o}\t{st.st_size}\t{file_h.hexdigest()}\n".encode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                )
+        return _canonical_compute_manifest_digest(export_root)
     except OSError:
         return None
-    return f"sha256:{manifest.hexdigest()}"
 
 
 def _collect_manifest_entries(root: Path) -> dict[str, dict[str, Any]]:
@@ -262,22 +287,23 @@ def _collect_manifest_entries(root: Path) -> dict[str, dict[str, Any]]:
     entries: dict[str, dict[str, Any]] = {}
     if not root.is_dir():
         return entries
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    resolved = Path(root).resolve()
+    for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
         dirnames.sort()
         filenames.sort()
         cur = Path(dirpath)
-        rel_dir = cur.relative_to(root).as_posix()
+        rel_dir = cur.relative_to(resolved).as_posix()
         if rel_dir != ".":
             entries[rel_dir + "/"] = {"kind": "dir"}
         for dname in list(dirnames):
             dp = cur / dname
             if dp.is_symlink():
                 dirnames.remove(dname)
-                rel = dp.relative_to(root).as_posix()
+                rel = dp.relative_to(resolved).as_posix()
                 entries[rel] = {"kind": "symlink", "target": os.readlink(dp)}
         for fname in filenames:
             fp = cur / fname
-            rel = fp.relative_to(root).as_posix()
+            rel = fp.relative_to(resolved).as_posix()
             st = os.lstat(fp)
             if stat.S_ISLNK(st.st_mode):
                 entries[rel] = {"kind": "symlink", "target": os.readlink(fp)}

@@ -27,7 +27,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,8 +37,10 @@ from .contracts import Tier, format_version_handle, normalize_relpath, validate_
 from .policy import REPO_POLICY_RELPATH, PolicyEngine
 from .reconcile import (
     MergeInputsChanged,
+    Reconciliation,
     VersionSnapshot,
     _includes,
+    _is_dir_only_change,
     precompute_merges,
     reconcile,
     short_session_label,
@@ -439,6 +441,7 @@ def sync(
     resolved: Iterable[str] = (),
     cwd: str = ".",
     boundary: Any = None,
+    record_event: bool = True,
 ) -> SyncResult:
     """Pull latest trunk publications into `session`, silently 3-way merging non-overlapping Tier 1 drafts."""
     if ours and theirs:
@@ -492,41 +495,42 @@ def sync(
                 )
                 pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
                 to_basis = int(store.session(sid)["basis"])
-                event_state = (
-                    "conflict"
-                    if conflicts
-                    else ("noop" if head == old_basis and not pulled and not merged else "synced")
-                )
-                now_iso = _utc_now_iso()
-                store.db.execute(
-                    """
-                    INSERT INTO pf_sync_events(
-                        session_id, from_basis, to_basis,
-                        pulled_count, merged_count, conflict_count,
-                        state, created_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        sid,
-                        old_basis,
-                        to_basis,
-                        len(pulled),
-                        len(merged),
-                        len(conflicts),
-                        event_state,
-                        now_iso,
-                    ),
-                )
-                if conflicts:
-                    _record_conflict_event_in_tx(
-                        store,
-                        session_id=sid,
-                        op="sync",
-                        from_basis=old_basis,
-                        head_pub=head,
-                        conflicts=conflicts,
-                        created_at=now_iso,
+                if record_event:
+                    event_state = (
+                        "conflict"
+                        if conflicts
+                        else ("noop" if head == old_basis and not pulled and not merged else "synced")
                     )
+                    now_iso = _utc_now_iso()
+                    store.db.execute(
+                        """
+                        INSERT INTO pf_sync_events(
+                            session_id, from_basis, to_basis,
+                            pulled_count, merged_count, conflict_count,
+                            state, created_at
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid,
+                            old_basis,
+                            to_basis,
+                            len(pulled),
+                            len(merged),
+                            len(conflicts),
+                            event_state,
+                            now_iso,
+                        ),
+                    )
+                    if conflicts:
+                        _record_conflict_event_in_tx(
+                            store,
+                            session_id=sid,
+                            op="sync",
+                            from_basis=old_basis,
+                            head_pub=head,
+                            conflicts=conflicts,
+                            created_at=now_iso,
+                        )
                 return SyncResult(
                     state="conflict" if conflicts else "synced",
                     session_id=sid,
@@ -538,6 +542,192 @@ def sync(
                 )
         except MergeInputsChanged:
             continue
+
+
+class _OverlayConflictRollback(Exception):
+    """Internal control-flow signal to cleanly roll back an overlay sync transaction on conflict."""
+
+    def __init__(self, result: SyncResult) -> None:
+        super().__init__("overlay sync conflict rollback")
+        self.result = result
+
+
+def sync_session_overlay(
+    store: Store,
+    session: str,
+    *,
+    force_paths: Collection[str] = (),
+    boundary: Any = None,
+) -> SyncResult:
+    """Host-side session synchronization after a trunk overlay (never writes to `pf_sync_events`).
+
+    - When `force_paths` is empty (N=3 team mode): runs `reconcile(..., pull=True, publish=False)`
+      inside a transaction. If any conflict occurs, rolls back the transaction cleanly so the
+      worker's colliding private draft is untouched and returns `SyncResult(state="conflict", ...)`.
+      Otherwise commits while preserving all unrelated private drafts.
+    - When `force_paths` is non-empty (N=1 MT-01 overwrite semantics): updates `nodes` to the
+      trunk version for paths in `force_paths` (clearing `changes`/`pf_conflicts` ONLY for those
+      paths), pulls non-conflicting trunk updates, preserves all unrelated unpublished drafts,
+      and advances `sessions.basis = head`.
+    """
+    sid = validate_identifier(session, field_name="session")
+    store.session(sid)
+    freeze_boundary_if_possible(boundary)
+    force_keys = {
+        path_key(str(p))
+        for p in force_paths
+        if str(p).strip() and path_key(str(p)) != "/"
+    }
+
+    if not force_keys:
+        while True:
+            with store.read_transaction():
+                info = store.session(sid)
+                old_basis = int(info["basis"])
+                head = _public_head(store)
+                drafts, conflicts_before = _private_state(store, sid)
+                if head <= old_basis and not conflicts_before:
+                    return SyncResult(
+                        state="synced",
+                        session_id=sid,
+                        from_basis=old_basis,
+                        head=head,
+                    )
+                selected = {p for p in (drafts.keys() | conflicts_before.keys()) if p != "/"}
+                precomputed = precompute_merges(store, sid, head, selected)
+
+            try:
+                with store.transaction():
+                    if (
+                        _public_head(store) != head
+                        or int(store.session(sid)["basis"]) != old_basis
+                        or _private_state(store, sid) != (drafts, conflicts_before)
+                    ):
+                        continue
+                    raw_summary: dict[str, Any] = {}
+                    _, conflicts = reconcile(
+                        store,
+                        sid,
+                        head,
+                        selected,
+                        pull=True,
+                        merged_text=precomputed,
+                        publish=False,
+                        summary=raw_summary,
+                    )
+                    if conflicts:
+                        raise _OverlayConflictRollback(
+                            SyncResult(
+                                state="conflict",
+                                session_id=sid,
+                                from_basis=old_basis,
+                                head=head,
+                                pulled=(),
+                                merged=(),
+                                conflicts=tuple(conflicts),
+                            )
+                        )
+                    pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
+                    return SyncResult(
+                        state="synced",
+                        session_id=sid,
+                        from_basis=old_basis,
+                        head=head,
+                        pulled=pulled,
+                        merged=merged,
+                        conflicts=(),
+                    )
+            except _OverlayConflictRollback as rb:
+                return rb.result
+            except MergeInputsChanged:
+                continue
+
+    # Non-empty `force_paths`: N=1 MT-01 overwrite semantics preserving unrelated drafts.
+    with store.transaction():
+        old_basis = int(store.session(sid)["basis"])
+        head = _public_head(store)
+        state = Reconciliation(store, sid, head, op="sync")
+
+        force_ancestors: set[str] = set()
+        for fp in force_keys:
+            anc = parent_path(fp)
+            while anc is not None and anc != "/":
+                if anc in force_ancestors:
+                    break
+                pub_anc = state.public_version(anc)
+                if pub_anc.id is not None and stat.S_ISDIR(pub_anc.mode):
+                    force_ancestors.add(anc)
+                anc = parent_path(anc)
+
+        pulled_raw: dict[str, tuple[VersionSnapshot, VersionSnapshot]] = {}
+
+        # 1. Ensure ancestor directories for forced paths exist on the session view.
+        for anc in sorted(force_ancestors, key=lambda p: (p.count("/"), p)):
+            peer_anc = state.public_version(anc)
+            if peer_anc.id is None or not stat.S_ISDIR(peer_anc.mode):
+                continue
+            local_anc = state.local(anc)
+            if not stat.S_ISDIR(local_anc.mode) or local_anc.id != peer_anc.id:
+                state.set_node(anc, peer_anc)
+            store.db.execute("DELETE FROM changes WHERE session=? AND path=?", (sid, anc))
+            with suppress(sqlite3.OperationalError):
+                store.db.execute("DELETE FROM pf_conflicts WHERE session=? AND path=?", (sid, anc))
+
+        # 2. Force-update colliding paths in `force_keys` to trunk's overlaid version.
+        for fp in sorted(force_keys):
+            peer = state.public_version(fp)
+            if peer.id is None or not peer.mode:
+                continue
+            old_local = state.local(fp)
+            if stat.S_ISDIR(old_local.mode) and not stat.S_ISDIR(peer.mode):
+                raise IsADirectoryError(f"cannot overwrite directory with file/symlink: {fp!r}")
+            state.set_node(fp, peer)
+            store.db.execute("DELETE FROM changes WHERE session=? AND path=?", (sid, fp))
+            with suppress(sqlite3.OperationalError):
+                store.db.execute("DELETE FROM pf_conflicts WHERE session=? AND path=?", (sid, fp))
+            if peer.value != old_local.value and not _is_dir_only_change(old_local, peer):
+                pulled_raw[fp] = (old_local, peer)
+
+        # 3. Pull any remaining non-conflicting trunk updates while keeping unrelated drafts intact.
+        if head > old_basis:
+            drafts_now, conflicts_now = _private_state(store, sid)
+            advanced = store.db.execute(
+                "SELECT DISTINCT path FROM history WHERE publication>? AND publication<=?",
+                (old_basis, head),
+            ).fetchall()
+            for (raw_path,) in advanced:
+                path = str(raw_path)
+                if path == "/" or path in force_keys or path in force_ancestors:
+                    continue
+                if path in drafts_now or path in conflicts_now:
+                    continue
+                peer = state.public_version(path)
+                eff_mode = peer.mode if peer.mode else (stat.S_IFREG | 0o644)
+                if state.policy.is_shared(path, mode=eff_mode):
+                    continue
+                old_local = state.local(path)
+                state.set_node(path, peer)
+                if peer.value != old_local.value and not _is_dir_only_change(old_local, peer):
+                    pulled_raw[path] = (old_local, peer)
+
+        store.db.execute("UPDATE sessions SET basis=? WHERE id=?", (head, sid))
+        raw_summary = {
+            "pulled": [
+                {"path": p, "old": old, "peer": peer, "resolution": None}
+                for p, (old, peer) in sorted(pulled_raw.items())
+            ],
+            "merged": [],
+        }
+        pulled, merged = _summarize_reconcile(store, old_basis, head, raw_summary)
+        return SyncResult(
+            state="synced",
+            session_id=sid,
+            from_basis=old_basis,
+            head=head,
+            pulled=pulled,
+            merged=merged,
+            conflicts=(),
+        )
 
 
 def _resolve_trunk_policy_from_version(
