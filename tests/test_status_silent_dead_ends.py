@@ -100,7 +100,7 @@ def test_silent_discard_hidden_in_default_status_and_visible_in_all(tmp_path: Pa
         assert "RECENT DEAD-ENDS:" in r_all.stdout
         assert "d1 [w1] scratch/tmp.json" in r_all.stdout
         assert '"(silent discard)"' in r_all.stdout
-        assert "Run `pf show <dN>` to inspect a dead-end diff and failed output" in r_all.stdout
+        assert "Run `pf show <dN>` to inspect a discard and its author note" in r_all.stdout
 
         # `pf status --all --json`: includes the silent discard record.
         r_all_json = cli.dispatch(["status", "--all", "--json"])
@@ -134,7 +134,7 @@ def test_noted_dead_end_visible_in_both_default_and_all_status(tmp_path: Path) -
             assert resp.exit_code == 0
             assert "RECENT DEAD-ENDS:" in resp.stdout
             assert 'd1 [w1] src/app.py: "Zero division broke parser"' in resp.stdout
-            assert "Run `pf show <dN>` to inspect a dead-end diff and failed output" in resp.stdout
+            assert "Run `pf show <dN>` to inspect a discard and its author note" in resp.stdout
 
         for argv in (["status", "--json"], ["status", "--all", "--json"]):
             resp = cli.dispatch(argv)
@@ -234,7 +234,7 @@ def test_format_status_text_filters_silent_dead_ends_defensively_and_help_mentio
     assert "RECENT DEAD-ENDS (2):" in all_txt
     assert 'd2 [w1] scratch/out.json: "(silent discard)"' in all_txt
     assert 'd1 [w2] output/tmp.json exit=2: "(silent discard)"' in all_txt
-    assert "Run `pf show <dN>` to inspect a dead-end diff and failed output" in all_txt
+    assert "Run `pf show <dN>` to inspect a discard and its author note" in all_txt
 
     # `pf status --help` clearly documents what `--all` expands.
     store = _make_store(tmp_path, {"README.md": "hi\n"})

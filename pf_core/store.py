@@ -262,6 +262,7 @@ CREATE TABLE pf_dead_ends(
     base_pub INTEGER NOT NULL REFERENCES publications(id),
     target_paths TEXT NOT NULL DEFAULT '[]',
     touched_symbols TEXT NOT NULL DEFAULT '[]',
+    discarded_versions TEXT,
     last_failed_act_id TEXT,
     last_exit_code INTEGER,
     diff_blob_sha256 TEXT,
@@ -1105,6 +1106,7 @@ class Store:
             return
         self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column, col_type in (
+            ("pf_dead_ends", "discarded_versions", "TEXT"),
             ("activities", "trace_overhead_ms", "INTEGER"),
             ("activities", "read_evidence", "TEXT"),
             ("pf_activity_reads", "first_read_ns", "INTEGER"),

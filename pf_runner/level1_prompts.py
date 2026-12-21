@@ -88,6 +88,7 @@ def build_shared_collaboration_boundary(
     *,
     workdir: str = "/app",
     workers_count: int = 3,
+    max_note_chars: int = DEFAULT_BOARD_NOTE_MAX_CHARS,
 ) -> str:
     """Return the arm-identical collaboration/delivery boundary for N=1 or N>1 free-collab."""
     clean_workdir = (workdir or "/app").strip() or "/app"
@@ -104,7 +105,7 @@ def build_shared_collaboration_boundary(
         "Keep deliverables in the workspace. Team messages carry text only.\n\n"
         "- `board status` shows members, full notes, key events, and review state.\n"
         f'- `board note "<message>"` (or `board note -m "<message>"`) broadcasts a short text message '
-        f"(<= {DEFAULT_BOARD_NOTE_MAX_CHARS} chars; same limit for `-m`).\n"
+        f"(<= {max_note_chars} chars after trimming outer whitespace; same limit for `-m`).\n"
         '- `board wait [-m "<reason>"]` is a non-blocking state-transition command that returns immediately: '
         "if unread events exist, it returns them and keeps you `working`; otherwise it switches you to `waiting` "
         "and the host pauses your session until a new relevant event arrives (do not wrap with `timeout` or "
@@ -113,7 +114,7 @@ def build_shared_collaboration_boundary(
         "Only you can declare yourself ready.\n"
         '- `board wake <worker|all> -m "<reason>"` requests help or rework and revokes the current review.\n'
         "- Once all available peers are ready and writes have settled, one reviewer receives an epoch "
-        "and a read-only snapshot path. Review that snapshot as you see fit. "
+        "and a read-only snapshot path in a separate review input. Review that snapshot as you see fit. "
         '`board finalize --epoch <N> [-m "<summary>"]` confirms that exact snapshot. '
         "A new publication, membership change or step invalidates the previous epoch."
     )
@@ -141,7 +142,7 @@ def build_level1_workspace_reference(
                 "including uncommitted files; committing or pushing is optional.\n\n"
                 "- Inspect: `git status -sb`, `git diff` (unstaged), `git diff --cached` (staged), "
                 "`git diff <ref> -- <path>`.\n"
-                "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`.\n"
+                "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`. Compare commits with `git diff <ref> <ref> -- [paths...]`.\n"
                 '- Record: `git add <paths>` stages files. `git commit -m "<message>"` records the index. '
                 "`.gitignore` filters untracked paths.\n"
                 "- Restore: `git restore <paths>` restores working files from the index. "
@@ -158,7 +159,7 @@ def build_level1_workspace_reference(
             "`origin` does not host peers' private branches). Local commits stay private until pushed.\n\n"
             "- Inspect: `git status -sb`, `git diff` (unstaged), `git diff --cached` (staged), "
             "`git diff <ref> -- <path>`.\n"
-            "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`.\n"
+            "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`. Compare commits with `git diff <ref> <ref> -- [paths...]`.\n"
             '- Record: `git add <paths>` stages files. `git commit -m "<message>"` records the index. '
             "`.gitignore` filters untracked paths.\n"
             "- Restore: `git restore <paths>` restores working files from the index. "
@@ -181,38 +182,38 @@ def build_level1_workspace_reference(
     if is_single:
         return (
             "Workspace Tool Reference (PF)\n"
-            "Your workspace is mounted on ProvenanceFS with a private version history starting from the task seed. "
+            "ProvenanceFS starts at the task seed. "
             "Delivery uses your active workspace directly, including unpublished drafts; publishing is optional. "
-            "PF records file versions, traced shell activity, and supported test results. "
+            "PF tracks files, commands and supported tests. "
             "Checkpoints use `path@vN`; local drafts use `path@~N`.\n\n"
-            "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
-            "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
+            "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications: `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
+            "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
             '- Record: `pf publish [paths...] -m "<message>"` saves a local checkpoint.\n'
             "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
-            'Use `-m "<lesson>"` to record context. Remove throwaway temporary files with `rm`.\n'
+            'Use `-m "<lesson>"` to record context. Remove temporary files with `rm`.\n'
             "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
             "Stale means an upstream input changed; it does not imply failure or block publication.\n"
             "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
-            "`pf run --at-base -- <cmd>` runs against the session baseline in isolation "
+            "`pf run --at-base -- <cmd>` runs on an isolated baseline "
             "without changing drafts or refreshing current results.\n"
             "- Policy: root `pf.toml` configures `[scratch] ignore`, `[derived] include`, and `[tests] include`."
         )
     return (
         "Workspace Tool Reference (PF)\n"
         "Your private view is mounted on ProvenanceFS with a session baseline and a shared trunk. "
-        "Edits stay local until published. PF records file versions, traced shell activity, and supported test results. "
+        "Edits stay local until published. PF tracks files, commands and supported tests. "
         "Trunk versions use `path@vN`; private drafts use `path@~N`.\n\n"
-        "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
-        "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>`.\n"
+        "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications: `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
+        "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
         '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '
         "`pf sync` integrates trunk updates while preserving nonconflicting drafts.\n"
         "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
-        'An optional `-m "<lesson>"` can notify peers touching the same path. Remove throwaway temporary files '
+        'An optional `-m "<lesson>"` can notify peers touching the same path. Remove temporary files '
         'with `rm`. `pf note <path> "<text>"` attaches a per-file note.\n'
         "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
         "Stale means an upstream input changed; it does not imply failure or block publication.\n"
         "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
-        "`pf run --at-base -- <cmd>` runs against the session baseline in isolation "
+        "`pf run --at-base -- <cmd>` runs on an isolated baseline "
         "without changing drafts or refreshing current results.\n"
         "- Policy: root `pf.toml` configures `[scratch] ignore`, `[derived] include`, and `[tests] include`.\n"
         "- Conflicts: edit conflict markers and retry the operation. `pf sync --theirs <paths>` adopts trunk; "
@@ -314,6 +315,7 @@ def build_free_collab_task_prompt(
     spec: Any,
     *,
     workers_count: int = 3,
+    max_note_chars: int = DEFAULT_BOARD_NOTE_MAX_CHARS,
     step_index: int | None = None,
     step_name: str | None = None,
     instruction_text: str | None = None,
@@ -327,7 +329,7 @@ def build_free_collab_task_prompt(
             instruction_text=instruction_text,
         )
     slug, workdir, spec_instruction, deliverables_block = _extract_spec_fields(spec)
-    boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=workers_count)
+    boundary = build_shared_collaboration_boundary(workdir=workdir, workers_count=workers_count, max_note_chars=max_note_chars)
     effective_instruction = instruction_text.strip() if instruction_text is not None else spec_instruction
 
     if step_index is not None:

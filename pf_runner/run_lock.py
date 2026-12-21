@@ -268,20 +268,16 @@ def capture_step_watermarks(run_dir: Path | str, *, arm: Arm) -> dict[str, int]:
         return {"git_events_count": line_count}
 
     store_path = root / PF_STATE_DIRNAME / STORE_DB_FILENAME
-    marks: dict[str, int] = {
-        "publications_max_id": 0,
-        "pf_sync_events_max_id": 0,
-        "pf_conflict_events_max_id": 0,
-        "pf_dead_ends_max_id": 0,
-        "pf_notice_deliveries_max_id": 0,
-        "pf_stale_notice_events_max_id": 0,
-    }
+    # Only stable sequences consumed by step accounting. Never use rowid as a
+    # delivery cursor: VACUUM and table rebuilds may renumber all prior rows.
+    marks: dict[str, int] = {}
     if not store_path.is_file():
-        return marks
+        return {"store_unavailable": 1}
 
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(f"file:{store_path.resolve()}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("BEGIN")
         tables = {
             str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
@@ -290,19 +286,20 @@ def capture_step_watermarks(run_dir: Path | str, *, arm: Arm) -> dict[str, int]:
             ("pf_sync_events", "id", "pf_sync_events_max_id"),
             ("pf_conflict_events", "id", "pf_conflict_events_max_id"),
             ("pf_dead_ends", DEAD_END_SEQUENCE_SQL, "pf_dead_ends_max_id"),
-            # Deliveries are append-only with a composite primary key and no id column.
-            ("pf_notice_deliveries", "rowid", "pf_notice_deliveries_max_id"),
-            ("pf_stale_notice_events", "id", "pf_stale_notice_events_max_id"),
         )
         for tbl, sequence_expr, key in queries:
             if tbl not in tables:
+                marks[key] = -1  # absent on a legacy store
                 continue
-            with contextlib.suppress(sqlite3.Error):
+            try:
                 row = conn.execute(f"SELECT COALESCE(MAX({sequence_expr}), 0) FROM {tbl}").fetchone()
-                if row is not None and row[0] is not None:
-                    marks[key] = max(0, int(row[0]))
-    except sqlite3.Error:
-        pass
+                marks[key] = int(row[0])
+            except (sqlite3.Error, ValueError, TypeError) as exc:
+                marks[key] = -2
+                logger.warning("Warning: cannot capture %s: %s", key, exc)
+    except sqlite3.Error as exc:
+        logger.warning("Warning: cannot capture PF step watermarks: %s", exc)
+        marks["store_unavailable"] = 1
     finally:
         if conn is not None:
             with contextlib.suppress(sqlite3.Error):

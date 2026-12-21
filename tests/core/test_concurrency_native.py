@@ -6,7 +6,7 @@ Verifies all four acceptance scenarios end-to-end on Linux libfuse3 + Btrfs FICL
       "施工牌" notice (zero draft content leak);
   (b) W1 runs `pf publish solve.py -m "..."` -> W2 first read/write receives symbol-level update notice;
   (c) W1 breaks a function and runs `pf discard solve.py -m "Euler diverged"` -> W2 touches it, receives
-      1-line dead-end signpost, inspects diff + failed command output via `pf show d1`, then 3 consecutive
+      1-line dead-end signpost, inspects public note via `pf show d1`, then 3 consecutive
       trunk publishes auto-silence the old dead-end signpost;
   (d) Tier 1 non-overlapping 3-way auto-merge, overlapping local conflict slice (+ peer note & verification
       status), and Tier 2 `.npz` concurrent update conflict report (both sides' producer cmd/exit/timestamp)
@@ -300,9 +300,9 @@ def test_real_dual_fuse_concurrency_scenarios_abcd(
 
             r_show = _run_pf(pf_bin, rpc_sock, ["show", "d1"], cwd=mnt_w2, session_id="w2")
             assert r_show.returncode == 0
-            assert "EULER_EXPLODED" in r_show.stdout
-            assert "FAILED COMMAND:" in r_show.stdout
-            assert "DIFF:" in r_show.stdout
+            assert "EULER_EXPLODED" not in r_show.stdout
+            assert "FAILED COMMAND:" not in r_show.stdout
+            assert "DIFF:" not in r_show.stdout
 
             # ==============================================================
             # Scenario (d1): Tier 1 non-overlapping 3-way auto-merge!

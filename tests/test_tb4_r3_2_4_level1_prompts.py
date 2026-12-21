@@ -52,7 +52,6 @@ from pf_core.contracts import (
     PF_RPC_SOCK,
     PF_RPC_SOCK_ENV,
     PF_SESSION_ENV,
-    PF_TRACE_DIR,
     PF_WORKSPACE_ROOT_ENV,
 )
 from pf_core.mount import MountedSession, ensure_private_mount_parent, is_user_allow_other_enabled
@@ -1109,8 +1108,7 @@ def test_real_container_pf_level1_commands_and_at_base(tmp_path: Path) -> None:
     os.chmod(rpc_dir, 0o777)
     rpc_sock = rpc_dir / "pf.sock"
     trace_dir = tmp_path / "traces"
-    trace_dir.mkdir(mode=0o777)
-    os.chmod(trace_dir, 0o777)
+    trace_dir.mkdir(mode=0o700)
 
     mounted1 = MountedSession(
         store_db,
@@ -1156,8 +1154,8 @@ def test_real_container_pf_level1_commands_and_at_base(tmp_path: Path) -> None:
             trace_bin=str(NATIVE_BUILD_DIR / "pf-trace"),
             trace_dir=trace_dir,
         )
-        disp1 = _LockedDispatcher(PFCliDispatcher(runner1))
-        disp2 = _LockedDispatcher(PFCliDispatcher(runner2))
+        disp1 = _LockedDispatcher(PFCliDispatcher(runner1, client_workspace_root="/app"))
+        disp2 = _LockedDispatcher(PFCliDispatcher(runner2, client_workspace_root="/app"))
 
         rpc_srv = PFRpcServer(
             rpc_sock,
@@ -1185,8 +1183,6 @@ def test_real_container_pf_level1_commands_and_at_base(tmp_path: Path) -> None:
                 f"{bin_n1}:{CONTAINER_BIN_DIR}:ro",
                 "-v",
                 f"{rpc_dir}:{PF_RPC_DIR}",
-                "-v",
-                f"{trace_dir}:{PF_TRACE_DIR}",
                 "-e",
                 f"PATH={CONTAINER_BIN_DIR}:/bin:/usr/bin",
                 "-e",
@@ -1247,6 +1243,8 @@ echo "DRAFT_SURVIVED_SYNC=$(sh ./app.sh)"
 echo "===PF_DIFF_LOG_SHOW_CAT==="
 pf diff app.sh
 pf cat app.sh@v1
+pf cat --at 1 app.sh | grep "v1-seed"
+pf diff --from 1 --to 2 --name-only | grep -x peer.txt
 pf show app.sh@v1
 pf log
 pf log app.sh

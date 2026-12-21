@@ -546,7 +546,7 @@ def test_chown_container_paths_best_effort_and_teardown_hooks(tmp_path: Path) ->
     assert call_order[0].startswith("exec:chown -Rh ") and call_order[0].endswith(" /app")
     assert call_order[1] == "remove"
 
-    # Verify PFRuntime.stop_worker runs chown on PF_TRACE_DIR BEFORE container.remove(force=True) and mounted.stop().
+    # Verify PFRuntime.stop_worker runs chown on writable shared storage only BEFORE container.remove(force=True) and mounted.stop().
     pf_order: list[str] = []
     pf_ctr = MagicMock()
     pf_ctr.exec.side_effect = lambda cmd, **kw: (
@@ -580,7 +580,8 @@ def test_chown_container_paths_best_effort_and_teardown_hooks(tmp_path: Path) ->
     }
     pf_rt.stop_worker("w1")
     assert len(pf_order) == 3
-    assert pf_order[0].startswith("exec:chown -Rh ") and pf_order[0].endswith(f" {PF_TRACE_DIR} {PF_SHARED_DIR}")
+    assert pf_order[0].startswith("exec:chown -Rh ") and pf_order[0].endswith(f" {PF_SHARED_DIR}")
+    assert PF_TRACE_DIR not in pf_order[0]
     assert pf_order[1] == "remove"
     assert pf_order[2] == "unmount"
 
@@ -664,7 +665,8 @@ def test_pf_step_watermarks_partition_discards_across_resume(tmp_path: Path) -> 
         store.dispatch("w1", worker_id="w1")
         view = View(store, "w1")
         start = chain.ensure_watermarks_start(1, step_name="first", arm=Arm.PF)
-        assert start["pf_dead_ends_max_id"] == start["pf_notice_deliveries_max_id"] == 0
+        assert start["pf_dead_ends_max_id"] == 0
+        assert "pf_notice_deliveries_max_id" not in start
         for number in range(1, 12):
             fh = view.create("/draft.txt", 0o100644, 100)
             view.write(fh, b"draft", 0, 100)
@@ -683,7 +685,7 @@ def test_pf_step_watermarks_partition_discards_across_resume(tmp_path: Path) -> 
                 assert chain.ensure_watermarks_start(1, step_name="first", arm=Arm.PF) == start
                 end = chain.record_watermarks_end(1, step_name="first", arm=Arm.PF)
                 assert end["pf_dead_ends_max_id"] == 9
-                assert end["pf_notice_deliveries_max_id"] == 1
+                assert "pf_notice_deliveries_max_id" not in end
                 assert chain.ensure_watermarks_start(2, step_name="second", arm=Arm.PF) == end
 
     chain = ChainStateStore(tmp_path, total_steps=2, selected_steps=2, resume=True)

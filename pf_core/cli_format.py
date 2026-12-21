@@ -18,6 +18,7 @@ PF_CLI_VERSION = "0.2.0"
 
 DEFAULT_CMD_PREVIEW_CHARS = 120
 DEFAULT_DISPLAY_PATH_CHARS = 120
+DEFAULT_ACTIVITY_EDGES_LIMIT = 10
 DEFAULT_STATUS_DRAFTS_LIMIT = 8
 DEFAULT_STATUS_PEER_UPDATES_LIMIT = 5
 DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
@@ -377,7 +378,7 @@ def format_status_text(
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
             f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
-            f"| stale_tests: {stale_test_summary}"
+            f"| stale_tests: {stale_test_summary} | scope: local workspace"
         ),
     ]
     eff_shared = tuple(shared_patterns) if shared_patterns else tuple(getattr(report, "shared_patterns", ()) or ())
@@ -566,7 +567,7 @@ def format_status_text(
         hints.append("Run `pf impact <path>` to inspect downstream dependencies")
         hints.append("Rebuild stale artifacts or re-run stale tests directly to refresh lineage")
     if recent_de:
-        hints.append("Run `pf show <dN>` to inspect a dead-end diff and failed output")
+        hints.append("Run `pf show <dN>` to inspect a discard and its author note")
     if not _report_has_tracked_tests(report) and (
         visible_drafts or getattr(report, "recent_activities", ())
     ):
@@ -641,9 +642,9 @@ def format_check_text(report: Any) -> str:
                 if getattr(a, "ended_ns", -1) is None
                 else f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
             )
-            for a in report.recent_activities[:5]
+            for a in report.recent_activities
         ]
-        _append_section_lines(lines, "RECENT ACTIVITIES", act_items)
+        _append_section_lines(lines, "RECENT ACTIVITIES", act_items, limit=5, overflow_cmd="pf check --json")
     enclosing_act_id = getattr(report, "enclosing_in_flight_act_id", None) or getattr(
         getattr(report, "staleness", None), "enclosing_in_flight_act_id", None
     )
@@ -944,8 +945,6 @@ def format_discard_text(result: DiscardResult) -> str:
         _append_section_lines(lines, "REMOVED", [format_display_path(p) for p in result.removed_paths])
     if rec.touched_symbols:
         lines.append(f"symbols: {', '.join(rec.touched_symbols[:8])}")
-    if rec.last_failed_act_id:
-        lines.append(f"last_failed: {rec.last_failed_act_id} (exit={rec.last_exit_code})")
     if rec.note:
         lines.append(f'note: "{compact_text(rec.note, 200)}"')
     if not rec.note and result.removed_paths and not result.reverted_paths:
@@ -961,11 +960,9 @@ def format_discard_text(result: DiscardResult) -> str:
 def _format_dead_end_row(item: DeadEndSummary) -> str:
     rec = item.record
     syms = f" ({', '.join(rec.touched_symbols[:4])})" if rec.touched_symbols else ""
-    rc = f" exit={rec.last_exit_code}" if rec.last_exit_code is not None else ""
-    cmd = f" [{compact_text(item.failed_cmd, 60)}]" if item.failed_cmd else ""
     note = f'"{compact_text(rec.note, 140)}"' if rec.note else "(silent discard)"
     silenced = " [auto-silenced]" if item.auto_silenced else ""
-    return f"{rec.dead_end_id} [{item.author_label}, base #{rec.base_pub}]{syms}{rc}{cmd}: {note}{silenced}"
+    return f"{rec.dead_end_id} [{item.author_label}, base #{rec.base_pub}]{syms}: {note}{silenced}"
 
 
 def _format_compact_timestamp(iso_ts: Any) -> str:
@@ -1104,27 +1101,12 @@ def format_show_dead_end_text(detail: DeadEndDetail) -> str:
     silenced_label = "auto-silenced" if detail.auto_silenced else "active"
     lines.append(f"passive_status: {silenced_label} ({', '.join(adv_parts) if adv_parts else 'no paths'})")
 
-    if detail.failed_activity is not None:
-        fa = detail.failed_activity
-        lines.append(
-            f"FAILED COMMAND: {fa['act_id']} | exit={fa['exit_code']} | {fa['duration_ms']}ms | {fa['cmd']}"
-        )
-        if detail.failed_stdout.strip():
-            lines.append("FAILED STDOUT:")
-            for ln in detail.failed_stdout.rstrip("\n").splitlines():
-                lines.append(f"  {ln}")
-        if detail.failed_stderr.strip():
-            lines.append("FAILED STDERR:")
-            for ln in detail.failed_stderr.rstrip("\n").splitlines():
-                lines.append(f"  {ln}")
-    else:
-        lines.append("FAILED COMMAND: none")
-
-    lines.append("DIFF:")
-    if detail.diff_text.strip():
+    for item in detail.discarded:
+        readers = ", ".join(item["readers"]) or "none recorded"
+        lines.append(f"discarded: {item['ref']} | read by: {readers}")
+    if detail.diff_text:
+        lines.append("DIFF:")
         lines.append(detail.diff_text.rstrip("\n"))
-    else:
-        lines.append("  (empty diff)")
     return "\n".join(lines) + "\n"
 
 
@@ -1134,7 +1116,13 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
         f"activity: {act['act_id']} | session: {act['session_id']} | exit={act['exit_code']} | {act['duration_ms']}ms",
         f"cmd: {act['cmd']} (cwd={act['cwd']})",
     ]
-    _append_section_lines(lines, "READS", [r["handle"] for r in act.get("reads") or ()])
+    reads = act.get("reads") or ()
+    writes = act.get("writes") or ()
+    lines.append(f"scope: {len(reads)} reads, {len(writes)} writes")
+    expand = f"pf show {act['act_id']} --json"
+    _append_section_lines(
+        lines, "READS", [r["handle"] for r in reads], limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand
+    )
     if act.get("read_evidence") == "legacy_open":
         lines.append("read_evidence: legacy_open (recorded before read-syscall tracing; opens counted as reads)")
     observed = act.get("read_observations") or ()
@@ -1143,8 +1131,12 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
             lines,
             "NO READ EDGE",
             [f"{o.get('handle') or o['path']} ({o['kind']}{', partial' if o.get('partial') else ''})" for o in observed],
+            limit=DEFAULT_ACTIVITY_EDGES_LIMIT,
+            overflow_cmd=expand,
         )
-    _append_section_lines(lines, "WRITES", [w["handle"] for w in act.get("writes") or ()])
+    _append_section_lines(
+        lines, "WRITES", [w["handle"] for w in writes], limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand
+    )
     if data.get("stdout", "").strip():
         lines.append("STDOUT:")
         lines.append(data["stdout"].rstrip("\n"))
@@ -1174,6 +1166,8 @@ def format_show_version_text(data: dict[str, Any]) -> str:
         f"version: {data['handle']}{view_tag} | tier={data['tier']} | size={data['size']}B | sha256={data['sha256_short']}"
     ]
 
+    if data.get("state") in {"empty", "deleted", "metadata_only", "unavailable"}:
+        lines[0] += f" | state={data['state']}"
     head_meta_parts: list[str] = []
     if trunk_head_author:
         head_meta_parts.append(str(trunk_head_author))

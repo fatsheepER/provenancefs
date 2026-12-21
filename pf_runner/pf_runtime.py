@@ -78,6 +78,7 @@ from pf_core.queries import FileQueries
 from pf_core.rpc import PFRpcServer
 from pf_core.snapshot_view import MountedSnapshot
 from pf_core.store import Store, _clone_entry_reflink
+from pf_core.trace_stream import new_trace_channel
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.artifacts import (
@@ -407,9 +408,15 @@ def _detect_pf_subcommand(argv: Sequence[str]) -> tuple[str, bool, bool]:
         return "status", json_mode, False
     subcmd = tokens[i]
     is_help = False
-    for tok in tokens[i + 1 :]:
-        if tok == "--":
+    i += 1
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if tok == "--" or (subcmd == "run" and not tok.startswith("-")):
             break
+        if subcmd == "run" and tok in ("--timeout", "--at", "--cwd"):
+            i += 1
+            continue
         if tok in ("-h", "--help"):
             is_help = True
         elif tok == "--json":
@@ -869,6 +876,8 @@ def _prepare_pf_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
 
 def _pf_rpc_subcommand_label(argv: Sequence[str], subcmd: str, is_help: bool) -> str:
     """Return canonical subcommand label for host PF RPC execution evidence."""
+    if subcmd and is_help:
+        return f"{subcmd}:help"
     if subcmd:
         return subcmd
     if is_help:
@@ -1127,6 +1136,10 @@ class PFAnnotatedToolWorkspace:
         self._queries = FileQueries(store, session_id)
         self._call_ctx = call_ctx if call_ctx is not None else threading.local()
         self.identity = {**inner.identity, "arm": "pf", "pf_session_id": session_id}
+
+    def bind_notice_delivery(self, pending: list[dict[str, Any]]) -> Callable:
+        self._queries.pending_notices = pending
+        return self._queries.confirm_notices
 
     def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
         """Bind deterministic `(logical_id, call_id)` for anchoring `pf_notice_deliveries` and RPC evidence."""
@@ -2771,7 +2784,7 @@ class PFRuntime:
             worker_dir = self.run_dir / WORKERS_DIRNAME / worker_id
             trace_dir = worker_dir / "pf-trace"
             trace_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(trace_dir, 0o777 if self.effective_allow_other else 0o755)
+            trace_channel = new_trace_channel(trace_dir)
 
             ctl_sock, ctl_tmp_dir = _short_control_sock_path(
                 self.pf_state_dir / "sessions" / session_id / "mount-ctl.sock"
@@ -2812,7 +2825,7 @@ class PFRuntime:
                 MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                 MountSpec(source=str(self.pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
                 MountSpec(source=str(effective_board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
-                MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                MountSpec(source=str(trace_channel), target=PF_TRACE_DIR, read_only=True),
             ]
             if self.shared_dir_enabled:
                 extra_mount_list.append(
@@ -2944,6 +2957,7 @@ class PFRuntime:
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
@@ -2957,6 +2971,7 @@ class PFRuntime:
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
@@ -3001,6 +3016,7 @@ class PFRuntime:
                     trace_enabled=True,
                     host_trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     bash_timeout_sec=self.bash_timeout_sec,
                     fsop_timeout_sec=self.fsop_timeout_sec,
@@ -3050,9 +3066,9 @@ class PFRuntime:
                 if ctr is not None:
                     no_active_peers = len(self._workers) == 0
                     cleanup_paths = (
-                        (PF_TRACE_DIR, PF_SHARED_DIR)
+                        (PF_SHARED_DIR,)
                         if (self.shared_dir_enabled and no_active_peers)
-                        else (PF_TRACE_DIR,)
+                        else ()
                     )
                     _chown_container_paths_best_effort(
                         ctr,
@@ -3109,7 +3125,7 @@ class PFRuntime:
                 continue
             if handle.is_container_alive():
                 shared_enabled = getattr(self, "shared_dir_enabled", True)
-                stop_cleanup = (PF_TRACE_DIR, PF_SHARED_DIR) if shared_enabled else (PF_TRACE_DIR,)
+                stop_cleanup = (PF_SHARED_DIR,) if shared_enabled else ()
                 _chown_container_paths_best_effort(
                     handle.container,
                     stop_cleanup,
@@ -3149,13 +3165,13 @@ class PFRuntime:
             rpc_srv.unregister_session(handle.session_id)
 
         if not getattr(handle, "_container_stopped", False):
-            # Best-effort reclaim ownership of root-created trace and passthrough cache files before removing container.
+            # Best-effort reclaim ownership of root-created shared and passthrough cache files before removing container.
             # NEVER touch PF_SHARED_DIR while peer workers are still active (avoids permission race on shared DB/WAL).
             shared_enabled = getattr(self, "shared_dir_enabled", True)
             cleanup_paths = (
-                (PF_TRACE_DIR, PF_SHARED_DIR)
+                (PF_SHARED_DIR,)
                 if (shared_enabled and is_last_worker)
-                else (PF_TRACE_DIR,)
+                else ()
             )
             _chown_container_paths_best_effort(
                 handle.container,
@@ -3342,7 +3358,7 @@ class PFRuntime:
         shared_enabled_close = getattr(self, "shared_dir_enabled", True)
         for handle in handles:
             if not getattr(handle, "_container_stopped", False):
-                close_cleanup = (PF_TRACE_DIR, PF_SHARED_DIR) if shared_enabled_close else (PF_TRACE_DIR,)
+                close_cleanup = (PF_SHARED_DIR,) if shared_enabled_close else ()
                 _chown_container_paths_best_effort(
                     handle.container,
                     close_cleanup,

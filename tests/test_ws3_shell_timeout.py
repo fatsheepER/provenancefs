@@ -273,6 +273,7 @@ def test_ws3_container_workspace_timeout_selection_and_wall_clamping(
     cws._fsop_bin = "/e2e_workspace/bin/pf-fsop"
     cws._trace_bin = "/e2e_workspace/bin/pf-trace"
     cws._trace_enabled = trace_enabled
+    cws._trace_channel = None
     cws._host_trace_dir = tmp_path / "traces"
     cws._container_trace_dir = PF_TRACE_DIR
     cws._trace_skip_prefixes = ()

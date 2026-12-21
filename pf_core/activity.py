@@ -2116,7 +2116,12 @@ class ActivityRecorder:
             exec_units=exec_units,
             has_stdio_capture=has_stdio_capture,
         )
-        parsed_test = self.plugins.parse_test_activity(parse_ctx)
+        # Partial command output can include successful subtests before an interruption.
+        # Keep the raw evidence and file edges, but never promote a partial capture.
+        incomplete = parse_extra.get("cancelled") or (
+            getattr(observation, "truncated", False) or getattr(observation, "malformed_lines", 0)
+        )
+        parsed_test = None if incomplete else self.plugins.parse_test_activity(parse_ctx)
         test_input_rows: list[tuple[str, str, str, int]] = []
         if parsed_test is not None and parsed_test.cases:
             if resolved_read_targets and not parsed_test.resolved_reads:

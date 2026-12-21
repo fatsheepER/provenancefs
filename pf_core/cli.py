@@ -51,9 +51,10 @@ from .cli_format import (
 )
 from .contracts import RpcRequestFrame, RpcResponseFrame
 from .dead_ends import discard
+from .history import HistoryError
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC
 from .publication import normalize_workspace_path, publish, sync
-from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries
+from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries, parse_file_ref
 from .staleness import StalenessEngine
 
 VALID_COMMANDS = (
@@ -97,9 +98,9 @@ commands:
   discard [paths...] [-m] Revert drafts to baseline and record dead-end (dN)
   note <path> "<note>"    Attach an explicit per-file note for peer sessions
   log [path] [--dead-ends] Show recent trunk publications or a file's version chain
-  show <dN|aN|path@vN>    Show full dead-end diff + failed output, activity, or version
-  diff [paths...|vA vB]   Show draft diff or compare two versions
-  cat <path>[@vN]         Print raw contents of a file version
+  show <dN|aN|path@vN>    Show discard, activity, or file version
+  diff [paths...|vA vB]   Drafts, versions or --from PUB --to PUB [--name-only]
+  cat [--at PUB] <path>   Raw bytes (path@vN for a file version), errors on stderr
   impact [paths...]       Show artifacts, commands, and tests affected by paths
   check [paths...]        Non-blocking freshness & activity health summary
   run [opts] [--] <cmd>   Track explicit check (--check) or run at baseline (--at-base / --at PUB); normal bash is already traced
@@ -158,19 +159,22 @@ _SUB_HELP: dict[str, str] = {
     ),
     "show": (
         "usage: pf show <dN | aN | path@vN> [--json]\n"
-        "Inspect a dead-end record (full diff + failed command output), activity, or file version.\n"
+        "Inspect a dead-end record (author note and own diff), activity, or file version.\n"
         "Use 'pf cat <path>[@vN]' for raw file contents without metadata headers.\n"
         "flags: --json, --help\n"
     ),
     "diff": (
         "usage: pf diff [paths... | vA vB] [--stat] [--json]\n"
         "Show unified diff of current drafts or compare two file versions.\n"
-        "flags: --stat, --json, --help\n"
+        "       pf diff --from PUB --to PUB [paths...] [--name-only]\n"
+        "Use literal:PATH for a literal version suffix, including in publication paths.\n"
+        "flags: --stat, --from, --to, --name-only, --json, --help\n"
     ),
     "cat": (
         "usage: pf cat <path>[@vN] [--json]\n"
-        "Print the contents of a file or historical version.\n"
-        "flags: --json, --help\n"
+        "       pf cat --at PUB <path> [--json]\n"
+        "Raw file bytes only. Check exit status (errors on stderr). Use literal:PATH for literal suffixes.\n"
+        "flags: --at, --json, --help\n"
     ),
     "impact": (
         "usage: pf impact [--json] [paths...]\n"
@@ -232,7 +236,9 @@ def _resolves_to_workspace_root(
     workspace_root: str | None = None,
 ) -> bool:
     """Return True iff `raw_path` (without `@vN`) resolves to the workspace root."""
-    text = raw_path.strip()
+    text = raw_path
+    if rel_cwd is None and not text.startswith("/"):
+        raise HistoryError("outside_workspace", "Relative path outside workspace", "Use pf --cwd . or an absolute workspace path.")
     if not text or "\x00" in text:
         return False
     if text.startswith("/"):
@@ -333,7 +339,11 @@ def _usage_hint(msg: str, hint: str, *, json_mode: bool) -> RpcResponseFrame:
 
 
 def _subcmd_usage(subcmd: str, msg: str, *, json_mode: bool) -> RpcResponseFrame:
-    return _usage(msg, _compact_subcmd_usage(subcmd), json_mode=json_mode)
+    result = _usage(msg, _compact_subcmd_usage(subcmd), json_mode=json_mode)
+    if json_mode and subcmd in {"cat", "diff", "log", "show"}:
+        error = dict(json.loads(result.stdout), error_code="usage", complete=False)
+        return RpcResponseFrame(exit_code=2, stdout=json.dumps(error) + "\n")
+    return result
 
 
 def _unknown_command_error(subcmd: str, *, json_mode: bool) -> RpcResponseFrame:
@@ -370,8 +380,11 @@ class PFCliDispatcher:
         runner: Any,
         *,
         on_policy_published: Callable[[], None] | None = None,
+        client_workspace_root: str | None = None,
     ) -> None:
         self.runner = runner
+        # A host-executed validator and a container client may name the same mount differently.
+        self.client_workspace_root = client_workspace_root or getattr(runner, "workspace_root", "/")
         self._on_policy_published = on_policy_published
 
     @property
@@ -388,6 +401,22 @@ class PFCliDispatcher:
 
     def _queries(self) -> FileQueries:
         return FileQueries(self.store, self.session)
+
+    def _mutation_state(self) -> dict[str, Any]:
+        """Observe the resulting session without recomputing the dependency graph."""
+        with self.store.read_transaction():
+            row = self.store.db.execute(
+                """SELECT basis, (SELECT max(id) FROM publications),
+                          (SELECT count(*) FROM changes WHERE session=s.id),
+                          (SELECT count(*) FROM pf_conflicts WHERE session=s.id)
+                   FROM sessions s WHERE id=?""", (self.session,),
+            ).fetchone()
+            return dict(basis=row[0], head=row[1], drafts=row[2], conflicts=row[3])
+
+    def _mutation_text(self, text: str) -> str:
+        return text + "local: basis #{basis}, head #{head}, drafts {drafts}, conflicts {conflicts}\n".format(
+            **self._mutation_state()
+        )
 
     def _policy_warning(self) -> str | None:
         validator = getattr(self.store, "validate_repo_policy", None)
@@ -510,6 +539,8 @@ class PFCliDispatcher:
             subcmd = tokens[i]
             rest = tokens[i + 1 :]
 
+        if subcmd in {"cat", "diff", "show", "log"}:
+            json_mode |= _has_json_flag_before_dd(rest)
         if subcmd == "help":
             return self._handle_help(rest, json_mode=json_mode)
 
@@ -517,8 +548,23 @@ class PFCliDispatcher:
             rel_cwd = (
                 _relative_cwd(cwd_override)
                 if cwd_override is not None
-                else _cwd_relative_to_root(cwd, self.runner.workspace_root)
+                else _cwd_relative_to_root(cwd, self.client_workspace_root)
             )
+            if subcmd in {"cat", "diff", "log", "show"} and cwd_override is None:
+                root = PurePosixPath(self.client_workspace_root)
+                outside = bool(cwd) and os.fspath(cwd).startswith("/") and not PurePosixPath(posixpath.normpath(cwd)).is_relative_to(root)
+                # Convert only complete absolute workspace paths, never a common string prefix.
+                for index, token in enumerate(rest):
+                    path = token.removeprefix("literal:")
+                    if not path.startswith("/"):
+                        continue
+                    absolute = PurePosixPath(path)
+                    if absolute.is_relative_to(root):
+                        rest[index] = token[:-len(path)] + "/" + str(absolute.relative_to(root))
+                    elif outside:
+                        raise HistoryError("outside_workspace", "Path outside workspace", f"Use a path under {root}.")
+                if outside:
+                    rel_cwd = None
             if subcmd == "status":
                 return self._handle_status(rest, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "publish":
@@ -534,9 +580,12 @@ class PFCliDispatcher:
             if subcmd == "show":
                 return self._handle_show(rest, rel_cwd=rel_cwd, json_mode=json_mode)
             if subcmd == "diff":
-                return self._handle_diff(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_history("diff", rest, rel_cwd=rel_cwd, json_mode=json_mode)
             if subcmd == "cat":
-                return self._handle_cat(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                frame = self._handle_history("cat", rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                if frame.exit_code and not json_mode:
+                    return RpcResponseFrame(exit_code=frame.exit_code, stderr=frame.stdout)
+                return frame
             if subcmd == "impact":
                 return self._handle_impact(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "check":
@@ -552,7 +601,17 @@ class PFCliDispatcher:
             eff_json = json_mode or _has_json_flag_before_dd(rest)
             return _unknown_command_error(subcmd, json_mode=eff_json)
         except (ValueError, FileNotFoundError, OSError) as exc:
-            return RpcResponseFrame(exit_code=1, stdout=format_cli_error(str(exc), json_mode=json_mode))
+            code = exc.code if isinstance(exc, HistoryError) else "invalid_path"
+            hint = exc.hint if isinstance(exc, HistoryError) else None
+            error = format_cli_error(str(exc), hint=hint, json_mode=json_mode)
+            if subcmd in {"cat", "diff", "log", "show"}:
+                if json_mode:
+                    error = json.dumps({**json.loads(error), "error_code": code, "complete": False}) + "\n"
+                else:
+                    error = f"code: {code}\n" + error
+                    if subcmd == "cat":
+                        return RpcResponseFrame(exit_code=1, stderr=error)
+            return RpcResponseFrame(exit_code=1, stdout=error)
 
     def dispatch_request(
         self,
@@ -728,7 +787,7 @@ class PFCliDispatcher:
             return _subcmd_usage("publish", "-m/--message is required for `publish`", json_mode=json_mode)
 
         scope_paths = _normalize_workspace_scope_paths(
-            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+            paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         res = publish(
             self.store,
@@ -770,13 +829,14 @@ class PFCliDispatcher:
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
+            payload["local"] = self._mutation_state()
             if res.state == "published":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
                 payload["stale_tests"] = [t.to_dict() for t in stale_tests]
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=format_publish_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests),
+            stdout=self._mutation_text(format_publish_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests)),
         )
 
     def _handle_sync(
@@ -834,7 +894,7 @@ class PFCliDispatcher:
             )
 
         scope_paths = _normalize_workspace_scope_paths(
-            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+            paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         res = sync(
             self.store,
@@ -871,13 +931,14 @@ class PFCliDispatcher:
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
+            payload["local"] = self._mutation_state()
             if res.state == "synced":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
                 payload["stale_tests"] = [t.to_dict() for t in stale_tests]
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=format_sync_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests),
+            stdout=self._mutation_text(format_sync_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests)),
         )
 
     def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
@@ -911,7 +972,7 @@ class PFCliDispatcher:
                 i += 1
 
         scope_paths = _normalize_workspace_scope_paths(
-            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+            paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         res = discard(
             self.store,
@@ -922,8 +983,9 @@ class PFCliDispatcher:
             boundary=self.boundary,
         )
         if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_discard_text(res))
+            payload = {**res.to_dict(), "local": self._mutation_state()}
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+        return RpcResponseFrame(exit_code=0, stdout=self._mutation_text(format_discard_text(res)))
 
     def _handle_note(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
         msg_flag: str | None = None
@@ -1015,7 +1077,7 @@ class PFCliDispatcher:
             return _subcmd_usage("log", "log accepts at most one <path>[@vN] argument", json_mode=json_mode)
 
         if not pos or _resolves_to_workspace_root(
-            pos[0], rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+            pos[0], rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         ):
             trunk_res = self._queries().trunk_log(
                 dead_ends=dead_ends,
@@ -1066,64 +1128,94 @@ class PFCliDispatcher:
             return RpcResponseFrame(exit_code=0, stdout=format_show_activity_text(payload))
         return RpcResponseFrame(exit_code=0, stdout=format_show_version_text(payload))
 
-    def _handle_diff(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
-        stat_only = False
+    def _handle_history(self, cmd: str, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
         pos: list[str] = []
-        end_opts = False
-        for tok in rest:
-            if not end_opts and tok == "--":
-                end_opts = True
+        flags: set[str] = set()
+        pubs: dict[str, int] = {}
+        args = iter(rest)
+        for tok in args:
+            if tok == "--":
+                pos.extend(args)
+                break
+            if tok in ("-h", "--help"):
+                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP[cmd])
+            if tok == "--json":
                 continue
-            if not end_opts and tok.startswith("-"):
-                if tok in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["diff"])
-                if tok == "--json":
-                    json_mode = True
-                    continue
-                if tok == "--stat":
-                    stat_only = True
-                    continue
-                return _subcmd_usage("diff", f"unknown flag {tok!r} for `diff`", json_mode=json_mode)
-            pos.append(tok)
+            key, sep, value = tok.partition("=")
+            if key in ({"--at"} if cmd == "cat" else {"--from", "--to"}):
+                raw = value if sep else next(args, "")
+                if key in pubs or not raw.isascii() or not raw.isdigit() or len(raw) > 19 or int(raw) < 1:
+                    return _subcmd_usage(cmd, f"{key} requires one positive publication number", json_mode=json_mode)
+                pubs[key] = int(raw)
+            elif cmd == "diff" and tok in ("--stat", "--name-only"):
+                flags.add(tok)
+            elif tok.startswith("-"):
+                return _subcmd_usage(cmd, f"unknown flag {tok!r} for `{cmd}`", json_mode=json_mode)
+            else:
+                pos.append(tok)
 
         q = self._queries()
-        if len(pos) == 2 and ("@v" in pos[0] or "@v" in pos[1] or "@~" in pos[0] or "@~" in pos[1]):
-            res = q.diff_versions(pos[0], pos[1], stat_only=stat_only, cwd=rel_cwd)
-            if json_mode:
-                return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
-            return RpcResponseFrame(exit_code=0, stdout=format_diff_versions_text(res, stat_only=stat_only))
+        if cmd == "cat":
+            if len(pos) != 1:
+                return _subcmd_usage("cat", "cat requires exactly one <path>[@vN] argument", json_mode=json_mode)
+            handle, content = q.read_file(pos[0], cwd=rel_cwd, at=pubs.get("--at"))
+            data = content.require_bytes(handle)
+            raw = RpcResponseFrame.from_raw_bytes(exit_code=0, stdout=data)
+            if not json_mode:
+                return raw
+            result = dict(
+                ref=pos[0],
+                handle=handle,
+                state=content.state,
+                complete=True,
+                publication=pubs.get("--at"),
+                size=len(data),
+            )
+            if raw.stdout_b64 is None:
+                result["content"] = raw.stdout
+            else:
+                result["content_b64"] = raw.stdout_b64
+            return RpcResponseFrame(exit_code=0, stdout=json.dumps(result, ensure_ascii=False) + "\n")
 
-        scope_paths = _normalize_workspace_scope_paths(
-            pos, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
-        )
-        res = q.diff_drafts(scope_paths, stat_only=stat_only, cwd=rel_cwd)
+        stat_only = bool(flags)
+        names = "--name-only" in flags
+        if pubs:
+            if len(pubs) != 2:
+                return _subcmd_usage("diff", "Use both --from PUB and --to PUB", json_mode=json_mode)
+            result = q.diff_publications(pubs["--from"], pubs["--to"], pos, cwd=rel_cwd, stat_only=stat_only)
+            changes = [item for item in result["items"] if item["action"] != "unchanged"]
+            if not result["complete"] and not json_mode:
+                raise HistoryError("incomplete", "Unknown comparison input", "Use --json for per-path states.")
+            rendered = (
+                "\n".join(
+                    f"{i['path']} ({i['action']}, {i.get('delta', 'unknown')})\n{i.get('diff', '')}".rstrip()
+                    for i in changes
+                )
+                or "diff: 0 publication changes"
+            )
+            rendered += "\n"
+        elif len(pos) == 2 and any(parse_file_ref(r, cwd=rel_cwd)[1] is not None for r in pos):
+            with q.store.read_transaction():
+                result = q.diff_versions(*pos, stat_only=stat_only, cwd=rel_cwd)
+            if names:
+                return _subcmd_usage(cmd, "--name-only requires drafts or publications", json_mode=json_mode)
+            rendered = format_diff_versions_text(result, stat_only=stat_only)
+        else:
+            if any(parse_file_ref(r, cwd=rel_cwd)[1] is not None for r in pos if r not in (".", "/", "..", "./")):
+                return _subcmd_usage(cmd, "Compare exactly two file references", json_mode=json_mode)
+            scope_paths = _normalize_workspace_scope_paths(
+                [r.removeprefix("literal:") for r in pos], rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
+            )
+            result = q.diff_drafts(scope_paths, stat_only=stat_only, cwd=rel_cwd)
+            changes = result["changes"]
+            rendered = format_diff_drafts_text(result, stat_only=stat_only)
+        if names:
+            paths = [item["path"] for item in changes]
+            result["paths"] = paths
+            rendered = "".join(path + "\n" for path in paths)
         if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_diff_drafts_text(res, stat_only=stat_only))
-
-    def _handle_cat(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
-        pos: list[str] = []
-        end_opts = False
-        for tok in rest:
-            if not end_opts and tok == "--":
-                end_opts = True
-                continue
-            if not end_opts and tok.startswith("-"):
-                if tok in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["cat"])
-                if tok == "--json":
-                    json_mode = True
-                    continue
-                return _subcmd_usage("cat", f"unknown flag {tok!r} for `cat`", json_mode=json_mode)
-            pos.append(tok)
-
-        if len(pos) != 1:
-            return _subcmd_usage("cat", "cat requires exactly one <path>[@vN] argument", json_mode=json_mode)
-
-        content = self._queries().cat(pos[0], cwd=rel_cwd)
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps({"ref": pos[0], "content": content}, ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=content)
+            rendered = json.dumps(result, ensure_ascii=False) + "\n"
+        return RpcResponseFrame(exit_code=0 if result.get("complete", True) else 1, stdout=rendered)
 
     def _handle_impact(
         self,
@@ -1149,7 +1241,7 @@ class PFCliDispatcher:
             paths.append(tok)
 
         scope_paths = _normalize_workspace_scope_paths(
-            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+            paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         report = self.runner.impact(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
         self._record_stale_notice(
@@ -1186,7 +1278,7 @@ class PFCliDispatcher:
             paths.append(tok)
 
         scope_paths = _normalize_workspace_scope_paths(
-            paths, rel_cwd=rel_cwd, workspace_root=self.runner.workspace_root
+            paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         report = self.runner.check(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
         self._record_stale_notice(

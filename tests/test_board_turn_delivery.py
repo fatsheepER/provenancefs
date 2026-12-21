@@ -171,8 +171,9 @@ def test_live_turns(tmp_path, arm):
                     running.set()
                     return _tool_call_msg("long", "sleep 2; echo finished")
                 if n == 2:
-                    return _tool_call_msg("ready1", "board ready")
+                    return _tool_call_msg("ready1", "board ready >/dev/null; false" if arm == Arm.PF else "board ready | tail -1")
                 if n == 3:
+                    assert "Read-only review:" in body
                     return _tool_call_msg("finish", "board finalize --epoch 1 -m reviewed")
             if w == "w2":
                 if n == 1:

@@ -25,6 +25,7 @@ import json
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -603,15 +604,20 @@ _MORE_UPDATES = "More team updates pending."
 _TEAM_BYTES = 8192
 
 
+def _quote_team_value(value: str) -> str:
+    """Keep a complete message on one transport line without folding whitespace."""
+    quoted = json.dumps(value, ensure_ascii=False)
+    for ch in ("\u0085", "\u2028", "\u2029"):
+        quoted = quoted.replace(ch, json.dumps(ch)[1:-1])
+    return quoted
+
+
 def _team_line(item: TeamUpdate) -> str:
     prefix = f"[{item.seq}] {item.sender}"
     if item.truncated:
         return f"{prefix} truncated. Read with board status --since {item.seq - 1} --full."
     if item.kind == FreeBoardEventAction.NOTE:
-        quoted = json.dumps(item.value, ensure_ascii=False)
-        for ch in ("\u0085", "\u2028", "\u2029"):
-            quoted = quoted.replace(ch, json.dumps(ch)[1:-1])
-        return f"{prefix} note {quoted}"
+        return f"{prefix} note {_quote_team_value(item.value)}"
     version = item.value if item.value.startswith("pub:") else item.value[:7]
     return f"{prefix} published trunk {version}"
 
@@ -909,6 +915,16 @@ class FreeCollabBoardService:
                 self._ensure_meta("schema_version", BOARD_SCHEMA_VERSION_V2)
                 self._ensure_meta("protocol_mode", str(BoardProtocol.FREE_COLLAB))
                 self._ensure_meta("run_id", run_id)
+                if run_id and not self._get_meta("run_id"):
+                    # A legacy standalone board can be unnamed. Bind it exactly once and
+                    # require fresh delivery. Never relabel finalized epochs or a named run.
+                    self._set_meta("run_id", run_id)
+                    self._conn.execute(
+                        "UPDATE acceptance_epochs SET run_id=?, prompt_persisted=0 "
+                        "WHERE status='active' AND run_id=''", (run_id,),
+                    )
+                    self._set_meta("review_generation", uuid.uuid4().hex)
+                    self._set_meta("review_receipt", "")
                 self._ensure_meta("global_phase", str(BoardGlobalPhase.RUNNING))
                 self._ensure_meta("step_index", str(step_index))
                 self._ensure_meta("step_name", step_name)
@@ -926,6 +942,10 @@ class FreeCollabBoardService:
                 self._ensure_meta("finalized_trunk_version", "")
                 self._ensure_meta("finalize_summary", "")
                 self._ensure_meta("acceptance_members", "[]")
+                # Old stdout-based acknowledgements cannot authorize a live view.
+                if not self._get_meta("review_generation"):
+                    self._conn.execute("UPDATE acceptance_epochs SET prompt_persisted=0 WHERE status='active'")
+                    self._set_meta("review_generation", uuid.uuid4().hex)
                 self._ensure_meta("review_dir", "")
                 self._ensure_meta("review_manifest_digest", "")
                 self._ensure_meta("export_state", "")
@@ -1292,7 +1312,7 @@ class FreeCollabBoardService:
             self._conn.execute(
                 """
                 UPDATE acceptance_epochs
-                SET status = 'revoked', revoked_reason = ?, updated_at = ?
+                SET status = 'revoked', prompt_persisted = 0, revoked_reason = ?, updated_at = ?
                 WHERE epoch = ? AND status = 'active'
                 """,
                 (reason, now, old_epoch),
@@ -1514,6 +1534,10 @@ class FreeCollabBoardService:
         with self._lock:
             row = self._conn.execute("SELECT * FROM acceptance_epochs WHERE epoch = ?", (epoch,)).fetchone()
             return _row_to_epoch(row) if row is not None else None
+
+    def current_step_index(self) -> int:
+        with self._lock:
+            return int(self._get_meta("step_index") or "1")
 
     def get_step_start_seq(self) -> int:
         """Return the `STEP_OPENED` event seq for the active step (`0` for step 1)."""
@@ -1923,12 +1947,14 @@ class FreeCollabBoardService:
                 self._conn.execute(
                     """
                     UPDATE acceptance_epochs
-                    SET review_dir = ?, review_manifest_digest = ?, review_ready = 1, updated_at = ?
+                    SET review_dir = ?, review_manifest_digest = ?, review_ready = 1, prompt_persisted = 0, updated_at = ?
                     WHERE epoch = ?
                     """,
                     (review_dir, manifest_digest, now, epoch),
                 )
                 if int(self._get_meta("acceptance_epoch") or "0") == epoch:
+                    self._set_meta("review_generation", uuid.uuid4().hex)
+                    self._set_meta("review_receipt", "")
                     self._set_meta("review_dir", review_dir)
                     self._set_meta("review_manifest_digest", manifest_digest)
                 self._conn.execute("COMMIT")
@@ -1973,7 +1999,7 @@ class FreeCollabBoardService:
         ep = self.get_acceptance_epoch(epoch)
         if ep is None or ep.status != "active":
             return None
-        if ep.review_ready and ep.review_dir:
+        if ep.review_ready and ep.review_dir and ep.review_manifest_digest:
             if self._verify_review_view_fn is None:
                 return ep
             ok, _ = self._verify_review_view_fn(ep.epoch, ep.review_manifest_digest)
@@ -1981,8 +2007,39 @@ class FreeCollabBoardService:
                 return ep
         return self._prepare_review_view_for_epoch(ep)
 
-    def mark_review_prompt_persisted(self, epoch: int) -> AcceptanceEpochRecord:
-        """Record that the verifier's review prompt referencing `review_dir` & `epoch` is durable."""
+    def review_reference(self, worker: str, step: int, run: str) -> dict[str, Any] | None:
+        """Select a single immutable view for the designated verifier only."""
+        with self._lock:
+            if self._get_meta("verifier_id") != worker or self._get_meta("run_id") != run:
+                return None
+            ep = self.get_acceptance_epoch(int(self._get_meta("acceptance_epoch")))
+            if not (
+                ep
+                and ep.status == "active"
+                and ep.step_index == step
+                and ep.run_id == run
+                and ep.verifier_id == worker
+                and ep.review_ready
+                and not ep.prompt_persisted
+                and ep.review_dir
+                and ep.review_manifest_digest
+            ):
+                return None
+            return dict(
+                run=run,
+                step=step,
+                verifier=worker,
+                epoch=ep.epoch,
+                trunk=ep.bound_trunk_version,
+                path=ep.review_dir,
+                manifest=ep.review_manifest_digest,
+                generation=self._get_meta("review_generation"),
+            )
+
+    def mark_review_prompt_persisted(
+        self, epoch: int, *, reference: dict[str, Any], request_id: str
+    ) -> AcceptanceEpochRecord:
+        """Commit host delivery evidence only while the exact view remains active."""
         with self._cond:
             self._begin_immediate()
             try:
@@ -1997,6 +2054,15 @@ class FreeCollabBoardService:
                         code="unknown_acceptance_epoch",
                         exit_code=1,
                     )
+                ep = _row_to_epoch(row)
+                if ep.status != "active" or ep.prompt_persisted:
+                    self._conn.execute("ROLLBACK")
+                    return ep
+                current = self.review_reference(ep.verifier_id, ep.step_index, ep.run_id)
+                if not current or not request_id or reference != current:
+                    self._conn.execute("ROLLBACK")
+                    return ep
+                self._set_meta("review_receipt", json.dumps(dict(request=request_id, view=current)))
                 self._conn.execute(
                     "UPDATE acceptance_epochs SET prompt_persisted = 1, updated_at = ? WHERE epoch = ?",
                     (now, epoch),
@@ -2370,6 +2436,17 @@ class FreeCollabBoardService:
                 self._rollback_quietly()
                 raise
 
+    def _check_message_length(self, label: str, text: str, code: str) -> None:
+        excess = len(text) - self.max_note_chars
+        if excess > 0:
+            optional = " Omit the optional summary or shorten it." if "summary" in label else " Shorten the message."
+            raise FreeBoardError(
+                f"{label} exceeds {self.max_note_chars} character limit (got {len(text)} chars, {excess} over)",
+                help_text="No change applied. Count Unicode characters after trimming outer whitespace." + optional,
+                code=code, exit_code=1, extra=dict(max_chars=self.max_note_chars, actual_chars=len(text),
+                                                excess_chars=excess, applied=False),
+            )
+
     def post_note(self, body: str, *, worker_id: str) -> FreeBoardNote:
         """Broadcast a short attachment-free team note; wakes `WAITING` peers only (not `READY`)."""
         clean_worker = self._validate_worker(worker_id)
@@ -2381,14 +2458,7 @@ class FreeCollabBoardService:
                 code="empty_note",
                 exit_code=2,
             )
-        if len(clean_body) > self.max_note_chars:
-            raise FreeBoardError(
-                f"note exceeds {self.max_note_chars} character limit (got {len(clean_body)} chars)",
-                help_text=f"Keep notes short (<= {self.max_note_chars} characters) and attachment-free",
-                code="note_too_long",
-                exit_code=1,
-                extra={"max_chars": self.max_note_chars, "actual_chars": len(clean_body)},
-            )
+        self._check_message_length("note", clean_body, "note_too_long")
 
         with self._cond:
             self._begin_immediate()
@@ -2457,13 +2527,7 @@ class FreeCollabBoardService:
         """
         clean_worker = self._validate_worker(worker_id)
         clean_reason = reason.strip()
-        if len(clean_reason) > self.max_note_chars:
-            raise FreeBoardError(
-                f"wait reason exceeds {self.max_note_chars} character limit (got {len(clean_reason)} chars)",
-                help_text=f"Keep wait reason short (<= {self.max_note_chars} characters)",
-                code="reason_too_long",
-                exit_code=1,
-            )
+        self._check_message_length("wait reason", clean_reason, "reason_too_long")
 
         with self._cond:
             self._begin_immediate()
@@ -2662,13 +2726,7 @@ class FreeCollabBoardService:
         """Explicitly mark `worker_id` READY; last ready member atomically wins unique verifier authority."""
         clean_worker = self._validate_worker(worker_id)
         clean_summary = summary.strip()
-        if len(clean_summary) > self.max_note_chars:
-            raise FreeBoardError(
-                f"ready summary exceeds {self.max_note_chars} character limit (got {len(clean_summary)} chars)",
-                help_text=f"Keep ready summary short (<= {self.max_note_chars} characters)",
-                code="summary_too_long",
-                exit_code=1,
-            )
+        self._check_message_length("ready summary", clean_summary, "summary_too_long")
 
         # Global lock order: read runtime state OUTSIDE board lock.
         probed_trunk, inflight = self._probe_runtime_trunk_and_inflight()
@@ -2963,13 +3021,7 @@ class FreeCollabBoardService:
                 code="missing_reason",
                 exit_code=2,
             )
-        if len(clean_reason) > self.max_note_chars:
-            raise FreeBoardError(
-                f"wake reason exceeds {self.max_note_chars} character limit (got {len(clean_reason)} chars)",
-                help_text=f"Keep wake reason short (<= {self.max_note_chars} characters)",
-                code="reason_too_long",
-                exit_code=1,
-            )
+        self._check_message_length("wake reason", clean_reason, "reason_too_long")
         if clean_target != "all":
             clean_target = self._validate_worker(clean_target)
 
@@ -3667,13 +3719,7 @@ class FreeCollabBoardService:
         """
         clean_worker = self._validate_worker(worker_id)
         clean_summary = summary.strip()
-        if len(clean_summary) > self.max_note_chars:
-            raise FreeBoardError(
-                f"finalize summary exceeds {self.max_note_chars} character limit (got {len(clean_summary)} chars)",
-                help_text=f"Keep finalize summary short (<= {self.max_note_chars} characters)",
-                code="summary_too_long",
-                exit_code=1,
-            )
+        self._check_message_length("finalize summary", clean_summary, "summary_too_long")
         if expected_epoch <= 0:
             raise FreeBoardError(
                 f"invalid --epoch value '{expected_epoch}' (must be positive integer)",
@@ -3762,7 +3808,7 @@ class FreeCollabBoardService:
                     ),
                     code="in_flight_writes_active",
                     exit_code=1,
-                    extra={"active_writers": writers},
+                    extra={"active_writers": writers, "acceptance_epoch": expected_epoch},
                 )
             gate_acquired = True
             actual_trunk_probed = gate.trunk_version
@@ -3796,7 +3842,7 @@ class FreeCollabBoardService:
                     ),
                     code="in_flight_writes_active",
                     exit_code=1,
-                    extra={"active_writers": writers},
+                    extra={"active_writers": writers, "acceptance_epoch": expected_epoch},
                 )
 
         committed = False
@@ -3849,6 +3895,7 @@ class FreeCollabBoardService:
                                 f"then run `board finalize --epoch {expected_epoch}`"
                             ),
                             code="review_view_not_ready",
+                            extra={"acceptance_epoch": expected_epoch},
                             exit_code=1,
                         )
 
@@ -3999,12 +4046,22 @@ class FreeCollabBoardService:
                             extra={"not_ready_members": non_ready},
                         )
 
-                    if self.require_review_ready and (not ep.review_ready or not ep.prompt_persisted):
+                    if self.require_review_ready and ep.review_ready and not ep.prompt_persisted:
+                        self._conn.execute("COMMIT")
+                        raise FreeBoardError(
+                            f"Review for epoch {expected_epoch} awaits model delivery",
+                            help_text="Return from this shell. Inspect the next review input before finalizing.",
+                            code="review_delivery_pending", exit_code=1,
+                            extra={"acceptance_epoch": expected_epoch},
+                        )
+
+                    if self.require_review_ready and not ep.review_ready:
                         self._conn.execute("COMMIT")
                         raise FreeBoardError(
                             f"review view for epoch {expected_epoch} is not ready yet",
                             help_text="Wait for the read-only review snapshot to be prepared before finalizing",
                             code="review_view_not_ready",
+                            extra={"acceptance_epoch": expected_epoch},
                             exit_code=1,
                         )
 
@@ -4023,7 +4080,7 @@ class FreeCollabBoardService:
                             help_text="Inspect the new trunk version and re-run `board ready` to obtain a fresh acceptance epoch",
                             code="trunk_version_changed",
                             exit_code=1,
-                            extra={"bound_trunk_version": bound_trunk, "actual_trunk_version": actual_trunk},
+                            extra={"acceptance_epoch": expected_epoch, "bound_trunk_version": bound_trunk, "actual_trunk_version": actual_trunk},
                         )
 
                     # Single-commit closure arbitration BEFORE mutating board finalized state!
@@ -4180,7 +4237,7 @@ class FreeCollabBoardService:
                 self._conn.execute(
                     """
                     UPDATE acceptance_epochs
-                    SET status = 'revoked', revoked_reason = 'step_opened', updated_at = ?
+                    SET status = 'revoked', prompt_persisted = 0, revoked_reason = 'step_opened', updated_at = ?
                     WHERE status = 'active'
                     """,
                     (now,),
@@ -4737,7 +4794,9 @@ def _format_error_response(err: FreeBoardError, *, json_mode: bool) -> RpcRespon
             exit_code=err.exit_code,
             stdout=json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n",
         )
-    lines = [f"error: {err.message}"]
+    lines = [f"error: {err.message}", f"code: {err.code}"]
+    if err.extra and "acceptance_epoch" in err.extra:
+        lines.append(f"epoch: {err.extra['acceptance_epoch']}")
     if err.help_text:
         lines.append(f"help: {err.help_text}")
     return RpcResponseFrame(exit_code=err.exit_code, stdout="\n".join(lines) + "\n")
@@ -5013,7 +5072,13 @@ def _format_status_text(state: dict[str, Any], *, rows: dict[int, str] | None = 
             body_text = str(n["body"])
             if n.get("truncated"):
                 body_text = f"{body_text} (truncated, {n['total_chars']} chars total)"
-            lines.append(f"  {n['seq']},{_toon_cell(n['worker_id'])},{_toon_cell(body_text)}")
+            # Unlike member-state summaries, note rows can serve as full delivery evidence.
+            cell = (
+                _quote_team_value(body_text)
+                if any(c in ',\\"' or ord(c) < 32 or c in "\u0085\u2028\u2029" for c in body_text)
+                else body_text
+            )
+            lines.append(f"  {n['seq']},{_toon_cell(n['worker_id'])},{cell}")
             if rows is not None and not n.get("truncated"):
                 rows[n["seq"]] = lines[-1]
         if notes_total > len(notes):
@@ -5096,29 +5161,18 @@ def render_free_board_compaction_status(
     )
     rendered_rows: dict[int, str] = {}
     text = _format_status_text(state, rows=rendered_rows)
-    if worker_id:
-        status_review_epoch = (
-            int(state.get("acceptance_epoch") or 0)
-            if (
-                state.get("verifier_id") == worker_id
-                and state.get("global_phase") == str(BoardGlobalPhase.VERIFYING)
-                and state.get("review_dir")
-            )
-            else 0
+    if worker_id and (state.get("delivered_event_seqs") or state.get("truncated_seqs")):
+        board._stage_cli_delivery(
+            worker_id,
+            {
+                "subcmd": "status",
+                "delivered_event_seqs": list(state.get("delivered_event_seqs") or ()),
+                "truncated_seqs": list(state.get("truncated_seqs") or ()),
+                "stdout_notice_ids": [],
+                "stdout": text.rstrip("\n"),
+                "rows": rendered_rows,
+            },
         )
-        if state.get("delivered_event_seqs") or state.get("truncated_seqs") or status_review_epoch > 0:
-            board._stage_cli_delivery(
-                worker_id,
-                {
-                    "subcmd": "status",
-                    "delivered_event_seqs": list(state.get("delivered_event_seqs") or ()),
-                    "truncated_seqs": list(state.get("truncated_seqs") or ()),
-                    "stdout_notice_ids": [],
-                    "verifier_review_epoch": status_review_epoch,
-                    "stdout": text.rstrip("\n"),
-                    "rows": rendered_rows,
-                },
-            )
     return text
 
 
@@ -5284,20 +5338,9 @@ def dispatch_free_collab_cli(
                 full=("full" in opts) or json_mode,
                 record_call=True,
             )
-            status_review_epoch = (
-                int(state.get("acceptance_epoch") or 0)
-                if (
-                    auth_worker
-                    and state.get("verifier_id") == auth_worker
-                    and state.get("global_phase") == str(BoardGlobalPhase.VERIFYING)
-                    and state.get("review_dir")
-                )
-                else 0
-            )
             if auth_worker and (
                 state.get("delivered_event_seqs")
                 or state.get("truncated_seqs")
-                or status_review_epoch > 0
             ):
                 staged_items.append(
                     {
@@ -5305,7 +5348,6 @@ def dispatch_free_collab_cli(
                         "delivered_event_seqs": list(state.get("delivered_event_seqs") or ()),
                         "truncated_seqs": list(state.get("truncated_seqs") or ()),
                         "stdout_notice_ids": [],
-                        "verifier_review_epoch": status_review_epoch,
                     },
                 )
             resp = _format_ok_json(state) if json_mode else RpcResponseFrame(exit_code=0, stdout=_format_status_text(state, rows=rendered_rows))
@@ -5434,20 +5476,6 @@ def dispatch_free_collab_cli(
                 )
             actor = _require_auth_worker("ready")
             res = board.declare_ready(actor, summary=opts.get("summary", ""))
-            if (
-                res.get("role") == "verifier"
-                and res.get("review_ready")
-                and int(res.get("acceptance_epoch") or 0) > 0
-            ):
-                staged_items.append(
-                    {
-                        "subcmd": "ready",
-                        "delivered_event_seqs": [],
-                        "truncated_seqs": [],
-                        "stdout_notice_ids": [],
-                        "verifier_review_epoch": int(res["acceptance_epoch"]),
-                    },
-                )
             if json_mode:
                 resp = _format_ok_json(res)
             elif res.get("already_finalized"):

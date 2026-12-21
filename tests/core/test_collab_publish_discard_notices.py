@@ -397,8 +397,8 @@ def test_discard_dead_ends_silent_vs_noted_and_passive_autosilence(tmp_path: Pat
         rec = d_noted.record
         assert rec.dead_end_id == "d2"
         assert rec.eligible_for_passive_notice is True
-        assert rec.last_failed_act_id == fail_act
-        assert rec.last_exit_code == 1
+        assert rec.last_failed_act_id is None
+        assert rec.last_exit_code is None
         assert "step" in rec.touched_symbols
         assert rec.diff_blob_sha256 is not None
 
@@ -413,12 +413,12 @@ def test_discard_dead_ends_silent_vs_noted_and_passive_autosilence(tmp_path: Pat
         log_de = q2.log("solve.py", dead_ends=True)
         assert [d.record.dead_end_id for d in log_de.dead_ends] == ["d2", "d1"]
 
-        # `pf show d2` returns full diff + failed command + captured stderr!
+        # `pf show d2` keeps author-only version evidence separate from discard reasons.
         detail = get_dead_end(store, "d2")
         assert "Euler exploded" in detail.diff_text
-        assert detail.failed_activity is not None
-        assert detail.failed_activity["exit_code"] == 1
-        assert "ZeroDivisionError" in detail.failed_stderr
+        assert detail.failed_activity is None
+        assert fail_act in detail.discarded[0]["readers"]
+        assert not q2.show("d2")[1].discarded
 
         # W2 touches solve.py -> receives 1-line dead-end signpost ONCE!
         ctx1 = q2.on_file_touch("solve.py", op="read")
@@ -596,8 +596,8 @@ def test_upgraded_status_panel_and_rpc_server_cancel_and_multisession(tmp_path: 
 
         r_show = disp_w2.dispatch(["show", "d1"])
         assert r_show.exit_code == 0
-        assert "DIFF:" in r_show.stdout
-        assert "return a / 0" in r_show.stdout
+        assert "DIFF:" not in r_show.stdout
+        assert "return a / 0" not in r_show.stdout
 
         r_note = disp_w2.dispatch(["note", "solve.py", "W2 factor note"])
         assert r_note.exit_code == 0

@@ -71,6 +71,7 @@ from pf_core.mount import (
 )
 from pf_core.rpc import PFRpcServer
 from pf_core.store import Store
+from pf_core.trace_stream import new_trace_channel
 from pf_core.validation import ValidationRunner
 from pf_core.view import SCRATCH_INODE_BASE, SHARED_INODE_BASE
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
@@ -1952,12 +1953,6 @@ class _SingleAgentRunner:
             if container is None or container_removed:
                 return
             if self.config.arm == Arm.PF:
-                _chown_container_paths_best_effort(
-                    container,
-                    (PF_TRACE_DIR,),
-                    runs_as_root=runs_as_root,
-                    timeout_sec=3.0,
-                )
                 if passthrough_targets:
                     _chown_root_owned_best_effort(
                         container,
@@ -2046,10 +2041,7 @@ class _SingleAgentRunner:
 
                 trace_dir = self.session_dir / "pf-trace"
                 trace_dir.mkdir(parents=True, exist_ok=True)
-                os.chmod(
-                    trace_dir,
-                    0o777 if (not self.config.use_local_workspace and self.effective_allow_other) else 0o755,
-                )
+                os.chmod(trace_dir, 0o700)
 
                 ctl_sock, ctl_sock_tmp_dir = _short_control_sock_path(
                     pf_state_dir / "sessions" / self.session_id / "mount-ctl.sock"
@@ -2217,10 +2209,11 @@ class _SingleAgentRunner:
                     passthrough_targets = tuple(passthrough_target_list)
 
                     # Strictly NO board RPC mount and NO PF_SHARED_DIR mount in single-agent mode!
+                    trace_channel = new_trace_channel(trace_dir)
                     base_extra_mounts = (
                         MountSpec(source=str(bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                         MountSpec(source=str(pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
-                        MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                        MountSpec(source=str(trace_channel), target=PF_TRACE_DIR, read_only=True),
                     )
                     all_extra_mounts = base_extra_mounts + tuple(passthrough_mounts)
                     extra_env: dict[str, str] = {
@@ -2341,6 +2334,7 @@ class _SingleAgentRunner:
                         trace_bin=CONTAINER_TRACE_BIN,
                         trace_dir=trace_dir,
                         container_trace_dir=PF_TRACE_DIR,
+                        trace_channel=trace_channel,
                         trace_skip_prefixes=trace_skip_prefixes,
                         exec_prefix=exec_prefix,
                         at_base_runner=at_base_runner,
@@ -2354,6 +2348,7 @@ class _SingleAgentRunner:
                         trace_bin=CONTAINER_TRACE_BIN,
                         trace_dir=trace_dir,
                         container_trace_dir=PF_TRACE_DIR,
+                        trace_channel=trace_channel,
                         trace_skip_prefixes=trace_skip_prefixes,
                         exec_prefix=exec_prefix,
                         at_base_runner=at_base_runner,
@@ -2401,6 +2396,7 @@ class _SingleAgentRunner:
                             trace_enabled=True,
                             host_trace_dir=trace_dir,
                             container_trace_dir=PF_TRACE_DIR,
+                            trace_channel=trace_channel,
                             trace_skip_prefixes=trace_skip_prefixes,
                             bash_timeout_sec=self.config.bash_timeout_sec,
                             fsop_timeout_sec=self.config.fsop_timeout_sec,

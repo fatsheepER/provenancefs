@@ -87,6 +87,7 @@ from pf_runner.host_archive import (
     last_turn_delivery,
     load_frozen_body,
     redact,
+    review_input,
     save,
     start_attempt,
     summarize_session_usage,
@@ -575,6 +576,7 @@ def _run_traced_shell(
     *,
     trace_bin: str,
     host_trace_dir: Path,
+    trace_channel: Path | None = None,
     container_trace_dir: str | None,
     workspace_root: str,
     cwd: str | Path | None = None,
@@ -643,6 +645,8 @@ def _run_traced_shell(
     with trace_ctx:
         try:
             obs_kwargs: dict[str, Any] = {}
+            if trace_channel is not None:
+                obs_kwargs["trace_channel"] = trace_channel
             if activity_recorder is not None and _callable_accepts_kwarg(
                 run_observed_command, "compute_causal"
             ):
@@ -688,6 +692,10 @@ def _run_traced_shell(
                             else wall_ms
                         )
                         extra_finish_kwargs: dict[str, Any] = {}
+                        if (is_cancelled or observed.host_timed_out) and _callable_accepts_kwarg(
+                            activity_recorder.finish_activity, "extra"
+                        ):
+                            extra_finish_kwargs["extra"] = {"cancelled": True}
                         if _callable_accepts_kwarg(activity_recorder.finish_activity, "trace_overhead_ms"):
                             extra_finish_kwargs["trace_overhead_ms"] = max(0, begin_ms + max(0, wall_ms - int(dur)))
                         activity_recorder.finish_activity(
@@ -703,7 +711,7 @@ def _run_traced_shell(
                             **extra_finish_kwargs,
                         )
                     else:
-                        activity_recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
+                        activity_recorder.finish_activity(scope, exit_code=None, duration_ms=wall_ms)
                 except (OSError, RuntimeError) as exc:
                     if is_cancelled:
                         logger.warning(
@@ -772,6 +780,7 @@ class ContainerToolWorkspace:
         trace_enabled: bool = True,
         host_trace_dir: str | Path | None = None,
         container_trace_dir: str = PF_TRACE_DIR,
+        trace_channel: Path | None = None,
         trace_skip_prefixes: Sequence[str | Path] = (),
         bash_timeout_sec: float = DEFAULT_BASH_TIMEOUT_SEC,
         fsop_timeout_sec: float = DEFAULT_FSOP_TIMEOUT_SEC,
@@ -827,6 +836,7 @@ class ContainerToolWorkspace:
         self._trace_enabled = bool(trace_enabled)
         self._host_trace_dir = Path(host_trace_dir).resolve() if host_trace_dir is not None else None
         self._container_trace_dir = container_trace_dir
+        self._trace_channel = trace_channel
         self._trace_skip_prefixes = normalize_skip_prefixes(trace_skip_prefixes)
         self._bash_timeout_sec = float(bash_timeout_sec)
         self._fsop_timeout_sec = float(fsop_timeout_sec)
@@ -945,6 +955,7 @@ class ContainerToolWorkspace:
                     command,
                     trace_bin=self._trace_bin,
                     host_trace_dir=self._host_trace_dir,
+                    trace_channel=self._trace_channel,
                     container_trace_dir=self._container_trace_dir,
                     workspace_root=self._workdir,
                     timeout_sec=eff_timeout,
@@ -1237,8 +1248,10 @@ class TurnDelivery(Protocol):
 
     scope: dict[str, Any]
 
+    def refresh_scope(self, state: dict) -> None: ...
     def stage(self, state: dict, message: dict, source: str) -> None: ...
     def prepare(self, state: dict, limit: int) -> tuple[str, dict]: ...
+    def review_reference(self) -> dict | None: ...
     def acknowledge(self, receipt: dict) -> None: ...
 
 
@@ -1255,6 +1268,29 @@ def _with_turn_updates(messages: list[dict], block: str) -> tuple[list[dict], st
             result = encode({**payload, "team_updates": block})
             return [*messages[:-1], {**last, "content": result}], "tool"
     return [*messages, {"role": "user", "content": block}], "context"
+
+
+def _ensure_notice_inputs(payload: dict, pending: list[dict], clean: Callable) -> list[dict]:
+    """Retain a notice in its tool result or supply it after compaction, never both."""
+    field = "messages" if "messages" in payload else "input"
+    represented = set()
+    for item in payload[field]:
+        cid = item.get("tool_call_id") or item.get("call_id")
+        if not cid or not (item.get("role") == "tool" or item.get("type") == "function_call_output"):
+            continue
+        try:
+            result = json.loads(item.get("output", item.get("content")))
+        except (ValueError, TypeError):
+            continue
+        if isinstance(result, dict) and isinstance(result.get("pf_context"), str):
+            represented.add((cid, result["pf_context"]))
+    extra = []
+    for group in pending:
+        text = clean(group["text"])
+        if (group["call_id"], text) not in represented:
+            extra.append({"role": "user", "content": encode({"pf_context": text})})
+    payload[field] = [*payload[field], *extra]
+    return extra
 
 
 def _restore_turn(payload: dict, frozen: dict, messages: list[dict]) -> list[dict]:
@@ -1300,6 +1336,8 @@ def _execute_next_tool(
             result: dict[str, Any] = {"error": f"Invalid tool arguments: {error}"}
         else:
             result = {"error": f"Unknown tool: {name!r}"} if name not in TOOL_SCHEMAS else workspace.call(name, args)
+        for group in state.get("pf_pending", ()):
+            group["text"] = clean(group["text"])
         result = clean(result)
         if isinstance(result, dict):
             orig_result = result
@@ -1998,10 +2036,16 @@ def run_session(
                     state["task_id"] = task_id
                 checkpoint(db, state, "fork_resume", {"initial_messages": len(seed_messages)})
 
-        if turn_delivery and state.get("delivery_scope") != turn_delivery.scope:
-            state["delivery_scope"] = turn_delivery.scope
-            for key in ("delivery_staged", "delivery_oversize", "turn_request"):
-                state.pop(key, None)
+        bind_notices = getattr(workspace, "bind_notice_delivery", None)
+        pending_notices = state.get("pf_pending", [])
+        confirm_notices = bind_notices(pending_notices) if bind_notices else None
+        if confirm_notices:
+            state["pf_pending"] = pending_notices
+            if state.get("pf_received"):
+                confirm_notices(state.pop("pf_received"))
+
+        if turn_delivery:
+            turn_delivery.refresh_scope(state)
 
         effective_pinned_task_context: str | None = (
             str(state["pinned_task_context"])
@@ -2317,6 +2361,8 @@ def run_session(
                 continue
 
             # Flush any deferred container-recreation resume notice now that tool calls are drained.
+            if turn_delivery:
+                turn_delivery.refresh_scope(state)
             frozen = state.get("turn_request") if turn_delivery else None
             if frozen and (frozen["logical_id"] != state["logical_id"] or state["provider"] != provider.identity):
                 frozen = None
@@ -2474,6 +2520,16 @@ def run_session(
                     items = payload.get("messages") or payload["input"]
                     if items[-1] == previous_clock:
                         items.pop()
+                if refs.get("review"):
+                    items = payload.get("messages") or payload["input"]
+                    if items[-1] == review_input(refs["review"]):
+                        items.pop()
+                    else:
+                        refs.pop("review")
+                if extra := refs.get("notice_inputs"):
+                    items = payload.get("messages") or payload["input"]
+                    if items[-len(extra):] == extra:
+                        del items[-len(extra):]
                 messages = _restore_turn(payload, refs, messages)
             else:
                 refs = {}
@@ -2503,6 +2559,14 @@ def run_session(
                         else:
                             break
                 payload = effective_provider.body(messages, tools)
+            if pending_notices and confirm_notices:
+                refs["notice_inputs"] = _ensure_notice_inputs(payload, pending_notices, clean)
+            # Retry the same messages but never replay a revoked or superseded authorization.
+            if turn_delivery:
+                refs["review"] = turn_delivery.review_reference()
+            if refs.get("review"):
+                field = "messages" if "messages" in payload else "input"
+                payload[field] = [*payload[field], review_input(refs["review"])]
             # Sample the official ledger at dispatch, after compaction and backoff.
             # Keep the snapshot in the archived request only, never in history.
             remaining = step_remaining_sec() if step_remaining_sec is not None else None
@@ -2533,7 +2597,7 @@ def run_session(
                 if turn_delivery:
                     refs.update(logical_id=state["logical_id"], attempt_id=number, body_hash=state["pending_hash"])
                     state["turn_request"] = refs
-                    if refs["sources"] or refs["truncated"]:
+                    if refs["sources"] or refs["truncated"] or refs.get("review"):
                         event(db, "delivery_prepared", refs, step_index=refs["step_index"])
                 state["pause"] = None
                 save(db, state)
@@ -2842,12 +2906,21 @@ def run_session(
 
                 usage_summary = summarize_session_usage(db)
                 state["total_tokens"] = usage_summary.total_tokens
+                if pending_notices and confirm_notices and not _should_stop():
+                    state["pf_received"] = pending_notices.copy()
+                    pending_notices.clear()
+                    event(db, "pf_context_received", dict(
+                        attempt_id=number, body_hash=refs.get("body_hash") or hashlib.sha256(body.encode()).hexdigest(),
+                        groups=state["pf_received"],
+                    ), step_index=_state_step_index(state))
                 if turn_delivery:
                     state.pop("turn_request")
                     if refs["truncated"]:
                         state.setdefault("delivery_oversize", []).extend(refs["truncated"])
                         event(db, "delivery_oversize", refs["truncated"], step_index=refs["step_index"])
-                    if refs["sources"]:
+                    if refs.get("review") and _should_stop():
+                        refs.pop("review")
+                    if refs["sources"] or refs.get("review"):
                         state["last_delivery_event_id"] = event(
                             db, "delivery_received", refs, step_index=refs["step_index"]
                         )
@@ -2855,7 +2928,9 @@ def run_session(
                         for seq in refs["sources"]:
                             staged.pop(str(seq), None)
                 save(db, state)
-            if turn_delivery and refs["sources"]:
+            if confirm_notices and state.get("pf_received"):
+                confirm_notices(state.pop("pf_received"))
+            if turn_delivery and (refs["sources"] or refs.get("review")):
                 # Board confirmation clears the pending set atomically. Retire
                 # the recovery pointer with the next ordinary checkpoint.
                 turn_delivery.acknowledge(refs)
@@ -2918,7 +2993,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional soft wall-clock deadline before clean checkpoint exit",
     )
-    parser.add_argument("--trace-dir", default=None, help="Host directory bind-mounted to /e2e_workspace/pf-trace")
+    parser.add_argument("--trace-dir", default=None, help="Empty FIFO directory already mounted read-only at /e2e_workspace/pf-trace")
     parser.add_argument("--no-trace", action="store_true", help="Disable pf-trace wrapping for bash commands")
     args = parser.parse_args(argv)
 
@@ -2929,13 +3004,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         provider = replace(provider, compact_threshold_tokens=args.compact_threshold_tokens)
 
     trace_enabled = not args.no_trace
-    host_trace_dir = Path(args.trace_dir) if args.trace_dir else (Path(args.session_dir) / "pf-trace")
+    # This CLI attaches to an externally managed container. Keep the prior mount
+    # source exclusively for streams. Never archive inside the shared mount.
+    trace_channel = Path(args.trace_dir) if args.trace_dir else (Path(args.session_dir) / "pf-trace")
+    host_trace_dir = Path(args.session_dir) / "trace-archive"
+    if trace_enabled and host_trace_dir.resolve().is_relative_to(trace_channel.resolve()):
+        host_trace_dir = trace_channel.resolve().with_name(trace_channel.name + "-archive")
     workspace = ContainerToolWorkspace(
         args.container,
         workdir=args.workdir,
         user=args.user,
         trace_enabled=trace_enabled,
         host_trace_dir=host_trace_dir if trace_enabled else None,
+        trace_channel=trace_channel if trace_enabled else None,
     )
     with contextlib.ExitStack() as stack:
         stack.enter_context(termination_guard())

@@ -495,7 +495,7 @@ def test_dead_end_passive_gate_objective_criteria_and_zero_path_hardcoding(tmp_p
         assert d3.record is not None and d3.record.last_failed_act_id is None
         assert d3.record.eligible_for_passive_notice is True  # Contract untouched!
 
-        # Case 4 (DELIVER — condition (c)): new file in non-trunk dir `sandbox/broken.json` WITH real failed command!
+        # Case 4 (filtered despite failure): new file in non-trunk dir `sandbox/broken.json` WITH real failed command!
         s_fail = rec1.begin_activity("python3 run_broken.py", ".")
         _write_via_view(v1, "sandbox/broken.json", '{"bad": true}\n')
         rec1.finish_activity(
@@ -505,7 +505,7 @@ def test_dead_end_passive_gate_objective_criteria_and_zero_path_hardcoding(tmp_p
             stderr="RuntimeError: schema mismatch\n",
         )
         d4 = discard(store, "w1", ["sandbox/broken.json"], note="Schema generation crashed", boundary=v1)
-        assert d4.record is not None and d4.record.last_failed_act_id == s_fail.act_id
+        assert d4.record is not None and d4.record.last_failed_act_id is None
 
         # Verify passive delivery on w2:
         # (a) trunk file -> delivered
@@ -536,10 +536,10 @@ def test_dead_end_passive_gate_objective_criteria_and_zero_path_hardcoding(tmp_p
         tlog = q2.trunk_log(dead_ends=True)
         assert any(de.record.dead_end_id == d3.record.dead_end_id for de in tlog.dead_ends)
 
-        # (c) non-trunk dir `sandbox/broken.json` WITH real failure -> delivered!
+        # (c) non-trunk dir `sandbox/broken.json` WITH real failure stays filtered.
         _write_via_view(v2, "sandbox/broken.json", '{"bad": false}\n')
         ctx4 = q2.on_file_touch("sandbox/broken.json", op="write")
-        assert any(n.kind == PassiveNoticeKind.DEAD_END and d4.record.dead_end_id in n.line for n in ctx4.notices)
+        assert not any(n.kind == PassiveNoticeKind.DEAD_END for n in ctx4.notices)
 
         # Zero path hardcoding proof: once `output/` IS published to trunk, a new discard under `output/`
         # satisfies condition (b) (`parent_path in trunk_dirs`) and DOES deliver!

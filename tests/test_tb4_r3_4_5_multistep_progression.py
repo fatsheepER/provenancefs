@@ -1523,6 +1523,18 @@ def test_layer2_n1_multistep_progression_fail_continue_and_invariants(
         adapter=adapter,
     ).run()
 
+    # Host-only retrieval is bound to the verified prior step, even after later overlays.
+    from pf_runner.submission_audit import previous_submission
+
+    history = dict(run_id=f"TB4-R3-4.5-l2-n1-{arm.value}-001", previous_name="01-init")
+    assert previous_submission(run_dir, current_step=1, **history) is None
+    prior = previous_submission(run_dir, current_step=2, **history)
+    assert prior and prior.read("out_step1.txt") == (b"S1_PASS\n", 0o644)
+    with pytest.raises(FileNotFoundError):
+        prior.read("../02-feature/workspace/out_step2.txt")
+    with pytest.raises(ValueError):
+        previous_submission(run_dir, current_step=3, **history)
+
     # 1) MT-06 fail-continue & summary / chain_report.json accuracy
     assert res.run_state.status == RunStatus.COMPLETED
     assert res.run_state.total_steps == 3

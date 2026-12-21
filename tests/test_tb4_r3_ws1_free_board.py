@@ -676,7 +676,7 @@ def test_ws1_c11_board_help_in_sync_and_static_elf(tmp_path: Path, built_board_b
         FreeCollabBoardService(db_path, worker_ids=("w1",)) as board,
         PerWorkerBoardRpcPool(board, rpc_dir, ("w1",)) as pool,
     ):
-        for subcmd in (None, "status", "note", "wait"):
+        for subcmd in (None, "status", "note", "wait", "ready", "wake", "finalize"):
             argv = ["--help"] if subcmd is None else [subcmd, "--help"]
             # Offline C11 help (pointing at nonexistent socket)
             env_off = dict(os.environ)

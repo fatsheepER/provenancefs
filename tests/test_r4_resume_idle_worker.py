@@ -325,10 +325,12 @@ def test_resume_paused_idle_worker_resumes_interrupted_turn_then_parks_in_waitin
 
         # w3 finishes t3, claims unlocked [INTEGRATION], and finalizes the run.
         _wait_for_condition(lambda: orch._board.get_task("t2").status.value == "done", timeout_sec=5.0)
-        _, _, unlocked = orch._board.complete_task("t3", worker_id="w3", summary="t3 done")
-        assert unlocked is not None
-        orch._board.claim_task(unlocked.id, worker_id="w3")
-        orch._board.finalize(worker_id="w3", summary="all done")
+        # This scenario has no claimable work for w1, including during peer teardown.
+        with orch._board._lock:
+            _, _, unlocked = orch._board.complete_task("t3", worker_id="w3", summary="t3 done")
+            assert unlocked is not None
+            orch._board.claim_task(unlocked.id, worker_id="w3")
+            orch._board.finalize(worker_id="w3", summary="all done")
         return {"turns": 37, "total_tokens": 5100, "phase": "complete", "pause": None, "warnings": []}
 
     monkeypatch.setattr(orch_mod, "run_session", _stub_run_session)
@@ -430,10 +432,12 @@ def test_resume_complete_idle_worker_stays_in_waiting_without_calling_run_sessio
             return {"turns": 48, "total_tokens": 5100, "phase": "complete", "pause": None, "warnings": []}
 
         _wait_for_condition(lambda: orch._board.get_task("t2").status.value == "done", timeout_sec=5.0)
-        _, _, unlocked = orch._board.complete_task("t3", worker_id="w3", summary="t3 done")
-        assert unlocked is not None
-        orch._board.claim_task(unlocked.id, worker_id="w3")
-        orch._board.finalize(worker_id="w3", summary="all done")
+        # This scenario has no claimable work for w1, including during peer teardown.
+        with orch._board._lock:
+            _, _, unlocked = orch._board.complete_task("t3", worker_id="w3", summary="t3 done")
+            assert unlocked is not None
+            orch._board.claim_task(unlocked.id, worker_id="w3")
+            orch._board.finalize(worker_id="w3", summary="all done")
         return {"turns": 37, "total_tokens": 5100, "phase": "complete", "pause": None, "warnings": []}
 
     monkeypatch.setattr(orch_mod, "run_session", _stub_run_session)
@@ -618,10 +622,12 @@ def test_resume_unreadable_session_db_treated_as_unfinished_without_blocking(
 
         allow_w2_finish.wait(timeout=5.0)
         assert orch._board is not None
-        _, _, unlocked = orch._board.complete_task("t2", worker_id="w2", summary="t2 done")
-        assert unlocked is not None
-        orch._board.claim_task(unlocked.id, worker_id="w2")
-        orch._board.finalize(worker_id="w2", summary="done")
+        # This scenario has no claimable work for w1, including during peer teardown.
+        with orch._board._lock:
+            _, _, unlocked = orch._board.complete_task("t2", worker_id="w2", summary="t2 done")
+            assert unlocked is not None
+            orch._board.claim_task(unlocked.id, worker_id="w2")
+            orch._board.finalize(worker_id="w2", summary="done")
         return {"turns": 11, "total_tokens": 200, "phase": "complete", "pause": None, "warnings": []}
 
     monkeypatch.setattr(orch_mod, "run_session", _stub_run_session)
@@ -695,10 +701,12 @@ def test_resume_paused_idle_worker_end_to_end_with_real_run_session(
             allow_w2_finalize.wait(timeout=5.0)
             board = orch_ref["orch"]._board
             assert board is not None
-            _, _, unlocked = board.complete_task("t2", worker_id="w2", summary="t2 done")
-            assert unlocked is not None
-            board.claim_task(unlocked.id, worker_id="w2")
-            board.finalize(worker_id="w2", summary="finalized")
+            # This scenario has no claimable work for w1, including during peer teardown.
+            with board._lock:
+                _, _, unlocked = board.complete_task("t2", worker_id="w2", summary="t2 done")
+                assert unlocked is not None
+                board.claim_task(unlocked.id, worker_id="w2")
+                board.finalize(worker_id="w2", summary="finalized")
             return {
                 "choices": [{"message": {"role": "assistant", "content": "Finalized."}}],
                 "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
