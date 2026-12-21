@@ -203,7 +203,7 @@ def build_level1_workspace_reference(
             "PF tracks files, commands and supported tests. "
             f"{versions} use `path@vN`; local drafts use `path@~N`.\n\n"
             f"{extra}"
-            "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications: `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
+            "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications (PUB = N or pub:N, literal paths): `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
             "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
             f'- Record: `pf publish [paths...] -m "<message>"` saves a local {saved}.\n'
             "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
@@ -223,7 +223,7 @@ def build_level1_workspace_reference(
         "In-flight reminders show metadata about unpublished peer work, never draft contents. "
         "They do not reserve files.\n\n"
         f"{extra}"
-        "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications: `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
+        "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications (PUB = N or pub:N, literal paths): `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
         "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
         '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '
         "`pf sync` integrates trunk updates while preserving nonconflicting drafts.\n"

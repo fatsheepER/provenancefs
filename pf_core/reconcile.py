@@ -1404,6 +1404,24 @@ def reconcile(
         peer = state.public_version(path)
         ours = state.version(draft["version"]) if draft is not None else state.local(path)
         base = state.version(draft["base"]) if draft is not None else peer
+        # Content equality normally collapses a draft to the public row. An
+        # unpublished note belongs to the private version, even if its bytes
+        # match. Leave that node staged on sync and publish its own identity.
+        if (
+            draft is not None
+            and conflict is None
+            and ours.id != peer.id
+            and ours.author == session
+            and ours.mode
+            and ours.value == peer.value
+            and db.execute(
+                """SELECT 1 FROM file_notes WHERE version=? AND session=?
+                   AND NOT EXISTS (SELECT 1 FROM history WHERE version=?)""",
+                (ours.id, session, ours.id),
+            ).fetchone()
+        ):
+            candidate[path] = ours
+            continue
         orig_ours = ours
         orig_base = base
         resolved_with_ours = False

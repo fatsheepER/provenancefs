@@ -247,7 +247,7 @@ def test_pf_run_at_base_emits_basis_behind_note_and_clears_after_sync(tmp_path: 
             (["run", "--at", "2", "--", "pytest", "-q"], 2),
             (["run", "--at", "1", "--", "pytest", "-q"], 1),
             (["run", "--at=1", "--", "pytest", "-q"], 1),
-            (["run", "--at-base", "--at", "2", "--", "pytest", "-q"], 2),
+            (["run", "--at", "pub:2", "--", "pytest", "-q"], 2),
         ):
             r_exp = disp.dispatch(argv)
             assert r_exp.exit_code == 0
@@ -255,6 +255,8 @@ def test_pf_run_at_base_emits_basis_behind_note_and_clears_after_sync(tmp_path: 
             assert "note: --at-base ran at session basis" not in r_exp.stdout
             assert calls[-1]["publication"] == expected_pub
 
+        assert disp.dispatch(["run", "--at-base", "--at", "2", "--", "true"]).exit_code == 2
+        assert disp.dispatch(["run", "--at", "1", "--at", "2", "--", "true"]).exit_code == 2
         # 3. --json mode stays valid JSON without appending raw text line.
         r_json = disp.dispatch(["run", "--at-base", "--json", "--", "pytest", "-q"])
         assert r_json.exit_code == 0

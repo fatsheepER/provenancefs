@@ -766,10 +766,31 @@ class TrunkLogResult:
         }
 
 
+def content_kind(delta):
+    if not delta:
+        return "unknown"
+    return {"tier2": "binary", "binary": "binary", "metadata_only": "metadata"}.get(delta, "text")
+
+
+def side(store, row):
+    return dict(
+        ref=store.format_row_handle(row) if row else None,
+        state="absent"
+        if not row
+        else "deleted"
+        if not row["mode"]
+        else "pending"
+        if isinstance(row, dict) and row.get("pending")
+        else "readable",
+        mode=row["mode"] if row else None,
+    )
+
+
 class FileQueries:
     """Session-scoped queries, file notes, and high-SNR `pf_context` gatekeeper."""
 
-    def __init__(self, store: Store, session: str) -> None:
+    def __init__(self, store: Store, session: str, boundary=None) -> None:
+        self.boundary = boundary
         self.store = store
         self.db = store.db
         self.session = validate_identifier(session, field_name="session")
@@ -830,9 +851,19 @@ class FileQueries:
         cleaned = message.strip()
         if not cleaned:
             raise ValueError("file note must be non-empty")
+        from .current import request
+
+        path, number, _ = parse_file_ref(ref, cwd=cwd)
+        if number is None and self.boundary is not None:
+            result = request(self.boundary, self.session, note=[path, cleaned])
+            if result is not None:
+                return result
         with self.store.transaction(invalidate_meta=False):
-            row = self.resolve(ref, cwd=cwd)
-            self.store.set_file_note(int(row["id"]), self.session, cleaned)
+            return self._bind_note(path, cleaned, ref=ref, cwd=cwd)
+
+    def _bind_note(self, path, cleaned, *, ref=None, cwd="."):
+        row = self.resolve(ref or "literal:" + path, cwd=cwd)
+        self.store.set_file_note(int(row["id"]), self.session, cleaned)
         disp_ver, is_draft = self.store.resolve_row_display_version(row)
         handle = format_version_handle(str(row["path"]), disp_ver, is_draft=is_draft)
         scope = "version note" if row["author"] == self.session else "file note"
@@ -851,9 +882,13 @@ class FileQueries:
     # ------------------------------------------------------------------
 
     def read_file(self, ref: str, *, cwd: str = ".", at: int | None = None) -> tuple[str, HistoricalContent]:
-        with self.store.read_transaction():
+        from .current import current
+
+        path, number, _ = parse_file_ref(ref, cwd=cwd)
+        live = at is None and number is None
+        with current(self.store, self.session, self.boundary if live else None, [path], raw=True) as pending:
             if at is None:
-                row = self.resolve(ref, cwd=cwd)
+                row = pending.get(path) or self.resolve(ref, cwd=cwd)
             else:
                 require_publication(self.db, at)
                 path, version, _ = parse_file_ref(ref, cwd=cwd)
@@ -869,6 +904,8 @@ class FileQueries:
         return content.require_bytes(handle).decode("utf-8")
 
     def _row_bytes(self, row: sqlite3.Row | None) -> bytes | None:
+        if isinstance(row, dict) and row.get("pending") and row["tier"] == Tier.ARTIFACT:
+            return None
         value = read_content(self.store, row)
         if value.state == "unavailable":
             raise HistoryError("unavailable", f"Cannot read archived content of {row['path']!r}")
@@ -935,6 +972,8 @@ class FileQueries:
                     if item["action"] != "unchanged":
                         lines, delta = self._render_delta(left, right, *contents)
                         item.update(delta=delta, diff="" if stat_only else "\n".join(lines))
+                item["complete"] = item["action"] != "unknown"
+                item["kind"] = content_kind(item.get("delta"))
                 results.append(item)
             return dict(
                 before=before, after=after, complete=all(i["action"] != "unknown" for i in results), items=results
@@ -992,14 +1031,35 @@ class FileQueries:
         return display, f"+{added}/-{removed}"
 
     def diff_versions(self, first: str, second: str, *, stat_only: bool = False, cwd: str = ".") -> dict[str, Any]:
-        left = self.resolve(first, cwd=cwd)
-        right = self.resolve(second, cwd=cwd)
+        from .current import current
+
+        refs = [parse_file_ref(r, cwd=cwd) for r in (first, second)]
+        paths = [p for p, v, _ in refs if v is None]
+        with current(self.store, self.session, self.boundary if paths else None, paths) as pending:
+            left, right = [
+                pending[p] if v is None and p in pending else self.resolve(r, cwd=cwd)
+                for r, (p, v, _) in zip((first, second), refs, strict=True)
+            ]
+            return self._compare_rows(left, right, stat_only)
+
+    def _compare_rows(self, left, right, stat_only):
         lb, rb = self._row_bytes(left), self._row_bytes(right)
         lines, statline = self._render_delta(left, right, lb, rb)
         sem = None
         if left["path"] == right["path"] and int(left["tier"]) == int(Tier.SOURCE) and int(right["tier"]) == int(Tier.SOURCE):
             sem = self.store.plugins.extract_semantics_bytes(str(right["path"]), lb, rb)
         return {
+            "complete": True,
+            "path": right["path"],
+            "kind": content_kind(statline),
+            "sides": {"left": side(self.store, left), "right": side(self.store, right)},
+            "action": "delete"
+            if not right["mode"]
+            else "add"
+            if not left["mode"]
+            else "unchanged"
+            if all(left[k] == right[k] for k in ("mode", "sha256", "size"))
+            else "modify",
             "left": self.store.format_row_handle(left),
             "right": self.store.format_row_handle(right),
             "delta": statline,
@@ -1014,9 +1074,31 @@ class FileQueries:
         if filter_paths is not None and "/" in filter_paths:
             filter_paths = None
         entries: list[dict[str, Any]] = []
-        with self.store.read_transaction():
+        from .current import current
+
+        with current(self.store, self.session, self.boundary, filter_paths or ()) as pending:
             policy = self.store.resolve_policy(self.session)
-            for d in self.store.drafts(self.session):
+            drafts = {r["path"]: r for r in self.store.drafts(self.session)}
+            for path, row in pending.items():
+                if row["pruned"]:
+                    drafts.pop(path, None)
+                    continue
+                if path not in drafts:
+                    base = self.db.execute(
+                        "SELECT version FROM nodes WHERE session=? AND path=?", (self.session, path)
+                    ).fetchone()
+                    drafts[path] = dict(row, base_version_id=base[0] if base else None)
+            if filter_paths:
+                for scope in filter_paths:
+                    if (
+                        scope not in drafts
+                        and not any(p.startswith(scope + "/") for p in drafts)
+                        and not self.db.execute(
+                            "SELECT 1 FROM nodes WHERE session=? AND path=?", (self.session, scope)
+                        ).fetchone()
+                    ):
+                        raise HistoryError("path_missing", f"No such path: {scope!r}. Paths are literal.")
+            for path, d in sorted(drafts.items()):
                 path = str(d["path"])
                 if path == "/":
                     continue
@@ -1027,7 +1109,10 @@ class FileQueries:
                     path == fp or path.startswith(fp + "/") for fp in filter_paths
                 ):
                     continue
-                draft_row = self.db.execute("SELECT * FROM versions WHERE id=?", (int(d["version_id"]),)).fetchone()
+                draft_row = (
+                    pending.get(path)
+                    or self.db.execute("SELECT * FROM versions WHERE id=?", (int(d["version_id"]),)).fetchone()
+                )
                 base_row = (
                     self.db.execute("SELECT * FROM versions WHERE id=?", (int(d["base_version_id"]),)).fetchone()
                     if d["base_version_id"] is not None
@@ -1038,6 +1123,8 @@ class FileQueries:
                 if stat.S_ISDIR(int(draft_row["mode"])) and (base_row is None or stat.S_ISDIR(int(base_row["mode"]))):
                     continue
                 lb, rb = self._row_bytes(base_row), self._row_bytes(draft_row)
+                if base_row and all(base_row[k] == draft_row[k] for k in ("mode", "sha256", "size", "tier")):
+                    continue
                 lines, statline = self._render_delta(base_row, draft_row, lb, rb)
                 action = "delete" if int(draft_row["mode"]) == 0 else ("modify" if base_row is not None else "add")
                 sem = None
@@ -1047,6 +1134,11 @@ class FileQueries:
                     {
                         "path": path,
                         "action": action,
+                        "pending": path in pending,
+                        "kind": content_kind(statline),
+                        "left": side(self.store, base_row),
+                        "right": side(self.store, draft_row),
+                        "complete": True,
                         "draft": self.store.format_row_handle(draft_row, path=path),
                         "base": self.store.format_row_handle(base_row, path=path) if base_row is not None else None,
                         "delta": statline,
@@ -1054,7 +1146,7 @@ class FileQueries:
                         "diff": "" if stat_only else "\n".join(lines),
                     }
                 )
-        return {"session_id": self.session, "changes": entries}
+        return {"session_id": self.session, "changes": entries, "items": entries, "complete": True}
 
     # ------------------------------------------------------------------
     # `pf log <path> [--dead-ends]` & `pf show <dN | aN | path@vN>`
@@ -1325,8 +1417,29 @@ class FileQueries:
                     raise ValueError(f"unknown activity handle: {clean!r}")
                 out = self.store.get_activity_output(clean) or {"stdout": "", "stderr": ""}
             return "activity", {"activity": act.to_dict(), "stdout": out["stdout"], "stderr": out["stderr"]}
-        with self.store.read_transaction():
-            _, explicit_ver, _ = parse_file_ref(clean, cwd=cwd)
+        from .current import current
+
+        path, explicit_ver, _ = parse_file_ref(clean, cwd=cwd)
+        with current(self.store, self.session, self.boundary if explicit_ver is None else None, [path]) as pending:
+            if path in pending:
+                r = pending[path]
+                data = r["data"]
+                return "pending", dict(
+                    path=path,
+                    handle=path,
+                    pending=True,
+                    version_id=None,
+                    version=None,
+                    tier=r["tier"],
+                    mode=r["mode"],
+                    size=r["size"],
+                    sha256_short=(r["sha256"] or "none")[:7],
+                    notes=[],
+                    state="pending" if r["mode"] else "deleted",
+                    content=data.decode("utf-8", errors="replace")
+                    if data and r["tier"] == 1 and b"\0" not in data
+                    else "",
+                )
             explicit_version = explicit_ver is not None
             row = self.resolve(clean, cwd=cwd)
             vid = int(row["id"])

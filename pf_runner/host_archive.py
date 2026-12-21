@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pf_runner import cache_observations
 from pf_runner.contracts import (
     CLI_ARCHIVE_PROTOCOL_LEGACY_UNWINDOWED,
     CLI_ARCHIVE_PROTOCOL_WINDOWED,
@@ -291,6 +292,12 @@ def init_session_db_schema(db: sqlite3.Connection) -> None:
     with db:
         _ensure_attempt_columns(db)
         _ensure_body_storage(db)
+        try:
+            db.execute("""CREATE TABLE IF NOT EXISTS cache_observations(
+                attempt_id INTEGER PRIMARY KEY, schema_version INTEGER, fact TEXT,
+                completed REAL, model TEXT, tier TEXT, diagnostic TEXT)""")
+        except sqlite3.Error:
+            logging.warning("Optional cache observations unavailable", exc_info=True)
 
 
 def has_saved_session_checkpoint(session_db: Path | str) -> bool:
@@ -619,8 +626,15 @@ def finish_attempt(
         has_out = _is_valid_int(raw_usage.get("completion_tokens")) or _is_valid_int(raw_usage.get("output_tokens"))
         input_tokens = usage_obj.input_tokens if has_inp else None
         output_tokens = usage_obj.output_tokens if has_out else None
-        cached_tokens = usage_obj.cached_tokens if has_inp else None
-        cache_write_tokens = usage_obj.cache_write_tokens if has_inp else None
+        details = raw_usage.get("prompt_tokens_details") or raw_usage.get("input_tokens_details") or {}
+        if not isinstance(details, dict):
+            details = {}
+        hit = details.get("cached_tokens", raw_usage.get("cached_tokens", raw_usage.get("prompt_cache_hit_tokens")))
+        write = details.get("cache_write_tokens")
+        cached_tokens = hit if has_inp and type(hit) is int and 0 <= hit <= input_tokens else None
+        cache_write_tokens = (
+            write if has_inp and type(write) is int and 0 <= write <= input_tokens - (cached_tokens or 0) else None
+        )
         reasoning_tokens = usage_obj.reasoning_tokens if has_out else None
         billing_source = usage_obj.billing_source
         opencode_list_cost = usage_obj.opencode_list_cost
@@ -701,6 +715,7 @@ def finish_attempt(
             number,
         ),
     )
+    cache_observations.finish(db, number, observed_to_store)
     return usage_obj
 
 

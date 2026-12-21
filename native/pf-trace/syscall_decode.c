@@ -601,6 +601,8 @@ static ofd_t *fd_lookup_or_resolve(trace_ctx_t *ctx, tracee_t *t, int fd) {
     if (!o) {
         return NULL;
     }
+    /* Unknown origin (e.g. SCM_RIGHTS). Never join by a recycled kernel inode. */
+    if (strncmp(link, "pipe:[", 6) == 0) o->pipe_id = UINT64_MAX;
     o->inherited = true;
     o->deleted = deleted;
     fdt_install(tbl, fd, o, read_fdinfo_cloexec(t->tid, fd));
@@ -632,7 +634,8 @@ static void pending_read_entry(trace_ctx_t *ctx, tracee_t *t, int fd, const char
     t->pending.active = true;
     t->pending.kind = PENDING_READ;
     t->pending.fd = fd;
-    t->pending.entry_ts_ns = realtime_ns();
+    /* sendfile/splice read and pipe write belong to one syscall entry. */
+    t->pending.entry_ts_ns = t->pending.pipe_start ? t->pending.pipe_start : realtime_ns();
     snprintf(t->pending.syscall_name, sizeof(t->pending.syscall_name), "%s", name);
 }
 
@@ -775,6 +778,17 @@ static void fdt_on_exec(tracee_t *t) {
     fdt_drop_cloexec(t->fdt);
 }
 
+static void pipe_io(trace_ctx_t *ctx, tracee_t *t, int fd, bool input) {
+    /* Unit zero is our launcher's go_pipe rendezvous, before exec. */
+    if (!t->unit_seq) return;
+    ofd_t *o = fd_lookup_or_resolve(ctx, t, fd);
+    if (!o || !o->pipe_id) return;
+    if (input) t->pending.pipe_read = o->pipe_id;
+    else t->pending.pipe_write = o->pipe_id;
+    if (!t->pending.pipe_start) t->pending.pipe_start = realtime_ns();
+    t->pending.active = true;
+}
+
 static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t nr, const uint64_t args[6]) {
     pending_clear(&t->pending);
     t->clone_flags_known = false;
@@ -789,6 +803,35 @@ static void handle_entry(trace_ctx_t *ctx, tracee_t *t, uint32_t arch, uint64_t 
     char raw_path[PF_MAX_PATH];
     char raw_dst[PF_MAX_PATH];
 
+    switch (nr) {
+    case SYS_pipe:
+    case SYS_pipe2:
+        t->pending.active = true;
+        t->pending.kind = PENDING_PIPE;
+        t->pending.arg = args[0];
+        t->pending.flags = nr == SYS_pipe2 ? args[1] : 0;
+        t->pending.pipe_start = realtime_ns();
+        return;
+    case SYS_read:
+    case SYS_readv:
+        pipe_io(ctx, t, (int)args[0], true);
+        break;
+    case SYS_write:
+    case SYS_writev:
+    case SYS_vmsplice:
+    case SYS_sendfile:
+        pipe_io(ctx, t, (int)args[0], false);
+        break;
+    case SYS_splice:
+        pipe_io(ctx, t, (int)args[0], true);
+        pipe_io(ctx, t, (int)args[2], false);
+        break;
+    case SYS_tee:
+        /* tee copies bytes without consuming the input queue. */
+        pipe_io(ctx, t, (int)args[1], false);
+        if (t->pending.active) t->pending.pipe_read = UINT64_MAX;
+        break;
+    }
     switch (nr) {
     case SYS_write: {
         int fd = (int)args[0];
@@ -1242,6 +1285,26 @@ static void handle_exit(trace_ctx_t *ctx, tracee_t *t, int64_t rval, bool is_err
         return;
     }
     int64_t ts_ns = realtime_ns();
+    if (t->pending.kind == PENDING_PIPE) {
+        int ends[2];
+        if (!is_error && rval == 0 &&
+            read_tracee_bytes(t->tid, t->pending.arg, ends, sizeof(ends)) == 0) {
+            uint64_t id = ++ctx->next_open_id;
+            for (int i = 0; i < 2; ++i) {
+                ofd_t *o = new_tracked_ofd(ctx, NULL, false);
+                if (!o) continue;
+                o->pipe_id = id;
+                fdt_install(tracee_fdt(t), ends[i], o, (t->pending.flags & O_CLOEXEC) != 0);
+            }
+            emit_pipe_event(ctx, t, id, "create", 0, ts_ns);
+        }
+        pending_clear(&t->pending);
+        return;
+    }
+    if (t->pending.pipe_read)
+        emit_pipe_event(ctx, t, t->pending.pipe_read, "read", rval, ts_ns);
+    if (t->pending.pipe_write && t->pending.pipe_write != UINT64_MAX)
+        emit_pipe_event(ctx, t, t->pending.pipe_write, "write", rval, ts_ns);
     if (t->pending.kind == PENDING_READ) {
         handle_read_exit(ctx, t, rval, is_error, ts_ns);
         pending_clear(&t->pending);

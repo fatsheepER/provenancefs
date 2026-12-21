@@ -245,12 +245,13 @@ def test_compound_content_changed_rebuild_status_without_publish(tmp_path: Path)
         s2 = runner.recorder.begin_activity("python submission/solve.py && pf status", ".")
         _write_via_view(view, "results/out.npz", b"PK\x03\x04\x00OUT-V2-CHANGED")
 
-        # `pf status` must flush buffered CPR writes, show results/out.npz@v2 in drafts, and report fresh!
+        # Status sees pending bytes without materializing the draft.
         st_json = json.loads(cli.dispatch(["status", "--json"]).stdout)
         assert st_json["fresh"] is True
         assert st_json["stale_artifacts"] == []
         assert "stale_commands" not in st_json
-        assert {d["handle"] for d in st_json["drafts"]} >= {"submission/solve.py@~1", "results/out.npz@~2"}
+        assert "submission/solve.py@~1" in {d["handle"] for d in st_json["drafts"]}
+        assert any(d["path"] == "results/out.npz" and d["pending"] for d in st_json["drafts"])
 
         # Command finishes cleanly and merges prior_flushes.
         rec2 = runner.recorder.finish_activity(
@@ -366,6 +367,7 @@ def test_compound_write_artifact_then_edit_upstream_reports_stale(
         # Mid-command `pf status` MUST report z_out.npz stale (a_solve.py changed from v2 -> v3 after z_out.npz).
         mid_st = runner.status()
         assert [a.artifact_path for a in mid_st.staleness.stale_artifacts] == ["z_out.npz"]
+        assert "@~0" not in json.dumps(mid_st.to_dict())
         drifts = mid_st.staleness.stale_artifacts[0].direct_drifts
         assert len(drifts) == 1
         assert drifts[0].input_path == "a_solve.py"
@@ -375,7 +377,7 @@ def test_compound_write_artifact_then_edit_upstream_reports_stale(
         else:
             assert drifts[0].built_from_version == 1
             assert drifts[0].built_from_is_draft is True
-        assert drifts[0].current_version == 2
+        assert drifts[0].to_dict()["pending"] and drifts[0].to_dict()["current_version"] is None
         assert drifts[0].is_draft is True
 
         # Post-exit: finish_activity with real wall-clock trace events MUST ALSO report z_out.npz stale!

@@ -228,6 +228,7 @@ def test_read_responses_stream_gpt_62_sol() -> None:
                     "type": "response.completed",
                     "response": {
                         "id": "resp_123",
+                        "prompt_cache_diagnostics": {"type":"unavailable","reason":"expired","read_tokens":543,"id":"private"},
                         "model": "gpt-6.2-sol",
                         "status": "completed",
                         "output": [
@@ -263,6 +264,7 @@ def test_read_responses_stream_gpt_62_sol() -> None:
     assert msg["tool_calls"][0]["id"] == "call_r1"
     assert msg["tool_calls"][0]["function"]["name"] == "bash"
     assert len(msg["responses_output"]) == 2
+    assert observed["prompt_cache_diagnostics"] == {"type":"unavailable","reason":"expired","read_tokens":543}
     usage = ModelUsage.from_usage_dict(observed["usage"])
     assert usage.input_tokens == 800
     assert usage.cached_tokens == 200

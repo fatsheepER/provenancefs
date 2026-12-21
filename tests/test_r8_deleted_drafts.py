@@ -180,7 +180,7 @@ def test_cpr_delete_unpublished_local_dirs_and_artifacts_leaves_no_ghost_drafts(
         store.close()
 
 
-def test_cpr_mid_command_freeze_all_clears_unpublished_deleted_drafts(tmp_path: Path) -> None:
+def test_cpr_mid_command_status_projects_unpublished_deletions_without_freezing(tmp_path: Path) -> None:
     """`rm -rf tmpdir && pf status` inside one CPR window flushes cleanly with 0 drafts."""
     store, _ = _make_store(tmp_path, {"app.py": "X = 1\n"})
     try:
@@ -196,10 +196,10 @@ def test_cpr_mid_command_freeze_all_clears_unpublished_deleted_drafts(tmp_path: 
         pid = os.getpid()
         v1.unlink("scratch_dir/tmp.npz", pid)
         v1.unlink("scratch_dir", pid, directory=True)
-        # Simulates `pf status` running mid-command (calls `freeze_all()`).
+        # Status projects pending deletions without committing the outer command.
         st_json = _status_json(store, "w1", v1)
         assert st_json["drafts"] == []
-        assert store.drafts("w1") == []
+        assert len(store.drafts("w1")) == 2
         v1.end_command(cid2)
 
         assert store.drafts("w1") == []

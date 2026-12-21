@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -185,6 +186,7 @@ class _CmdEntry:
     clean_source: dict[str, Any] | None = None  # original SQLite version row if bytes untouched
     content_dirty: bool = False
     write_ts_ns: int | None = None
+    first_write_ns: int | None = None
 
     def close_and_cleanup(self, *, delete_staging: bool = True) -> None:
         if self.staging_fp is not None:
@@ -1620,11 +1622,12 @@ class View:
         assert dirty.buf is not None
         return bytes(dirty.buf[offset : offset + size])
 
-    def _freeze_inode(self, inode: int, *, trigger_pid: int | None = None) -> None:
+    def _freeze_inode(self, inode: int, *, trigger_pid: int | None = None, bind=None) -> None:
         dirty = self._dirty.get(inode)
         if dirty is None:
             return
         pid = dirty.last_writer_pid if trigger_pid is None else trigger_pid
+        preserve = False
         touches_policy = dirty.live_path == REPO_POLICY_RELPATH
         superseded_tier2 = False
 
@@ -1664,8 +1667,10 @@ class View:
                     else:
                         sha, final_size = digest_bytes(raw), len(raw)
 
+                # A note needs its own private version even for a byte-identical rewrite.
                 if (
-                    sha == dirty.base_sha256
+                    bind is None
+                    and sha == dirty.base_sha256
                     and final_size == dirty.base_size
                     and int(final_tier) == dirty.base_tier
                 ):
@@ -1674,9 +1679,13 @@ class View:
 
                 with self._mutation_tx(reload_policy=touches_policy):
                     row = self._db_node_by_inode(inode)
+                    if bind is not None and (row["live_path"] != dirty.live_path or row["id"] != dirty.base_version_id):
+                        raise ValueError("Note target changed. Retry.")
                     if row["live_path"] is not None:
                         commit_policy = self.store.resolve_policy(self.session)
                         if commit_policy.is_shared(row["live_path"], mode=int(row["mode"])):
+                            if bind is not None:
+                                raise ValueError("Note target changed. Retry.")
                             self._coalesce_created.pop(inode, None)
                             self._recent_trunc_zero.pop(inode, None)
                             return
@@ -1742,9 +1751,15 @@ class View:
                         range_hash=sha if dirty.multi_write else None,
                         detached=row["live_path"] is None,
                     )
+                    if bind is not None:
+                        bind()
+        except BaseException:
+            preserve = bind is not None
+            raise
         finally:
-            dirty.close_and_cleanup(delete_staging=True)
-            self._dirty.pop(inode, None)
+            if not preserve:
+                dirty.close_and_cleanup(delete_staging=True)
+                self._dirty.pop(inode, None)
             self._kernel_cached_version.pop(inode, None)
 
         if superseded_tier2 and self.auto_gc:
@@ -1935,6 +1950,7 @@ class View:
             if truncate_empty:
                 now_ns = time.time_ns()
                 entry.mtime_ns = now_ns
+                entry.first_write_ns = entry.first_write_ns or entry.write_ts_ns or now_ns
                 entry.write_ts_ns = now_ns
             return
 
@@ -1948,6 +1964,7 @@ class View:
         if truncate_empty:
             now_ns = time.time_ns()
             entry.mtime_ns = now_ns
+            entry.first_write_ns = entry.first_write_ns or entry.write_ts_ns or now_ns
             entry.write_ts_ns = now_ns
 
     def _cmd_spill_entry(self, entry: _CmdEntry) -> None:
@@ -1983,6 +2000,7 @@ class View:
             entry.size = len(entry.buf)
         now_ns = time.time_ns()
         entry.mtime_ns = now_ns
+        entry.first_write_ns = entry.first_write_ns or entry.write_ts_ns or now_ns
         entry.write_ts_ns = now_ns
 
     def _cmd_truncate_entry(self, entry: _CmdEntry, length: int) -> None:
@@ -2000,6 +2018,7 @@ class View:
             entry.size = length
         now_ns = time.time_ns()
         entry.mtime_ns = now_ns
+        entry.first_write_ns = entry.first_write_ns or entry.write_ts_ns or now_ns
         entry.write_ts_ns = now_ns
 
     def _cmd_read_entry(self, entry: _CmdEntry, offset: int, size: int) -> bytes:
@@ -2027,7 +2046,39 @@ class View:
             return self.store.read_version_range(entry.clean_source, 0, int(entry.clean_source["size"]))
         return b""
 
-    def end_command(self, command_id: str | None = None) -> CommandFreezeResult:
+    def _materialize_for_note(self, path, bind):
+        """Pin only this file when it has no pending namespace or policy dependencies."""
+        cmd = self._cmd
+        assert cmd is not None
+        entry = cmd.entries[path]
+        pre = cmd.pre.get(path)
+        independent = (
+            REPO_POLICY_RELPATH not in cmd.entries
+            and stat.S_ISREG(entry.mode)
+            and (pre is None and entry.inode >= CMD_INODE_BASE or pre and pre["inode"] == entry.inode)
+            and not any(path.startswith(p + "/") for p in cmd.entries)
+        )
+        if not independent:
+            # Renames, directories and policy changes must commit together.
+            result = self.end_command(cmd.command_id, note=(path, bind))
+            self._cmd = _ActiveCommand(command_id=cmd.command_id, prior_flushes=[result])
+            return
+        self._cmd = _ActiveCommand(
+            command_id=cmd.command_id, entries={path: entry}, pre={path: pre}, inodes={entry.inode: entry}
+        )
+        try:
+            result = self.end_command(cmd.command_id, note=(path, bind))
+        finally:
+            self._cmd = cmd
+        cmd.prior_flushes.append(result)
+        self._cmd_unindex_child(path)
+        del cmd.entries[path]
+        cmd.inodes.pop(entry.inode, None)
+        cmd.pre.pop(path, None)
+
+    def end_command(
+        self, command_id: str | None = None, *, note: tuple[str, Callable[[], None]] | None = None
+    ) -> CommandFreezeResult:
         """Freeze the active CPR command window into minimal folded SQLite/CAS versions."""
         with self._lock:
             if self._cmd is None:
@@ -2035,6 +2086,8 @@ class View:
             cmd = self._cmd
             if command_id is not None and command_id != cmd.command_id:
                 raise ValueError(f"mismatched command_id {command_id!r} (active: {cmd.command_id!r})")
+
+            note_path, bind = note or (None, None)
 
             # Pure-scratch / read-only command fast exit: preserve warm policy & exclusive-scratch caches
             # when no Tier 1/2 entries or folded ops occurred and SQLite has not changed externally.
@@ -2099,6 +2152,7 @@ class View:
             modified_versions: dict[str, int] = {}
             rewritten_versions: dict[str, int] = {}
             deleted_versions: dict[str, int] = {}
+            preserve = False
             ephemeral_pruned: set[str] = set(cmd.ephemeral_pruned)
             ephemeral_pruned_count: int = cmd.ephemeral_pruned_count
             cas_methods: dict[str, str] = {}
@@ -2354,6 +2408,18 @@ class View:
                         )
                         effective_policy = commit_policy
 
+                        if note_path is not None:
+                            if note_path not in prepared_live or commit_policy.is_shared(
+                                note_path, mode=cmd.entries[note_path].mode
+                            ):
+                                raise ValueError("Note target changed. Retry.")
+                            for key in cmd.entries:
+                                expected = cmd.pre.get(key)
+                                current = self.db.execute(
+                                    "SELECT version FROM nodes WHERE session=? AND path=?", (self.session, key)
+                                ).fetchone()
+                                if (current[0] if current else None) != (expected["id"] if expected else None):
+                                    raise ValueError("Note target changed. Retry.")
                         # First handle deletions (deepest first so children disappear before parents).
                         for p in sorted(deleted_paths, key=lambda x: (-x.count("/"), x)):
                             pre = cmd.pre[p]
@@ -2400,9 +2466,11 @@ class View:
                             if commit_policy.is_shared(p, mode=mode):
                                 continue
                             pre = cmd.pre.get(p)
-                            # Net no-op check: same tier, mode, sha256, size -> skip version bump!
+                            # Only the note target needs a private identity for an otherwise
+                            # identical rewrite. Keep folding other paths in this window.
                             if (
-                                pre is not None
+                                p != note_path
+                                and pre is not None
                                 and int(pre["tier"]) == int(final_tier)
                                 and int(pre["mode"]) == mode
                                 and pre["sha256"] == sha
@@ -2512,6 +2580,9 @@ class View:
                                 ts_ns=entry.write_ts_ns,
                             )
 
+                        if bind is not None:
+                            bind()
+
                 # Step 4: Remap any still-open FUSE handles pointing to temporary command inodes.
                 for handle in self._handles.values():
                     if not handle.is_scratch and not handle.is_shared_create and handle.inode in inode_remap:
@@ -2523,10 +2594,14 @@ class View:
                             self._open_file_handle_counts[new_ino] = self._open_file_handle_counts.get(new_ino, 0) + 1
 
                 self._set_policy(effective_policy)
+            except BaseException:
+                preserve = bind is not None
+                raise
             finally:
-                for entry in cmd.inodes.values():
-                    entry.close_and_cleanup(delete_staging=True)
-                self._cmd = None
+                if not preserve:
+                    for entry in cmd.inodes.values():
+                        entry.close_and_cleanup(delete_staging=True)
+                    self._cmd = None
                 self._kernel_cached_version.clear()
                 self._invalidate_cache()
 

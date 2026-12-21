@@ -1081,6 +1081,8 @@ class Store:
     ) -> str:
         """Format the canonical handle (`path@vN` or `path@~N`) for a `versions` row."""
         rel = path if path is not None else str(row[path_col])
+        if isinstance(row, dict) and row.get("pending"):
+            return rel
         disp_ver, is_draft = self.resolve_row_display_version(
             row,
             version_col=version_col,

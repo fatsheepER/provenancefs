@@ -60,6 +60,7 @@ from .plugin_api import (
 )
 from .read_evidence import RW_OPEN_MARKER, normalize_read_evidence
 from .store import Store
+from .timing import mark
 from .view import CommandFreezeResult, View
 
 _ACT_ID_NUM_RE = re.compile(r"^a([1-9][0-9]*)$")
@@ -1553,16 +1554,20 @@ class ActivityRecorder:
         exact_source_obs: CommandObservation | None = None
         evidence_obs: CommandObservation | None = observation
         exec_units: tuple[ExecutionUnitSummary, ...] = ()
+        uncertain_artifacts: set[str] = set()
         has_stdio_capture = bool(observation.has_stdio_capture) if observation is not None else False
         if events:
+            mark("lineage")
             exact_obs = summarize_trace(
                 normalized_trace,
+                uncertain_artifacts=uncertain_artifacts,
                 workspace_root=workspace_root,
                 is_scratch=policy.is_untracked,
                 is_shared=policy.is_shared,
                 write_mtime_ns=write_mtime_ns_map if write_mtime_ns_map else None,
                 stdio_frames=stdio_frames,
             )
+            mark("attribution")
             evidence_obs = exact_obs
             ev_inputs = {
                 rel
@@ -2070,10 +2075,17 @@ class ActivityRecorder:
                 )
             )
         observation_refs.sort(key=lambda o: (o.path, o.kind))
-        if any(o.is_partial for o in observation_refs):
+        partial = (
+            any(o.is_partial for o in observation_refs)
+            or getattr(observation, "truncated", False)
+            or getattr(observation, "malformed_lines", 0)
+        )
+        if partial or uncertain_artifacts:
             write_db_rows = [
                 (a_id, a_rel, a_vid, a_ns, 0, "" if a_grp is None else a_grp)
-                for a_id, a_rel, a_vid, a_ns, _flag, a_grp in write_db_rows
+                if partial or a_rel in uncertain_artifacts
+                else (a_id, a_rel, a_vid, a_ns, flag, a_grp)
+                for a_id, a_rel, a_vid, a_ns, flag, a_grp in write_db_rows
             ]
         observation_db_rows = [
             (scope.act_id, o.path, o.kind, o.version_id, o.first_ts_ns) for o in observation_refs
@@ -2190,6 +2202,7 @@ class ActivityRecorder:
 
         eff_overhead_ms = max(0, int(trace_overhead_ms)) if trace_overhead_ms is not None else None
         # Persist atomically: ONLY pure SQL writes inside BEGIN IMMEDIATE.
+        mark("activity_persist")
         with self.store.transaction():
             self.store.db.execute(
                 """
@@ -2243,6 +2256,7 @@ class ActivityRecorder:
             if test_input_rows:
                 self.store.record_test_inputs(test_input_rows)
 
+        mark("remaining")
         return ActivityRecord(
             act_id=scope.act_id,
             session_id=self.session,
@@ -2260,7 +2274,9 @@ class ActivityRecorder:
             excluded_scratch_paths=tuple(sorted(excluded_scratch)),
             freeze_result=freeze_result,
             truncated=bool(observation.truncated) if observation is not None else False,
-            warnings=observation.warnings if observation is not None else (),
+            warnings=tuple(
+                dict.fromkeys((*getattr(observation, "warnings", ()), *getattr(evidence_obs, "warnings", ())))
+            ),
             test_result=parsed_test,
             resolved_read_paths=tuple(sorted(resolved_read_targets)),
             read_evidence=act_read_evidence,

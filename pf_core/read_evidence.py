@@ -77,7 +77,10 @@ class NormalizedTrace:
 
 def _is_v3(ev: TraceEventFrame) -> bool:
     # `read` / `map` frames only exist since v3, whatever schema label a caller attached.
-    return ev.schema_version == PF_TRACE_SCHEMA_VERSION or ev.kind in (TraceEventKind.READ, TraceEventKind.MAP)
+    return ev.schema_version in (PF_TRACE_SCHEMA_VERSION, "pf.trace.v3") or ev.kind in (
+        TraceEventKind.READ,
+        TraceEventKind.MAP,
+    )
 
 
 def _int_extra(extra: dict[str, Any], key: str) -> int | None:

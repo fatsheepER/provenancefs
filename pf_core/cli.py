@@ -105,6 +105,7 @@ commands:
   note <path> "<note>"    Attach an explicit per-file note for peer sessions
   log [path] [--dead-ends] Show recent trunk publications or a file's version chain
   show <dN|aN|path@vN>    Show discard, activity, or file version
+  PUB = N or pub:N. Paths are literal; the shell expands unquoted globs.
   diff [paths...|vA vB]   Drafts, versions or --from PUB --to PUB [--name-only]
   cat [--at PUB] <path>   Raw bytes (path@vN for a file version), errors on stderr
   impact [paths...]       Show artifacts, commands, and tests affected by paths
@@ -170,6 +171,7 @@ _SUB_HELP: dict[str, str] = {
         "flags: --json, --help\n"
     ),
     "diff": (
+        "PUB = N or pub:N. Paths are literal.\n"
         "usage: pf diff [paths... | vA vB] [--stat] [--json]\n"
         "Show unified diff of current drafts or compare two file versions.\n"
         "       pf diff --from PUB --to PUB [paths...] [--name-only]\n"
@@ -177,6 +179,7 @@ _SUB_HELP: dict[str, str] = {
         "flags: --stat, --from, --to, --name-only, --json, --help\n"
     ),
     "cat": (
+        "PUB = N or pub:N. Paths are literal.\n"
         "usage: pf cat <path>[@vN] [--json]\n"
         "       pf cat --at PUB <path> [--json]\n"
         "Raw file bytes only. Check exit status (errors on stderr). Use literal:PATH for literal suffixes.\n"
@@ -193,6 +196,7 @@ _SUB_HELP: dict[str, str] = {
         "flags: --json, --help\n"
     ),
     "run": (
+        "PUB = N or pub:N. Paths are literal.\n"
         "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
         "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
         "Use `--check` to track a custom verification command as an explicit test run.\n"
@@ -431,7 +435,7 @@ class PFCliDispatcher:
         return base
 
     def _queries(self) -> FileQueries:
-        return FileQueries(self.store, self.session)
+        return FileQueries(self.store, self.session, self.boundary)
 
     def _mutation_state(self) -> dict[str, Any]:
         """Observe the resulting session without recomputing the dependency graph."""
@@ -1167,6 +1171,8 @@ class PFCliDispatcher:
         if json_mode:
             data = payload.to_dict() if hasattr(payload, "to_dict") else payload
             return RpcResponseFrame(exit_code=0, stdout=json.dumps({"kind": kind, **data}, ensure_ascii=False) + "\n")
+        if kind == "pending":
+            return RpcResponseFrame(exit_code=0, stdout=to_toon(payload))
         if kind == "dead_end":
             return RpcResponseFrame(exit_code=0, stdout=format_show_dead_end_text(payload))
         if kind == "activity":
@@ -1215,6 +1221,7 @@ class PFCliDispatcher:
         pos: list[str] = []
         flags: set[str] = set()
         pubs: dict[str, int | str] = {}
+        seen_json = False
         args = iter(rest)
         for tok in args:
             if tok == "--":
@@ -1223,6 +1230,9 @@ class PFCliDispatcher:
             if tok in ("-h", "--help"):
                 return RpcResponseFrame(exit_code=0, stdout=self._help(cmd))
             if tok == "--json":
+                if seen_json:
+                    return _subcmd_usage(cmd, "duplicate --json", json_mode=json_mode)
+                seen_json = True
                 continue
             key, sep, value = tok.partition("=")
             if key in ({"--at"} if cmd == "cat" else {"--from", "--to"}):
@@ -1238,6 +1248,8 @@ class PFCliDispatcher:
                     return _subcmd_usage(cmd, f"{key} requires {expected}", json_mode=json_mode)
                 pubs[key] = ref
             elif cmd == "diff" and tok in ("--stat", "--name-only"):
+                if flags:
+                    return _subcmd_usage(cmd, "choose one of --stat or --name-only", json_mode=json_mode)
                 flags.add(tok)
             elif tok.startswith("-"):
                 return _subcmd_usage(cmd, f"unknown flag {tok!r} for `{cmd}`", json_mode=json_mode)
@@ -1268,6 +1280,7 @@ class PFCliDispatcher:
                 complete=True,
                 publication=at if isinstance(at, int) else None,
                 size=len(data),
+                pending=at is None and handle == parse_file_ref(pos[0], cwd=rel_cwd)[0],
             )
             if raw.stdout_b64 is None:
                 result["content"] = raw.stdout
@@ -1300,8 +1313,7 @@ class PFCliDispatcher:
             )
             rendered += "\n"
         elif len(pos) == 2 and any(parse_file_ref(r, cwd=rel_cwd)[1] is not None for r in pos):
-            with q.store.read_transaction():
-                result = q.diff_versions(*pos, stat_only=stat_only, cwd=rel_cwd)
+            result = q.diff_versions(*pos, stat_only=stat_only, cwd=rel_cwd)
             if names:
                 return _subcmd_usage(cmd, "--name-only requires drafts or publications", json_mode=json_mode)
             rendered = format_diff_versions_text(result, stat_only=stat_only)
@@ -1417,6 +1429,7 @@ class PFCliDispatcher:
         publication: int | str | None = None
         timeout: float | None = DEFAULT_COMMAND_TIMEOUT_SEC
         run_cwd = rel_cwd
+        seen_options = set()
 
         i = 0
         while i < len(rest):
@@ -1428,6 +1441,10 @@ class PFCliDispatcher:
                 break
             if tok in ("-h", "--help"):
                 return RpcResponseFrame(exit_code=0, stdout=self._help("run"))
+            option = tok.partition("=")[0]
+            if option in seen_options:
+                return _subcmd_usage("run", f"duplicate {option}", json_mode=json_mode)
+            seen_options.add(option)
             if tok == "--json":
                 json_mode = True
                 i += 1
@@ -1435,8 +1452,8 @@ class PFCliDispatcher:
                 explicit_check = True
                 i += 1
             elif tok in ("--at-base", "--at") or tok.startswith("--at="):
-                if isinstance(publication, str):
-                    return _subcmd_usage("run", "choose one checkpoint reference", json_mode=json_mode)
+                if at_base:
+                    return _subcmd_usage("run", "choose one tree reference", json_mode=json_mode)
                 i += 1
                 if tok == "--at-base":
                     at_base = True

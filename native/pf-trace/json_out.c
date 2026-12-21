@@ -314,6 +314,16 @@ int emit_cmd_start(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
     return jbuf_flush_line(&b, fd);
 }
 
+int emit_pipe_event(trace_ctx_t *ctx, tracee_t *t, uint64_t id, const char *direction,
+                    int64_t count, int64_t ts) {
+    jbuf_t b;
+    jbuf_begin_frame(&b, "pipe", ts, t->tid, t->ppid, t->tgid, ctx->attempt_id);
+    jbuf_append_printf(&b, ",\"extra\":{\"pipe_id\":%" PRIu64 ",\"direction\":\"%s\","
+                       "\"count\":%" PRId64 ",\"start\":%" PRId64 ",\"unit_seq\":%u}",
+                       id, direction, count, t->pending.pipe_start, t->unit_seq);
+    return jbuf_flush_line(&b, ctx->out_fd);
+}
+
 int emit_open_event(int fd, int64_t ts_ns, pid_t pid, pid_t ppid, pid_t tgid,
                     const char *attempt_id, const char *syscall_name,
                     const char *path, const char *mode, uint64_t flags,

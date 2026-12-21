@@ -21,7 +21,7 @@
 
 #define PF_RUN_USAGE_HELP \
     "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n" \
-    "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help"
+    "flags: --check, --at-base, --at PUB (N or pub:N), --cwd DIR, --timeout SEC, --json, --help"
 
 #define PF_PASSTHROUGH_KILL_GRACE_MS 1000
 
