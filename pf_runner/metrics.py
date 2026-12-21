@@ -72,7 +72,7 @@ from pf_runner.ledger import (
     collect_trunk_provenance,
     normalize_run_kind,
 )
-from pf_runner.run_lock import load_chain_state
+from pf_runner.run_lock import DEAD_END_SEQUENCE_SQL, load_chain_state
 from pf_runner.step_verification import (
     CURRENT_POINTER_FILENAME,
     RECEIPT_SCHEMA_VERSION,
@@ -1227,7 +1227,7 @@ def _slice_pf_store_step_counts(
                 ).fetchone()[0]
             )
         if _has_table(store_conn, "pf_dead_ends"):
-            clause, params = _range_clause("dead_end_id", "pf_dead_ends_max_id")
+            clause, params = _range_clause(DEAD_END_SEQUENCE_SQL, "pf_dead_ends_max_id")
             discard_total = int(
                 store_conn.execute(
                     f"SELECT COUNT(*) FROM pf_dead_ends WHERE {clause}",
