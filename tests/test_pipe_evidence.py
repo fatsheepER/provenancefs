@@ -73,3 +73,34 @@ def test_observer_pipe_consumption(tmp_path, command, expected, uncertain):
         assert not result.artifact_causal_inputs_map["output"]
     else:
         assert result.artifact_causal_inputs_map["output"] == ("right" if expected == "B" else "left",)
+
+
+@pytest.mark.parametrize("hops", [1, 2])
+def test_pipe_to_pipe_splice(tmp_path, hops):
+    # A single splice consumes one pipe and produces another in the same syscall.
+    # Unlike cat, this relay has no intermediate read/write syscall pair.
+    relay = tmp_path / "relay"
+    subprocess.run(
+        ["gcc", "-std=c11", "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", relay],
+        input=b"#define _GNU_SOURCE\n#include <fcntl.h>\nint main(void) { return splice(0,0,1,0,4096,0) != 3; }\n",
+        check=True,
+    )
+    (tmp_path / "left").write_bytes(b"ABC")
+    (tmp_path / "right").write_bytes(b"D")
+    trace = tmp_path / "trace"
+    args = build_pf_trace_argv(
+        ["bash", "-o", "pipefail", "-c", "cat left | " + "./relay | " * hops + "cat right - >output"],
+        trace_bin=Path("native/build/pf-trace").resolve(),
+        out_path=trace,
+        stdio_out_path=tmp_path / "stdio",
+        workspace_root=tmp_path,
+    )
+    subprocess.run(args, cwd=tmp_path, check=True)
+    assert (tmp_path / "output").read_bytes() == b"DABC"
+    parsed = parse_trace_file(trace)
+    assert not parsed.malformed_lines
+    affected = set()
+    result = summarize_trace(parsed, workspace_root=tmp_path, uncertain_artifacts=affected)
+    assert "output" not in affected
+    assert set(result.artifact_causal_inputs_map["output"]) == {"left", "relay", "right"}
+    assert result == summarize_trace(parsed, workspace_root=tmp_path, reference=True)

@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1666,17 +1667,13 @@ class View:
                     else:
                         sha, final_size = digest_bytes(raw), len(raw)
 
+                # A note needs its own private version even for a byte-identical rewrite.
                 if (
-                    sha == dirty.base_sha256
+                    bind is None
+                    and sha == dirty.base_sha256
                     and final_size == dirty.base_size
                     and int(final_tier) == dirty.base_tier
                 ):
-                    if bind is not None:
-                        with self._mutation_tx():
-                            row = self._db_node_by_inode(inode)
-                            if row["live_path"] != dirty.live_path or row["id"] != dirty.base_version_id:
-                                raise ValueError("Note target changed. Retry.")
-                            bind()
                     self._coalesce_created.pop(inode, None)
                     return
 
@@ -1687,6 +1684,8 @@ class View:
                     if row["live_path"] is not None:
                         commit_policy = self.store.resolve_policy(self.session)
                         if commit_policy.is_shared(row["live_path"], mode=int(row["mode"])):
+                            if bind is not None:
+                                raise ValueError("Note target changed. Retry.")
                             self._coalesce_created.pop(inode, None)
                             self._recent_trunc_zero.pop(inode, None)
                             return
@@ -2061,14 +2060,14 @@ class View:
         )
         if not independent:
             # Renames, directories and policy changes must commit together.
-            result = self.end_command(cmd.command_id, bind=bind)
+            result = self.end_command(cmd.command_id, note=(path, bind))
             self._cmd = _ActiveCommand(command_id=cmd.command_id, prior_flushes=[result])
             return
         self._cmd = _ActiveCommand(
             command_id=cmd.command_id, entries={path: entry}, pre={path: pre}, inodes={entry.inode: entry}
         )
         try:
-            result = self.end_command(cmd.command_id, bind=bind)
+            result = self.end_command(cmd.command_id, note=(path, bind))
         finally:
             self._cmd = cmd
         cmd.prior_flushes.append(result)
@@ -2077,7 +2076,9 @@ class View:
         cmd.inodes.pop(entry.inode, None)
         cmd.pre.pop(path, None)
 
-    def end_command(self, command_id: str | None = None, *, bind=None) -> CommandFreezeResult:
+    def end_command(
+        self, command_id: str | None = None, *, note: tuple[str, Callable[[], None]] | None = None
+    ) -> CommandFreezeResult:
         """Freeze the active CPR command window into minimal folded SQLite/CAS versions."""
         with self._lock:
             if self._cmd is None:
@@ -2085,6 +2086,8 @@ class View:
             cmd = self._cmd
             if command_id is not None and command_id != cmd.command_id:
                 raise ValueError(f"mismatched command_id {command_id!r} (active: {cmd.command_id!r})")
+
+            note_path, bind = note or (None, None)
 
             # Pure-scratch / read-only command fast exit: preserve warm policy & exclusive-scratch caches
             # when no Tier 1/2 entries or folded ops occurred and SQLite has not changed externally.
@@ -2405,7 +2408,11 @@ class View:
                         )
                         effective_policy = commit_policy
 
-                        if bind is not None:
+                        if note_path is not None:
+                            if note_path not in prepared_live or commit_policy.is_shared(
+                                note_path, mode=cmd.entries[note_path].mode
+                            ):
+                                raise ValueError("Note target changed. Retry.")
                             for key in cmd.entries:
                                 expected = cmd.pre.get(key)
                                 current = self.db.execute(
@@ -2459,9 +2466,11 @@ class View:
                             if commit_policy.is_shared(p, mode=mode):
                                 continue
                             pre = cmd.pre.get(p)
-                            # Net no-op check: same tier, mode, sha256, size -> skip version bump!
+                            # Only the note target needs a private identity for an otherwise
+                            # identical rewrite. Keep folding other paths in this window.
                             if (
-                                pre is not None
+                                p != note_path
+                                and pre is not None
                                 and int(pre["tier"]) == int(final_tier)
                                 and int(pre["mode"]) == mode
                                 and pre["sha256"] == sha

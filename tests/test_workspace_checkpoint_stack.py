@@ -241,6 +241,10 @@ def test_pending_publication_live_shell(tmp_path, short_sock_dir):
                 /pf diff --from 1 --to pub:2 --json
                 /pf cat --at pub:0 x >/tmp/out 2>/tmp/error && exit 17
                 test ! -s /tmp/out && test -s /tmp/error
+                printf after > x
+                /pf note x same-bytes >/dev/null
+                /pf sync >/dev/null
+                /pf publish -m explanation >/dev/null
                 /pf cat --at pub:2 x
                 """
                 args = [
@@ -278,5 +282,7 @@ def test_pending_publication_live_shell(tmp_path, short_sock_dir):
                     assert report["complete"] and item["action"] == "modify" and item["kind"] == "text"
                 mounted.end_command(cid)
                 assert cli.dispatch(["cat", "x@v2"]).stdout == "after"
+                assert "same-bytes" not in cli.dispatch(["show", "x@v2", "--json"]).stdout
+                assert "same-bytes" in cli.dispatch(["show", "x@v3", "--json"]).stdout
             finally:
                 server.stop()

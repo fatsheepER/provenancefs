@@ -296,3 +296,52 @@ def test_cache_removing_temporary_inputs(temporary):
     now = cache.describe(payload, refs, provider.identity, "worker")
     cache.compare(now, payload["input"], prev)
     assert now["reason"] == temporary and now["preserved"] is False
+
+
+@pytest.mark.parametrize("rewrite", ["same", "replace", "revert", "open", "rename"])
+@pytest.mark.parametrize("release", ["publish", "discard"])
+def test_pending_same_bytes_note_is_private(tmp_path, rewrite, release):
+    import os
+
+    with _make_store(tmp_path, {"x": "before", "untouched": "original"}) as store:
+        for worker in ("w1", "w2"):
+            store.dispatch(worker, worker_id=worker)
+        v = View(store, "w1")
+        cli = PFCliDispatcher(ValidationRunner(store, "w1", tmp_path, boundary=v))
+        peer = PFCliDispatcher(ValidationRunner(store, "w2", tmp_path, boundary=View(store, "w2")))
+        if rewrite == "open":
+            fd = v.open("x", os.O_RDWR, 1)
+            v.write(fd, b"before", 0, 1)
+        else:
+            cid = v.begin_command()
+            if rewrite == "replace":
+                v.unlink("x", 1)
+            elif rewrite == "revert":
+                _write_via_view(v, "x", "temporary")
+            if rewrite == "rename":
+                _write_via_view(v, "untouched", "original")
+                _write_via_view(v, "tmp", "before")
+                v.rename("tmp", "x", 1)
+            else:
+                _write_via_view(v, "x", "before")
+
+        assert not cli.dispatch(["diff", "--name-only"]).stdout
+        assert not store.drafts("w1")
+        result = cli.dispatch(["note", "x", "private-rewrite", "--json"])
+        assert result.exit_code == 0, result
+        assert json.loads(result.stdout)["is_draft"]
+        assert "private-rewrite" in cli.dispatch(["show", "x", "--json"]).stdout
+        assert "private-rewrite" not in peer.dispatch(["show", "x", "--json"]).stdout
+        if rewrite == "open":
+            v.release(fd)
+        else:
+            v.end_command(cid)
+        assert [d["path"] for d in store.drafts("w1")] == ["x"]
+        assert cli.dispatch(["sync"]).exit_code == 0
+        assert "private-rewrite" in cli.dispatch(["show", "x", "--json"]).stdout
+        assert cli.dispatch([release, "x", "-m", "finish"]).exit_code == 0
+        assert peer.dispatch(["sync"]).exit_code == 0
+        assert ("private-rewrite" in peer.dispatch(["show", "x", "--json"]).stdout) == (release == "publish")
+        assert "private-rewrite" not in peer.dispatch(["show", "x@v1", "--json"]).stdout
+        assert cli.dispatch(["note", "x@v1", "explicit-history"]).exit_code == 0
+        assert "explicit-history" in peer.dispatch(["show", "x@v1", "--json"]).stdout

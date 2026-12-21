@@ -1546,9 +1546,20 @@ def _compute_exact_causal_graph(
     uncertain_units = set(pipeline_peers)
     pipe_edges = 0
     pipes = {}
+
+    # v4 emits both halves of a pipe-to-pipe splice with the same TID,
+    # syscall entry/exit timestamps and return value. A downstream reader
+    # bounds this producer at entry, so its paired input must be reachable
+    # at that bound too. Ordinary reads still require a completed syscall.
+    def transfer_key(event):
+        return event.pid, event.extra["start"], event.ts_ns, event.extra["count"]
+
+    pipe_writes = set()
     for i, ev in enumerate(ordered):
         if ev.kind == TraceEventKind.PIPE:
             pipes.setdefault(ev.extra.get("pipe_id"), []).append((resolved_unit[i], ev))
+            if ev.extra["direction"] == "write" and ev.extra["count"] > 0:
+                pipe_writes.add(transfer_key(ev))
     for frames in pipes.values():
         reads = []
         writes = []
@@ -1584,7 +1595,8 @@ def _compute_exact_causal_graph(
                 uncertain_units.add(reader)
                 break
             if reader != writer:
-                edges.append((read.ts_ns, writer, bound))
+                transfer_ts = read.extra["start"] if transfer_key(read) in pipe_writes else read.ts_ns
+                edges.append((transfer_ts, writer, bound))
                 pipe_edges += 1
         unit_dataflow_edges[reader] = tuple(sorted(edges))
 
