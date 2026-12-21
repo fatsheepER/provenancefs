@@ -240,9 +240,10 @@ def test_missing_global_cwd_value_reports_requires_value() -> None:
 def test_all_subcommand_unknown_flag_errors_fit_in_tail4(subcmd: str) -> None:
     resp = _dispatcher().dispatch([subcmd, "--definitely-bogus-flag"])
     assert resp.exit_code == 2
-    lines = resp.stdout.splitlines()
+    output = resp.stderr if subcmd == "cat" else resp.stdout
+    lines = output.splitlines()
     assert 2 <= len(lines) <= 4, f"{subcmd} error exceeded 4 lines: {lines}"
-    tail4 = "\n".join(_tail(resp.stdout, 4))
+    tail4 = "\n".join(_tail(output, 4))
     assert "error:" in tail4
     assert "--definitely-bogus-flag" in tail4
     assert f"usage: pf {subcmd}" in tail4

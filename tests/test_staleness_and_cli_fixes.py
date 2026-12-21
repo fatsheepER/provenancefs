@@ -373,16 +373,16 @@ def test_finish_activity_persists_outputs_for_pf_show_activity_and_dead_end(tmp_
         assert "STDERR:" in act_txt
         assert "ZeroDivisionError: division by zero" in act_txt
 
-        # Discarding after the failing bash activity makes `pf show d1` surface FAILED STDOUT & STDERR.
+        # A nearby failure remains queryable only via its activity.
         disc = discard(store, "w1", ["submission/gen_walk.py"], note="bad divisor")
         assert disc.record is not None
         kind_d, payload_d = queries.show(disc.record.dead_end_id)
         assert kind_d == "dead_end"
         de_txt = format_show_dead_end_text(payload_d)
-        assert "FAILED STDOUT:" in de_txt
-        assert "starting walk synthesis..." in de_txt
-        assert "FAILED STDERR:" in de_txt
-        assert "ZeroDivisionError: division by zero" in de_txt
+        assert "FAILED STDOUT:" not in de_txt
+        assert "starting walk synthesis..." not in de_txt
+        assert "FAILED STDERR:" not in de_txt
+        assert "ZeroDivisionError: division by zero" not in de_txt
 
         # Silent activity with empty stdout/stderr does not insert an empty row.
         s2 = recorder.begin_activity("true", ".")

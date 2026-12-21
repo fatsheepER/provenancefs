@@ -41,7 +41,6 @@ import pytest
 from pf_core.contracts import (
     PF_SHARED_DIR,
     PF_SHARED_DIR_ENV,
-    PF_TRACE_DIR,
     SHARED_DIRNAME,
 )
 from pf_core.mount import is_user_allow_other_enabled
@@ -385,7 +384,7 @@ def test_pf_runtime_shutdown_cleanup_guards_shared_dir_until_last_worker_or_fina
         return h, ctr
 
     # Case A: Root containers with 2 workers -> stop_worker(w1) MUST NOT chown PF_SHARED_DIR;
-    # stopping last worker (w2) MUST chown (PF_TRACE_DIR, PF_SHARED_DIR).
+    # Only the last worker can reclaim the shared directory. Trace mounts are read-only.
     rt_root = object.__new__(PFRuntime)
     rt_root._lock = threading.RLock()
     rt_root._rpc_server = MagicMock()
@@ -394,10 +393,10 @@ def test_pf_runtime_shutdown_cleanup_guards_shared_dir_until_last_worker_or_fina
     rt_root._workers = {"w1": h1, "w2": h2}
 
     rt_root.stop_worker("w1")
-    assert chown_calls == [("ctr-w1", (PF_TRACE_DIR,), 3.0)]
+    assert chown_calls == [("ctr-w1", (), 3.0)]
 
     rt_root.stop_worker("w2")
-    assert chown_calls[-1] == ("ctr-w2", (PF_TRACE_DIR, PF_SHARED_DIR), 3.0)
+    assert chown_calls[-1] == ("ctr-w2", (PF_SHARED_DIR,), 3.0)
 
     # Case B: Non-root allow_other containers (fuse_uid != 0 and != host_uid) ->
     # stop_worker(w1) MUST NOT run chmod on PF_SHARED_DIR; stop_worker(w2) (last) MUST run chmod -R a+rwX.
@@ -424,7 +423,7 @@ def test_pf_runtime_shutdown_cleanup_guards_shared_dir_until_last_worker_or_fina
     rt_sc._workers = {"w1": sh_root, "w2": sh_nr}
 
     rt_sc.stop_worker_containers(["w1", "w2"])
-    assert chown_calls == [("ctr-w1", (PF_TRACE_DIR, PF_SHARED_DIR), 3.0)]
+    assert chown_calls == [("ctr-w1", (PF_SHARED_DIR,), 3.0)]
     sh_nr_ctr.exec.assert_called_once_with(["chmod", "-R", "a+rwX", PF_SHARED_DIR], timeout_sec=3.0)
 
     chown_calls.clear()
@@ -443,7 +442,7 @@ def test_pf_runtime_shutdown_cleanup_guards_shared_dir_until_last_worker_or_fina
     rt_close._workers = {"w1": ch_root, "w2": ch_nr}
 
     rt_close.close()
-    assert chown_calls == [("ctr-w1", (PF_TRACE_DIR, PF_SHARED_DIR), 3.0)]
+    assert chown_calls == [("ctr-w1", (PF_SHARED_DIR,), 3.0)]
     ch_nr_ctr.exec.assert_called_once_with(["chmod", "-R", "a+rwX", PF_SHARED_DIR], timeout_sec=3.0)
 
     # Sanity check: _chmod_shared_dir_best_effort is a no-op when fuse_uid == host_uid or allow_other=False.

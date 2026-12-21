@@ -391,6 +391,13 @@ class _ControlServer:
             elif op == "end_command":
                 res = self.view.end_command(req.get("command_id"))
                 resp = {"ok": True, "result": res.to_dict()}
+            elif op == "checkpoint":
+                from .checkpoints import Projection
+
+                options = req["options"]
+                if "transform" in options:
+                    options["transform"] = Projection(**options["transform"])
+                resp = {"ok": True, "result": self.view.capture_checkpoint(**options)}
             elif op == "freeze":
                 self.view.freeze_all()
                 resp = {"ok": True}
@@ -406,6 +413,22 @@ class _ControlServer:
             resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         with suppress(OSError):
             conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def capture_via_control(sock_path: str | Path, options: dict) -> str | list[dict]:
+    from dataclasses import asdict
+
+    from .checkpoints import error
+
+    if "transform" in options:
+        options["transform"] = asdict(options["transform"])
+    resp = send_control_request(sock_path, {"op": "checkpoint", "options": options})
+    if not resp.get("ok"):
+        message = resp.get("error", "")
+        if message.startswith("HistoryError: "):
+            raise error(message.split(": ", 1)[1])
+        raise error()
+    return resp["result"]
 
 
 def send_control_request(sock_path: str | Path, payload: dict[str, Any], *, timeout: float = 120.0) -> dict[str, Any]:
@@ -664,6 +687,9 @@ class MountedSession:
 
     def end_command(self, command_id: str | None = None) -> dict[str, Any]:
         return dict(self._ctl({"op": "end_command", "command_id": command_id})["result"])
+
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        return capture_via_control(self.control_sock, options)
 
     def freeze(self) -> None:
         self._ctl({"op": "freeze"})

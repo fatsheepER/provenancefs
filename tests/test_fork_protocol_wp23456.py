@@ -1025,7 +1025,7 @@ def test_wp5_silent_prefix_zero_pf_shared_dir_in_local_and_plain_container(
     assert "-e PF_" not in cmd_str
     assert "/workspace/node_modules:rw" in cmd_str
     assert f"{CONTAINER_BIN_DIR}:ro" in cmd_str
-    assert f"{PF_TRACE_DIR}:rw" in cmd_str
+    assert f"{PF_TRACE_DIR}:ro" in cmd_str
 
 
 def test_wp5_silent_prefix_local_bash_has_zero_pf_shared_dir_env(tmp_path: Path) -> None:

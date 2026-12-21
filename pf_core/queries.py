@@ -17,10 +17,10 @@ Implements the four bounded, high-SNR passive reminder channels (`PassiveNoticeK
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
-import os
 import re
 import shlex
 import sqlite3
@@ -46,6 +46,7 @@ from .dead_ends import (
     is_dead_end_silenced_for_path,
     list_dead_ends,
 )
+from .history import HistoricalContent, HistoryError, published_row, read_content, require_publication
 from .policy import REPO_POLICY_RELPATH, PolicyEngine
 from .publication import normalize_workspace_path
 from .reconcile import lineage, short_session_label
@@ -448,19 +449,25 @@ def is_pure_control_plane_command(command: str) -> bool:
     return saw_control_plane
 
 
-def parse_file_ref(ref: str, *, cwd: str = ".") -> tuple[str, int | None, bool]:
+def parse_file_ref(ref: str, *, cwd: str = ".", allow_root: bool = False) -> tuple[str, int | None, bool]:
     """Parse `path`, `path@vN`, or `path@~N` into `(canonical_relpath, version_number_or_None, is_draft)`."""
-    raw = ref.strip()
+    raw = ref
+    if raw.startswith("literal:"):
+        return normalize_workspace_path(raw[8:], cwd=cwd, allow_root=allow_root), None, False
+    if re.fullmatch(r"@[v~]\d+|.*@[v~]0\d*", raw):
+        raise HistoryError("invalid_reference", f"Expected path@vN or path@~N, got {ref!r}")
     if not raw:
         raise ValueError("file reference must be non-empty")
-    match = _FILE_REF_SUFFIX_RE.match(raw)
+    match = _FILE_REF_SUFFIX_RE.fullmatch(raw)
     if match is not None:
+        if len(match["num"]) > 19 or int(match["num"]) >= 2**63:
+            raise HistoryError("invalid_reference", "Version number out of range")
         return (
             normalize_workspace_path(match.group("path"), cwd=cwd),
             int(match.group("num")),
             match.group("kind") == "~",
         )
-    return normalize_workspace_path(raw, cwd=cwd), None, False
+    return normalize_workspace_path(raw, cwd=cwd, allow_root=allow_root), None, False
 
 
 def format_symbol_tokens(delta: Any) -> tuple[str, ...]:
@@ -523,24 +530,6 @@ def _extract_path_diff_block(diff_text: str, path: str) -> str:
         else:
             i += 1
     return "".join(out)
-
-
-def _symbol_defined_in_diff(symbol: str, diff_block: str) -> bool:
-    if not diff_block or not symbol:
-        return False
-    leaf = symbol.rsplit(".", 1)[-1]
-    if not leaf:
-        return False
-    def_re = re.compile(
-        rf"^[+-]\s*(?:async\s+)?(?:def|class|function|fn|func|struct|enum|interface|type)\s+{re.escape(leaf)}\b",
-        re.MULTILINE,
-    )
-    if not def_re.search(diff_block):
-        return False
-    if "." in symbol:
-        owner = symbol.split(".", 1)[0]
-        return bool(re.search(rf"\b{re.escape(owner)}\b", diff_block))
-    return True
 
 
 def _compact_note(text: str, limit: int = FILE_NOTE_SHORT_LIMIT) -> str:
@@ -785,6 +774,7 @@ class FileQueries:
         self.db = store.db
         self.session = validate_identifier(session, field_name="session")
         self.store.session(self.session)
+        self.pending_notices: list[dict[str, Any]] | None = None
 
     # ------------------------------------------------------------------
     # Resolution & file notes (`pf note`)
@@ -832,7 +822,7 @@ class FileQueries:
                 (path, ver_num, self.session),
             ).fetchone()
         if row is None:
-            raise ValueError(f"unknown file or version {ref!r} in session {self.session!r}")
+            raise HistoryError("not_found", f"unknown file or version {ref!r} in session {self.session!r}")
         return row
 
     def note(self, ref: str, message: str, *, cwd: str = ".") -> dict[str, Any]:
@@ -860,46 +850,113 @@ class FileQueries:
     # `pf cat` & `pf diff`
     # ------------------------------------------------------------------
 
+    def read_file(self, ref: str, *, cwd: str = ".", at: int | None = None) -> tuple[str, HistoricalContent]:
+        with self.store.read_transaction():
+            if at is None:
+                row = self.resolve(ref, cwd=cwd)
+            else:
+                require_publication(self.db, at)
+                path, version, _ = parse_file_ref(ref, cwd=cwd)
+                if version is not None:
+                    raise HistoryError("invalid_reference", "Use a path without a version with --at")
+                row = published_row(self.db, path, at)
+                if row is None:
+                    raise HistoryError("absent", f"No {path!r} at publication #{at}")
+            return self.store.format_row_handle(row), read_content(self.store, row)
+
     def cat(self, ref: str, *, cwd: str = ".") -> str:
-        row = self.resolve(ref, cwd=cwd)
-        handle = self.store.format_row_handle(row)
-        mode = int(row["mode"])
-        if mode == 0:
-            raise ValueError(f"{handle} is deleted (mode 0)")
-        if stat.S_ISDIR(mode):
-            raise ValueError(f"{handle} is a directory")
-        if stat.S_ISLNK(mode):
-            target = os.fsdecode(self.store.read_version_range(row, 0, int(row["size"])))
-            return f"[symlink] {handle} -> {target}"
-        sha_short = str(row["sha256"])[:7] if row["sha256"] else "none"
-        if int(row["tier"]) == int(Tier.ARTIFACT):
-            return f"[tier2 artifact] {handle} size={row['size']} bytes sha256={sha_short} (binary content omitted)"
-        if int(row["size"]) == 0 or row["sha256"] is None:
-            return ""
-        data = self.store.read_version_range(row, 0, int(row["size"]))
-        if b"\x00" in data:
-            return f"[binary] {handle} size={row['size']} bytes sha256={sha_short} (binary content omitted)"
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return f"[binary] {handle} size={row['size']} bytes sha256={sha_short} (binary content omitted)"
+        handle, content = self.read_file(ref, cwd=cwd)
+        return content.require_bytes(handle).decode("utf-8")
 
     def _row_bytes(self, row: sqlite3.Row | None) -> bytes | None:
-        if row is None or not int(row["mode"]) or not stat.S_ISREG(int(row["mode"])):
-            return None
-        if int(row["size"]) == 0 or row["sha256"] is None:
-            return b""
-        try:
-            return self.store.read_version_range(row, 0, int(row["size"]))
-        except (FileNotFoundError, ValueError, OSError):
-            return None
+        value = read_content(self.store, row)
+        if value.state == "unavailable":
+            raise HistoryError("unavailable", f"Cannot read archived content of {row['path']!r}")
+        return value.data
+
+    def diff_publications(
+        self, before: int, after: int, paths: Sequence[str], *, cwd: str = ".", stat_only: bool = False
+    ) -> dict[str, Any]:
+        with self.store.read_transaction():
+            for pub in (before, after):
+                require_publication(self.db, pub)
+            scopes = []
+            for raw in paths:
+                path, number, _ = parse_file_ref(raw, cwd=cwd, allow_root=True)
+                if number is not None:
+                    raise HistoryError("invalid_reference", "Use unversioned paths or literal:<path> with --from/--to")
+                scopes.append(path)
+            # Keep explicit paths (including missing and unchanged ones) in caller order.
+            # A child can change without a new version of its parent directory.
+            selected = dict.fromkeys(p for p in scopes if p != "/")
+            prefixes = tuple(p + "/" for p in selected)
+            whole_tree = not scopes or "/" in scopes
+            for (path,) in self.db.execute(
+                "SELECT DISTINCT path FROM history WHERE publication>? AND publication<=? ORDER BY path",
+                (min(before, after), max(before, after)),
+            ):
+                if whole_tree or path.startswith(prefixes):
+                    selected[path] = None
+            results = []
+            for path in selected:
+                sides = []
+                contents = []
+                item: dict[str, Any] = {"path": path}
+                for key, pub in (("left", before), ("right", after)):
+                    try:
+                        row = published_row(self.db, path, pub)
+                        value = read_content(self.store, row)
+                        item[key] = dict(
+                            state=value.state,
+                            ref=self.store.format_row_handle(row) if row else None,
+                            mode=row["mode"] if row else None,
+                            publication=row["publication"] if row else None,
+                        )
+                        sides.append(row)
+                        contents.append(value.data)
+                    except HistoryError as exc:
+                        item[key] = dict(state=exc.code)
+                states = (item["left"]["state"], item["right"]["state"])
+                if "unavailable" in states or states == ("absent", "absent"):
+                    item["action"] = "unknown"
+                else:
+                    left, right = sides
+                    exists_l, exists_r = bool(left and left["mode"]), bool(right and right["mode"])
+                    if not exists_l and not exists_r:
+                        item["action"] = "unchanged"
+                    elif not exists_l:
+                        item["action"] = "add"
+                    elif not exists_r:
+                        item["action"] = "delete"
+                    elif left["mode"] == right["mode"] and left["sha256"] == right["sha256"]:
+                        item["action"] = "unchanged"
+                    else:
+                        item["action"] = "modify"
+                    if item["action"] != "unchanged":
+                        lines, delta = self._render_delta(left, right, *contents)
+                        item.update(delta=delta, diff="" if stat_only else "\n".join(lines))
+                results.append(item)
+            return dict(
+                before=before, after=after, complete=all(i["action"] != "unknown" for i in results), items=results
+            )
 
     def delta(self, left: sqlite3.Row | None, right: sqlite3.Row | None) -> tuple[list[str], str]:
-        if left is not None and right is not None and left["sha256"] == right["sha256"] and left["mode"] == right["mode"]:
+        return self._render_delta(left, right, self._row_bytes(left), self._row_bytes(right))
+
+    def _render_delta(
+        self, left: sqlite3.Row | None, right: sqlite3.Row | None, lb: bytes | None, rb: bytes | None
+    ) -> tuple[list[str], str]:
+        if any(r is not None and r["mode"] and not stat.S_ISREG(r["mode"]) for r in (left, right)):
+            return [], "metadata_only"
+        if (
+            left is not None
+            and right is not None
+            and left["sha256"] == right["sha256"]
+            and left["mode"] == right["mode"]
+        ):
             return [], "+0/-0"
-        is_tier2 = (
-            (left is not None and int(left["tier"]) == int(Tier.ARTIFACT))
-            or (right is not None and int(right["tier"]) == int(Tier.ARTIFACT))
+        is_tier2 = (left is not None and int(left["tier"]) == int(Tier.ARTIFACT)) or (
+            right is not None and int(right["tier"]) == int(Tier.ARTIFACT)
         )
         if is_tier2:
             l_sha = str(left["sha256"])[:7] if left is not None and left["sha256"] else "absent"
@@ -907,9 +964,6 @@ class FileQueries:
             l_sz = int(left["size"]) if left is not None else 0
             r_sz = int(right["size"]) if right is not None else 0
             return [f"Binary Tier 2 artifacts differ ({l_sz}B {l_sha} -> {r_sz}B {r_sha})."], "tier2"
-
-        lb = self._row_bytes(left)
-        rb = self._row_bytes(right)
 
         def _lines(raw: bytes | None) -> list[str] | None:
             if raw is None:
@@ -940,10 +994,11 @@ class FileQueries:
     def diff_versions(self, first: str, second: str, *, stat_only: bool = False, cwd: str = ".") -> dict[str, Any]:
         left = self.resolve(first, cwd=cwd)
         right = self.resolve(second, cwd=cwd)
-        lines, statline = self.delta(left, right)
+        lb, rb = self._row_bytes(left), self._row_bytes(right)
+        lines, statline = self._render_delta(left, right, lb, rb)
         sem = None
         if left["path"] == right["path"] and int(left["tier"]) == int(Tier.SOURCE) and int(right["tier"]) == int(Tier.SOURCE):
-            sem = self.store.plugins.extract_semantics_bytes(str(right["path"]), self._row_bytes(left), self._row_bytes(right))
+            sem = self.store.plugins.extract_semantics_bytes(str(right["path"]), lb, rb)
         return {
             "left": self.store.format_row_handle(left),
             "right": self.store.format_row_handle(right),
@@ -978,15 +1033,16 @@ class FileQueries:
                     if d["base_version_id"] is not None
                     else None
                 )
-                if draft_row is None:
-                    continue
+                if draft_row is None or (d["base_version_id"] is not None and base_row is None):
+                    raise HistoryError("unavailable", f"Missing version of {path!r}")
                 if stat.S_ISDIR(int(draft_row["mode"])) and (base_row is None or stat.S_ISDIR(int(base_row["mode"]))):
                     continue
-                lines, statline = self.delta(base_row, draft_row)
+                lb, rb = self._row_bytes(base_row), self._row_bytes(draft_row)
+                lines, statline = self._render_delta(base_row, draft_row, lb, rb)
                 action = "delete" if int(draft_row["mode"]) == 0 else ("modify" if base_row is not None else "add")
                 sem = None
                 if int(draft_row["tier"]) == int(Tier.SOURCE):
-                    sem = self.store.plugins.extract_semantics_bytes(path, self._row_bytes(base_row), self._row_bytes(draft_row))
+                    sem = self.store.plugins.extract_semantics_bytes(path, lb, rb)
                 entries.append(
                     {
                         "path": path,
@@ -1064,7 +1120,13 @@ class FileQueries:
                     if row["predecessor"] is not None
                     else None
                 )
-                _, fallback_delta = self.delta(prev_row, row)
+                content = read_content(self.store, row)
+                previous = read_content(self.store, prev_row)
+                if ("unavailable" in {previous.state, content.state}
+                        or (row["predecessor"] is not None and prev_row is None)):
+                    fallback_delta = "unavailable"
+                else:
+                    _, fallback_delta = self._render_delta(prev_row, row, previous.data, content.data)
                 sem = sem_map.get(vid)
                 changed_lines = (sem.changed_lines if sem is not None else None) or fallback_delta
                 author = row["pub_session"] or row["author"]
@@ -1079,6 +1141,9 @@ class FileQueries:
                     {
                         "handle": format_version_handle(str(row["path"]), disp_ver, is_draft=is_draft),
                         "version_id": vid,
+                        "path": path,
+                        "state": content.state,
+                        "deleted": not row["mode"],
                         "version": disp_ver,
                         "is_draft": is_draft,
                         "tier": int(row["tier"]),
@@ -1099,7 +1164,7 @@ class FileQueries:
                     }
                 )
 
-        de_list = list_dead_ends(self.store, path=path, include_silent=True) if dead_ends else []
+        de_list = list_dead_ends(self.store, viewer=self.session, path=path, include_silent=True) if dead_ends else []
         de_count = len(de_list) if dead_ends else count_dead_ends_for_path(self.store, path)
         return LogResult(
             path=path,
@@ -1209,7 +1274,7 @@ class FileQueries:
                         }
                     )
 
-        de_list = list_dead_ends(self.store, include_silent=True) if dead_ends else []
+        de_list = list_dead_ends(self.store, viewer=self.session, include_silent=True) if dead_ends else []
         if dead_ends:
             de_count = len(de_list)
         else:
@@ -1231,7 +1296,7 @@ class FileQueries:
         )
 
     def _is_activity_visible_in_tx(self, act: Any) -> bool:
-        """Enforce cross-session isolation for `pf show aN` (own, trunk-published write, or dead-end linked)."""
+        """Enforce cross-session isolation for `pf show aN` (own or trunk-published write)."""
         if act.session_id == self.session:
             return True
         row = self.db.execute(
@@ -1243,21 +1308,16 @@ class FileQueries:
                 JOIN history h ON h.version = aw.version
                 WHERE aw.act_id = ?
             )
-            OR EXISTS (
-                SELECT 1
-                FROM pf_dead_ends de
-                WHERE de.last_failed_act_id = ?
-            )
             """,
-            (act.act_id, act.act_id),
+            (act.act_id,),
         ).fetchone()
         return row is not None
 
     def show(self, handle: str, *, cwd: str = ".") -> tuple[str, Any]:
-        """Inspect `dN` (dead-end diff + failed command output), `aN` (activity), or `path@vN` / `path@~N`."""
+        """Inspect `dN` (dead-end author note and private diff), `aN` (activity), or `path@vN` / `path@~N`."""
         clean = handle.strip()
         if _DEAD_END_HANDLE_RE.match(clean):
-            return "dead_end", get_dead_end(self.store, clean)
+            return "dead_end", get_dead_end(self.store, clean, viewer=self.session)
         if _ACT_HANDLE_RE.match(clean):
             with self.store.read_transaction():
                 act = get_activity(self.store, clean)
@@ -1301,7 +1361,13 @@ class FileQueries:
             sem = self.store.get_version_semantics([vid]).get(vid)
             notes = self.store.get_file_notes([vid]).get(vid, [])
             merge_parents = lineage(self.store, vid)
-            content = self.cat(clean, cwd=cwd)
+            value = read_content(self.store, row)
+            content = ""
+            if value.data and int(row["tier"]) == int(Tier.SOURCE) and b"\x00" not in value.data:
+                with contextlib.suppress(UnicodeDecodeError):
+                    content = value.data.decode("utf-8")
+            if value.data and not content:
+                content = f"[{len(value.data)} bytes, use pf cat for raw content]"
         disp_ver, is_draft = self.store.resolve_row_display_version(row)
         return (
             "version",
@@ -1325,6 +1391,7 @@ class FileQueries:
                 "symbols": list(format_symbol_tokens(sem)),
                 "merge_parents": merge_parents,
                 "notes": notes,
+                "state": value.state,
                 "content": content,
             },
         )
@@ -1454,8 +1521,6 @@ class FileQueries:
         """Return symbols from `rec.touched_symbols` that belong to `path` (never graft cross-file symbols)."""
         if not rec.touched_symbols:
             return ()
-        if len(rec.target_paths) <= 1:
-            return tuple(rec.touched_symbols)
 
         local_syms: set[str] = set()
         if local_row is not None and int(local_row["tier"]) == int(Tier.SOURCE):
@@ -1482,7 +1547,8 @@ class FileQueries:
             in_local_and_diff = sym in local_syms and (
                 not path_diff or bool(re.search(rf"\b{re.escape(leaf)}\b", path_diff))
             )
-            if in_local_and_diff or (path_diff and _symbol_defined_in_diff(sym, path_diff)):
+            # Only disclose names already visible in this recipient's own file.
+            if in_local_and_diff:
                 matched.append(sym)
         return tuple(matched)
 
@@ -1702,7 +1768,16 @@ class FileQueries:
                     if r["prev_vid"] is not None
                     else None
                 )
-                _, changed_lines = self.delta(prev_row, r)
+                if r["prev_vid"] is not None and prev_row is None:
+                    changed_lines = "unavailable"
+                elif int(r["tier"]) == int(Tier.ARTIFACT):
+                    # Status reports metadata only. Do not load large CAS objects to count lines.
+                    changed_lines = "tier2"
+                else:
+                    try:
+                        _, changed_lines = self.delta(prev_row, r)
+                    except HistoryError:
+                        changed_lines = "unavailable"
                 syms = ()
             notes = list(dict.fromkeys(v for v in (r["file_note"], r["public_note"]) if v))
             summary = PeerUpdateSummary(
@@ -1740,7 +1815,21 @@ class FileQueries:
     # High-SNR Passive Reminder Gatekeeper (`pf_context`)
     # ------------------------------------------------------------------
 
+    def confirm_notices(self, pending: list[dict[str, Any]]) -> None:
+        """Idempotent across a crash after the host receipt but before the store commit."""
+        with self.store.transaction(invalidate_meta=False):
+            for group in pending:
+                if group["session"] != self.session:
+                    continue
+                for kind, key in group["keys"]:
+                    self._claim_notice_delivery_in_tx(
+                        PassiveNoticeKind(kind), key, logical_id=group["logical_id"], call_id=group["call_id"],
+                        notice_sha256=hashlib.sha256(group["text"].encode()).hexdigest(),
+                    )
+
     def _is_notice_delivered_in_tx(self, kind: PassiveNoticeKind, target_key: str) -> bool:
+        if self.pending_notices and any([str(kind), target_key] in n["keys"] for n in self.pending_notices):
+            return True
         row = self.db.execute(
             """
             SELECT 1 FROM pf_notice_deliveries
@@ -2226,9 +2315,8 @@ class FileQueries:
             if self._is_notice_delivered_in_tx(PassiveNoticeKind.DEAD_END, rec.dead_end_id):
                 continue
 
-            # Objective passive-delivery gate (zero path hardcoding): deliver only if backed
-            # by a real non-zero failed command, rolling back an existing trunk file, or inside a trunk dir.
-            if rec.last_failed_act_id is None and not self._path_existed_on_trunk_at_in_tx(path, rec.base_pub):
+            # No inference about the reason for a discard from overlapping commands.
+            if not self._path_existed_on_trunk_at_in_tx(path, rec.base_pub):
                 if trunk_dirs is None:
                     trunk_dirs = self._trunk_dirs_in_tx()
                 if parent_path(path) not in trunk_dirs:
@@ -2238,9 +2326,8 @@ class FileQueries:
             path_syms = self._dead_end_symbols_for_path(rec, path, local_row)
             path_label = path if len(rec.target_paths) <= 1 else f"{path} (+{len(rec.target_paths) - 1} files)"
             sym_str = f" ({', '.join(path_syms[:3])})" if path_syms else ""
-            rc_str = f" exit={rec.last_exit_code}" if rec.last_exit_code is not None else ""
             line = (
-                f'! dead-end {rec.dead_end_id} [{author_label}] {path_label}{sym_str}{rc_str}: '
+                f'! dead-end {rec.dead_end_id} [{author_label}] {path_label}{sym_str}: '
                 f'"{_compact_note(rec.note, 140)}" (pf show {rec.dead_end_id})'
             )
             candidates.append(
@@ -2351,6 +2438,13 @@ class FileQueries:
             max_lines=max_lines,
             max_chars=max_chars,
         )
+        if self.pending_notices is not None and text:
+            selected = [deduped[i] for i in kept_indices]
+            self.pending_notices.append(dict(
+                session=self.session, logical_id=logical_id, call_id=call_id, text=text,
+                keys=[[str(kind), key] for c in selected for kind, key in (c.delivery_key, *c.extra_claim_keys)],
+            ))
+            return PassiveContextResult(notices=tuple(c.notice for c in selected), text=text)
         notice_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest() if text else None
         rendered: list[PassiveNotice] = []
         for idx in kept_indices:
@@ -2725,11 +2819,14 @@ class FileQueries:
             )
             sem = self.store.get_version_semantics([vid]).get(vid)
             if sem is None or (draft_row is not None and base_vid != draft_row["previous"]):
-                sem = self.store.plugins.extract_semantics_bytes(
-                    path, self._row_bytes(base_row), self._row_bytes(draft_row)
-                )
+                sem = None
+                if draft_row is not None and (base_vid is None or base_row is not None):
+                    with contextlib.suppress(HistoryError):
+                        sem = self.store.plugins.extract_semantics_bytes(
+                            path, self._row_bytes(base_row), self._row_bytes(draft_row)
+                        )
             evolution[path] = {
-                "changed_lines": sem.changed_lines if sem is not None else "+0/-0",
+                "changed_lines": sem.changed_lines if sem is not None else "unavailable",
                 "symbols": list(format_symbol_tokens(sem)),
                 "in_trunk_dir": in_trunk_dir,
                 "is_explicit_derived": is_explicit_derived,

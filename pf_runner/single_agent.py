@@ -43,11 +43,12 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pf_core.cas import try_ficlone
+from pf_core.checkpoints import Features as CheckpointFeatures
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import format_status_text
 from pf_core.contracts import (
@@ -71,6 +72,7 @@ from pf_core.mount import (
 )
 from pf_core.rpc import PFRpcServer
 from pf_core.store import Store
+from pf_core.trace_stream import new_trace_channel
 from pf_core.validation import ValidationRunner
 from pf_core.view import SCRATCH_INODE_BASE, SHARED_INODE_BASE
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
@@ -125,6 +127,7 @@ from pf_runner.contracts import (
     utc_now_iso,
     write_run_config,
 )
+from pf_runner.delivery_checkpoints import DeliveryCheckpoints, resolve_checkpoint_features
 from pf_runner.git_runtime import (
     GIT_EVENTS_FILENAME,
     GIT_RPC_DIR,
@@ -1012,6 +1015,7 @@ class _SingleAgentRunner:
         self._prev_host_runner_cpu_ms: int = 0
         self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
         self._resume_segments: list[dict[str, Any]] = []
+        self._checkpoint_features = CheckpointFeatures()
         self._hold_counted_this_segment: bool = False
         self._resumed_step_index: int | None = None
         self._resumed_step_name: str | None = None
@@ -1307,6 +1311,8 @@ class _SingleAgentRunner:
             cfg_payload["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_HOST_RPC
             cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
             cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
+        if self.config.arm == Arm.PF:
+            cfg_payload["workspace_checkpoints"] = asdict(self._checkpoint_features)
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -1656,6 +1662,9 @@ class _SingleAgentRunner:
                 )
             )
 
+        if self.config.arm == Arm.PF:
+            self._checkpoint_features = resolve_checkpoint_features(saved_cfg, warnings)
+
         seg_info = init_segment_tracking(
             resume=self.config.resume,
             saved_cfg=saved_cfg,
@@ -1867,6 +1876,7 @@ class _SingleAgentRunner:
             signal.signal(signal.SIGTERM, _on_signal)
 
         # Resources tracked for guaranteed zero-leak teardown.
+        delivery: DeliveryCheckpoints | None = None
         pf_rpc_server: PFRpcServer | None = None
         git_rpc_server: GitRpcServer | None = None
         has_host_rpc = self.config.arm == Arm.PF or not self.config.use_local_workspace
@@ -1952,12 +1962,6 @@ class _SingleAgentRunner:
             if container is None or container_removed:
                 return
             if self.config.arm == Arm.PF:
-                _chown_container_paths_best_effort(
-                    container,
-                    (PF_TRACE_DIR,),
-                    runs_as_root=runs_as_root,
-                    timeout_sec=3.0,
-                )
                 if passthrough_targets:
                     _chown_root_owned_best_effort(
                         container,
@@ -2034,6 +2038,10 @@ class _SingleAgentRunner:
                     worker_id=self.worker_id,
                 )
                 pf_store_db_path = store_db_path
+                delivery = DeliveryCheckpoints(
+                    store_db_path, self.config.run_id, self.spec.slug,
+                    session=self.session_id, features=self._checkpoint_features,
+                )
                 pf_active_policy_path = active_policy_path
 
                 _prepare_pf_single_bin_dir(bin_dir, native_bin_dir)
@@ -2046,10 +2054,7 @@ class _SingleAgentRunner:
 
                 trace_dir = self.session_dir / "pf-trace"
                 trace_dir.mkdir(parents=True, exist_ok=True)
-                os.chmod(
-                    trace_dir,
-                    0o777 if (not self.config.use_local_workspace and self.effective_allow_other) else 0o755,
-                )
+                os.chmod(trace_dir, 0o700)
 
                 ctl_sock, ctl_sock_tmp_dir = _short_control_sock_path(
                     pf_state_dir / "sessions" / self.session_id / "mount-ctl.sock"
@@ -2104,6 +2109,8 @@ class _SingleAgentRunner:
                     shared_target_prefix=None,
                 )
 
+                delivery.mount = mounted
+
                 def _reload_policy_cb() -> None:
                     if mounted is not None and getattr(mounted, "control_sock", None) is not None:
                         with contextlib.suppress(OSError, ValueError, RuntimeError):
@@ -2140,7 +2147,12 @@ class _SingleAgentRunner:
                         trace_skip_prefixes=trace_skip_prefixes,
                     )
                     dispatcher = _LockedDispatcher(
-                        PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
+                        PFCliDispatcher(
+                            rpc_runner,
+                            on_policy_published=_reload_policy_cb,
+                            checkpoints=delivery.features,
+                            checkpoint_context=delivery.context,
+                        ),
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                         worker_id=self.worker_id,
@@ -2217,10 +2229,11 @@ class _SingleAgentRunner:
                     passthrough_targets = tuple(passthrough_target_list)
 
                     # Strictly NO board RPC mount and NO PF_SHARED_DIR mount in single-agent mode!
+                    trace_channel = new_trace_channel(trace_dir)
                     base_extra_mounts = (
                         MountSpec(source=str(bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                         MountSpec(source=str(pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
-                        MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                        MountSpec(source=str(trace_channel), target=PF_TRACE_DIR, read_only=True),
                     )
                     all_extra_mounts = base_extra_mounts + tuple(passthrough_mounts)
                     extra_env: dict[str, str] = {
@@ -2341,6 +2354,7 @@ class _SingleAgentRunner:
                         trace_bin=CONTAINER_TRACE_BIN,
                         trace_dir=trace_dir,
                         container_trace_dir=PF_TRACE_DIR,
+                        trace_channel=trace_channel,
                         trace_skip_prefixes=trace_skip_prefixes,
                         exec_prefix=exec_prefix,
                         at_base_runner=at_base_runner,
@@ -2354,6 +2368,7 @@ class _SingleAgentRunner:
                         trace_bin=CONTAINER_TRACE_BIN,
                         trace_dir=trace_dir,
                         container_trace_dir=PF_TRACE_DIR,
+                        trace_channel=trace_channel,
                         trace_skip_prefixes=trace_skip_prefixes,
                         exec_prefix=exec_prefix,
                         at_base_runner=at_base_runner,
@@ -2361,7 +2376,12 @@ class _SingleAgentRunner:
                     )
 
                     dispatcher = _LockedDispatcher(
-                        PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
+                        PFCliDispatcher(
+                            rpc_runner,
+                            on_policy_published=_reload_policy_cb,
+                            checkpoints=delivery.features,
+                            checkpoint_context=delivery.context,
+                        ),
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                         worker_id=self.worker_id,
@@ -2401,6 +2421,7 @@ class _SingleAgentRunner:
                             trace_enabled=True,
                             host_trace_dir=trace_dir,
                             container_trace_dir=PF_TRACE_DIR,
+                            trace_channel=trace_channel,
                             trace_skip_prefixes=trace_skip_prefixes,
                             bash_timeout_sec=self.config.bash_timeout_sec,
                             fsop_timeout_sec=self.config.fsop_timeout_sec,
@@ -2762,7 +2783,7 @@ class _SingleAgentRunner:
             session_transport = _bind_cancellable_transport(self.config.transport, _should_pause)
 
             # Symmetric neutral prompts with pinned original task context across Tier-2 compactions.
-            system_prompt = build_single_agent_system_prompt(self.config.arm)
+            system_prompt = build_single_agent_system_prompt(self.config.arm, checkpoint_features=self._checkpoint_features)
 
             if not self._is_multi_step_chain:
                 active_step_idx = self._resolve_active_step_index()
@@ -2844,6 +2865,10 @@ class _SingleAgentRunner:
                     "git_commit_short": self.git_commit_short,
                     "pinned_task_context": pinned_task_context,
                 }
+                if self.config.resume and self.config.arm == Arm.PF and _callable_accepts_kwarg(
+                    run_session, "refresh_system"
+                ):
+                    single_run_kwargs["refresh_system"] = True
                 if _callable_accepts_kwarg(run_session, "clock"):
                     single_run_kwargs["clock"] = self._clock
                 session_state = run_session(
@@ -3093,6 +3118,13 @@ class _SingleAgentRunner:
                     if self.config.arm == Arm.PF:
                         lock_ctx: Any = pf_rpc_lock if pf_rpc_lock is not None else contextlib.nullcontext()
                         with lock_ctx:
+                            if delivery and delivery.frozen is not None and pf_store_db_path is not None:
+                                try:
+                                    return materialize_pf_session(
+                                        pf_store_db_path, self.session_id, step_snapshot_dir, frozen=delivery.frozen
+                                    )
+                                except Exception as exc:
+                                    delivery.invalidate_export(step_snapshot_dir, exc)
                             if mounted is not None:
                                 mounted.freeze()
                             if pf_mountpoint is not None and os.path.ismount(pf_mountpoint):
@@ -3393,6 +3425,8 @@ class _SingleAgentRunner:
                         if step.index in completed_step_indices:
                             continue
 
+                        if delivery:
+                            delivery.activate(steps_root_dir, selected_steps[:idx], (self.session_id,))
                         self._active_step_index = step.index
                         self._active_step_name = step.name
                         self._completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
@@ -3699,6 +3733,10 @@ class _SingleAgentRunner:
                                     "git_commit_short": self.git_commit_short,
                                     "pinned_task_context": pinned_ctx,
                                 }
+                                if self.config.resume and self.config.arm == Arm.PF and _callable_accepts_kwarg(
+                                    run_session, "refresh_system"
+                                ):
+                                    run_session_kwargs["refresh_system"] = True
                                 if _callable_accepts_kwarg(run_session, "step_index"):
                                     run_session_kwargs["step_index"] = int(step.index)
                                 if _callable_accepts_kwarg(run_session, "step_remaining_sec"):
@@ -3931,6 +3969,7 @@ class _SingleAgentRunner:
                             ),
                             verifier_identity=step_ver_identity,
                             export_fn=_step_export_fn,
+                            delivery_checkpoint=delivery.begin if delivery and delivery.features.capture and not is_cap else None,
                             verify_fn=_step_verify_fn,
                             rebuild_source_fn=_make_n1_immutable_rebuild_fn(step.index),
                             allow_saved_reuse=allow_saved_reuse,
@@ -3944,6 +3983,8 @@ class _SingleAgentRunner:
                             exclude_top_level_git=True,
                             on_lifecycle=_on_step_lc,
                         )
+                        if delivery and not is_cap:
+                            delivery.confirm(step_dir_root, step.index, step.name)
                         if ver_outcome.warnings:
                             _emit_warnings(list(ver_outcome.warnings))
                             self._merge_warnings(ver_outcome.warnings)
@@ -4296,6 +4337,7 @@ class _SingleAgentRunner:
             self._resume_segments.append(
                 {
                     "segment_index": self._resume_count + 1,
+                    **({"workspace_checkpoints": asdict(self._checkpoint_features)} if self.config.arm == Arm.PF else {}),
                     "ended_at": ended_at,
                     "git_commit_short": self.git_commit_short,
                     "git_dirty": self.git_dirty,

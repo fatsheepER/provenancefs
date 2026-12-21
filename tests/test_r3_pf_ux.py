@@ -241,7 +241,7 @@ def test_cli_root_path_orthogonality_diff_check_impact_publish_discard_and_singl
         for argv in (["cat", "."], ["cat", "/"], ["note", ".", "root note"], ["show", "."]):
             r_err = disp.dispatch(argv)
             assert r_err.exit_code == 1, f"expected failure for {argv!r}, got: {r_err.stdout}"
-            assert "error:" in r_err.stdout
+            assert "error:" in (r_err.stderr if argv[0] == "cat" else r_err.stdout)
 
         # 5. `pf publish . -m ...` publishes all drafts orthogonally to bare `pf publish -m ...`.
         r_pub = disp.dispatch(["publish", ".", "-m", "publish all via dot"])

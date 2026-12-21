@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pf_core.cas import try_ficlone
+from pf_core.checkpoints import Features, Tree
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import format_cli_error, format_status_text
 from pf_core.contracts import (
@@ -78,6 +79,7 @@ from pf_core.queries import FileQueries
 from pf_core.rpc import PFRpcServer
 from pf_core.snapshot_view import MountedSnapshot
 from pf_core.store import Store, _clone_entry_reflink
+from pf_core.trace_stream import new_trace_channel
 from pf_core.validation import ValidationRunner
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.artifacts import (
@@ -109,6 +111,7 @@ from pf_runner.contracts import (
     container_prefix_for_run_id,
     utc_now_iso,
 )
+from pf_runner.delivery_checkpoints import DeliveryCheckpoints
 from pf_runner.free_board import FinalizeGateResult, render_free_board_compaction_status
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
@@ -407,9 +410,15 @@ def _detect_pf_subcommand(argv: Sequence[str]) -> tuple[str, bool, bool]:
         return "status", json_mode, False
     subcmd = tokens[i]
     is_help = False
-    for tok in tokens[i + 1 :]:
-        if tok == "--":
+    i += 1
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if tok == "--" or (subcmd == "run" and not tok.startswith("-")):
             break
+        if subcmd == "run" and tok in ("--timeout", "--at", "--cwd"):
+            i += 1
+            continue
         if tok in ("-h", "--help"):
             is_help = True
         elif tok == "--json":
@@ -421,6 +430,7 @@ def build_pf_workspace_prompt(
     *,
     protocol: BoardProtocol | str = BoardProtocol.CLAIM_BOARD,
     workers_count: int = 3,
+    checkpoint_features: Features | None = None,
 ) -> str:
     """Workspace reference for the PF arm (`free-collab` Level 1 or legacy `claim-board`)."""
     resolved_proto = (
@@ -429,7 +439,7 @@ def build_pf_workspace_prompt(
         else BoardProtocol(str(protocol).strip().lower())
     )
     if resolved_proto == BoardProtocol.FREE_COLLAB:
-        return build_level1_workspace_reference(Arm.PF, workers_count=workers_count)
+        return build_level1_workspace_reference(Arm.PF, workers_count=workers_count, checkpoint_features=checkpoint_features)
     return (
         "Workspace synchronization (PF):\n"
         "- Use `pf` before `[INTEGRATION]`; "
@@ -869,6 +879,8 @@ def _prepare_pf_bin_dir(target_dir: Path, native_bin_dir: Path) -> None:
 
 def _pf_rpc_subcommand_label(argv: Sequence[str], subcmd: str, is_help: bool) -> str:
     """Return canonical subcommand label for host PF RPC execution evidence."""
+    if subcmd and is_help:
+        return f"{subcmd}:help"
     if subcmd:
         return subcmd
     if is_help:
@@ -1128,6 +1140,10 @@ class PFAnnotatedToolWorkspace:
         self._call_ctx = call_ctx if call_ctx is not None else threading.local()
         self.identity = {**inner.identity, "arm": "pf", "pf_session_id": session_id}
 
+    def bind_notice_delivery(self, pending: list[dict[str, Any]]) -> Callable:
+        self._queries.pending_notices = pending
+        return self._queries.confirm_notices
+
     def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
         """Bind deterministic `(logical_id, call_id)` for anchoring `pf_notice_deliveries` and RPC evidence."""
         self._call_ctx.logical_id = logical_id
@@ -1360,6 +1376,7 @@ def materialize_pf_session(
     dest_dir: Path,
     *,
     exclude_top_level_git: bool = True,
+    frozen: Tree | None = None,
 ) -> WorkspaceSnapshotResult:
     """Materialize a live PF session snapshot (Tier 1/2 + Tier 3 scratch) without reading via FUSE.
 
@@ -1387,7 +1404,22 @@ def materialize_pf_session(
 
     excluded_git = False
     with Store(store_db_path) as store:
-        entries = store.snapshot(session_id)
+        entries = (
+            store.snapshot(session_id)
+            if frozen is None
+            else [
+                {
+                    "path": e.path,
+                    "mode": e.original_mode,
+                    "sha256": e.sha256,
+                    "size": e.size,
+                    "tier": e.tier,
+                    "target": e.target,
+                    "version_id": e.version_id,
+                }
+                for e in frozen.entries.values()
+            ]
+        )
         dir_modes: list[tuple[Path, int]] = []
         tracked_non_dir_paths: set[str] = set()
         for entry in entries:
@@ -1405,9 +1437,7 @@ def materialize_pf_session(
             elif stat.S_ISLNK(mode):
                 tracked_non_dir_paths.add(rel)
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                link_target = store.read_version_bytes(int(entry["version_id"])).decode(
-                    "utf-8", errors="surrogateescape"
-                )
+                link_target = os.fsdecode(entry["target"] if frozen else store.read_version_bytes(int(entry["version_id"])))
                 if dst.exists() or dst.is_symlink():
                     dst.unlink()
                 os.symlink(link_target, dst)
@@ -2063,6 +2093,7 @@ class PFRuntime:
         agent_image: str | None = None,
         enable_shared_dir: bool | None = None,
         cli_recorder: CliExecRecorderHub | None = None,
+        checkpoint_features: Features | None = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
@@ -2101,6 +2132,8 @@ class PFRuntime:
 
         self.runtime_dir = self.run_dir / "runtime"
         self.bin_dir = self.runtime_dir / "bin"
+        self.delivery = DeliveryCheckpoints(self.store_db_path, self.run_id, self.spec.slug, features=checkpoint_features)
+        self._private_rpc: dict[str, PFRpcServer] = {}
         self.pf_rpc_dir = self.runtime_dir / "pf-rpc"
         self.pf_rpc_sock = self.pf_rpc_dir / "pf.sock"
         self.review_root_dir = self.runtime_dir / "review"
@@ -2210,7 +2243,7 @@ class PFRuntime:
 
     def workspace_prompt(self) -> str:
         proto = getattr(self.board, "protocol_mode", BoardProtocol.CLAIM_BOARD)
-        return build_pf_workspace_prompt(protocol=proto)
+        return build_pf_workspace_prompt(protocol=proto, checkpoint_features=self.delivery.features)
 
     def _audit_disabled_shared_policy(self) -> None:
         """Record a clear warning if `[shared]` is explicitly configured while disabled in free-collab mode."""
@@ -2640,7 +2673,18 @@ class PFRuntime:
             self.review_root_dir.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
                 os.chmod(self.review_root_dir, 0o755)
-            if self._rpc_server is None:
+            if self.delivery.features.manual or self.delivery.features.read:
+                # Only the worker's own socket directory is bind-mounted. Client-supplied
+                # session IDs cannot select a peer dispatcher on this connection.
+                for wid in worker_ids:
+                    if wid not in self._private_rpc:
+                        self._private_rpc[wid] = PFRpcServer(
+                            self.pf_rpc_dir / wid / "pf.sock",
+                            session_dispatchers={},
+                            sock_mode=0o666 if self.effective_allow_other else 0o600,
+                            dir_mode=0o755 if self.effective_allow_other else 0o700,
+                        ).start()
+            elif self._rpc_server is None:
                 # Allow non-root container UIDs to reach pf.sock when needed.
                 sock_mode = 0o666 if self.effective_allow_other else 0o600
                 dir_mode = 0o755 if self.effective_allow_other else 0o700
@@ -2754,7 +2798,8 @@ class PFRuntime:
             if worker_id in self._workers:
                 return self._workers[worker_id]
             assert self._agent_image is not None
-            assert self._rpc_server is not None
+            rpc_server = self._private_rpc.get(worker_id, self._rpc_server)
+            assert rpc_server is not None
 
             session_id = worker_id
             self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2771,7 +2816,7 @@ class PFRuntime:
             worker_dir = self.run_dir / WORKERS_DIRNAME / worker_id
             trace_dir = worker_dir / "pf-trace"
             trace_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(trace_dir, 0o777 if self.effective_allow_other else 0o755)
+            trace_channel = new_trace_channel(trace_dir)
 
             ctl_sock, ctl_tmp_dir = _short_control_sock_path(
                 self.pf_state_dir / "sessions" / session_id / "mount-ctl.sock"
@@ -2810,9 +2855,9 @@ class PFRuntime:
             )
             extra_mount_list = [
                 MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
-                MountSpec(source=str(self.pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
+                MountSpec(source=str(rpc_server.sock_path.parent), target=PF_RPC_DIR, read_only=bool(self._private_rpc)),
                 MountSpec(source=str(effective_board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
-                MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                MountSpec(source=str(trace_channel), target=PF_TRACE_DIR, read_only=True),
             ]
             if self.shared_dir_enabled:
                 extra_mount_list.append(
@@ -2944,6 +2989,7 @@ class PFRuntime:
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
@@ -2957,6 +3003,7 @@ class PFRuntime:
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
@@ -2964,7 +3011,12 @@ class PFRuntime:
                 )
 
                 dispatcher = _LockedDispatcher(
-                    PFCliDispatcher(rpc_runner, on_policy_published=self._broadcast_reload_policy),
+                    PFCliDispatcher(
+                        rpc_runner,
+                        on_policy_published=self._broadcast_reload_policy,
+                        checkpoints=self.delivery.features,
+                        checkpoint_context=self.delivery.context,
+                    ),
                     frozen_event=self._trunk_frozen,
                     freeze_reason_fn=lambda: self.freeze_reason,
                     worker_id=worker_id,
@@ -2975,7 +3027,7 @@ class PFRuntime:
                     current_trunk_version_fn=self.current_trunk_version,
                     cli_recorder=self._cli_recorder,
                 )
-                self._rpc_server.register_session(session_id, dispatcher)
+                rpc_server.register_session(session_id, dispatcher)
 
                 def _snap_cb(wid: str = worker_id) -> str:
                     return self.compaction_snapshot(wid)
@@ -3001,6 +3053,7 @@ class PFRuntime:
                     trace_enabled=True,
                     host_trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     bash_timeout_sec=self.bash_timeout_sec,
                     fsop_timeout_sec=self.fsop_timeout_sec,
@@ -3045,14 +3098,13 @@ class PFRuntime:
                     handle.tool_store.set_session_idle(handle.session_id, False)
                 return handle
             except Exception:
-                if self._rpc_server is not None:
-                    self._rpc_server.unregister_session(session_id)
+                rpc_server.unregister_session(session_id)
                 if ctr is not None:
                     no_active_peers = len(self._workers) == 0
                     cleanup_paths = (
-                        (PF_TRACE_DIR, PF_SHARED_DIR)
+                        (PF_SHARED_DIR,)
                         if (self.shared_dir_enabled and no_active_peers)
-                        else (PF_TRACE_DIR,)
+                        else ()
                     )
                     _chown_container_paths_best_effort(
                         ctr,
@@ -3109,7 +3161,7 @@ class PFRuntime:
                 continue
             if handle.is_container_alive():
                 shared_enabled = getattr(self, "shared_dir_enabled", True)
-                stop_cleanup = (PF_TRACE_DIR, PF_SHARED_DIR) if shared_enabled else (PF_TRACE_DIR,)
+                stop_cleanup = (PF_SHARED_DIR,) if shared_enabled else ()
                 _chown_container_paths_best_effort(
                     handle.container,
                     stop_cleanup,
@@ -3139,7 +3191,7 @@ class PFRuntime:
         """Stop a single worker's container FIRST, then unmount FUSE and close its Store handles."""
         with self._lock:
             handle = self._workers.pop(worker_id, None)
-            rpc_srv = self._rpc_server
+            rpc_srv = getattr(self, "_private_rpc", {}).get(worker_id, self._rpc_server)
             is_last_worker = len(self._workers) == 0
 
         if handle is None:
@@ -3149,13 +3201,13 @@ class PFRuntime:
             rpc_srv.unregister_session(handle.session_id)
 
         if not getattr(handle, "_container_stopped", False):
-            # Best-effort reclaim ownership of root-created trace and passthrough cache files before removing container.
+            # Best-effort reclaim ownership of root-created shared and passthrough cache files before removing container.
             # NEVER touch PF_SHARED_DIR while peer workers are still active (avoids permission race on shared DB/WAL).
             shared_enabled = getattr(self, "shared_dir_enabled", True)
             cleanup_paths = (
-                (PF_TRACE_DIR, PF_SHARED_DIR)
+                (PF_SHARED_DIR,)
                 if (shared_enabled and is_last_worker)
-                else (PF_TRACE_DIR,)
+                else ()
             )
             _chown_container_paths_best_effort(
                 handle.container,
@@ -3297,13 +3349,16 @@ class PFRuntime:
         # Phase 1: Freeze trunk writes and stop PFRpcServer (close socket + drain in-flight threads).
         self.freeze_trunk("runtime_closing")
         with self._lock:
-            srv = self._rpc_server
+            servers = list(getattr(self, "_private_rpc", {}).values())
+            self._private_rpc = {}
+            if self._rpc_server is not None:
+                servers.append(self._rpc_server)
             self._rpc_server = None
             handles = list(self._workers.values())
             self._workers.clear()
             already_closed = self._closed
 
-        if srv is not None:
+        for srv in servers:
             with contextlib.suppress(Exception):
                 srv.stop()
 
@@ -3342,7 +3397,7 @@ class PFRuntime:
         shared_enabled_close = getattr(self, "shared_dir_enabled", True)
         for handle in handles:
             if not getattr(handle, "_container_stopped", False):
-                close_cleanup = (PF_TRACE_DIR, PF_SHARED_DIR) if shared_enabled_close else (PF_TRACE_DIR,)
+                close_cleanup = (PF_SHARED_DIR,) if shared_enabled_close else ()
                 _chown_container_paths_best_effort(
                     handle.container,
                     close_cleanup,
@@ -3379,7 +3434,7 @@ class PFRuntime:
             if handle.ctl_sock_tmp_dir is not None:
                 shutil.rmtree(handle.ctl_sock_tmp_dir, ignore_errors=True)
 
-        if srv is not None or handles or not already_closed:
+        if servers or handles or not already_closed:
             self.checkpoint_state()
         with self._lock:
             self._closed = True

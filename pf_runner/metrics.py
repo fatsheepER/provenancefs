@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -72,7 +73,7 @@ from pf_runner.ledger import (
     collect_trunk_provenance,
     normalize_run_kind,
 )
-from pf_runner.run_lock import load_chain_state
+from pf_runner.run_lock import DEAD_END_SEQUENCE_SQL, load_chain_state
 from pf_runner.step_verification import (
     CURRENT_POINTER_FILENAME,
     RECEIPT_SCHEMA_VERSION,
@@ -1174,76 +1175,38 @@ def _slice_pf_store_step_counts(
     *,
     watermarks_start: Mapping[str, Any] | None,
     watermarks_end: Mapping[str, Any] | None,
-) -> tuple[int, int, int, int, int]:
-    """Return `(trunk_syncs, trunk_publishes, merge_conflicts, discard_total, discard_with_note)` for one step."""
-    if not isinstance(watermarks_start, Mapping) or not watermarks_start:
-        return 0, 0, 0, 0, 0
-    store_conn = _open_ro_sqlite(run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
-    if store_conn is None:
-        return 0, 0, 0, 0, 0
+) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    """Unknown boundaries never turn into a zero or an open-ended scan."""
+    db = _open_ro_sqlite(run_dir / PF_STATE_DIRNAME / STORE_DB_FILENAME)
+    if db is None:
+        return (None,) * 5
 
-    def _range_clause(col: str, key: str) -> tuple[str, tuple[Any, ...]]:
-        lo = int(watermarks_start.get(key) or 0)
-        hi_raw = watermarks_end.get(key) if isinstance(watermarks_end, Mapping) else None
-        if isinstance(hi_raw, int) and not isinstance(hi_raw, bool):
-            return f"{col} > ? AND {col} <= ?", (lo, hi_raw)
-        return f"{col} > ?", (lo,)
+    def count(table: str, where: str = "1", column: str = "id") -> int | None:
+        key = f"{table}_max_id"
+        lo = (watermarks_start or {}).get(key)
+        hi = (watermarks_end or {}).get(key)
+        if type(lo) is not int or type(hi) is not int or not 0 <= lo <= hi:
+            return None
+        try:
+            return int(db.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {column}>? AND {column}<=? AND {where}",
+                (lo, hi),
+            ).fetchone()[0])
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).warning("Warning: cannot count %s: %s", table, exc)
+            return None
 
-    trunk_syncs = 0
-    trunk_publishes = 0
-    sync_conflicts = 0
-    conflict_events = 0
-    discard_total = 0
-    discard_with_note = 0
     try:
-        if _has_table(store_conn, "pf_sync_events"):
-            clause, params = _range_clause("id", "pf_sync_events_max_id")
-            trunk_syncs = int(
-                store_conn.execute(
-                    f"SELECT COUNT(*) FROM pf_sync_events WHERE {clause} AND state IN ('synced', 'conflict')",
-                    params,
-                ).fetchone()[0]
-            )
-            sync_conflicts = int(
-                store_conn.execute(
-                    f"SELECT COUNT(*) FROM pf_sync_events WHERE {clause} AND state = 'conflict'",
-                    params,
-                ).fetchone()[0]
-            )
-        if _has_table(store_conn, "pf_conflict_events"):
-            clause, params = _range_clause("id", "pf_conflict_events_max_id")
-            conflict_events = int(
-                store_conn.execute(
-                    f"SELECT COUNT(*) FROM pf_conflict_events WHERE {clause}",
-                    params,
-                ).fetchone()[0]
-            )
-        if _has_table(store_conn, "publications"):
-            clause, params = _range_clause("id", "publications_max_id")
-            trunk_publishes = int(
-                store_conn.execute(
-                    f"SELECT COUNT(*) FROM publications WHERE {clause} AND id > 1 AND session IS NOT NULL",
-                    params,
-                ).fetchone()[0]
-            )
-        if _has_table(store_conn, "pf_dead_ends"):
-            clause, params = _range_clause("dead_end_id", "pf_dead_ends_max_id")
-            discard_total = int(
-                store_conn.execute(
-                    f"SELECT COUNT(*) FROM pf_dead_ends WHERE {clause}",
-                    params,
-                ).fetchone()[0]
-            )
-            discard_with_note = int(
-                store_conn.execute(
-                    f"SELECT COUNT(*) FROM pf_dead_ends WHERE {clause} AND TRIM(COALESCE(note, '')) != ''",
-                    params,
-                ).fetchone()[0]
-            )
+        syncs = count("pf_sync_events", "state IN ('synced', 'conflict')")
+        published = count("publications", "id > 1 AND session IS NOT NULL")
+        conflicts = count("pf_conflict_events")
+        sync_conflicts = count("pf_sync_events", "state='conflict'")
+        merged = max(conflicts, sync_conflicts) if conflicts is not None and sync_conflicts is not None else None
+        discarded = count("pf_dead_ends", column=DEAD_END_SEQUENCE_SQL)
+        noted = count("pf_dead_ends", "TRIM(COALESCE(note,'')) != ''", DEAD_END_SEQUENCE_SQL)
+        return syncs, published, merged, discarded, noted
     finally:
-        store_conn.close()
-
-    return trunk_syncs, trunk_publishes, max(conflict_events, sync_conflicts), discard_total, discard_with_note
+        db.close()
 
 
 def collect_step_accounting(
@@ -1485,7 +1448,7 @@ def collect_step_accounting(
         )
         trunk_syncs = p_sync
         trunk_publishes = p_pub
-        merge_conflicts = max(p_conf, pf_conflicts_from_receipts)
+        merge_conflicts = max(p_conf, pf_conflicts_from_receipts) if p_conf is not None else None
 
     all_wids = sorted(set(expected_worker_ids) | set(worker_stats_by_id.keys()))
     per_worker_rows: list[dict[str, Any]] = []
@@ -1606,6 +1569,10 @@ def collect_step_accounting(
         "per_worker": per_worker_rows,
         "cli_integrity_warnings": [w.to_dict() for w in step_cli["warnings"]],
     }
+    if arm == Arm.PF:
+        missing = [key for key, value in collaboration_dict.items() if value is None]
+        if missing:
+            payload["unknown_step_counts"] = missing
     if breakdown is not None:
         payload["breakdown"] = breakdown
     return payload

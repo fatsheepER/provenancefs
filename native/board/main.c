@@ -80,21 +80,25 @@ static void print_free_subcommand_help(const char *cmd) {
     } else if (strcmp(cmd, "ready") == 0) {
         text =
             "usage: board ready [-m \"<summary>\"] [--json]\n"
-            "description: Declare your deliverables are published to trunk (or dropped).\n"
+            "description: Declare your deliverables are published to trunk (or dropped); optional -m summary (max 1200 chars).\n"
+            "  When all available members are ready and no trunk writes are in flight, the last ready member\n"
+            "  receives unique acceptance authority to review and run `board finalize --epoch <N>`.\n"
             "examples:\n"
             "  board ready -m \"Core fix and tests published\"\n"
             "  board ready --json\n";
     } else if (strcmp(cmd, "wake") == 0) {
         text =
             "usage: board wake <worker_id|all> -m \"<reason>\" [--json]\n"
-            "description: Wake one peer or all available peers back to WORKING and revoke active acceptance.\n"
+            "description: Wake one peer or all available peers from WAITING/READY back to WORKING (-m reason, max 1200 chars).\n"
+            "  Immediately revokes any active acceptance epoch.\n"
             "examples:\n"
             "  board wake w2 -m \"Need edge-case check on parser output\"\n"
             "  board wake all -m \"Reopening after integration failure\" --json\n";
     } else if (strcmp(cmd, "finalize") == 0) {
         text =
             "usage: board finalize --epoch <N> [-m \"<summary>\"] [--json]\n"
-            "description: Confirm the bound trunk snapshot for acceptance epoch <N> and finalize the run.\n"
+            "description: Confirm the bound trunk snapshot for acceptance epoch <N> and finalize the run (optional -m summary, max 1200 chars).\n"
+            "  Only the active verifier for epoch <N> may finalize when zero trunk writes are in flight.\n"
             "examples:\n"
             "  board finalize --epoch 1 -m \"Verified trunk snapshot end-to-end\"\n"
             "  board finalize --epoch 2 --json\n";

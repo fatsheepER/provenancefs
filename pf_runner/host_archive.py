@@ -371,6 +371,13 @@ def save(db: sqlite3.Connection, state: dict[str, Any]) -> None:
     db.execute("INSERT OR REPLACE INTO checkpoint(id, state) VALUES(1, ?)", (encode(state),))
 
 
+def review_input(view: dict[str, Any]) -> dict[str, str]:
+    return {"role": "user", "content": (
+        "Read-only review: " + json.dumps(view, separators=(",", ":"))
+        + f"\nAfter review, confirm this trunk with board finalize --epoch {view['epoch']} or wake the team."
+    )}
+
+
 def last_turn_delivery(db: sqlite3.Connection, state: dict[str, Any]) -> dict[str, Any] | None:
     """Only the latest committed turn can still need reconciliation.
 
@@ -384,7 +391,17 @@ def last_turn_delivery(db: sqlite3.Connection, state: dict[str, Any]) -> dict[st
         "SELECT detail FROM events WHERE id=? AND kind='delivery_received'", (event_id,)
     ).fetchone()
     if row:
-        return json.loads(row[0])
+        receipt = json.loads(row[0])
+        match = db.execute(
+            "SELECT 1 FROM attempts WHERE id=? AND logical_id=? AND body_hash=? AND status='ok' AND purpose='turn'",
+            (receipt["attempt_id"], receipt["logical_id"], receipt["body_hash"]),
+        ).fetchone()
+        body = load_frozen_body(db, receipt["body_hash"]) if match else None
+        if body:
+            data = json.loads(body)
+            if receipt.get("review") and review_input(receipt["review"]) not in (data.get("messages") or data.get("input", [])):
+                return None
+            return receipt
     logger.warning("Missing delivery event %s; keeping board events unread", event_id)
     return None
 
@@ -1519,6 +1536,7 @@ _RawCliExecEvent = tuple[
     str | None,   # call_id
     str | None,   # window_id
     str | None,   # segment_id
+    str | None,   # attempt_id
 ]
 
 
@@ -1539,6 +1557,7 @@ def _materialize_raw_cli_exec(item: _RawCliExecEvent) -> dict[str, Any]:
         call_id,
         window_id,
         segment_id,
+        attempt_id,
     ) = item
     rec: dict[str, Any] = {
         "schema_version": CLI_MEASUREMENT_SCHEMA_VERSION,
@@ -1556,6 +1575,10 @@ def _materialize_raw_cli_exec(item: _RawCliExecEvent) -> dict[str, Any]:
         "logical_id": logical_id,
         "call_id": call_id,
     }
+    if attempt_id is not None:
+        rec["attempt_id"] = attempt_id
+    if not logical_id or not call_id:
+        rec["link_status"] = "unbound_attempt" if attempt_id else "no_attempt"
     if window_id is not None:
         rec["window_id"] = window_id
     if segment_id is not None:
@@ -1633,6 +1656,7 @@ class CliExecInvocationHandle:
     window_id: str | None = None
     segment_id: str | None = None
     accepted: bool = True
+    attempt_id: str | None = None
 
     @property
     def started_at(self) -> str:
@@ -3669,6 +3693,7 @@ class CliExecRecorderHub:
             window_id=window_id,
             segment_id=self.segment_id,
             accepted=accepted,
+            attempt_id=attempt_id,
         )
 
     def finish_invocation(
@@ -3770,6 +3795,7 @@ class CliExecRecorderHub:
                     eff_handle.call_id,
                     eff_handle.window_id,
                     eff_handle.segment_id,
+                    handle.attempt_id,
                 ),
             )
         except Exception as exc:

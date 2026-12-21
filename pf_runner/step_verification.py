@@ -542,6 +542,16 @@ def copy_workspace_isolated(src_dir: Path, dst_dir: Path) -> Path:
     return dst_root
 
 
+@dataclass
+class PendingCheckpoint:
+    """The exporting host can withdraw this key before the generation is sealed."""
+
+    event: str | None
+
+
+CheckpointHook = Callable[[Path, int, int, str, str | None], PendingCheckpoint | None]
+
+
 def publish_submission_generation(
     step_root: Path,
     *,
@@ -560,6 +570,7 @@ def publish_submission_generation(
     rebuilt_from: Mapping[str, str] | None = None,
     exclude_top_level_git: bool = False,
     seal_readonly: bool = False,
+    delivery_checkpoint: CheckpointHook | None = None,
 ) -> PublishedSubmission:
     """Stage a new submission snapshot + manifest, verify & fsync, and atomically publish `submissions/<NNN>`."""
     subs_root = step_root / SUBMISSIONS_DIRNAME
@@ -572,6 +583,9 @@ def publish_submission_generation(
     staging_ws.mkdir(parents=True, exist_ok=True)
 
     try:
+        pending = None
+        if delivery_checkpoint is not None:
+            pending = delivery_checkpoint(step_root, generation, step_index, step_name, bound_trunk_version)
         export_fn(staging_ws)
         if seal_readonly:
             seal_tree_readonly(staging_ws)
@@ -616,6 +630,8 @@ def publish_submission_generation(
             "sealed_readonly": bool(seal_readonly),
             "created_at": utc_now_iso(),
         }
+        if pending and pending.event:
+            meta_payload["checkpoint_event"] = pending.event
         _atomic_write_json_fsync(staging_dir / SUBMISSION_META_FILENAME, meta_payload)
         _fsync_tree(staging_dir)
 
@@ -1242,6 +1258,7 @@ def resolve_or_verify_step_submission(
     step_timeout_reached: bool = False,
     exclude_top_level_git: bool = False,
     seal_readonly: bool = False,
+    delivery_checkpoint: CheckpointHook | None = None,
     allow_fresh_export: bool = True,
     on_lifecycle: Callable[[str, dict[str, Any]], None] | None = None,
     extra_mismatch_paths: Sequence[Path] = (),
@@ -1919,6 +1936,7 @@ def resolve_or_verify_step_submission(
     _emit_lc("exporting", export_dir=str(compat_workspace_path))
     published = publish_submission_generation(
         step_root,
+        delivery_checkpoint=delivery_checkpoint,
         export_fn=export_fn,
         run_id=run_id,
         task_slug=task_slug,

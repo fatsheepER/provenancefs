@@ -33,7 +33,10 @@ _DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 # Schema versions & on-disk run layout constants
 # ---------------------------------------------------------------------------
 
+CHECKPOINT_INTENTS_DIRNAME = "pf-checkpoints"
 RUN_STATE_SCHEMA_VERSION = "pf.run_state.v1"
+# Optional PF-only workspace_checkpoints in run_config and closed resume_segments:
+# capture/read/manual/execute are booleans. Missing legacy flags default to off.
 RUN_CONFIG_SCHEMA_VERSION = "pf.run_config.v1"
 SUMMARY_SCHEMA_VERSION = "pf.summary.v1"
 BOARD_SCHEMA_VERSION = "pf.board.v1"

@@ -1765,6 +1765,13 @@ class View:
         for inode in targets:
             self._freeze_inode(inode)
 
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        from .checkpoints import capture
+
+        with self._lock:
+            self.freeze_all()
+            return capture(self.store, self.session, None, **options)
+
     def freeze_all(self) -> None:
         """Freeze all currently buffered dirty inodes, including mid-command CPR writes."""
         with self._lock:

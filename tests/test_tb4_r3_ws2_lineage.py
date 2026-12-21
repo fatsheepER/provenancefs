@@ -290,6 +290,19 @@ def test_ws2_unittest_three_way_real_pf_trace_zero_stale_zero_script(tmp_path: P
             budget=TimeoutBudget(command_timeout_sec=15.0),
         )
         assert r2.returncode == 0
+        # The same partial success text on a cancelled invocation cannot clear stale cases.
+        aborted = rec.finish_activity(
+            rec.begin_activity("pf run --check -- python3 -m unittest discover -s tests", "."),
+            observation=r2.observation,
+            events=r2.events,
+            stdio_frames=r2.stdio_frames,
+            stdout=r2.stdout.decode("utf-8", "replace"),
+            stderr=r2.stderr.decode("utf-8", "replace"),
+            workspace_root=ws,
+            extra={"explicit_check": True, "cancelled": True},
+        )
+        assert aborted.test_result is None
+        assert len(eng.analyze().stale_tests) == 3
         s2 = rec.begin_activity("pf run --check -- python3 -m unittest discover -s tests", ".")
         a2 = rec.finish_activity(
             s2,

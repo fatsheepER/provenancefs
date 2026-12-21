@@ -77,6 +77,7 @@ from pf_core.store import (
     Store,
     _clone_entry_reflink,
 )
+from pf_core.trace_stream import new_trace_channel
 from pf_core.validation import StatusReport, ValidationRunner, format_status_text
 from pf_plugins.harbor.adapter import HarborAdapter, SeedWorkspaceInfo
 from pf_plugins.harbor.docker import AgentContainer, MountSpec
@@ -1158,7 +1159,7 @@ def _start_silent_prefix_container(
         "-v",
         f"{bin_dir}:{CONTAINER_BIN_DIR}:ro",
         "-v",
-        f"{trace_dir}:{PF_TRACE_DIR}:rw",
+        f"{trace_dir}:{PF_TRACE_DIR}:ro",
         "-w",
         workdir,
     ]
@@ -1575,7 +1576,7 @@ def run_silent_prefix(
         _write_prefix_run_state(RunStatus.INITIALIZING, worker_status=WorkerStatus.WAITING)
 
         trace_dir.mkdir(mode=0o777 if (use_container and effective_allow_other) else 0o700, parents=True, exist_ok=True)
-        os.chmod(trace_dir, 0o777 if (use_container and effective_allow_other) else 0o700)
+        trace_channel = new_trace_channel(trace_dir)
 
         # 1. Seed or resume PF store (Seed Tier 3 reflink + frozen effective_policy.toml when Harbor task is used).
         if reusing_existing_store:
@@ -1682,7 +1683,7 @@ def run_silent_prefix(
             image_path = inspect_image_default_path(effective_image, docker_bin=harbor.docker_bin)
             prefix_extra_mounts = (
                 MountSpec(source=str(prefix_bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
-                MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                MountSpec(source=str(trace_channel), target=PF_TRACE_DIR, read_only=True),
             )
             prefix_extra_env: dict[str, str] = {
                 "PATH": f"{CONTAINER_BIN_DIR}:{image_path}",
@@ -1755,6 +1756,7 @@ def run_silent_prefix(
                 trace_enabled=True,
                 host_trace_dir=trace_dir,
                 container_trace_dir=PF_TRACE_DIR,
+                trace_channel=trace_channel,
                 trace_skip_prefixes=trace_skip_prefixes,
                 activity_recorder=recorder,
                 boundary=mounted,
@@ -1769,7 +1771,7 @@ def run_silent_prefix(
                     image=effective_image,
                     mountpoint=mountpoint,
                     bin_dir=prefix_bin_dir,
-                    trace_dir=trace_dir,
+                    trace_dir=trace_channel,
                     workdir=effective_workdir,
                     run_id=effective_run_id,
                     session_id=session_id,
@@ -1782,7 +1784,7 @@ def run_silent_prefix(
                     image=effective_image,
                     mountpoint=mountpoint,
                     bin_dir=prefix_bin_dir,
-                    trace_dir=trace_dir,
+                    trace_dir=trace_channel,
                     workdir=effective_workdir,
                     run_id=effective_run_id,
                     session_id=session_id,
@@ -1801,6 +1803,7 @@ def run_silent_prefix(
                 trace_enabled=True,
                 host_trace_dir=trace_dir,
                 container_trace_dir=PF_TRACE_DIR,
+                trace_channel=trace_channel,
                 trace_skip_prefixes=trace_skip_prefixes,
                 activity_recorder=recorder,
                 boundary=mounted,
@@ -1897,12 +1900,6 @@ def run_silent_prefix(
         def _reclaim_and_remove_prefix_container() -> None:
             nonlocal harbor_ctr, container_id
             if harbor_ctr is not None:
-                _chown_container_paths_best_effort(
-                    harbor_ctr,
-                    (PF_TRACE_DIR,),
-                    runs_as_root=runs_as_root,
-                    timeout_sec=3.0,
-                )
                 if passthrough_targets:
                     _chown_root_owned_best_effort(
                         harbor_ctr,
@@ -2153,10 +2150,6 @@ def run_silent_prefix(
         # Strict teardown order with independent error suppression: container -> FUSE -> store -> WAL.
         # Note: `_prefix_run/` is intentionally preserved so `--resume` and `swe-watch` can inspect/continue it!
         if harbor_ctr is not None:
-            with contextlib.suppress(Exception):
-                _chown_container_paths_best_effort(
-                    harbor_ctr, (PF_TRACE_DIR,), runs_as_root=runs_as_root, timeout_sec=3.0
-                )
             if passthrough_targets:
                 with contextlib.suppress(Exception):
                     _chown_root_owned_best_effort(
@@ -2707,7 +2700,7 @@ def _start_plain_fork_container(
     if arm == Arm.PF:
         cmd.extend(["--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined"])
     if trace_dir is not None:
-        cmd.extend(["-v", f"{trace_dir}:{PF_TRACE_DIR}:rw"])
+        cmd.extend(["-v", f"{trace_dir}:{PF_TRACE_DIR}:ro"])
     if shared_dir is not None:
         cmd.extend(["-v", f"{shared_dir}:{PF_SHARED_DIR}:rw"])
         if PF_SHARED_DIR_ENV not in extra_env:
@@ -3160,7 +3153,7 @@ def run_fork_arm(
 
             trace_dir = session_dir / "pf-trace"
             trace_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(trace_dir, 0o777 if (run_in_docker and effective_allow_other) else 0o700)
+            trace_channel = new_trace_channel(trace_dir)
 
             ctl_sock, ctl_sock_tmp_dir = _short_control_sock_path(
                 pf_state_dir / "sessions" / session_id / "mount-ctl.sock"
@@ -3245,7 +3238,7 @@ def run_fork_arm(
                 extra_mounts = (
                     MountSpec(source=str(bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
                     MountSpec(source=str(pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
-                    MountSpec(source=str(trace_dir), target=PF_TRACE_DIR, read_only=False),
+                    MountSpec(source=str(trace_channel), target=PF_TRACE_DIR, read_only=True),
                     MountSpec(source=str(shared_dir), target=PF_SHARED_DIR, read_only=False),
                 )
                 extra_env: dict[str, str] = {
@@ -3333,7 +3326,7 @@ def run_fork_arm(
                             extra_env=extra_env,
                             user=effective_user,
                             allow_internet=net_cfg.agent_allow_internet,
-                            trace_dir=trace_dir,
+                            trace_dir=trace_channel,
                             shared_dir=shared_dir,
                             extra_mounts=tuple(passthrough_mounts),
                         )
@@ -3352,7 +3345,7 @@ def run_fork_arm(
                             extra_env=extra_env,
                             user=effective_user,
                             allow_internet=net_cfg.agent_allow_internet,
-                            trace_dir=trace_dir,
+                            trace_dir=trace_channel,
                             shared_dir=shared_dir,
                             workspace_bind_propagation="rslave",
                         )
@@ -3413,6 +3406,7 @@ def run_fork_arm(
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
@@ -3426,6 +3420,7 @@ def run_fork_arm(
                     trace_bin=CONTAINER_TRACE_BIN,
                     trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     exec_prefix=exec_prefix,
                     at_base_runner=at_base_runner,
@@ -3452,6 +3447,7 @@ def run_fork_arm(
                     trace_enabled=True,
                     host_trace_dir=trace_dir,
                     container_trace_dir=PF_TRACE_DIR,
+                    trace_channel=trace_channel,
                     trace_skip_prefixes=trace_skip_prefixes,
                     bash_timeout_sec=bash_timeout_sec,
                     fsop_timeout_sec=fsop_timeout_sec,
@@ -3790,7 +3786,7 @@ def run_fork_arm(
             with contextlib.suppress(Exception):
                 ab_ctr.remove(force=True)
         if harbor_ctr is not None:
-            chown_paths = (PF_TRACE_DIR, PF_SHARED_DIR) if target_arm == Arm.PF else (effective_workdir,)
+            chown_paths = (PF_SHARED_DIR,) if target_arm == Arm.PF else (effective_workdir,)
             with contextlib.suppress(Exception):
                 _chown_container_paths_best_effort(
                     harbor_ctr, chown_paths, runs_as_root=runs_as_root, timeout_sec=3.0

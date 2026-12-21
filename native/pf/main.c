@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -770,7 +771,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    char request_id[33] = {0};
+    if (gp.subcmd_idx >= 0 && gp.subcmd_idx < argc - 1 &&
+        strcmp(argv[gp.subcmd_idx + 1], "checkpoint") == 0) {
+        unsigned char bytes[16];
+        if (getrandom(bytes, sizeof(bytes), 0) == (ssize_t)sizeof(bytes)) {
+            for (size_t i = 0; i < sizeof(bytes); ++i)
+                snprintf(request_id + i * 2, 3, "%02x", bytes[i]);
+        }
+    }
     pf_rpc_opts_t opts = {
+        .request_id = request_id[0] ? request_id : NULL,
         .prog_name = "pf",
         .sock_path = sock_path,
         .argv = argv + 1,

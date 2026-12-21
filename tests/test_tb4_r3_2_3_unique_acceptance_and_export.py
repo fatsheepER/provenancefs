@@ -82,6 +82,7 @@ from pf_runner.ledger import compute_workspace_manifest_digest
 from pf_runner.orchestrator import MultiWorkerOrchestrator, RunConfig
 from pf_runner.pf_runtime import PFRuntime, _LockedDispatcher, materialize_pf_trunk
 from pf_runner.trunk_gate import InFlightWriteTracker, diff_workspace_manifests
+from tests.review_helpers import deliver_review
 
 pytestmark = pytest.mark.real_stack
 
@@ -452,7 +453,7 @@ def test_t11_and_t13_git_inflight_write_and_atomic_freeze_both_orderings(
         assert ep1 is not None
         assert ep1.epoch == 1 and ep1.verifier_id == "w3" and ep1.bound_trunk_version == v1_sha
         assert ep1.review_ready is True and ep1.review_dir == f"{CONTAINER_REVIEW_DIR}/epoch-1"
-        board.mark_review_prompt_persisted(1)
+        deliver_review(board, 1)
 
         # ---- Part B (T-11b & T-13 Ordering 1: write wins gate first; valid write NOT cancelled!) ----
         push_started = threading.Event()
@@ -510,7 +511,7 @@ def test_t11_and_t13_git_inflight_write_and_atomic_freeze_both_orderings(
         assert r3_ep2["role"] == "verifier" and r3_ep2["acceptance_epoch"] == 2
         assert r3_ep2["bound_trunk_version"] == v2_sha
         assert r3_ep2["review_ready"] is True
-        board.mark_review_prompt_persisted(2)
+        deliver_review(board, 2)
 
         fin_ok = dispatch_board_cli(board, ["finalize", "--epoch", "2", "-m", "V2 confirmed", "--json"], worker_id="w3")
         assert fin_ok.exit_code == 0
@@ -627,7 +628,7 @@ def test_t11_and_t13_pf_inflight_write_atomic_freeze_and_shared_disabled(tmp_pat
         ep1 = board.on_trunk_writes_drained(rt.current_trunk_version())
         assert ep1 is not None and ep1.epoch == 1 and ep1.bound_trunk_version == "pub:1"
         assert ep1.review_ready is True
-        board.mark_review_prompt_persisted(1)
+        deliver_review(board, 1)
 
         # ---- T-11b & T-13 Ordering 1: Slow real `pf publish` blocks finalize & completes undisturbed ----
         _pf_write_draft(store_w1, "w1", "src/app.py", b"VERSION = 'PF-V2'\n")
@@ -682,7 +683,7 @@ def test_t11_and_t13_pf_inflight_write_atomic_freeze_and_shared_disabled(tmp_pat
         # Re-ready w3 -> wins epoch 3 bound to pub:3 -> finalize succeeds -> late publish rejected!
         ep3_r = board.declare_ready("w3")
         assert ep3_r["role"] == "verifier" and ep3_r["acceptance_epoch"] == 3 and ep3_r["bound_trunk_version"] == "pub:3"
-        board.mark_review_prompt_persisted(3)
+        deliver_review(board, 3)
 
         fin_ok = dispatch_board_cli(board, ["finalize", "--epoch", "3", "-m", "pub:3 confirmed", "--json"], worker_id="w3")
         assert fin_ok.exit_code == 0
@@ -804,7 +805,7 @@ def test_t14_and_t20_multistep_transition_and_duplicate_or_stale_finalize(tmp_pa
         r_ep2 = board.declare_ready("w3")
         assert r_ep2["acceptance_epoch"] == 2 and r_ep2["bound_trunk_version"] == v1
         assert r_ep2["review_ready"] is True
-        board.mark_review_prompt_persisted(2)
+        deliver_review(board, 2)
 
         # Missing --epoch -> exit 2, epoch 2 STILL active!
         miss = dispatch_board_cli(board, ["finalize", "--json"], worker_id="w3")
@@ -894,7 +895,7 @@ def test_t14_and_t20_multistep_transition_and_duplicate_or_stale_finalize(tmp_pa
         s2_epoch = int(step2_ep["acceptance_epoch"])
         assert s2_epoch >= 4
         assert step2_ep["bound_trunk_version"] == v2
-        board.mark_review_prompt_persisted(s2_epoch)
+        deliver_review(board, s2_epoch)
 
         # Cross-step replay of Step 1's epoch 2 during Step 2 VERIFYING MUST reject WITHOUT revoking Step 2 epoch!
         cross_verifying = dispatch_board_cli(board, ["finalize", "--epoch", "2", "--json"], worker_id="w3")
@@ -1141,7 +1142,7 @@ def test_t21_local_v5_vs_trunk_v6_review_view_missing_rebuild_and_orchestrator_e
     - w3 stays at local V5 + untouched private draft while w1 publishes V6.
     - Review view materializes exact V6 without touching w3's draft.
     - Deleting host review view before finalize causes `review_view_not_ready` + automatic rebuild.
-    - After inspecting rebuilt view (`board status` -> prompt_persisted), finalize succeeds,
+    - After receiving the rebuilt view and inspecting it, finalize succeeds,
       export matches review view byte-for-byte, and `export_state == 'verified'`.
     """
     spec = _make_dummy_spec(tmp_path)
@@ -1245,8 +1246,9 @@ def test_t21_local_v5_vs_trunk_v6_review_view_missing_rebuild_and_orchestrator_e
             if step == 4:
                 return _tool_call_msg("w3-4", "bash", {"command": 'board finalize --epoch 1 -m "try missing"'})
             if step == 5:
-                # Verify previous tool receipt rejected with missing/rebuilt message, then run `board status` to re-persist!
-                last_tool_out = str(messages[-1].get("content") or "")
+                # The rebuilt view is independently delivered beside the rejected tool receipt.
+                assert "Read-only review:" in messages[-1]["content"]
+                last_tool_out = next(m["content"] for m in reversed(messages) if m.get("tool_call_id") == "w3-4")
                 if "rebuilding snapshot" in last_tool_out or "review view" in last_tool_out:
                     w3_saw_finalize_reject["flag"] = True
                 return _tool_call_msg("w3-5", "bash", {"command": "board status"})
@@ -1360,7 +1362,7 @@ def test_t21_export_manifest_mismatch_refuses_grading_and_preserves_diff(
         b.declare_ready("w1")
         b.declare_ready("w2")
         b.declare_ready("w3")
-        b.mark_review_prompt_persisted(1)
+        deliver_review(b, 1)
         b.finalize("w3", expected_epoch=1, summary="ok")
 
     class _TamperedExportGitRuntime(_HostRealGitRuntime):
@@ -1485,7 +1487,8 @@ def test_t15_verifier_crash_during_verifying_collects_drafts_and_reassigns_succe
                         time.sleep(0.02)
                     return _tool_call_msg("w2-1", "bash", {"command": 'board ready -m "w2 ready"'})
                 # Woken as successor verifier (epoch 2) with w3 isolation notice + review_dir!
-                last_user = next((str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"), "")
+                last_user = "\n".join(m["content"] for m in messages if m.get("role") == "user")
+                assert "Read-only review:" in messages[-1]["content"]
                 if "Peer w3 was isolated" in last_user and "unpublished drafts: 2" in last_user:
                     w2_saw_peer_isolated_notice["flag"] = True
                 if f"{CONTAINER_REVIEW_DIR}/epoch-2" in last_user:
@@ -1785,7 +1788,7 @@ def test_t21_pre_prompt_rejection_v7_revocation_and_post_finalized_crash_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: Arm
 ) -> None:
     """Explicitly cover:
-    1. `board finalize` rejected with `review_view_not_ready` when `review_ready=1` but `prompt_persisted=0`.
+    1. `board finalize` rejected with `review_delivery_pending` when `review_ready=1` but `prompt_persisted=0`.
     2. Peer publishing V7 while w3 holds epoch 1 (V6) immediately revokes epoch 1 without freezing trunk.
     3. Crash right after `FINALIZED` committed (`export_state='pending'`, zero `trunk-export` / `verification.json`)
        -> `--resume` freezes trunk, starts 0 workers, exports locked version byte-for-byte, and marks `verified`.
@@ -1856,7 +1859,7 @@ def test_t21_pre_prompt_rejection_v7_revocation_and_post_finalized_crash_resume(
             # 1. `prompt_persisted=0` -> MUST reject finalize without revoking epoch 1 or freezing!
             pre_prompt = dispatch_board_cli(b, ["finalize", "--epoch", "1", "--json"], worker_id="w3")
             assert pre_prompt.exit_code == 1
-            assert json.loads(pre_prompt.stdout)["error_code"] == "review_view_not_ready"
+            assert json.loads(pre_prompt.stdout)["error_code"] == "review_delivery_pending"
             assert b.get_acceptance_epoch(1).status == "active"  # type: ignore[union-attr]
             assert rt.is_trunk_frozen is False
 
@@ -1880,7 +1883,7 @@ def test_t21_pre_prompt_rejection_v7_revocation_and_post_finalized_crash_resume(
             b.declare_ready("w1")
             r3_v7 = b.declare_ready("w3")
             assert r3_v7["acceptance_epoch"] == 2 and r3_v7["bound_trunk_version"] == v7
-            b.mark_review_prompt_persisted(2)
+            deliver_review(b, 2)
             fin_ok = dispatch_board_cli(b, ["finalize", "--epoch", "2", "-m", "V7 ok", "--json"], worker_id="w3")
             assert fin_ok.exit_code == 0
             ep2 = b.get_acceptance_epoch(2)

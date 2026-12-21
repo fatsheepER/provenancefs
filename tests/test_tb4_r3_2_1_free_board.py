@@ -57,6 +57,7 @@ from pf_runner.contracts import (
     RunStatus,
 )
 from pf_runner.metrics import collect_summary_metrics
+from tests.review_helpers import deliver_review
 
 pytestmark = pytest.mark.real_stack
 
@@ -559,7 +560,7 @@ def test_t03_state_machine_idempotency_revocations_isolation_and_steps(tmp_path:
 
         # Prepare review view + persist prompt for epoch 4 -> finalize succeeds and freezes trunk ONCE.
         board.set_review_view_ready(4, review_dir="/review/4", manifest_digest="sha256:abc123")
-        board.mark_review_prompt_persisted(4)
+        deliver_review(board, 4)
         fin_ok = dispatch_board_cli(board, ["finalize", "--epoch", "4", "-m", "Verified pub:3", "--json"], worker_id="w3")
         assert fin_ok.exit_code == 0, fin_ok.stdout
         fin_data = json.loads(fin_ok.stdout)

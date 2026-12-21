@@ -90,6 +90,7 @@ from pf_runner.orchestrator import (
 from pf_runner.pf_runtime import PFRuntime, _LockedDispatcher
 from pf_runner.single_agent import SingleAgentConfig, _SingleAgentRunner
 from pf_runner.trunk_gate import diff_workspace_manifests
+from tests.review_helpers import deliver_review
 
 pytestmark = pytest.mark.real_stack
 
@@ -821,7 +822,7 @@ def test_t17_verifying_resume_reconciles_view_rebuild_trunk_drift_verifier_loss_
             b.declare_ready("w2")
             r3 = b.declare_ready("w3")
             assert r3["acceptance_epoch"] == 1 and r3["bound_trunk_version"] == v2
-            b.mark_review_prompt_persisted(1)
+            deliver_review(b, 1)
             rt.close()
         return rd, adapter, rt_cls, v2
 
@@ -1013,7 +1014,7 @@ def test_t23_post_finalized_crash_recovery_all_boundaries(
         b.declare_ready("w1")
         b.declare_ready("w2")
         b.declare_ready("w3")
-        b.mark_review_prompt_persisted(1)
+        deliver_review(b, 1)
         fin = dispatch_board_cli(b, ["finalize", "--epoch", "1", "-m", "final v2", "--json"], worker_id="w3")
         assert fin.exit_code == 0
         rt.close()

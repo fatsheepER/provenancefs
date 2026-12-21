@@ -262,6 +262,7 @@ CREATE TABLE pf_dead_ends(
     base_pub INTEGER NOT NULL REFERENCES publications(id),
     target_paths TEXT NOT NULL DEFAULT '[]',
     touched_symbols TEXT NOT NULL DEFAULT '[]',
+    discarded_versions TEXT,
     last_failed_act_id TEXT,
     last_exit_code INTEGER,
     diff_blob_sha256 TEXT,
@@ -1105,6 +1106,7 @@ class Store:
             return
         self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column, col_type in (
+            ("pf_dead_ends", "discarded_versions", "TEXT"),
             ("activities", "trace_overhead_ms", "INTEGER"),
             ("activities", "read_evidence", "TEXT"),
             ("pf_activity_reads", "first_read_ns", "INTEGER"),
@@ -2995,6 +2997,8 @@ class Store:
                 WHERE s.status = 'active' AND v.tier = 2 AND v.sha256 IS NOT NULL
                 """
             ).fetchall()
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoint_entries'").fetchone():
+                rows.extend(self.db.execute("SELECT DISTINCT sha256 FROM checkpoint_entries WHERE tier=2"))
         return {str(r[0]) for r in rows if r[0]}
 
     @overload

@@ -49,6 +49,7 @@ from pf_core.read_evidence import (
     normalize_read_evidence,
     unexplained_observations,
 )
+from pf_core.trace_stream import receive_stream
 
 PF_TRACE_OUT_ENV = "PF_TRACE_OUT"
 PF_TRACE_DIR_ENV = "PF_TRACE_DIR"
@@ -2472,6 +2473,7 @@ def run_observed_command(
     *,
     host_trace_path: str | Path,
     container_trace_path: str | Path | None = None,
+    trace_channel: Path | None = None,
     trace_bin: str | Path = CONTAINER_TRACE_BIN,
     exec_prefix: Sequence[str] = (),
     attempt_id: str | None = None,
@@ -2490,8 +2492,7 @@ def run_observed_command(
     """Execute a command under `pf-trace` with unified two-layer timeout & cancellation.
 
     Works identically for local host execution (`exec_prefix=()`) and container
-    execution (`exec_prefix=["docker", "exec", ...]` with `container_trace_path`
-    mapped to `host_trace_path`).
+    execution (the container receives only a command-specific stream endpoint).
     """
     effective_budget = budget if budget is not None else TimeoutBudget(command_timeout_sec=None)
     if cancel_event is not None and cancel_event.is_set():
@@ -2549,86 +2550,90 @@ def run_observed_command(
     full_argv = [*effective_exec_prefix, *trace_argv]
 
     proc_env = dict(env) if env is not None else None
-    proc = subprocess.Popen(
-        full_argv,
-        cwd=os.fspath(cwd) if cwd is not None else None,
-        env=proc_env,
-        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    with contextlib.ExitStack() as streams:
+        if trace_channel is not None:
+            streams.enter_context(receive_stream(trace_channel, host_path))
+            streams.enter_context(receive_stream(trace_channel, host_stdio_path))
+        proc = subprocess.Popen(
+            full_argv,
+            cwd=os.fspath(cwd) if cwd is not None else None,
+            env=proc_env,
+            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
 
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
-    out_thread = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True)
-    err_thread = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True)
-    out_thread.start()
-    err_thread.start()
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        out_thread = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True)
+        err_thread = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True)
+        out_thread.start()
+        err_thread.start()
 
-    if stdin_bytes is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_bytes)
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-        finally:
-            with contextlib.suppress(OSError):
-                proc.stdin.close()
-
-    hard_timeout = effective_budget.host_hard_timeout_sec
-    deadline = (time.monotonic() + hard_timeout) if hard_timeout is not None else None
-    host_timed_out = False
-    cancel_sent = False
-    term_grace_s = (effective_budget.kill_grace_ms / 1000.0) + 3.0
-
-    try:
-        while proc.poll() is None:
-            now = time.monotonic()
-            if not cancel_sent and cancel_event is not None and cancel_event.is_set():
-                cancel_sent = True
-                try:
-                    proc.send_signal(signal.SIGTERM)
-                except ProcessLookupError:
-                    break
-                try:
-                    proc.wait(timeout=term_grace_s)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    proc.wait()
-                break
-            if deadline is not None and now >= deadline:
-                host_timed_out = True
-                try:
-                    proc.send_signal(signal.SIGTERM)
-                except ProcessLookupError:
-                    break
-                try:
-                    proc.wait(timeout=term_grace_s)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    proc.wait()
-                break
-            wait_step = 0.05
-            if deadline is not None:
-                wait_step = min(wait_step, max(0.005, deadline - now))
+        if stdin_bytes is not None and proc.stdin is not None:
             try:
-                proc.wait(timeout=wait_step)
-            except subprocess.TimeoutExpired:
-                continue
-    except BaseException:
-        if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            proc.wait()
-        _trigger_reap()
-        raise
-    finally:
-        if cancel_sent or host_timed_out:
+                proc.stdin.write(stdin_bytes)
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+
+        hard_timeout = effective_budget.host_hard_timeout_sec
+        deadline = (time.monotonic() + hard_timeout) if hard_timeout is not None else None
+        host_timed_out = False
+        cancel_sent = False
+        term_grace_s = (effective_budget.kill_grace_ms / 1000.0) + 3.0
+
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if not cancel_sent and cancel_event is not None and cancel_event.is_set():
+                    cancel_sent = True
+                    try:
+                        proc.send_signal(signal.SIGTERM)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        proc.wait(timeout=term_grace_s)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        proc.wait()
+                    break
+                if deadline is not None and now >= deadline:
+                    host_timed_out = True
+                    try:
+                        proc.send_signal(signal.SIGTERM)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        proc.wait(timeout=term_grace_s)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        proc.wait()
+                    break
+                wait_step = 0.05
+                if deadline is not None:
+                    wait_step = min(wait_step, max(0.005, deadline - now))
+                try:
+                    proc.wait(timeout=wait_step)
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                proc.wait()
             _trigger_reap()
-        out_thread.join(timeout=2.0)
-        err_thread.join(timeout=2.0)
+            raise
+        finally:
+            if cancel_sent or host_timed_out:
+                _trigger_reap()
+            out_thread.join(timeout=2.0)
+            err_thread.join(timeout=2.0)
 
     returncode = proc.returncode if proc.returncode is not None else -1
     cancelled = cancel_sent or (cancel_event is not None and cancel_event.is_set())
@@ -2653,9 +2658,18 @@ def run_observed_command(
         try:
             stdio_frames = read_stdio_frames(host_stdio_path)
         except (OSError, ValueError):
+            if trace_channel is not None:
+                host_stdio_path.with_suffix(".stdio.incomplete").write_text("Incomplete stdio capture\n")
             if not cancelled:
                 raise
 
+    if trace_channel is not None and (
+        cancelled or host_timed_out or parsed.malformed_lines or
+        not any(e.kind == TraceEventKind.CMD_END for e in parsed.events)
+    ):
+        host_path.with_suffix(host_path.suffix + ".incomplete").write_text(
+            f"cancelled={cancelled} timeout={host_timed_out} malformed={parsed.malformed_lines}\n"
+        )
     obs = summarize_trace(
         parsed,
         workspace_root=workspace_root,

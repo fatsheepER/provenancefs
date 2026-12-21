@@ -36,11 +36,12 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pf_core.checkpoints import Features as CheckpointFeatures
 from pf_core.contracts import (
     STORE_DB_FILENAME,
     STORE_REQUIRED_TABLES,
@@ -109,6 +110,7 @@ from pf_runner.contracts import (
     utc_now_iso,
     write_run_config,
 )
+from pf_runner.delivery_checkpoints import resolve_checkpoint_features
 from pf_runner.free_board import (
     FreeBoardSummary,
     _format_event_oneliner,
@@ -752,15 +754,6 @@ def _build_midrun_idle_wake_prompt(board_snapshot: str = "") -> str:
     )
 
 
-def _build_free_collab_initial_prompt(
-    spec: HarborTaskSpec,
-    *,
-    workers_count: int,
-) -> str:
-    """Build peer-equal free-collaboration kickoff prompt via Level 1 single source of truth."""
-    return build_free_collab_task_prompt(spec, workers_count=workers_count)
-
-
 def _format_wakeup_events_block(wake: FreeWakeupResult) -> str:
     """Format every event in `wake.events` in full plus unread backlog hint when `has_more`."""
     parts: list[str] = []
@@ -904,6 +897,19 @@ class _TeamDelivery:
         self.workspace = workspace
         self.task_seqs: tuple[int, ...] = ()
         self.snapshot_rows: dict[int, str] = {}
+        self.automatic_updates = True
+        self.follow_board_step = False
+
+    def refresh_scope(self, state: dict) -> None:
+        # Standalone free boards can advance live. A chain worker stays pinned to
+        # the adapter-revealed step until the next session is opened.
+        if self.follow_board_step:
+            self.step = self.board.current_step_index()
+            self.scope = {**self.scope, "step_index": self.step}
+        if state.get("delivery_scope") != self.scope:
+            state["delivery_scope"] = self.scope
+            for key in ("delivery_staged", "delivery_oversize", "turn_request"):
+                state.pop(key, None)
 
     def stage(self, state: dict, message: dict, source: str) -> None:
         # Persist references BEFORE the ordinary CLI / wake acknowledgement. A
@@ -948,6 +954,9 @@ class _TeamDelivery:
             else:
                 staged.setdefault(key, None)
 
+    def review_reference(self) -> dict | None:
+        return self.board.review_reference(self.worker, self.step, self.scope["run_id"])
+
     def prepare(self, state: dict, limit: int) -> tuple[str, dict]:
         staged = state.get("delivery_staged", {})
         sources = {}
@@ -965,7 +974,7 @@ class _TeamDelivery:
             expected_run=self.scope["run_id"],
             pending=[int(seq) for seq in staged if seq not in sources],
             exclude=[*map(int, sources), *state.get("delivery_oversize", ())],
-        )
+        ) if self.automatic_updates else None
         block = ""
         truncated = []
         if batch:
@@ -1002,6 +1011,12 @@ class _TeamDelivery:
     def acknowledge(self, receipt: dict) -> None:
         if any(receipt.get(k) != v for k, v in self.scope.items()):
             return
+        review = receipt.get("review")
+        if review and review.get("verifier") == self.worker and review.get("step") == self.step:
+            self.board.mark_review_prompt_persisted(
+                review["epoch"], reference=review,
+                request_id=f"{receipt['logical_id']}/{receipt['attempt_id']}",
+            )
         pending = self.board.team_event_seqs(
             self.worker, self.step, [int(seq) for seq in receipt["sources"]], unread_only=True
         )
@@ -1070,6 +1085,10 @@ class _LivenessGuardedWorkspace:
 
     def compaction_status(self) -> str:
         return str(self._inner.compaction_status())
+
+    def bind_notice_delivery(self, pending: list[dict[str, Any]]) -> Callable | None:
+        bind = getattr(self._inner, "bind_notice_delivery", None)
+        return bind(pending) if bind else None
 
     def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
         setter = getattr(self._inner, "set_call_context", None)
@@ -1208,7 +1227,6 @@ class _LivenessGuardedWorkspace:
                 delivered_seqs: list[int] = []
                 truncated_seqs: list[int] = []
                 stdout_notice_ids: list[int] = []
-                verifier_review_epochs: list[int] = []
                 bash_output = out.get("output")
                 if bash_output is None:
                     bash_output = out.get("stdout")
@@ -1221,15 +1239,12 @@ class _LivenessGuardedWorkspace:
                 )
                 if bash_stdout_ok and staged:
                     for item in staged:
-                        delivered_seqs.extend(int(s) for s in item.get("delivered_event_seqs") or () if int(s) > 0)
-                        truncated_seqs.extend(int(s) for s in item.get("truncated_seqs") or () if int(s) > 0)
                         if item.get("stdout") and item["stdout"] not in bash_output:
                             # Redirected notices still need the normal board_notice attachment.
                             continue
+                        delivered_seqs.extend(int(s) for s in item.get("delivered_event_seqs") or () if int(s) > 0)
+                        truncated_seqs.extend(int(s) for s in item.get("truncated_seqs") or () if int(s) > 0)
                         stdout_notice_ids.extend(int(n) for n in item.get("stdout_notice_ids") or () if int(n) > 0)
-                        rev_ep = int(item.get("verifier_review_epoch") or 0)
-                        if rev_ep > 0:
-                            verifier_review_epochs.append(rev_ep)
                 stdout_notice_set = set(stdout_notice_ids)
                 attached_notice_ids: list[int] = []
                 with contextlib.suppress(Exception):
@@ -1252,7 +1267,7 @@ class _LivenessGuardedWorkspace:
                     or truncated_seqs
                     or stdout_notice_ids
                     or attached_notice_ids
-                    or verifier_review_epochs
+                    or staged
                 ):
                     with self._state_lock:
                         self._pending_free_acks = {
@@ -1261,7 +1276,6 @@ class _LivenessGuardedWorkspace:
                             "truncated_seqs": tuple(sorted(set(truncated_seqs))),
                             "stdout_notice_ids": tuple(sorted(stdout_notice_set)),
                             "attached_notice_ids": tuple(sorted(set(attached_notice_ids))),
-                            "verifier_review_epochs": tuple(sorted(set(verifier_review_epochs))),
                         }
             else:
                 assert isinstance(self._board, BoardService)
@@ -1504,6 +1518,7 @@ class MultiWorkerOrchestrator:
         self._prev_host_runner_cpu_ms: int = 0
         self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
         self._resume_segments: list[dict[str, Any]] = []
+        self._checkpoint_features = CheckpointFeatures()
         self._hold_counted_this_segment: bool = False
 
     def _merge_warnings(self, raw_warnings: Iterable[IntegrityWarning | dict[str, Any]]) -> None:
@@ -1801,6 +1816,9 @@ class MultiWorkerOrchestrator:
                     )
                 )
         self._resume_saved_state = saved_state
+        if self.config.arm == Arm.PF:
+            self._checkpoint_features = resolve_checkpoint_features(saved_cfg, warnings)
+
         seg_info = init_segment_tracking(
             resume=self.config.resume,
             saved_cfg=saved_cfg,
@@ -2197,6 +2215,8 @@ class MultiWorkerOrchestrator:
             cfg_payload["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_HOST_RPC
             cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
             cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
+        if self.config.arm == Arm.PF:
+            cfg_payload["workspace_checkpoints"] = asdict(self._checkpoint_features)
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -3381,14 +3401,16 @@ class MultiWorkerOrchestrator:
 
         try:
             delivery = None
-            if self._team_delivery:
+            if self._team_delivery or board.require_review_ready:
                 delivery = _TeamDelivery(
                     board,
                     self.config.run_id,
                     worker_id,
-                    step_spec.index if step_spec else (self.config.step_index or self._resumed_step_index or 1),
+                    step_spec.index if step_spec else board.current_step_index(),
                     guarded_ws,
                 )
+                delivery.automatic_updates = self._team_delivery
+                delivery.follow_board_step = step_spec is None
                 if has_saved_session:
                     delivery.reconcile_before_wakeup(session_db)
             while (
@@ -3542,7 +3564,6 @@ class MultiWorkerOrchestrator:
                     delivery.snapshot_rows.clear()
                 ack_event_seqs: tuple[int, ...] = ()
                 ack_notice_ids: tuple[int, ...] = ()
-                review_prompt_epoch: int | None = None
                 task_prompt: str | None
                 # Always construct the persistent `[Original Task Requirements]` block purely
                 # from structured revealed task inputs (never from rendered board snapshots or
@@ -3597,6 +3618,7 @@ class MultiWorkerOrchestrator:
                         base_initial = build_free_collab_task_prompt(
                             self.spec,
                             workers_count=self.config.workers_count,
+                            max_note_chars=board.max_note_chars,
                             step_index=step_spec.index,
                             step_name=step_spec.name,
                             instruction_text=eff_instr,
@@ -3608,25 +3630,24 @@ class MultiWorkerOrchestrator:
                         base_initial = build_free_collab_task_prompt(
                             self.spec,
                             workers_count=self.config.workers_count,
+                            max_note_chars=board.max_note_chars,
                             step_index=self._pinned_single_step.index,
                             step_name=self._pinned_single_step.name,
                             instruction_text=self._pinned_single_step.read_instruction(),
                         )
                     else:
-                        base_initial = _build_free_collab_initial_prompt(
+                        base_initial = build_free_collab_task_prompt(
                             self.spec,
                             workers_count=self.config.workers_count,
+                            max_note_chars=board.max_note_chars,
                         )
                     if pending_wakeup is not None:
                         wake_obj = pending_wakeup
                         pending_wakeup = None
                         if wake_obj.reason == "verifier_assigned" and int(wake_obj.acceptance_epoch or 0) > 0:
                             ensured_ep = board.ensure_review_view_ready(int(wake_obj.acceptance_epoch or 0))
-                            if ensured_ep is not None:
-                                if ensured_ep.review_dir and ensured_ep.review_dir != wake_obj.review_dir:
-                                    wake_obj = replace(wake_obj, review_dir=ensured_ep.review_dir)
-                                if ensured_ep.review_ready or not board.require_review_ready:
-                                    review_prompt_epoch = ensured_ep.epoch
+                            if ensured_ep and ensured_ep.review_dir and ensured_ep.review_dir != wake_obj.review_dir:
+                                wake_obj = replace(wake_obj, review_dir=ensured_ep.review_dir)
                         ack_event_seqs = _rendered_wakeup_ack_seqs(wake_obj)
                         ack_notice_ids = tuple(
                             int(n["id"])
@@ -3658,11 +3679,8 @@ class MultiWorkerOrchestrator:
                     pending_wakeup = None
                     if wake_obj.reason == "verifier_assigned" and int(wake_obj.acceptance_epoch or 0) > 0:
                         ensured_ep = board.ensure_review_view_ready(int(wake_obj.acceptance_epoch or 0))
-                        if ensured_ep is not None:
-                            if ensured_ep.review_dir and ensured_ep.review_dir != wake_obj.review_dir:
-                                wake_obj = replace(wake_obj, review_dir=ensured_ep.review_dir)
-                            if ensured_ep.review_ready or not board.require_review_ready:
-                                review_prompt_epoch = ensured_ep.epoch
+                        if ensured_ep and ensured_ep.review_dir and ensured_ep.review_dir != wake_obj.review_dir:
+                            wake_obj = replace(wake_obj, review_dir=ensured_ep.review_dir)
                     ack_event_seqs = _rendered_wakeup_ack_seqs(wake_obj)
                     ack_notice_ids = tuple(
                         int(n["id"])
@@ -3691,12 +3709,6 @@ class MultiWorkerOrchestrator:
                         if active_ep is None:
                             active_ep = board.get_acceptance_epoch(bs_now.acceptance_epoch)
                     review_dir = (active_ep.review_dir or None) if active_ep is not None else None
-                    if (
-                        member.state == MemberLogicalState.VERIFYING
-                        and active_ep is not None
-                        and (active_ep.review_ready or not board.require_review_ready)
-                    ):
-                        review_prompt_epoch = active_ep.epoch
                     task_prompt = _build_free_collab_empty_reply_prompt(
                         worker_id=worker_id,
                         member_state=member.state,
@@ -3747,12 +3759,14 @@ class MultiWorkerOrchestrator:
                     *,
                     _ev_seqs: tuple[int, ...] = ack_event_seqs,
                     _notice_ids: tuple[int, ...] = ack_notice_ids,
-                    _review_ep: int | None = review_prompt_epoch,
                 ) -> None:
                     nonlocal task_persisted_fired
                     task_persisted_fired = True
                     msg_id = str(meta.get("message_id") or "")
                     req_id = str(meta.get("logical_id") or "")
+                    if delivery:
+                        peers = board.team_event_seqs(worker_id, delivery.step, _ev_seqs)
+                        _ev_seqs = tuple(seq for seq in _ev_seqs if seq not in peers)
                     if _ev_seqs:
                         board.acknowledge_events(
                             worker_id,
@@ -3762,9 +3776,6 @@ class MultiWorkerOrchestrator:
                         )
                     if _notice_ids:
                         board.acknowledge_notices(worker_id, _notice_ids)
-                    if _review_ep is not None and _review_ep > 0:
-                        with contextlib.suppress(Exception):
-                            board.mark_review_prompt_persisted(_review_ep)
                     if step_spec is not None and self._chain_state is not None:
                         with contextlib.suppress(Exception):
                             record_step_reveal(
@@ -3790,7 +3801,9 @@ class MultiWorkerOrchestrator:
                     trunc_seqs = tuple(bundle.get("truncated_seqs") or ())
                     stdout_notice_ids = tuple(bundle.get("stdout_notice_ids") or ())
                     attached_notice_ids = tuple(bundle.get("attached_notice_ids") or ())
-                    verifier_review_epochs = tuple(bundle.get("verifier_review_epochs") or ())
+                    if delivery:
+                        peers = board.team_event_seqs(worker_id, delivery.step, ev_seqs)
+                        ev_seqs = tuple(seq for seq in ev_seqs if seq not in peers)
                     if stdout_truncated:
                         all_trunc = tuple(sorted({*ev_seqs, *trunc_seqs}))
                         if all_trunc:
@@ -3812,10 +3825,6 @@ class MultiWorkerOrchestrator:
                             )
                         if stdout_notice_ids:
                             board.acknowledge_notices(worker_id, stdout_notice_ids)
-                        for ep_num in verifier_review_epochs:
-                            if int(ep_num) > 0:
-                                with contextlib.suppress(Exception):
-                                    board.mark_review_prompt_persisted(int(ep_num))
                     if attached_notice_ids:
                         board.acknowledge_notices(worker_id, attached_notice_ids)
 
@@ -3823,7 +3832,8 @@ class MultiWorkerOrchestrator:
                     self.config.arm,
                     workers_count=self.config.workers_count,
                     base_system=SYSTEM,
-                    team_delivery=bool(delivery),
+                    team_delivery=self._team_delivery,
+                    checkpoint_features=self._checkpoint_features,
                 )
                 session_kwargs: dict[str, Any] = {
                     "task": task_prompt,
@@ -3841,6 +3851,10 @@ class MultiWorkerOrchestrator:
                     "pause_requested": _should_pause,
                     "git_commit_short": self.git_commit_short,
                 }
+                if self.config.resume and self.config.arm == Arm.PF and _callable_accepts_kwarg(
+                    run_session, "refresh_system"
+                ):
+                    session_kwargs["refresh_system"] = True
                 if step_spec is not None and _callable_accepts_kwarg(run_session, "task_id"):
                     session_kwargs["task_id"] = f"step:{step_spec.index}:{step_spec.name}"
                 if step_spec is not None and _callable_accepts_kwarg(run_session, "step_index"):
@@ -3882,15 +3896,12 @@ class MultiWorkerOrchestrator:
                     run_session is not _HOST_LOOP_RUN_SESSION
                     and not task_persisted_fired
                     and state.get("phase") == "complete"
-                    and (ack_event_seqs or ack_notice_ids or review_prompt_epoch)
+                    and (ack_event_seqs or ack_notice_ids)
                 ):
                     if ack_event_seqs:
                         board.acknowledge_events(worker_id, ack_event_seqs)
                     if ack_notice_ids:
                         board.acknowledge_notices(worker_id, ack_notice_ids)
-                    if review_prompt_epoch is not None and review_prompt_epoch > 0:
-                        with contextlib.suppress(Exception):
-                            board.mark_review_prompt_persisted(review_prompt_epoch)
 
                 self._merge_warnings(state.get("warnings") or ())
                 turns = int(state.get("turns") or 0)
@@ -4880,6 +4891,21 @@ class MultiWorkerOrchestrator:
             else (str(PauseReason.WALL_TIMEOUT) if cap_reached else str(StepClosureKind.FINALIZED))
         )
 
+        delivery = getattr(self._runtime, "delivery", None) if self.config.arm == Arm.PF else None
+
+        confirmed_source = (
+            ((fin_ep.bound_trunk_version if fin_ep is not None else None) or bs_fin.finalized_trunk_version)
+            if is_finalized_normally
+            else None
+        )
+        capture_delivery = (
+            delivery
+            and delivery.features.capture
+            and not cap_reached
+            and expected_ver
+            and (step_timeout_reached or confirmed_source == expected_ver)
+        )
+
         def _n3_export_fn(dst_ws: Path) -> None:
             if (
                 expected_ver
@@ -4949,6 +4975,7 @@ class MultiWorkerOrchestrator:
             ),
             verifier_identity=step_ver_identity,
             export_fn=_n3_export_fn,
+            delivery_checkpoint=delivery.begin if capture_delivery else None,
             verify_fn=_n3_verify_fn,
             rebuild_source_fn=_n3_rebuild_source_fn,
             allow_saved_reuse=allow_saved_reuse,
@@ -4968,6 +4995,8 @@ class MultiWorkerOrchestrator:
             on_lifecycle=_on_n3_lc,
             extra_mismatch_paths=(self.run_dir / VERIFIER_DIRNAME / "export_manifest_mismatch.json",),
         )
+        if delivery and not cap_reached:
+            delivery.confirm(step_root, step.index, step.name)
         if ver_outcome.warnings:
             _emit_warnings(list(ver_outcome.warnings))
             self._merge_warnings(ver_outcome.warnings)
@@ -5474,6 +5503,9 @@ class MultiWorkerOrchestrator:
                         revealed_steps.append((step.index, step.name))
                     continue
 
+                delivery = getattr(self._runtime, "delivery", None) if self.config.arm == Arm.PF else None
+                if delivery:
+                    delivery.activate(self.run_dir / "steps", selected_steps[:step_pos], self.worker_ids)
                 self._multi_step_active_step = step
                 if self._cli_recorder is not None:
                     self._cli_recorder.set_step_index(step.index)
@@ -6470,6 +6502,7 @@ class MultiWorkerOrchestrator:
         self._resume_segments.append(
             {
                 "segment_index": self._resume_count + 1,
+                **({"workspace_checkpoints": asdict(self._checkpoint_features)} if self.config.arm == Arm.PF else {}),
                 "ended_at": ended_at,
                 "git_commit_short": self.git_commit_short,
                 "git_dirty": self.git_dirty,
@@ -6843,6 +6876,8 @@ class MultiWorkerOrchestrator:
                 }
                 if _callable_accepts_kwarg(PFRuntime.__init__, "cli_recorder"):
                     pf_rt_kwargs["cli_recorder"] = self._cli_recorder
+                if _callable_accepts_kwarg(PFRuntime.__init__, "checkpoint_features"):
+                    pf_rt_kwargs["checkpoint_features"] = self._checkpoint_features
                 self._runtime = PFRuntime(**pf_rt_kwargs)
 
             if isinstance(self._board, FreeCollabBoardService):

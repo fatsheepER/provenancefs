@@ -42,8 +42,9 @@ from pf_runner.git_runtime import (
     build_git_workspace_prompt,
 )
 from pf_runner.host_archive import archive, encode, event, finish_attempt, save, start_attempt
-from pf_runner.metrics import collect_summary_metrics, write_summary_metrics
+from pf_runner.metrics import collect_step_accounting, collect_summary_metrics, write_summary_metrics
 from pf_runner.pf_runtime import PFRuntime, PFWorkerHandle, build_pf_workspace_prompt
+from pf_runner.run_lock import ChainStateStore, capture_step_watermarks
 
 
 def test_workspace_prompts_are_symmetric_in_length_and_structure() -> None:
@@ -545,7 +546,7 @@ def test_chown_container_paths_best_effort_and_teardown_hooks(tmp_path: Path) ->
     assert call_order[0].startswith("exec:chown -Rh ") and call_order[0].endswith(" /app")
     assert call_order[1] == "remove"
 
-    # Verify PFRuntime.stop_worker runs chown on PF_TRACE_DIR BEFORE container.remove(force=True) and mounted.stop().
+    # Verify PFRuntime.stop_worker runs chown on writable shared storage only BEFORE container.remove(force=True) and mounted.stop().
     pf_order: list[str] = []
     pf_ctr = MagicMock()
     pf_ctr.exec.side_effect = lambda cmd, **kw: (
@@ -579,7 +580,8 @@ def test_chown_container_paths_best_effort_and_teardown_hooks(tmp_path: Path) ->
     }
     pf_rt.stop_worker("w1")
     assert len(pf_order) == 3
-    assert pf_order[0].startswith("exec:chown -Rh ") and pf_order[0].endswith(f" {PF_TRACE_DIR} {PF_SHARED_DIR}")
+    assert pf_order[0].startswith("exec:chown -Rh ") and pf_order[0].endswith(f" {PF_SHARED_DIR}")
+    assert PF_TRACE_DIR not in pf_order[0]
     assert pf_order[1] == "remove"
     assert pf_order[2] == "unmount"
 
@@ -650,3 +652,50 @@ def test_view_freeze_all_flushes_active_cpr_command_window_and_merges_result(tmp
         assert "out2.txt" in res.created_versions
     finally:
         store.close()
+
+
+def test_pf_step_watermarks_partition_discards_across_resume(tmp_path: Path) -> None:
+    from pf_core.dead_ends import discard
+    from pf_core.view import View
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    chain = ChainStateStore(tmp_path, total_steps=2, selected_steps=2)
+    with Store.initialize(tmp_path / PF_STATE_DIRNAME / STORE_DB_FILENAME, seed) as store:
+        store.dispatch("w1", worker_id="w1")
+        view = View(store, "w1")
+        start = chain.ensure_watermarks_start(1, step_name="first", arm=Arm.PF)
+        assert start["pf_dead_ends_max_id"] == 0
+        assert "pf_notice_deliveries_max_id" not in start
+        for number in range(1, 12):
+            fh = view.create("/draft.txt", 0o100644, 100)
+            view.write(fh, b"draft", 0, 100)
+            view.release(fh, 100)
+            result = discard(store, "w1", note="lesson" if number in (9, 10) else "", boundary=view)
+            assert result.record and result.record.dead_end_id == f"d{number}"
+            if number in (1, 10):
+                assert capture_step_watermarks(tmp_path, arm=Arm.PF)["pf_dead_ends_max_id"] == number
+            if number == 9:
+                store.db.execute(
+                    "INSERT INTO pf_notice_deliveries(session, kind, target_key, delivered_at) "
+                    "VALUES ('w1', 'dead_end', 'd9', 'now')"
+                )
+                # Crash after discards, before the end watermark reaches chain_state.json.
+                chain = ChainStateStore(tmp_path, total_steps=2, selected_steps=2, resume=True)
+                assert chain.ensure_watermarks_start(1, step_name="first", arm=Arm.PF) == start
+                end = chain.record_watermarks_end(1, step_name="first", arm=Arm.PF)
+                assert end["pf_dead_ends_max_id"] == 9
+                assert "pf_notice_deliveries_max_id" not in end
+                assert chain.ensure_watermarks_start(2, step_name="second", arm=Arm.PF) == end
+
+    chain = ChainStateStore(tmp_path, total_steps=2, selected_steps=2, resume=True)
+    assert chain.record_watermarks_end(1, step_name="first", arm=Arm.PF) == end
+    assert chain.record_watermarks_end(2, step_name="second", arm=Arm.PF)["pf_dead_ends_max_id"] == 11
+    for index, count in ((1, 9), (2, 2)):
+        step = chain.get_step(index)
+        metrics = collect_step_accounting(
+            tmp_path, arm=Arm.PF, workers_count=1, expected_worker_ids=["w1"],
+            step_index=index, step_name=step["step_name"],
+            watermarks_start=step["watermarks_start"], watermarks_end=step["watermarks_end"],
+        )["collaboration"]
+        assert (metrics["discard_total"], metrics["discard_with_note"]) == (count, 1)

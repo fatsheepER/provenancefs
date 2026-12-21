@@ -25,6 +25,7 @@ from typing import Any
 # Schema & wire protocol versions
 # ---------------------------------------------------------------------------
 
+CHECKPOINT_SCHEMA_VERSION = "pf.tree.v1"
 STORE_SCHEMA_VERSION = "pf.store.v2"
 RPC_SCHEMA_VERSION = "pf.rpc.v2"
 PF_TRACE_SCHEMA_VERSION = "pf.trace.v3"
@@ -122,12 +123,12 @@ def cas_relpath_for_sha256(digest: str) -> str:
     return f"{CAS_ROOT_RELPATH}/{clean[:2]}/{clean[2:4]}/{clean}"
 
 
-def normalize_relpath(path: str) -> str:
-    """Normalize a workspace-relative POSIX path without leading '/' or '..' escape."""
+def normalize_relpath(path: str, *, allow_root: bool = False) -> str:
+    """Normalize without '..' escape. Scopes may opt into the workspace root key '/'."""
     if not isinstance(path, str) or not path or "\x00" in path:
         raise ValueError(f"invalid relative path: {path!r}")
     stripped = path.lstrip("/")
-    if not stripped:
+    if not stripped and not allow_root:
         raise ValueError(f"path resolves to workspace root, not a file: {path!r}")
     parts: list[str] = []
     for part in PurePosixPath(stripped).parts:
@@ -140,6 +141,8 @@ def normalize_relpath(path: str) -> str:
         else:
             parts.append(part)
     if not parts:
+        if allow_root:
+            return "/"
         raise ValueError(f"path resolves to workspace root: {path!r}")
     return "/".join(parts)
 
@@ -305,12 +308,15 @@ class RpcRequestFrame:
     worker_id: str | None = None
     stdin_b64: str | None = None
     schema_version: str = RPC_SCHEMA_VERSION
+    request_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.argv, tuple) or not all(isinstance(a, str) for a in self.argv):
             raise ValueError("argv must be a tuple of strings")
         if not isinstance(self.cwd, str):
             raise ValueError("cwd must be a string")
+        if self.request_id is not None:
+            validate_identifier(self.request_id, field_name="request_id")
         if self.attempt_id is not None:
             validate_identifier(self.attempt_id, field_name="attempt_id")
         if self.session_id is not None:
@@ -335,6 +341,8 @@ class RpcRequestFrame:
         }
         if self.attempt_id is not None:
             payload["attempt_id"] = self.attempt_id
+        if self.request_id is not None:
+            payload["request_id"] = self.request_id
         if self.session_id is not None:
             payload["session_id"] = self.session_id
         if self.worker_id is not None:
@@ -360,6 +368,7 @@ class RpcRequestFrame:
             argv=tuple(raw_argv),
             cwd=str(data.get("cwd", "")),
             attempt_id=attempt_id if attempt_id else None,
+            request_id=data.get("request_id"),
             session_id=data.get("session_id") or None,
             worker_id=data.get("worker_id") or None,
             stdin_b64=data.get("stdin_b64") or None,

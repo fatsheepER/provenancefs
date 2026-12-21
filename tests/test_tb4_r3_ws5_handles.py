@@ -489,18 +489,14 @@ def test_cross_session_isolation_for_draft_handles_and_activity_show(tmp_path: P
 
         d_silent = discard(store, "w1", ["src/app.py"], note="", boundary=v1)
         assert d_silent.discarded and d_silent.record is not None
-        assert d_silent.record.last_failed_act_id == "a3"
-        assert d_silent.record.eligible_for_passive_notice is False
-
-        # Silent dead-end's failed activity IS visible to w2 via `pf show a3`...
-        kind_de, payload_de = q2.show("a3")
-        assert kind_de == "activity"
-        assert "silent dead-end failure" in payload_de["stderr"]
-        # ...while passive reminder gating MUST NOT deliver silent dead-end notices!
+        assert d_silent.record.last_failed_act_id is None
+        assert not d_silent.record.eligible_for_passive_notice
+        with pytest.raises(ValueError, match="unknown activity"):
+            q2.show("a3")
         ctx_silent = q2.on_file_touch("src/app.py", op="read")
         assert not [n for n in ctx_silent.notices if n.kind == PassiveNoticeKind.DEAD_END]
 
-        # And a4 linked to an explicit `-m` dead-end IS both queryable via `pf show a4` and eligible for passive notice.
+        # The author note is public. The activity and draft stay private.
         s4 = rec1.begin_activity("pytest failing_noted.py", ".")
         _write_via_view(v1, "src/app.py", "VAL = -2\n")
         a4 = rec1.finish_activity(
@@ -509,10 +505,10 @@ def test_cross_session_isolation_for_draft_handles_and_activity_show(tmp_path: P
             stderr="AssertionError: noted dead-end failure\n",
         )
         d_noted = discard(store, "w1", ["src/app.py"], note="negative VAL breaks invariant", boundary=v1)
-        assert d_noted.record is not None and d_noted.record.last_failed_act_id == a4.act_id
-        kind_de2, payload_de2 = q2.show(a4.act_id)
-        assert kind_de2 == "activity"
-        assert "noted dead-end failure" in payload_de2["stderr"]
+        assert d_noted.record is not None and d_noted.record.last_failed_act_id is None
+        with pytest.raises(ValueError, match="unknown activity"):
+            q2.show(a4.act_id)
+        assert not q2.show(d_noted.record.dead_end_id)[1].diff_text
         ctx_noted = q2.on_file_touch("src/app.py", op="read")
         assert any(
             n.kind == PassiveNoticeKind.DEAD_END and "negative VAL breaks invariant" in n.line

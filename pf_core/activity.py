@@ -82,6 +82,9 @@ class ViewBoundary:
     def __init__(self, view: View) -> None:
         self._view = view
 
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        return self._view.capture_checkpoint(**options)
+
     def begin_command(self, command_id: str | None = None) -> str:
         return self._view.begin_command(command_id)
 
@@ -96,6 +99,9 @@ class MountedSessionBoundary:
     def __init__(self, mounted: MountedSession) -> None:
         self._mounted = mounted
 
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        return self._mounted.capture_checkpoint(**options)
+
     def begin_command(self, command_id: str | None = None) -> str:
         return self._mounted.begin_command(command_id)
 
@@ -109,6 +115,11 @@ class ControlSockBoundary:
     def __init__(self, sock_path: str | Path, *, timeout: float = 120.0) -> None:
         self._sock_path = Path(sock_path)
         self._timeout = timeout
+
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        from .mount import capture_via_control
+
+        return capture_via_control(self._sock_path, options)
 
     def begin_command(self, command_id: str | None = None) -> str:
         resp = send_control_request(
@@ -2116,7 +2127,12 @@ class ActivityRecorder:
             exec_units=exec_units,
             has_stdio_capture=has_stdio_capture,
         )
-        parsed_test = self.plugins.parse_test_activity(parse_ctx)
+        # Partial command output can include successful subtests before an interruption.
+        # Keep the raw evidence and file edges, but never promote a partial capture.
+        incomplete = parse_extra.get("cancelled") or (
+            getattr(observation, "truncated", False) or getattr(observation, "malformed_lines", 0)
+        )
+        parsed_test = None if incomplete else self.plugins.parse_test_activity(parse_ctx)
         test_input_rows: list[tuple[str, str, str, int]] = []
         if parsed_test is not None and parsed_test.cases:
             if resolved_read_targets and not parsed_test.resolved_reads:

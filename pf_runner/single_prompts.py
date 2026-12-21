@@ -31,6 +31,7 @@ from pf_runner.level1_prompts import (
 )
 
 if TYPE_CHECKING:
+    from pf_core.checkpoints import Features
     from pf_plugins.harbor.spec import HarborTaskSpec
 
 _ORIGINAL_TASK_HEADER = ORIGINAL_TASK_HEADER
@@ -112,9 +113,13 @@ def build_single_agent_workspace_prompt(arm: Arm | str) -> str:
     return build_level1_workspace_reference(arm, workers_count=1)
 
 
-def build_single_agent_system_prompt(arm: Arm | str, *, base_system: str = SYSTEM) -> str:
+def build_single_agent_system_prompt(
+    arm: Arm | str, *, base_system: str = SYSTEM, checkpoint_features: Features | None = None
+) -> str:
     """Build the symmetric N=1 system prompt (`SYSTEM` + Level 1 Tool Reference) for Git or PF."""
-    return build_level1_system_prompt(arm, workers_count=1, base_system=base_system)
+    return build_level1_system_prompt(
+        arm, workers_count=1, base_system=base_system, checkpoint_features=checkpoint_features
+    )
 
 
 def build_post_fork_system_prompt(arm: Arm | str, *, base_system: str = SYSTEM) -> str:

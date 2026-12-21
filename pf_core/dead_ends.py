@@ -8,8 +8,7 @@ Responsibilities:
   `(dead_end_id, session_id, base_pub, target_paths, touched_symbols,
     last_failed_act_id, last_exit_code, diff_blob_sha256, note, created_at)`.
 - Store the unified diff blob in Tier 1 SQLite chunks so `pf show dN` always
-  retrieves the full discarded diff together with the linked failed command's
-  exit code and captured output.
+  retrieves the author's discarded diff without inferring the author's reason.
 - Compute trunk-advance auto-silencing (`> DEAD_END_AUTOSILENCE_TRUNK_ADVANCES`,
   i.e. > 2 successful `pf publish` advances on the target file).
 """
@@ -34,6 +33,7 @@ from .contracts import (
     Tier,
     validate_identifier,
 )
+from .history import read_content
 from .publication import freeze_boundary_if_possible, normalize_workspace_path
 from .reconcile import _includes, short_session_label
 from .store import Store, _utc_now_iso, parent_path
@@ -105,7 +105,7 @@ class DeadEndSummary:
 
 @dataclass(frozen=True, slots=True)
 class DeadEndDetail:
-    """Full inspection payload for `pf show dN` (diff + failed command output)."""
+    """Public discard facts plus author-only version evidence."""
 
     record: DeadEndRecord
     author_label: str
@@ -113,6 +113,7 @@ class DeadEndDetail:
     failed_activity: dict[str, Any] | None
     failed_stdout: str
     failed_stderr: str
+    discarded: tuple[dict[str, Any], ...]
     trunk_advances_by_path: dict[str, int]
     auto_silenced: bool
 
@@ -131,6 +132,7 @@ class DeadEndDetail:
             "eligible_for_passive_notice": self.record.eligible_for_passive_notice,
             "created_at": self.record.created_at,
             "diff": self.diff_text,
+            "discarded": list(self.discarded),
             "failed_activity": self.failed_activity,
             "failed_stdout": self.failed_stdout,
             "failed_stderr": self.failed_stderr,
@@ -139,18 +141,20 @@ class DeadEndDetail:
         }
 
 
-def _row_to_record(row: sqlite3.Row) -> DeadEndRecord:
+def _row_to_record(row: sqlite3.Row, *, viewer: str | None = None) -> DeadEndRecord:
     raw_paths = json.loads(row["target_paths"]) if row["target_paths"] else []
-    raw_syms = json.loads(row["touched_symbols"]) if row["touched_symbols"] else []
+    own = viewer is None or viewer == row["session_id"]
+    raw_syms = json.loads(row["touched_symbols"]) if own and row["touched_symbols"] else []
     return DeadEndRecord(
         dead_end_id=str(row["dead_end_id"]),
         session_id=str(row["session_id"]),
         base_pub=int(row["base_pub"]),
         target_paths=tuple(str(p) for p in raw_paths),
         touched_symbols=tuple(str(s) for s in raw_syms),
-        last_failed_act_id=str(row["last_failed_act_id"]) if row["last_failed_act_id"] else None,
-        last_exit_code=int(row["last_exit_code"]) if row["last_exit_code"] is not None else None,
-        diff_blob_sha256=str(row["diff_blob_sha256"]) if row["diff_blob_sha256"] else None,
+        # Old path-overlap associations are unverified audit data, never agent evidence.
+        last_failed_act_id=None,
+        last_exit_code=None,
+        diff_blob_sha256=str(row["diff_blob_sha256"]) if own and row["diff_blob_sha256"] else None,
         note=str(row["note"] or ""),
         created_at=str(row["created_at"]),
     )
@@ -187,20 +191,6 @@ def _allocate_dead_end_id_in_tx(store: Store) -> str:
     return f"d{max_num + 1}"
 
 
-def _read_regular_bytes(store: Store, row: sqlite3.Row | None) -> bytes | None:
-    if row is None:
-        return None
-    mode = int(row["mode"])
-    if not mode or not stat.S_ISREG(mode):
-        return None
-    if int(row["size"]) == 0 or row["sha256"] is None:
-        return b""
-    try:
-        return store.read_version_range(row, 0, int(row["size"]))
-    except (FileNotFoundError, ValueError, OSError):
-        return None
-
-
 def _build_path_diff_and_symbols(
     store: Store,
     path: str,
@@ -232,8 +222,10 @@ def _build_path_diff_and_symbols(
         )
         return snippet, ()
 
-    base_bytes = _read_regular_bytes(store, base_row)
-    draft_bytes = _read_regular_bytes(store, draft_row)
+    before, after = read_content(store, base_row), read_content(store, draft_row)
+    if {before.state, after.state} & {"unavailable", "metadata_only"}:
+        return f"--- {base_handle} [{before.state}]\n+++ {draft_handle} [{after.state}]\n", ()
+    base_bytes, draft_bytes = before.data, after.data
 
     # Extract touched symbols via optional semantics plugin.
     delta = store.plugins.extract_semantics_bytes(path, base_bytes, draft_bytes)
@@ -267,33 +259,6 @@ def _build_path_diff_and_symbols(
         return "", touched
     normalized = [ln if ln.endswith("\n") else (ln + "\n\\ No newline at end of file\n") for ln in diff_lines]
     return "".join(normalized), touched
-
-
-def _find_last_failed_activity(store: Store, session: str, target_paths: Sequence[str]) -> tuple[str | None, int | None]:
-    """Find the latest failed (`exit_code != 0`) activity in `session` overlapping `target_paths`."""
-    if not target_paths:
-        return None, None
-    placeholders = ",".join("?" for _ in target_paths)
-    row = store.db.execute(
-        f"""
-        SELECT a.act_id, a.exit_code
-        FROM activities a
-        WHERE a.session_id = ?
-          AND a.ended_ns IS NOT NULL
-          AND a.exit_code IS NOT NULL
-          AND a.exit_code != 0
-          AND (
-              EXISTS (SELECT 1 FROM pf_activity_reads r WHERE r.act_id = a.act_id AND r.path IN ({placeholders}))
-              OR EXISTS (SELECT 1 FROM pf_activity_writes w WHERE w.act_id = a.act_id AND w.path IN ({placeholders}))
-          )
-        ORDER BY a.ended_ns DESC, a.rowid DESC
-        LIMIT 1
-        """,
-        (session, *target_paths, *target_paths),
-    ).fetchone()
-    if row is not None:
-        return str(row["act_id"]), int(row["exit_code"])
-    return None, None
 
 
 def _restore_ancestors_in_tx(store: Store, session: str, basis: int, path: str) -> None:
@@ -470,7 +435,7 @@ def discard(
             diff_text = diff_raw[:keep_bytes].decode("utf-8", errors="ignore") + trunc_notice
             diff_raw = diff_text.encode("utf-8")
         diff_sha = store.ingest_tier1(diff_raw)[0] if diff_raw else None
-        last_failed_act_id, last_exit_code = _find_last_failed_activity(store, sid, final_targets)
+        versions = {path: int(draft_map[path]["id"]) for path in final_targets if draft_map[path] is not None}
 
         dead_end_id = _allocate_dead_end_id_in_tx(store)
         created_at = _utc_now_iso()
@@ -480,8 +445,8 @@ def discard(
             base_pub=basis,
             target_paths=final_targets,
             touched_symbols=tuple(touched_symbols),
-            last_failed_act_id=last_failed_act_id,
-            last_exit_code=last_exit_code,
+            last_failed_act_id=None,
+            last_exit_code=None,
             diff_blob_sha256=diff_sha,
             note=clean_note,
             created_at=created_at,
@@ -491,8 +456,8 @@ def discard(
             """
             INSERT INTO pf_dead_ends(
                 dead_end_id, session_id, base_pub, target_paths, touched_symbols,
-                last_failed_act_id, last_exit_code, diff_blob_sha256, note, created_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_failed_act_id, last_exit_code, diff_blob_sha256, note, created_at, discarded_versions
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.dead_end_id,
@@ -505,6 +470,7 @@ def discard(
                 record.diff_blob_sha256,
                 record.note,
                 record.created_at,
+                json.dumps(versions),
             ),
         )
 
@@ -589,8 +555,8 @@ def discard(
     )
 
 
-def get_dead_end(store: Store, dead_end_id: str) -> DeadEndDetail:
-    """Load full details of `dead_end_id` (`pf show dN`) including full diff & failed command output."""
+def get_dead_end(store: Store, dead_end_id: str, *, viewer: str | None = None) -> DeadEndDetail:
+    """Load full details of `dead_end_id` (`pf show dN`) with private details scoped to the author."""
     if not _DEAD_END_NUM_RE.match(dead_end_id):
         raise ValueError(f"invalid dead-end handle: {dead_end_id!r} (expected d1, d2, ...)")
     with store.read_transaction():
@@ -605,36 +571,23 @@ def get_dead_end(store: Store, dead_end_id: str) -> DeadEndDetail:
         ).fetchone()
         if row is None:
             raise ValueError(f"unknown dead-end handle: {dead_end_id!r}")
-        record = _row_to_record(row)
+        record = _row_to_record(row, viewer=viewer)
         author_label = short_session_label(record.session_id, row["worker_id"])
-        diff_text = (
-            store.read_tier1_bytes(record.diff_blob_sha256).decode("utf-8", errors="replace")
-            if record.diff_blob_sha256
-            else ""
-        )
-
-        failed_activity: dict[str, Any] | None = None
-        failed_stdout = ""
-        failed_stderr = ""
-        if record.last_failed_act_id is not None:
-            act_row = store.db.execute(
-                "SELECT act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns "
-                "FROM activities WHERE act_id=?",
-                (record.last_failed_act_id,),
-            ).fetchone()
-            if act_row is not None:
-                failed_activity = {
-                    "act_id": str(act_row["act_id"]),
-                    "session_id": str(act_row["session_id"]),
-                    "cmd": str(act_row["cmd"]),
-                    "cwd": str(act_row["cwd"]),
-                    "exit_code": int(act_row["exit_code"]) if act_row["exit_code"] is not None else None,
-                    "duration_ms": int(act_row["duration_ms"]) if act_row["duration_ms"] is not None else None,
-                }
-            out = store.get_activity_output(record.last_failed_act_id)
-            if out is not None:
-                failed_stdout = str(out["stdout"] or "")
-                failed_stderr = str(out["stderr"] or "")
+        own = viewer is None or viewer == record.session_id
+        diff_text = ""
+        discarded = []
+        if own:
+            if record.diff_blob_sha256:
+                diff_text = store.read_tier1_bytes(record.diff_blob_sha256).decode("utf-8", errors="replace")
+            versions = dict(row).get("discarded_versions")
+            for path, vid in json.loads(versions or "{}").items():
+                reads = store.db.execute(
+                    """SELECT r.act_id FROM pf_activity_reads r JOIN activities a ON a.act_id=r.act_id
+                       WHERE r.path=? AND r.version=? AND a.session_id=? ORDER BY a.started_ns""",
+                    (path, vid, record.session_id),
+                )
+                discarded.append(dict(path=path, version_id=vid, ref=store.format_version_id_handle(vid),
+                                      readers=[r[0] for r in reads]))
 
         advances = {p: trunk_advances_since(store, p, record.base_pub) for p in record.target_paths}
         silenced = is_dead_end_silenced_for_path(store, record)
@@ -643,9 +596,10 @@ def get_dead_end(store: Store, dead_end_id: str) -> DeadEndDetail:
         record=record,
         author_label=author_label,
         diff_text=diff_text,
-        failed_activity=failed_activity,
-        failed_stdout=failed_stdout,
-        failed_stderr=failed_stderr,
+        failed_activity=None,
+        failed_stdout="",
+        failed_stderr="",
+        discarded=tuple(discarded),
         trunk_advances_by_path=advances,
         auto_silenced=silenced,
     )
@@ -656,6 +610,7 @@ def list_dead_ends(
     *,
     path: str | None = None,
     session: str | None = None,
+    viewer: str | None = None,
     include_silent: bool = True,
     limit: int | None = None,
 ) -> list[DeadEndSummary]:
@@ -666,17 +621,16 @@ def list_dead_ends(
             return []
         rows = store.db.execute(
             """
-            SELECT d.*, s.worker_id, a.cmd AS failed_cmd
+            SELECT d.*, s.worker_id
             FROM pf_dead_ends d
             LEFT JOIN sessions s ON s.id = d.session_id
-            LEFT JOIN activities a ON a.act_id = d.last_failed_act_id
             ORDER BY d.rowid DESC
             """
         ).fetchall()
 
         results: list[DeadEndSummary] = []
         for row in rows:
-            rec = _row_to_record(row)
+            rec = _row_to_record(row, viewer=viewer)
             if session is not None and rec.session_id != session:
                 continue
             if not include_silent and not rec.eligible_for_passive_notice:
@@ -705,7 +659,6 @@ def list_dead_ends(
                     author_label=short_session_label(rec.session_id, row["worker_id"]),
                     trunk_advances=adv,
                     auto_silenced=silenced,
-                    failed_cmd=str(row["failed_cmd"]) if row["failed_cmd"] else None,
                 )
             )
             if limit is not None and len(results) >= limit:

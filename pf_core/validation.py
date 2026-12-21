@@ -23,6 +23,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -440,6 +441,7 @@ class ValidationRunner:
         trace_bin: str | Path | None = None,
         trace_dir: str | Path | None = None,
         container_trace_dir: str | Path | None = None,
+        trace_channel: Path | None = None,
         trace_skip_prefixes: Sequence[str | Path] = (),
         exec_prefix: Sequence[str] = (),
         at_base_runner: Callable[..., Any] | None = None,
@@ -467,6 +469,7 @@ class ValidationRunner:
             self.trace_bin = str(DEFAULT_PF_TRACE_HOST_BIN)
 
         self.trace_dir = Path(trace_dir).resolve() if trace_dir is not None else (store.session_dir(self.session) / "traces")
+        self.trace_channel = trace_channel
         self.container_trace_dir = (
             posixpath.normpath(os.fspath(container_trace_dir)) if container_trace_dir is not None else None
         )
@@ -549,6 +552,7 @@ class ValidationRunner:
                     run_argv,
                     host_trace_path=host_trace_path,
                     container_trace_path=container_trace_path,
+                    trace_channel=self.trace_channel,
                     trace_bin=self.trace_bin,
                     exec_prefix=self.exec_prefix,
                     attempt_id=scope.act_id,
@@ -567,6 +571,9 @@ class ValidationRunner:
                 wall_ms = max(0, round((time.monotonic() - t0) * 1000.0))
                 if not scope.finished:
                     if observed is not None:
+                        extra = {"explicit_check": True} if explicit_check else {}
+                        if observed.cancelled or observed.host_timed_out:
+                            extra["cancelled"] = True
                         activity = self.recorder.finish_activity(
                             scope,
                             observation=observed.observation,
@@ -578,10 +585,10 @@ class ValidationRunner:
                             workspace_root=self.workspace_root,
                             stdout=stdout_text,
                             stderr=stderr_text,
-                            extra={"explicit_check": True} if explicit_check else None,
+                            extra=extra or None,
                         )
                     else:
-                        self.recorder.finish_activity(scope, exit_code=-1, duration_ms=wall_ms)
+                        self.recorder.finish_activity(scope, exit_code=None, duration_ms=wall_ms, extra={"cancelled": True})
 
         assert observed is not None
         assert activity is not None
@@ -610,6 +617,57 @@ class ValidationRunner:
             staleness=staleness,
         )
 
+    def run_at_checkpoint(
+        self,
+        queries: Any,
+        ref: str,
+        argv: Sequence[str],
+        *,
+        cwd: str,
+        timeout: float | None,
+        stdin_bytes: bytes | None,
+        cancel_event: threading.Event | None,
+    ) -> tuple[str, Any]:
+        """Use a verified private lower store and the normal ephemeral container/COW backend."""
+        from .checkpoints import TRACKED, error
+
+        if self.at_base_runner is None:
+            raise error("isolation_unavailable")
+        cwd = relative_cwd(cwd)
+        if stdin_bytes is not None and len(stdin_bytes) > MAX_AT_BASE_STDIN_BYTES:
+            raise ValueError("stdin too large")
+        with tempfile.TemporaryDirectory(dir=self.store.state_dir, prefix=".pf-replay-") as tmp:
+            root = Path(tmp)
+            seed = root / "empty"
+            seed.mkdir()
+            # Seed an empty database, then populate it explicitly. Re-importing a directory
+            # would re-evaluate pf.toml and could silently drop files from an exact tree.
+            with Store.initialize(root / "store.sqlite3", seed) as lower:
+                with self.store.cas_ingest_guard(), self.store.read_transaction(), lower.transaction():
+                    tree = queries.resolve(ref, queries.context())
+                    if tree.policy == TRACKED:
+                        raise error("exact_delivery_required")
+                    for entry in tree.entries.values():
+                        if entry.target is not None:
+                            target = PurePosixPath(os.fsdecode(entry.target))
+                            if target.is_absolute() or ".." in target.parts:
+                                raise error("unsafe_link")
+                        data = None if stat.S_ISDIR(entry.mode) else entry.data(self.store)
+                        vid = lower.create_version(entry.path, entry.tier, entry.mode, 0, data=data, is_trunk=True)
+                        lower.db.execute(
+                            "INSERT INTO history(publication,path,version) VALUES(1,?,?)", (entry.path, vid)
+                        )
+                return tree.ref, self.at_base_runner(
+                    store=lower,
+                    publication=1,
+                    argv=argv,
+                    command=shlex.join(argv),
+                    cwd=cwd,
+                    timeout=timeout,
+                    stdin_bytes=stdin_bytes,
+                    cancel_event=cancel_event,
+                )
+
     def run_at_base(
         self,
         argv_or_cmd: Sequence[str] | str,
@@ -637,9 +695,9 @@ class ValidationRunner:
         else:
             if isinstance(publication, bool) or not isinstance(publication, int) or publication < 1:
                 raise ValueError(f"invalid publication id: {publication!r}")
-            exists = self.store.db.execute("SELECT 1 FROM publications WHERE id=?", (publication,)).fetchone()
-            if exists is None:
-                raise ValueError(f"unknown publication #{publication}")
+            from .history import require_publication
+
+            require_publication(self.store.db, publication)
             target_pub = int(publication)
 
         if cancel_event is not None and cancel_event.is_set():
@@ -811,6 +869,7 @@ class ValidationRunner:
         in_flight_peers = tuple(p.to_dict() for p in in_flight_objs)
         recent_de_objs = list_dead_ends(
             self.store,
+            viewer=self.session,
             include_silent=include_silent_dead_ends,
             limit=dead_ends_limit,
         )
