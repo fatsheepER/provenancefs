@@ -27,9 +27,9 @@ def escaped(path: str) -> str:
     return path
 
 
-def _path(raw: str, cwd: str, *trees: Tree) -> str:
+def _path(raw: str, cwd: str, *trees: Tree, allow_root: bool = False) -> str:
     try:
-        path, version, _ = parse_file_ref(raw, cwd=cwd)
+        path, version, _ = parse_file_ref(raw, cwd=cwd, allow_root=allow_root)
     except (ValueError, OSError) as exc:
         raise error("outside_workspace") from exc
     if version is not None:
@@ -164,7 +164,9 @@ class CheckpointQueries:
                 ):
                     raise error("incomparable_scope")
                 exclude = a.excluded or b.excluded
-                selected = [_path(p, cwd, a, b) for p in paths if p not in (".", "/")]
+                scopes = {_path(p, cwd, a, b, allow_root=True) for p in paths}
+                selected = scopes - {"/"}
+                whole_tree = not scopes or "/" in scopes
                 if exclude and any(p.split("/", 1)[0] == exclude for p in selected):
                     raise error("incomparable_scope")
                 # The side where a path is absent must actually cover it. Reconstruct
@@ -185,7 +187,7 @@ class CheckpointQueries:
                 for path in sorted(a.entries.keys() | b.entries.keys()):
                     if exclude and path.split("/", 1)[0] == exclude:
                         continue
-                    if selected and not any(path == p or path.startswith(p + "/") for p in selected):
+                    if not whole_tree and not any(path == p or path.startswith(p + "/") for p in selected):
                         continue
                     if path not in a.entries:
                         check_absence(a, b.entries[path])
@@ -209,17 +211,18 @@ class CheckpointQueries:
                 }
 
 
+def render_diff_scope(result: dict) -> str:
+    if result["scope"][0] == result["scope"][1]:
+        return ""
+    return f"scope: tracked intersection ({' / '.join(result['scope'])}); excluded: {', '.join(result['excluded']) or 'none'}\n"
+
+
 def render_diff(result: dict, names: bool) -> str:
+    if names:
+        return "".join(escaped(change["path"]) + "\n" for change in result["items"])
     lines = []
-    if result["scope"][0] != result["scope"][1]:
-        lines.append(
-            f"scope: tracked intersection ({' / '.join(result['scope'])}); excluded: {', '.join(result['excluded']) or 'none'}"
-        )
     for change in result["items"]:
         path = escaped(change["path"])
-        if names:
-            lines.append(path)
-            continue
         lines.append(
             f"{path} ({', '.join(change['changes'])}) {change.get('before', '-')} -> {change.get('after', '-')}"
         )
@@ -231,4 +234,4 @@ def render_diff(result: dict, names: bool) -> str:
             lines.append(change["diff"].rstrip("\n"))
     if not result["items"]:
         lines.append("diff: 0 changes")
-    return "\n".join(lines) + "\n"
+    return render_diff_scope(result) + "\n".join(lines) + "\n"

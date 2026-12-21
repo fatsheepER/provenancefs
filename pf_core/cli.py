@@ -30,7 +30,7 @@ from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
-from .checkpoint_queries import DEFAULT_FIELDS, FIELDS, CheckpointQueries, render_diff
+from .checkpoint_queries import DEFAULT_FIELDS, FIELDS, CheckpointQueries, render_diff, render_diff_scope
 from .checkpoints import Access, Features, parse_ref
 from .checkpoints import error as checkpoint_error
 from .cli_format import (
@@ -1285,7 +1285,8 @@ class PFCliDispatcher:
                 if names:
                     result["paths"] = [item["path"] for item in result["items"]]
                 rendered = json.dumps(result, ensure_ascii=False) + "\n" if json_mode else render_diff(result, names)
-                return RpcResponseFrame(exit_code=0, stdout=rendered)
+                scope_notice = render_diff_scope(result) if names and not json_mode else ""
+                return RpcResponseFrame(exit_code=0, stdout=rendered, stderr=scope_notice)
             result = q.diff_publications(pubs["--from"], pubs["--to"], pos, cwd=rel_cwd, stat_only=stat_only)
             changes = [item for item in result["items"] if item["action"] != "unchanged"]
             if not result["complete"] and not json_mode:

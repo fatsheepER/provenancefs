@@ -110,6 +110,7 @@ from pf_runner.contracts import (
     utc_now_iso,
     write_run_config,
 )
+from pf_runner.delivery_checkpoints import resolve_checkpoint_features
 from pf_runner.free_board import (
     FreeBoardSummary,
     _format_event_oneliner,
@@ -1517,6 +1518,7 @@ class MultiWorkerOrchestrator:
         self._prev_host_runner_cpu_ms: int = 0
         self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
         self._resume_segments: list[dict[str, Any]] = []
+        self._checkpoint_features = CheckpointFeatures()
         self._hold_counted_this_segment: bool = False
 
     def _merge_warnings(self, raw_warnings: Iterable[IntegrityWarning | dict[str, Any]]) -> None:
@@ -1814,6 +1816,9 @@ class MultiWorkerOrchestrator:
                     )
                 )
         self._resume_saved_state = saved_state
+        if self.config.arm == Arm.PF:
+            self._checkpoint_features = resolve_checkpoint_features(saved_cfg, warnings)
+
         seg_info = init_segment_tracking(
             resume=self.config.resume,
             saved_cfg=saved_cfg,
@@ -2211,9 +2216,7 @@ class MultiWorkerOrchestrator:
             cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
             cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
         if self.config.arm == Arm.PF:
-            features = CheckpointFeatures.from_env()
-            if features != CheckpointFeatures():
-                cfg_payload["workspace_checkpoints"] = asdict(features)
+            cfg_payload["workspace_checkpoints"] = asdict(self._checkpoint_features)
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -3830,6 +3833,7 @@ class MultiWorkerOrchestrator:
                     workers_count=self.config.workers_count,
                     base_system=SYSTEM,
                     team_delivery=self._team_delivery,
+                    checkpoint_features=self._checkpoint_features,
                 )
                 session_kwargs: dict[str, Any] = {
                     "task": task_prompt,
@@ -3847,6 +3851,10 @@ class MultiWorkerOrchestrator:
                     "pause_requested": _should_pause,
                     "git_commit_short": self.git_commit_short,
                 }
+                if self.config.resume and self.config.arm == Arm.PF and _callable_accepts_kwarg(
+                    run_session, "refresh_system"
+                ):
+                    session_kwargs["refresh_system"] = True
                 if step_spec is not None and _callable_accepts_kwarg(run_session, "task_id"):
                     session_kwargs["task_id"] = f"step:{step_spec.index}:{step_spec.name}"
                 if step_spec is not None and _callable_accepts_kwarg(run_session, "step_index"):
@@ -6494,6 +6502,7 @@ class MultiWorkerOrchestrator:
         self._resume_segments.append(
             {
                 "segment_index": self._resume_count + 1,
+                **({"workspace_checkpoints": asdict(self._checkpoint_features)} if self.config.arm == Arm.PF else {}),
                 "ended_at": ended_at,
                 "git_commit_short": self.git_commit_short,
                 "git_dirty": self.git_dirty,
@@ -6867,6 +6876,8 @@ class MultiWorkerOrchestrator:
                 }
                 if _callable_accepts_kwarg(PFRuntime.__init__, "cli_recorder"):
                     pf_rt_kwargs["cli_recorder"] = self._cli_recorder
+                if _callable_accepts_kwarg(PFRuntime.__init__, "checkpoint_features"):
+                    pf_rt_kwargs["checkpoint_features"] = self._checkpoint_features
                 self._runtime = PFRuntime(**pf_rt_kwargs)
 
             if isinstance(self._board, FreeCollabBoardService):

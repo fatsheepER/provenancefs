@@ -59,6 +59,32 @@ def test_raw_bytes_and_opaque_references(history, tmp_path):
     assert cli.dispatch(["cat", "doc@v1", "--at", "1"]).exit_code
 
 
+def test_publication_diff_directory_scopes(tmp_path):
+    paths = ["api/client/http.go", "api/client/sub/a@v1", "api/client2/other", "doc"]
+    with _make_store(tmp_path, dict.fromkeys(paths, "before")) as store:
+        store.dispatch("w1", worker_id="w1")
+        view = View(store, "w1")
+        cli = PFCliDispatcher(ValidationRunner(store, "w1", tmp_path))
+        for path in paths:
+            _write_via_view(view, path, "after")
+        publish(store, "w1", "update", boundary=view)
+
+        def names(*scopes, cwd=".", reverse=False):
+            a, b = ("2", "1") if reverse else ("1", "2")
+            result = cli.dispatch(["--cwd", cwd, "diff", "--from", a, "--to", b, "--name-only", *scopes])
+            assert result.exit_code == 0, result.stderr
+            return result.stdout.splitlines()
+
+        assert names("api/client") == paths[:2]
+        assert names("client/", "client/http.go", "client/sub", cwd="api", reverse=True) == paths[:2]
+        assert names(".", cwd="api/client") == paths[:2]
+        assert names("literal:api/client/sub/a@v1") == [paths[1]]
+        for root in (".", "./", "/", "api/.."):
+            assert names(root) == paths
+        for invalid in ("missing", "../api", "api/client@v1"):
+            assert cli.dispatch(["diff", "--from", "1", "--to", "2", ".", invalid]).exit_code
+
+
 def test_publication_delta_retains_absence_and_uncertainty(history, monkeypatch):
     store, cli, _ = history
     view = View(store, "w1")
@@ -386,7 +412,8 @@ def test_closed_archive_uses_explicit_links_and_nulls(tmp_path):
             )
         db.execute("""insert into receipts(logical_id,call_id,name,arguments,result,step_index)
             values('lid','c','bash','{}','{"act_id":"a1","exit_code":0}',1)""")
-        for i, (cid, cmd) in enumerate([("c", "cat"), ("c", "check:help"), (None, "check")]):
+        commands = ["cat", "check:help", "checkpoint", "checkpoints", "checkpoint:help", "checkpoints:help"]
+        for i, (cid, cmd) in enumerate([*(("c", cmd) for cmd in commands), (None, "check")]):
             ev = dict(
                 **scope, invocation_id=f"i{i}", logical_id="lid", call_id=cid, family="pf", subcommand=cmd, exit_code=1
             )
@@ -394,7 +421,8 @@ def test_closed_archive_uses_explicit_links_and_nulls(tmp_path):
     report = audit_run(tmp_path)
     assert "secret tool output" not in json.dumps(report)
     assert report["incomplete_windows"] == ["w"] and report["usage"]["unknown"] == 2 and report["cost"] is None
-    first, second, last = report["calls"]
+    first, second, *checkpoints, last = report["calls"]
+    assert [c["kind"] for c in checkpoints] == ["mutation", "query", "help", "help"]
     assert first["receipt"] == second["receipt"] == 1 and first["activity"] == "a1"
     assert first["requests"] == [1] and first["tool_in_input"] and first["next_request"] == 2
     assert first["exit_code"] == 1 and first["shell_exit"] == 0

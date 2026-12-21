@@ -8,6 +8,7 @@ import stat
 import uuid
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from pf_core.checkpoints import Access, Checkpoints, Features, Projection, Tree,
 from pf_core.store import Store
 from pf_plugins.harbor.artifacts import DirectoryManifest, build_workspace_manifest
 
-from .contracts import CHECKPOINT_INTENTS_DIRNAME, VERIFIER_DIRNAME, SubmissionType
+from .contracts import CHECKPOINT_INTENTS_DIRNAME, VERIFIER_DIRNAME, IntegrityWarning, SubmissionType
 from .step_verification import (
     CURRENT_POINTER_FILENAME,
     MANIFEST_FILENAME,
@@ -30,6 +31,39 @@ from .step_verification import (
 logger = logging.getLogger(__name__)
 PRIVATE = Projection("session-export.v1", exclude=".git", file_add=0o400, dir_add=0o700)
 TEAM = Projection("publication-export.v1", file_add=0o200, dir_add=0o700, file_default=0o644)
+
+
+def resolve_checkpoint_features(saved_cfg: dict | None, warnings: list[IntegrityWarning]) -> Features:
+    """Pin one PF segment's CLI, delivery, prompt and ledger to the same switches."""
+    if saved_cfg is None:
+        return Features.from_env()
+    saved = saved_cfg.get("workspace_checkpoints", {})
+    if not isinstance(saved, dict):
+        warnings.append(IntegrityWarning(
+            code="workspace_checkpoints_invalid",
+            message="Invalid saved workspace_checkpoints. Using launch defaults with environment overrides.",
+        ))
+        return Features.from_env()
+    defaults = asdict(Features())
+    for key in defaults:
+        value = saved.get(key, False)
+        if isinstance(value, bool):
+            defaults[key] = value
+        else:
+            warnings.append(IntegrityWarning(
+                code="workspace_checkpoints_invalid",
+                message=f"Invalid saved checkpoint setting for {key}. Defaulting to off unless overridden.",
+            ))
+    effective = Features.from_env(Features(**defaults))
+    for key, enabled in asdict(effective).items():
+        if enabled != defaults[key]:
+            warnings.append(IntegrityWarning(
+                code="workspace_checkpoints_drift",
+                message=f"PF_CHECKPOINT_{key.upper()} overrides the previous segment on resume.",
+                expected=str(int(defaults[key])),
+                actual=str(int(enabled)),
+            ))
+    return effective
 
 
 def coverage_gaps(tree: Tree, manifest: DirectoryManifest) -> Counter:

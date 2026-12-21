@@ -123,12 +123,12 @@ def cas_relpath_for_sha256(digest: str) -> str:
     return f"{CAS_ROOT_RELPATH}/{clean[:2]}/{clean[2:4]}/{clean}"
 
 
-def normalize_relpath(path: str) -> str:
-    """Normalize a workspace-relative POSIX path without leading '/' or '..' escape."""
+def normalize_relpath(path: str, *, allow_root: bool = False) -> str:
+    """Normalize without '..' escape. Scopes may opt into the workspace root key '/'."""
     if not isinstance(path, str) or not path or "\x00" in path:
         raise ValueError(f"invalid relative path: {path!r}")
     stripped = path.lstrip("/")
-    if not stripped:
+    if not stripped and not allow_root:
         raise ValueError(f"path resolves to workspace root, not a file: {path!r}")
     parts: list[str] = []
     for part in PurePosixPath(stripped).parts:
@@ -141,6 +141,8 @@ def normalize_relpath(path: str) -> str:
         else:
             parts.append(part)
     if not parts:
+        if allow_root:
+            return "/"
         raise ValueError(f"path resolves to workspace root: {path!r}")
     return "/".join(parts)
 

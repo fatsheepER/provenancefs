@@ -127,7 +127,7 @@ from pf_runner.contracts import (
     utc_now_iso,
     write_run_config,
 )
-from pf_runner.delivery_checkpoints import DeliveryCheckpoints
+from pf_runner.delivery_checkpoints import DeliveryCheckpoints, resolve_checkpoint_features
 from pf_runner.git_runtime import (
     GIT_EVENTS_FILENAME,
     GIT_RPC_DIR,
@@ -1015,6 +1015,7 @@ class _SingleAgentRunner:
         self._prev_host_runner_cpu_ms: int = 0
         self._segment_host_cpu_baseline_ms: int = host_process_cpu_ms()
         self._resume_segments: list[dict[str, Any]] = []
+        self._checkpoint_features = CheckpointFeatures()
         self._hold_counted_this_segment: bool = False
         self._resumed_step_index: int | None = None
         self._resumed_step_name: str | None = None
@@ -1311,9 +1312,7 @@ class _SingleAgentRunner:
             cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
             cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
         if self.config.arm == Arm.PF:
-            features = CheckpointFeatures.from_env()
-            if features != CheckpointFeatures():
-                cfg_payload["workspace_checkpoints"] = asdict(features)
+            cfg_payload["workspace_checkpoints"] = asdict(self._checkpoint_features)
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -1662,6 +1661,9 @@ class _SingleAgentRunner:
                     label=f"workers/{self.worker_id}/session.sqlite3",
                 )
             )
+
+        if self.config.arm == Arm.PF:
+            self._checkpoint_features = resolve_checkpoint_features(saved_cfg, warnings)
 
         seg_info = init_segment_tracking(
             resume=self.config.resume,
@@ -2036,7 +2038,10 @@ class _SingleAgentRunner:
                     worker_id=self.worker_id,
                 )
                 pf_store_db_path = store_db_path
-                delivery = DeliveryCheckpoints(store_db_path, self.config.run_id, self.spec.slug, session=self.session_id)
+                delivery = DeliveryCheckpoints(
+                    store_db_path, self.config.run_id, self.spec.slug,
+                    session=self.session_id, features=self._checkpoint_features,
+                )
                 pf_active_policy_path = active_policy_path
 
                 _prepare_pf_single_bin_dir(bin_dir, native_bin_dir)
@@ -2778,7 +2783,7 @@ class _SingleAgentRunner:
             session_transport = _bind_cancellable_transport(self.config.transport, _should_pause)
 
             # Symmetric neutral prompts with pinned original task context across Tier-2 compactions.
-            system_prompt = build_single_agent_system_prompt(self.config.arm)
+            system_prompt = build_single_agent_system_prompt(self.config.arm, checkpoint_features=self._checkpoint_features)
 
             if not self._is_multi_step_chain:
                 active_step_idx = self._resolve_active_step_index()
@@ -2860,6 +2865,10 @@ class _SingleAgentRunner:
                     "git_commit_short": self.git_commit_short,
                     "pinned_task_context": pinned_task_context,
                 }
+                if self.config.resume and self.config.arm == Arm.PF and _callable_accepts_kwarg(
+                    run_session, "refresh_system"
+                ):
+                    single_run_kwargs["refresh_system"] = True
                 if _callable_accepts_kwarg(run_session, "clock"):
                     single_run_kwargs["clock"] = self._clock
                 session_state = run_session(
@@ -3724,6 +3733,10 @@ class _SingleAgentRunner:
                                     "git_commit_short": self.git_commit_short,
                                     "pinned_task_context": pinned_ctx,
                                 }
+                                if self.config.resume and self.config.arm == Arm.PF and _callable_accepts_kwarg(
+                                    run_session, "refresh_system"
+                                ):
+                                    run_session_kwargs["refresh_system"] = True
                                 if _callable_accepts_kwarg(run_session, "step_index"):
                                     run_session_kwargs["step_index"] = int(step.index)
                                 if _callable_accepts_kwarg(run_session, "step_remaining_sec"):
@@ -4324,6 +4337,7 @@ class _SingleAgentRunner:
             self._resume_segments.append(
                 {
                     "segment_index": self._resume_count + 1,
+                    **({"workspace_checkpoints": asdict(self._checkpoint_features)} if self.config.arm == Arm.PF else {}),
                     "ended_at": ended_at,
                     "git_commit_short": self.git_commit_short,
                     "git_dirty": self.git_dirty,

@@ -1813,6 +1813,7 @@ def run_session(
     retry_tool: Callable[[dict[str, Any]], bool] | None = None,
     task_id: str | None = None,
     system: str = SYSTEM,
+    refresh_system: bool = False,
     initial_messages: Sequence[dict[str, Any]] | None = None,
     snapshot_callback: Callable[[], str] | None = None,
     compact_threshold_tokens: int | None = None,
@@ -1963,6 +1964,12 @@ def run_session(
             state["workspace"] = ws_identity
             if git_commit_short:
                 state["git_commit_short"] = git_commit_short
+            if refresh_system and state["messages"]:
+                first = state["messages"][0]
+                if first.get("role") == "system" and first.get("content") != system:
+                    first["content"] = system
+                    state["last_prompt_tokens"] = 0
+                    state["last_prompt_msg_count"] = 0
             if container_recreated and not resume_handoff:
                 workdir_label = str(ws_identity.get("workdir") or "/app")
                 resume_notice = (
@@ -2513,8 +2520,12 @@ def run_session(
             if frozen:
                 payload = json.loads(frozen_body)
                 refs = frozen.copy()
-                # Only the clock is volatile. Replay the original board selection
-                # and carrier, including retries after a pause or provider error.
+                # Refresh the managed guide even if a previous resume saved the new
+                # session before retrying the old wire body. Preserve the board selection.
+                if refresh_system:
+                    items = payload.get("messages") or payload["input"]
+                    if items and items[0].get("role") in ("system", "developer"):
+                        items[0]["content"] = system
                 previous_clock = refs.pop("step_clock", None)
                 if previous_clock is not None:
                     items = payload.get("messages") or payload["input"]

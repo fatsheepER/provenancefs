@@ -449,11 +449,11 @@ def is_pure_control_plane_command(command: str) -> bool:
     return saw_control_plane
 
 
-def parse_file_ref(ref: str, *, cwd: str = ".") -> tuple[str, int | None, bool]:
+def parse_file_ref(ref: str, *, cwd: str = ".", allow_root: bool = False) -> tuple[str, int | None, bool]:
     """Parse `path`, `path@vN`, or `path@~N` into `(canonical_relpath, version_number_or_None, is_draft)`."""
     raw = ref
     if raw.startswith("literal:"):
-        return normalize_workspace_path(raw[8:], cwd=cwd), None, False
+        return normalize_workspace_path(raw[8:], cwd=cwd, allow_root=allow_root), None, False
     if re.fullmatch(r"@[v~]\d+|.*@[v~]0\d*", raw):
         raise HistoryError("invalid_reference", f"Expected path@vN or path@~N, got {ref!r}")
     if not raw:
@@ -467,7 +467,7 @@ def parse_file_ref(ref: str, *, cwd: str = ".") -> tuple[str, int | None, bool]:
             int(match.group("num")),
             match.group("kind") == "~",
         )
-    return normalize_workspace_path(raw, cwd=cwd), None, False
+    return normalize_workspace_path(raw, cwd=cwd, allow_root=allow_root), None, False
 
 
 def format_symbol_tokens(delta: Any) -> tuple[str, ...]:
@@ -880,21 +880,23 @@ class FileQueries:
         with self.store.read_transaction():
             for pub in (before, after):
                 require_publication(self.db, pub)
-            selected = []
+            scopes = []
             for raw in paths:
-                path, number, _ = parse_file_ref(raw, cwd=cwd)
+                path, number, _ = parse_file_ref(raw, cwd=cwd, allow_root=True)
                 if number is not None:
                     raise HistoryError("invalid_reference", "Use unversioned paths or literal:<path> with --from/--to")
-                selected.append(path)
-            selected = list(dict.fromkeys(selected))
-            if not selected:
-                selected = [
-                    r[0]
-                    for r in self.db.execute(
-                        "SELECT DISTINCT path FROM history WHERE publication>? AND publication<=? ORDER BY path",
-                        (min(before, after), max(before, after)),
-                    )
-                ]
+                scopes.append(path)
+            # Keep explicit paths (including missing and unchanged ones) in caller order.
+            # A child can change without a new version of its parent directory.
+            selected = dict.fromkeys(p for p in scopes if p != "/")
+            prefixes = tuple(p + "/" for p in selected)
+            whole_tree = not scopes or "/" in scopes
+            for (path,) in self.db.execute(
+                "SELECT DISTINCT path FROM history WHERE publication>? AND publication<=? ORDER BY path",
+                (min(before, after), max(before, after)),
+            ):
+                if whole_tree or path.startswith(prefixes):
+                    selected[path] = None
             results = []
             for path in selected:
                 sides = []

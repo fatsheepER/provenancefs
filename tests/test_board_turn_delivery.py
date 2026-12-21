@@ -386,6 +386,70 @@ def test_hold_replays_even_empty_selection(tmp_path, board):
     assert bodies[2].count("during-hold") == 1
 
 
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+def test_resume_refreshes_system_without_reselecting_updates(tmp_path, board, protocol):
+    from pf_runner.host_provider import GoUsageLimitError
+
+    bodies = []
+    board.post_note("selected update", worker_id="w2")
+
+    def send(p, s, body, obs):
+        bodies.append(json.loads(body))
+        if len(bodies) == 1:
+            board.post_note("during hold", worker_id="w2")
+            raise GoUsageLimitError("paused")
+        return answer(obs)
+
+    assert session(tmp_path, board, send, protocol=protocol, system="old guide")["pause"]
+    state = session(tmp_path, board, send, task=None, protocol=protocol, system="new guide", refresh_system=True)
+    assert state["messages"][0]["content"] == "new guide"
+    assert "selected update" in str(bodies[1]) and "during hold" not in str(bodies[1])
+    assert "old guide" in str(bodies[0]) and "new guide" in str(bodies[1])
+    assert json.loads(json.dumps(bodies[0]).replace("old guide", "new guide")) == bodies[1]
+    for attempt, body in enumerate(bodies, 1):
+        assert resolve_attempt_model_inputs(tmp_path / "session.sqlite3", attempt)["request_body"] == body
+
+
+@pytest.mark.parametrize("n", [1, 3])
+def test_pf_resume_inherits_flags_and_records_explicit_override(tmp_path, monkeypatch, n):
+    from pf_runner.single_agent import SingleAgentConfig, _SingleAgentRunner
+
+    spec = _make_dummy_spec(tmp_path, "resume")
+    adapter = _ValidatingHarborAdapter(spec, tmp_path, {})
+    config = dict(
+        task_dir=spec.task_dir,
+        run_dir=tmp_path,
+        arm=Arm.PF,
+        run_id=f"TB4-R3-4.6-resume-n{n}-PF-001",
+        provider=_dummy_provider(),
+        resume=True,
+    )
+    path = tmp_path / "run_config.json"
+    flags = dict(capture=True, read=True, manual=False, execute=False)
+    for key in flags:
+        monkeypatch.delenv("PF_CHECKPOINT_" + key.upper(), raising=False)
+    path.write_text(json.dumps({"workspace_checkpoints": flags}))
+
+    def resume():
+        if n == 1:
+            runner = _SingleAgentRunner(SingleAgentConfig(**config), adapter=adapter)
+        else:
+            runner = MultiWorkerOrchestrator(RunConfig(**config, mode=RunMode.FREE_COLLAB), adapter=adapter)
+        runner._audit_launch_and_resume()
+        runner._persist_run_config()
+        return json.loads(path.read_text())["workspace_checkpoints"], [w.code for w in runner._warnings]
+
+    inherited, warnings = resume()
+    assert inherited == flags and "workspace_checkpoints_drift" not in warnings
+    monkeypatch.setenv("PF_CHECKPOINT_READ", "0")
+    monkeypatch.setenv("PF_CHECKPOINT_MANUAL", "1")
+    overridden, warnings = resume()
+    assert overridden == dict(flags, read=False, manual=True)
+    assert "workspace_checkpoints_drift" in warnings
+    monkeypatch.delenv("PF_CHECKPOINT_MANUAL")
+    assert resume()[0] == overridden
+
+
 def test_legacy_config_is_not_upgraded(tmp_path):
     spec = _make_dummy_spec(tmp_path, "legacy")
     adapter = _ValidatingHarborAdapter(spec, tmp_path, {})

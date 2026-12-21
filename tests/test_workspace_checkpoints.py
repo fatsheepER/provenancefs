@@ -41,6 +41,32 @@ def project(tmp_path):
         view.destroy()
 
 
+def test_checkpoint_diff_relative_scopes(project):
+    from tests.test_w1_cli_axi import _write_via_view
+
+    cli = project.cli()
+    assert not cli.dispatch(["checkpoint"]).exit_code
+    _write_via_view(project.view, "dir/new", "inside")
+    _write_via_view(project.view, "other", "outside")
+    args = ["--cwd", "dir", "diff", "--from", "cp:1", "--to", "current", "--name-only"]
+    for scope in (".", "./", "../dir"):
+        assert cli.dispatch([*args, scope]).stdout == "dir/new\n"
+    for scope in ("..", "/", "../."):
+        assert cli.dispatch([*args, scope]).stdout == "dir/new\nother\n"
+    for scope in ("../link/..", "../../", "missing"):
+        assert cli.dispatch([*args, "/", scope]).exit_code
+    digest = project.cp.prepare("delivery", session="w1", transform=Projection("exact.v1"))
+    project.cp.bind("delivery", digest=digest, policy="exact.v1")
+    cli = project.cli(access=project.cp.expose(("w1",), ["delivery"]))
+    args = ["diff", "--from", "cp:prev", "--to", "current", "--name-only"]
+    unchanged = cli.dispatch(args)
+    assert unchanged.exit_code == 0 and unchanged.stdout == "" and "tracked intersection" in unchanged.stderr
+    _write_via_view(project.view, "dir/new", "later")
+    assert cli.dispatch(args).stdout == "dir/new\n"
+    machine = cli.dispatch([*args, "--json"])
+    assert json.loads(machine.stdout)["paths"] == ["dir/new"] and not machine.stderr
+
+
 def test_checkpoint_manual(project):
     p = project
     c = p.cli()
@@ -425,3 +451,19 @@ def test_checkpoint_feature_prompts(monkeypatch, n):
     monkeypatch.setenv("PF_CHECKPOINT_EXECUTE", "1")
     assert "pf checkpoint [" in prompt() and "pf run --at REF" in prompt()
     assert prompt(Arm.GIT) == git
+    assert build_level1_workspace_reference(Arm.PF, workers_count=n, checkpoint_features=Features()) == default
+
+
+def test_resume_checkpoint_invalid_and_legacy_settings(monkeypatch, caplog):
+    from pf_runner.delivery_checkpoints import resolve_checkpoint_features
+
+    for key in ("CAPTURE", "READ", "MANUAL", "EXECUTE"):
+        monkeypatch.delenv("PF_CHECKPOINT_" + key, raising=False)
+    warnings = []
+    assert resolve_checkpoint_features({}, warnings) == Features() and not warnings
+    monkeypatch.setenv("PF_CHECKPOINT_READ", "invalid-value")
+    config = {"workspace_checkpoints": {"capture": "0", "read": True, "execute": 1}}
+    assert resolve_checkpoint_features(config, warnings) == Features(read=True)
+    assert [w.code for w in warnings] == ["workspace_checkpoints_invalid"] * 2
+    assert "PF_CHECKPOINT_READ" in caplog.text and "invalid-value" not in caplog.text
+    assert resolve_checkpoint_features({"workspace_checkpoints": []}, warnings) == Features()

@@ -130,6 +130,7 @@ def build_level1_workspace_reference(
     arm: Arm | str,
     *,
     workers_count: int = 3,
+    checkpoint_features: Features | None = None,
 ) -> str:
     """Return the Level 1 English tool reference for Git or PF at member count `N`."""
     resolved = coerce_arm(arm)
@@ -180,7 +181,7 @@ def build_level1_workspace_reference(
         )
 
     # ProvenanceFS (PF) arm
-    features = Features.from_env()
+    features = checkpoint_features or Features.from_env()
     extra = ""
     if features.manual:
         extra += "pf checkpoint [-m TEXT] saves your tracked workspace privately. "
@@ -251,9 +252,10 @@ def build_level1_system_prompt(
     workers_count: int = 3,
     base_system: str = SYSTEM,
     team_delivery: bool = True,
+    checkpoint_features: Features | None = None,
 ) -> str:
     """Build the unified system prompt (`SYSTEM` + Level 1 Tool Reference) for any of the 4 groups."""
-    ws_ref = build_level1_workspace_reference(arm, workers_count=workers_count)
+    ws_ref = build_level1_workspace_reference(arm, workers_count=workers_count, checkpoint_features=checkpoint_features)
     if team_delivery and workers_count == 3:
         ws_ref += "\n\n" + TEAM_DELIVERY_GUIDE
     return f"{base_system.rstrip()}\n\n{ws_ref}"

@@ -43,7 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pf_core.cas import try_ficlone
-from pf_core.checkpoints import Tree
+from pf_core.checkpoints import Features, Tree
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import format_cli_error, format_status_text
 from pf_core.contracts import (
@@ -430,6 +430,7 @@ def build_pf_workspace_prompt(
     *,
     protocol: BoardProtocol | str = BoardProtocol.CLAIM_BOARD,
     workers_count: int = 3,
+    checkpoint_features: Features | None = None,
 ) -> str:
     """Workspace reference for the PF arm (`free-collab` Level 1 or legacy `claim-board`)."""
     resolved_proto = (
@@ -438,7 +439,7 @@ def build_pf_workspace_prompt(
         else BoardProtocol(str(protocol).strip().lower())
     )
     if resolved_proto == BoardProtocol.FREE_COLLAB:
-        return build_level1_workspace_reference(Arm.PF, workers_count=workers_count)
+        return build_level1_workspace_reference(Arm.PF, workers_count=workers_count, checkpoint_features=checkpoint_features)
     return (
         "Workspace synchronization (PF):\n"
         "- Use `pf` before `[INTEGRATION]`; "
@@ -2092,6 +2093,7 @@ class PFRuntime:
         agent_image: str | None = None,
         enable_shared_dir: bool | None = None,
         cli_recorder: CliExecRecorderHub | None = None,
+        checkpoint_features: Features | None = None,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
@@ -2130,7 +2132,7 @@ class PFRuntime:
 
         self.runtime_dir = self.run_dir / "runtime"
         self.bin_dir = self.runtime_dir / "bin"
-        self.delivery = DeliveryCheckpoints(self.store_db_path, self.run_id, self.spec.slug)
+        self.delivery = DeliveryCheckpoints(self.store_db_path, self.run_id, self.spec.slug, features=checkpoint_features)
         self._private_rpc: dict[str, PFRpcServer] = {}
         self.pf_rpc_dir = self.runtime_dir / "pf-rpc"
         self.pf_rpc_sock = self.pf_rpc_dir / "pf.sock"
@@ -2241,7 +2243,7 @@ class PFRuntime:
 
     def workspace_prompt(self) -> str:
         proto = getattr(self.board, "protocol_mode", BoardProtocol.CLAIM_BOARD)
-        return build_pf_workspace_prompt(protocol=proto)
+        return build_pf_workspace_prompt(protocol=proto, checkpoint_features=self.delivery.features)
 
     def _audit_disabled_shared_policy(self) -> None:
         """Record a clear warning if `[shared]` is explicitly configured while disabled in free-collab mode."""

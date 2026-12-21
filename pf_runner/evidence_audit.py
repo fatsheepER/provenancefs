@@ -227,9 +227,9 @@ def audit_run(run: Path) -> dict[str, Any]:
                         # Old RPC rows did not encode help. Never assign an ordered guess in a composite tool.
                         kind = evidence[0] if len(set(evidence)) == 1 else "unknown"
                     else:
-                        if cmd in {"publish", "discard", "sync", "note"}:
+                        if cmd in {"publish", "discard", "sync", "note", "checkpoint"}:
                             kind = "mutation"
-                        elif cmd in {"status", "log", "show", "diff", "cat", "impact"}:
+                        elif cmd in {"status", "log", "show", "diff", "cat", "impact", "checkpoints"}:
                             kind = "query"
                         else:
                             kind = "unknown"

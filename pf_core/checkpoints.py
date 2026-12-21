@@ -7,6 +7,7 @@ the host, never from the public command parser. A version id is provenance only.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -14,7 +15,7 @@ import stat
 import time
 import uuid
 import zlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from .contracts import CHECKPOINT_SCHEMA_VERSION
@@ -59,8 +60,16 @@ class Features:
     execute: bool = False
 
     @classmethod
-    def from_env(cls) -> Features:
-        return cls(*(os.getenv("PF_CHECKPOINT_" + key) == "1" for key in ("CAPTURE", "READ", "MANUAL", "EXECUTE")))
+    def from_env(cls, defaults: Features | None = None) -> Features:
+        values = asdict(defaults or cls())
+        for key in values:
+            name = "PF_CHECKPOINT_" + key.upper()
+            value = os.getenv(name)
+            if value in ("0", "1"):
+                values[key] = value == "1"
+            elif value is not None:
+                logging.getLogger(__name__).warning("Ignoring invalid %s. Expected 0 or 1.", name)
+        return cls(**values)
 
 
 @dataclass(frozen=True)

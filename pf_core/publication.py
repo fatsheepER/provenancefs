@@ -58,12 +58,14 @@ class PublishError(ValueError):
     """Raised when an atomic publication is rejected by a pre-commit safety gate."""
 
 
-def normalize_workspace_path(raw_path: str, *, cwd: str | None = ".") -> str:
+def normalize_workspace_path(raw_path: str, *, cwd: str | None = ".", allow_root: bool = False) -> str:
     """Resolve a user/CLI path against workspace-relative `cwd` into canonical store key."""
     text = raw_path
     if not text:
         raise ValueError("path must be non-empty")
     if text.startswith("/"):
+        if allow_root and not text.startswith("//"):
+            return normalize_relpath(text, allow_root=True)
         return path_key(text)
     if cwd is None:
         from .history import HistoryError
@@ -71,7 +73,7 @@ def normalize_workspace_path(raw_path: str, *, cwd: str | None = ".") -> str:
         raise HistoryError("outside_workspace", "Relative path outside workspace", "Use pf --cwd . or an absolute workspace path.")
     clean_cwd = (cwd or ".").strip()
     combined = text if clean_cwd in ("", ".") else posixpath.join(clean_cwd.lstrip("/"), text)
-    return normalize_relpath(combined)
+    return normalize_relpath(combined, allow_root=allow_root)
 
 
 def freeze_boundary_if_possible(boundary: Any) -> None:
