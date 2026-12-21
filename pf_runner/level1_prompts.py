@@ -35,7 +35,7 @@ TEAM_DELIVERY_GUIDE = (
     "A publication does not update your private workspace."
 )
 
-LEVEL1_PROMPT_VERSION = "tb4-r3-level1.v1"
+LEVEL1_PROMPT_VERSION = "tb4-r3-level1.v2"
 ORIGINAL_TASK_HEADER = "[Original Task Requirements]"
 FORK_CONTINUATION_HEADER = "[Session Continuation Handoff]"
 
@@ -202,14 +202,20 @@ def build_level1_workspace_reference(
         "Workspace Tool Reference (PF)\n"
         "Your private view is mounted on ProvenanceFS with a session baseline and a shared trunk. "
         "Edits stay local until published. PF tracks files, commands and supported tests. "
-        "Trunk versions use `path@vN`; private drafts use `path@~N`.\n\n"
+        "Trunk versions use `path@vN`; private drafts use `path@~N`. "
+        "In-flight reminders show metadata about unpublished peer work, never draft contents. "
+        "They do not reserve files.\n\n"
         "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications: `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
         "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
         '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '
         "`pf sync` integrates trunk updates while preserving nonconflicting drafts.\n"
+        '- File notes: `pf note <path> "<text>"` attaches a note to the current file version. '
+        "Notes can explain non-obvious design constraints, cross-file invariants, or intentional breaking changes. "
+        '`pf publish -m "<message>" --note <path> "<text>"` adds a note for a changed file alongside the publication message. '
+        "Draft notes stay private until that version is published. PF automatically shows each peer the note once "
+        "when they next read or edit that path.\n"
         "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
-        'An optional `-m "<lesson>"` can notify peers touching the same path. Remove temporary files '
-        'with `rm`. `pf note <path> "<text>"` attaches a per-file note.\n'
+        'An optional `-m "<lesson>"` can notify peers touching the same path. Remove temporary files with `rm`.\n'
         "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
         "Stale means an upstream input changed; it does not imply failure or block publication.\n"
         "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
@@ -218,9 +224,7 @@ def build_level1_workspace_reference(
         "- Policy: root `pf.toml` configures `[scratch] ignore`, `[derived] include`, and `[tests] include`.\n"
         "- Conflicts: edit conflict markers and retry the operation. `pf sync --theirs <paths>` adopts trunk; "
         "`pf sync --ours <paths>` keeps local output for binary/artifact conflicts (passing path arguments to "
-        "`pf sync` requires `--ours` or `--theirs`). See `pf publish --help` for resolution flags.\n"
-        "- In-flight reminders show metadata about unpublished peer work, never draft contents. "
-        "They do not reserve files."
+        "`pf sync` requires `--ours` or `--theirs`). See `pf publish --help` for resolution flags."
     )
 
 

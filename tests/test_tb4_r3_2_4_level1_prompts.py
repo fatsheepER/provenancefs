@@ -352,6 +352,18 @@ def test_four_group_assembled_llm_requests_chat_and_responses(tmp_path: Path) ->
     assert n3_git_sys.count("\n- ") == n3_pf_sys.count("\n- ")
     assert n3_git_sys.count("\n- ") > n1_git_sys.count("\n- ")
 
+    # The PF reference explains file-scoped delivery separately from a team broadcast.
+    assert "pf note" not in n3_git_sys
+    assert "pf submit" not in n3_pf_sys
+    file_notes = next(line for line in n3_pf_sys.splitlines() if line.startswith("- File notes:"))
+    assert 'pf note <path> "<text>"' in file_notes
+    assert 'pf publish -m "<message>" --note <path> "<text>"' in file_notes
+    for example in ("design constraints", "cross-file invariants", "intentional breaking changes"):
+        assert example in file_notes
+    assert "Draft notes stay private until that version is published" in file_notes
+    assert "automatically shows each peer the note once" in file_notes
+    assert "next read or edit that path" in file_notes
+
     # Runtime workspace_prompt() returns Level 1 on free-collab and preserves legacy on claim-board.
     assert build_git_workspace_prompt(protocol=BoardProtocol.FREE_COLLAB) == build_level1_workspace_reference(
         Arm.GIT, workers_count=3
@@ -361,7 +373,7 @@ def test_four_group_assembled_llm_requests_chat_and_responses(tmp_path: Path) ->
     )
     assert "[INTEGRATION]" in build_git_workspace_prompt(protocol=BoardProtocol.CLAIM_BOARD)
     assert "[INTEGRATION]" in build_pf_workspace_prompt(protocol=BoardProtocol.CLAIM_BOARD)
-    assert LEVEL1_PROMPT_VERSION == "tb4-r3-level1.v1"
+    assert LEVEL1_PROMPT_VERSION == "tb4-r3-level1.v2"
 
 
 # ---------------------------------------------------------------------------
@@ -1262,15 +1274,13 @@ pf discard probe.txt -m "probe approach did not work"
 pf log --dead-ends
 pf show d1
 
-echo "===PF_NOTE==="
-pf note app.sh "Keep stdout single-line"
-
 echo "===PF_STALE_CHECK_IMPACT_AND_NONBLOCKING_PUBLISH==="
 printf "#!/bin/sh\necho v3-changed\n" > app.sh
 chmod +x app.sh
 pf impact app.sh
 pf check app.sh
-pf publish app.sh pf.toml -m "w1 publish even while check is stale"
+pf note app.sh "Keep stdout single-line"
+pf publish app.sh pf.toml -m "w1 publish even while check is stale" --note pf.toml "Scratch files stay local"
 pf diff app.sh@v1 app.sh@v2
 """,
             wid="w1",
@@ -1292,11 +1302,13 @@ pf diff app.sh@v1 app.sh@v2
         assert "check: stale" in r_w1.stdout or "stale_tests:" in r_w1.stdout
         assert "published: #3" in r_w1.stdout
 
-        # 3. Real PF sync conflict: w2 updates conflict.txt (pub #4) and ours.txt (pub #5) while w1 edits both.
+        # 3. Check both kinds of file notes from w2 before exercising sync conflicts.
         r_w2_b = _exec_pf(
             r"""
 set -eu
 pf sync
+pf log app.sh --json | grep -F "Keep stdout single-line"
+pf log pf.toml --json | grep -F "Scratch files stay local"
 printf "w2-conflict-line\n" > conflict.txt
 pf publish conflict.txt -m "w2 modifies conflict.txt"
 """,
