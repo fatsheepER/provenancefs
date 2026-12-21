@@ -56,6 +56,8 @@ from pf_core.observer import (
     reap_container_exec_token,
     run_observed_command,
 )
+from pf_core.timing import link_call, mark, timed
+from pf_runner import cache_observations
 from pf_runner.compaction import (
     DEFAULT_TIER1_FOLD_MIN_BATCH_CHARS,
     DEFAULT_TIER1_FOLD_MIN_CHARS,
@@ -532,6 +534,7 @@ def _run_direct_shell(
     """Run a shell command directly without `pf-trace` (e.g. Git arm) with bounded timeout."""
     t0 = time.monotonic()
     argv = [*exec_prefix, shell_bin, "-c", command]
+    mark("subprocess")
     rc, stdout_b, stderr_b, timed_out = _run_subprocess_cancellable(
         argv,
         cwd=cwd,
@@ -540,6 +543,7 @@ def _run_direct_shell(
         cancel_event=cancel_event,
         on_abort=reap_fn,
     )
+    mark("receipt")
     combined = stdout_b + stderr_b
 
     duration_ms = max(0, round((time.monotonic() - t0) * 1000.0))
@@ -1305,6 +1309,15 @@ def _restore_turn(payload: dict, frozen: dict, messages: list[dict]) -> list[dic
     return messages
 
 
+def _record_timing(timing, db, state, *args, **kwargs):
+    try:
+        with db:
+            event(db, "tool_stages", timing, step_index=_state_step_index(state))
+    except Exception:
+        logger.warning("Optional tool timing unavailable", exc_info=True)
+
+
+@timed(_record_timing)
 def _execute_next_tool(
     db: Any,
     state: dict[str, Any],
@@ -1320,6 +1333,7 @@ def _execute_next_tool(
     turn_delivery: TurnDelivery | None = None,
 ) -> None:
     call = state["queue"][0]
+    link_call(state.get("logical_id"),call.get("id"))
     name = call["function"]["name"]
     raw = call["function"]["arguments"]
     state["active_tool"] = call
@@ -1336,6 +1350,7 @@ def _execute_next_tool(
             result: dict[str, Any] = {"error": f"Invalid tool arguments: {error}"}
         else:
             result = {"error": f"Unknown tool: {name!r}"} if name not in TOOL_SCHEMAS else workspace.call(name, args)
+        mark("receipt")
         for group in state.get("pf_pending", ()):
             group["text"] = clean(group["text"])
         result = clean(result)
@@ -1380,6 +1395,7 @@ def _execute_next_tool(
         if callable(set_call_ctx):
             set_call_ctx(logical_id=None, call_id=None)
     tool_elapsed_ms = max(0, round((time.monotonic() - tool_t0) * 1000.0))
+    mark("receipt_persist")
     _record_tool(
         db,
         state,
@@ -2375,6 +2391,20 @@ def run_session(
                 frozen = None
                 state.pop("turn_request")
             frozen_body = load_frozen_body(db, frozen["body_hash"]) if frozen else None
+            if frozen and frozen_body:
+                try:
+                    restored_payload = json.loads(frozen_body)
+                    restored_refs = frozen.copy()
+                    if (
+                        not restored_refs.get("render")
+                        and step_remaining_sec is not None
+                        and step_index is not None
+                        and not restored_refs.get("step_clock")
+                    ):
+                        raise ValueError("No clock provenance for legacy timed request")
+                    cache_observations.detach(restored_payload, restored_refs, review_input)
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+                    frozen_body = None
             if frozen and frozen_body is None:
                 warning = IntegrityWarning(
                     code="delivery_body_unavailable",
@@ -2518,29 +2548,14 @@ def run_session(
             effective_provider = _effective_provider()
             messages = state["messages"]
             if frozen:
-                payload = json.loads(frozen_body)
-                refs = frozen.copy()
+                payload = restored_payload
+                refs = restored_refs
                 # Refresh the managed guide even if a previous resume saved the new
                 # session before retrying the old wire body. Preserve the board selection.
                 if refresh_system:
                     items = payload.get("messages") or payload["input"]
                     if items and items[0].get("role") in ("system", "developer"):
                         items[0]["content"] = system
-                previous_clock = refs.pop("step_clock", None)
-                if previous_clock is not None:
-                    items = payload.get("messages") or payload["input"]
-                    if items[-1] == previous_clock:
-                        items.pop()
-                if refs.get("review"):
-                    items = payload.get("messages") or payload["input"]
-                    if items[-1] == review_input(refs["review"]):
-                        items.pop()
-                    else:
-                        refs.pop("review")
-                if extra := refs.get("notice_inputs"):
-                    items = payload.get("messages") or payload["input"]
-                    if items[-len(extra):] == extra:
-                        del items[-len(extra):]
                 messages = _restore_turn(payload, refs, messages)
             else:
                 refs = {}
@@ -2581,17 +2596,10 @@ def run_session(
             # Sample the official ledger at dispatch, after compaction and backoff.
             # Keep the snapshot in the archived request only, never in history.
             remaining = step_remaining_sec() if step_remaining_sec is not None else None
-            if remaining is not None and step_index is not None:
-                field = "messages" if "messages" in payload else "input"
-                snapshot = {
-                    "role": "user",
-                    "content": (
-                        f"Step {step_index} budget remaining at dispatch: {remaining:.3f} s. "
-                        "This host clock supersedes process timers. Tool timeouts and operator wall limits are separate."
-                    ),
-                }
-                payload[field] = [*payload[field], snapshot]
-                refs["step_clock"] = snapshot
+            effective_provider.render_clock(payload, refs, step_index, remaining)
+            fact = cache_observations.prepare(
+                db, payload, refs, effective_provider.identity, state["id"], _state_step_index(state)
+            )
             body = encode(payload)
             observed: dict[str, Any] = {"done": False, "finish": None, "model": None, "usage": None}
             start_ts = time.monotonic()
@@ -2605,6 +2613,7 @@ def run_session(
                     purpose="turn",
                     step_index=_state_step_index(state),
                 )
+                cache_observations.record(db, number, fact)
                 if turn_delivery:
                     refs.update(logical_id=state["logical_id"], attempt_id=number, body_hash=state["pending_hash"])
                     state["turn_request"] = refs

@@ -51,6 +51,8 @@ from pf_core.read_evidence import (
 )
 from pf_core.trace_stream import receive_stream
 
+from .timing import mark
+
 PF_TRACE_OUT_ENV = "PF_TRACE_OUT"
 PF_TRACE_DIR_ENV = "PF_TRACE_DIR"
 
@@ -706,6 +708,7 @@ def _compute_causal_timestamps(
             TraceEventKind.UNLINK,
             TraceEventKind.EXEC,
             TraceEventKind.PROC_EXIT,
+            TraceEventKind.PIPE,
         ):
             pid = ev.pid
             prev_first = pid_first.get(pid)
@@ -751,8 +754,11 @@ def _compute_causal_timestamps(
 
     # Merge temporally overlapping job intervals into connected execution components
     # so concurrent pipelines (`gen | transform > out`) share the component's end time.
-    sorted_jobs = sorted(job_spans.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0]))
-    job_comp_end: dict[int, int] = {}
+    # v4: a reader has consumed all contributing bytes by its own exit.
+    # Other processes staying alive cannot extend this write's timestamp.
+    legacy = not any(ev.schema_version == PF_TRACE_SCHEMA_VERSION for ev in events)
+    sorted_jobs = sorted(job_spans.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[0])) if legacy else []
+    job_comp_end = {} if legacy else {jr: span[1] for jr, span in job_spans.items()}
     comp_members: list[int] = []
     comp_end = -1
     for jr, (start_ts, end_ts) in sorted_jobs:
@@ -847,6 +853,10 @@ def _compute_exact_causal_graph(
     write_mtime_ns: Mapping[str, int] | None = None,
     stdio_frames: Sequence[StdioWriteFrame] | None = None,
     scope_cache: dict[str, str | None] | None = None,
+    evidence: list[str] | None = None,
+    reference: bool = False,
+    graph_stats: dict[str, int] | None = None,
+    uncertain_artifacts: set[str] | None = None,
 ) -> tuple[
     tuple[tuple[str, tuple[str, ...]], ...],
     tuple[tuple[str, str], ...],
@@ -1078,7 +1088,7 @@ def _compute_exact_causal_graph(
             if not is_cloexec:
                 pre_exec_non_cloexec_by_pid.setdefault(ev.pid, []).append(eidx)
                 pending_parent_non_cloexec.setdefault(ev.pid, []).append(eidx)
-        elif ev.kind in (TraceEventKind.RENAME, TraceEventKind.UNLINK):
+        elif ev.kind in (TraceEventKind.RENAME, TraceEventKind.UNLINK, TraceEventKind.PIPE):
             u = _ensure_pid_unit(ev.pid, ev.ppid, ev.tgid, ev.ts_ns, is_syscall=True)
             resolved_unit[eidx] = u
         elif ev.kind == TraceEventKind.EXEC:
@@ -1305,9 +1315,11 @@ def _compute_exact_causal_graph(
                     if mt > unit_exit_ns[u]:
                         unit_exit_ns[u] = mt
 
+    # Only historical streams use the legacy inferred graph, never v4.
+    legacy = not any(ev.schema_version == PF_TRACE_SCHEMA_VERSION for ev in ordered)
     # Pass 2: Same-parent concurrent pipeline connectivity (strict interval overlap).
     pipeline_peers: dict[int, frozenset[int]] = {}
-    for siblings in unit_exec_children.values():
+    for siblings in unit_exec_children.values() if legacy else ():
         if len(siblings) < 2:
             continue
         sorted_sibs = sorted(siblings, key=lambda u: (unit_first_ns[u], unit_exit_ns[u], u))
@@ -1334,6 +1346,9 @@ def _compute_exact_causal_graph(
             frozen = frozenset(comp)
             for m in comp:
                 pipeline_peers[m] = frozen
+
+    if pipeline_peers and evidence is not None:
+        evidence.append("legacy_pipeline_inference")
 
     # Map every unit to its direct children (both exec and non-exec) for pipeline-stage subshells.
     all_children: dict[int, list[int]] = {}
@@ -1526,24 +1541,121 @@ def _compute_exact_causal_graph(
             if edges:
                 unit_dataflow_edges[u] = tuple(edges)
 
-    def _enqueue_unit(
-        causal_bounds: dict[int, int],
-        downward_expanded: set[int],
-        worklist: list[tuple[int, int, bool]],
-        u: int,
-        bound_ts: int,
-        allow_downward: bool,
-    ) -> None:
-        prev_bound = causal_bounds.get(u)
-        need_bound = prev_bound is None or bound_ts > prev_bound
-        need_down = allow_downward and u not in downward_expanded
-        if not need_bound and not need_down:
-            return
-        eff_bound = bound_ts if (prev_bound is None or bound_ts > prev_bound) else prev_bound
-        causal_bounds[u] = eff_bound
-        if allow_downward:
-            downward_expanded.add(u)
-        worklist.append((u, eff_bound, allow_downward))
+    # Match positive transfers in FIFO byte order. The reader may return
+    # before a blocking writer exits; its producer bound is the write entry.
+    uncertain_units = set(pipeline_peers)
+    pipe_edges = 0
+    pipes = {}
+    for i, ev in enumerate(ordered):
+        if ev.kind == TraceEventKind.PIPE:
+            pipes.setdefault(ev.extra.get("pipe_id"), []).append((resolved_unit[i], ev))
+    for frames in pipes.values():
+        reads = []
+        writes = []
+        for unit, event in frames:
+            if event.extra["count"] > 0:
+                (reads if event.extra["direction"] == "read" else writes).append((unit, event))
+        if not reads:
+            continue
+        if (
+            frames[0][1].extra["direction"] != "create"
+            or len({u for u, _ in reads}) != 1
+            or len({u for u, _ in writes}) != 1
+            or sum(e.extra["count"] for _, e in writes) < sum(e.extra["count"] for _, e in reads)
+        ):
+            if evidence is not None:
+                evidence.append("unresolved_pipe_transfer")
+            uncertain_units.update(unit for unit, _ in reads)
+            continue
+        reader = reads[0][0]
+        writer = writes[0][0]
+        edges = list(unit_dataflow_edges.get(reader, ()))
+        wi = written = consumed = 0
+        for _, read in reads:
+            consumed += read.extra["count"]
+            while written < consumed:
+                write = writes[wi][1]
+                written += write.extra["count"]
+                wi += 1
+            bound = writes[wi - 1][1].extra["start"]
+            if bound > read.ts_ns:
+                if evidence is not None:
+                    evidence.append("pipe_order_unknown")
+                uncertain_units.add(reader)
+                break
+            if reader != writer:
+                edges.append((read.ts_ns, writer, bound))
+                pipe_edges += 1
+        unit_dataflow_edges[reader] = tuple(sorted(edges))
+
+    if graph_stats is not None:
+        graph_stats.update(
+            pipe_edges=pipe_edges,
+            dataflow_edges=sum(map(len, unit_dataflow_edges.values())),
+            legacy_members=len(pipeline_peers),
+            expansions=0,
+        )
+
+    def closure(seeds, *, artifact):
+        # Bound, downward permission and legacy pipe permission form a product
+        # order. Never borrow a later bound from a less privileged path.
+        bounds = {}
+        best = {}
+        todo = []
+        expanded = {}
+        seen = set()
+
+        def add(u, bound, down, pipe):
+            key = (u, down, pipe)
+            if reference:
+                # Reference search enumerates distinct states, even dominated bounds.
+                if (key, bound) in seen:
+                    return
+                seen.add((key, bound))
+            elif best.get(key, -1) >= bound:
+                return
+            best[key] = bound
+            bounds[u] = max(bounds.get(u, -1), bound)
+            todo.append((key, bound))
+
+        for u, bound in seeds:
+            add(u, bound, True, artifact)
+        while todo:
+            key, bound = todo.pop()
+            if not reference and best[key] > bound:
+                continue
+            if graph_stats is not None:
+                graph_stats["expansions"] += 1
+            u, down, pipe = key
+            parent = unit_no_exec_parent.get(u)
+            if parent is not None:
+                add(parent, min(unit_exit_ns[parent], bound), False, artifact)
+            if down and u in unit_has_syscall:
+                for child in unit_no_exec_children.get(u, ()):
+                    if unit_first_ns[child] <= bound:
+                        add(child, min(unit_exit_ns[child], bound), True, pipe)
+            peers = pipeline_peers.get(u) if pipe else None
+            if peers and (reference or expanded.get(peers, -1) < bound):
+                # The legacy component is a clique. Every member eventually
+                # receives the largest exit/bound, including the first sender.
+                if not reference:
+                    bound_all = max(bound, component_exit[peers])
+                    expanded[peers] = bound_all
+                for peer in peers:
+                    if reference and peer == u:
+                        continue
+                    pb = max(bound, unit_exit_ns[peer]) if reference else bound_all
+                    add(peer, pb, True, True)
+                    for child in _descendants_of(peer):
+                        if unit_first_ns[child] <= pb:
+                            add(child, unit_exit_ns[child], True, True)
+            for ts, producer, limit in unit_dataflow_edges.get(u, ()):
+                if ts > bound:
+                    break
+                add(producer, limit, True, True)
+        return bounds
+
+    component_exit = {group: max(unit_exit_ns[i] for i in group) for group in set(pipeline_peers.values())}
 
     def _collect_reads_from_bounds(bounds: Mapping[int, int]) -> set[str]:
         collected: set[str] = set()
@@ -1748,56 +1860,14 @@ def _compute_exact_causal_graph(
         seed_key = tuple(sorted(seed_bounds.items()))
         cached_closure = closure_cache.get(seed_key)
         if cached_closure is None:
-            causal_bounds: dict[int, int] = dict(seed_bounds)
-            downward_expanded: set[int] = set(seed_bounds)
-            worklist: list[tuple[int, int, bool]] = [(u, b, True) for u, b in seed_bounds.items()]
-
-            while worklist:
-                cur_u, cur_bound, allow_down = worklist.pop()
-
-                # Rule 2(a) upward: non-exec child inherits reads from non-exec ancestor chain.
-                np = unit_no_exec_parent.get(cur_u)
-                if np is not None:
-                    _enqueue_unit(
-                        causal_bounds, downward_expanded, worklist, np, min(unit_exit_ns[np], cur_bound), False
-                    )
-
-                # Rule 2(a) downward: writing parent inherits reads from its non-exec worker children.
-                if allow_down and cur_u in unit_has_syscall:
-                    for nkid in unit_no_exec_children.get(cur_u, ()):
-                        if unit_first_ns[nkid] <= cur_bound:
-                            _enqueue_unit(
-                                causal_bounds,
-                                downward_expanded,
-                                worklist,
-                                nkid,
-                                min(unit_exit_ns[nkid], cur_bound),
-                                True,
-                            )
-
-                # Rule 2(c): same-parent concurrent sibling pipeline connectivity.
-                peers = pipeline_peers.get(cur_u)
-                if peers:
-                    for peer in peers:
-                        if peer == cur_u:
-                            continue
-                        peer_bound = max(unit_exit_ns[peer], cur_bound)
-                        _enqueue_unit(causal_bounds, downward_expanded, worklist, peer, peer_bound, True)
-                        for desc in _descendants_of(peer):
-                            if unit_first_ns[desc] <= peer_bound:
-                                _enqueue_unit(causal_bounds, downward_expanded, worklist, desc, unit_exit_ns[desc], True)
-
-                # Rule 2(d): filtered intra-command file dataflow transitive closure.
-                for r_ts, prod_u, prod_bound in unit_dataflow_edges.get(cur_u, ()):
-                    if r_ts > cur_bound:
-                        break
-                    _enqueue_unit(causal_bounds, downward_expanded, worklist, prod_u, prod_bound, True)
-
+            causal_bounds = closure(seed_key, artifact=True)
             closure_reads = _collect_reads_from_bounds(causal_bounds)
             cached_closure = (tuple(sorted(closure_reads)), frozenset(closure_reads), causal_bounds)
             closure_cache[seed_key] = cached_closure
 
         closure_tuple, closure_frozenset, cached_bounds = cached_closure
+        if uncertain_artifacts is not None and not uncertain_units.isdisjoint(cached_bounds):
+            uncertain_artifacts.add(target_path)
         if not direct_inputs or direct_inputs.issubset(closure_frozenset):
             group_tuple = closure_tuple
             group_set = closure_frozenset
@@ -1998,64 +2068,7 @@ def _compute_exact_causal_graph(
         )
 
     def _unit_causal_read_paths(u: int, desc_list: tuple[int, ...]) -> tuple[str, ...]:
-        u_bounds: dict[int, int] = {}
-        u_downward: set[int] = set()
-        u_pipeline_expanded: set[int] = set()
-        u_worklist: list[tuple[int, int, bool, bool]] = []
-
-        def _enqueue_for_unit(
-            target_u: int,
-            bound_ts: int,
-            allow_down: bool,
-            allow_pipe: bool,
-        ) -> None:
-            prev_b = u_bounds.get(target_u)
-            need_b = prev_b is None or bound_ts > prev_b
-            need_d = allow_down and target_u not in u_downward
-            need_p = allow_pipe and target_u not in u_pipeline_expanded
-            if not need_b and not need_d and not need_p:
-                return
-            eff_b = bound_ts if (prev_b is None or bound_ts > prev_b) else prev_b
-            u_bounds[target_u] = eff_b
-            if allow_down:
-                u_downward.add(target_u)
-            if allow_pipe:
-                u_pipeline_expanded.add(target_u)
-            u_worklist.append((target_u, eff_b, allow_down, allow_pipe))
-
-        _enqueue_for_unit(u, unit_exit_ns[u], True, False)
-        for d in desc_list:
-            _enqueue_for_unit(d, unit_exit_ns[d], True, False)
-
-        while u_worklist:
-            cur_u, cur_bound, allow_down, allow_pipe = u_worklist.pop()
-
-            np = unit_no_exec_parent.get(cur_u)
-            if np is not None:
-                _enqueue_for_unit(np, min(unit_exit_ns[np], cur_bound), False, False)
-
-            if allow_down and cur_u in unit_has_syscall:
-                for nkid in unit_no_exec_children.get(cur_u, ()):
-                    if unit_first_ns[nkid] <= cur_bound:
-                        _enqueue_for_unit(nkid, min(unit_exit_ns[nkid], cur_bound), True, allow_pipe)
-
-            if allow_pipe:
-                peers = pipeline_peers.get(cur_u)
-                if peers:
-                    for peer in peers:
-                        if peer == cur_u:
-                            continue
-                        peer_bound = max(unit_exit_ns[peer], cur_bound)
-                        _enqueue_for_unit(peer, peer_bound, True, True)
-                        for pdesc in _descendants_of(peer):
-                            if unit_first_ns[pdesc] <= peer_bound:
-                                _enqueue_for_unit(pdesc, unit_exit_ns[pdesc], True, True)
-
-            for r_ts, prod_u, prod_bound in unit_dataflow_edges.get(cur_u, ()):
-                if r_ts > cur_bound:
-                    break
-                _enqueue_for_unit(prod_u, prod_bound, True, True)
-
+        u_bounds = closure(((i, unit_exit_ns[i]) for i in (u, *desc_list)), artifact=False)
         return tuple(sorted(_collect_reads_from_bounds(u_bounds)))
 
     def _resolve_exec_parent_id(u: int) -> int | None:
@@ -2124,6 +2137,9 @@ def summarize_trace(
     write_mtime_ns: Mapping[str, int] | None = None,
     stdio_frames: Sequence[StdioWriteFrame] | None = None,
     compute_causal: bool = True,
+    reference: bool = False,
+    graph_stats: dict[str, int] | None = None,
+    uncertain_artifacts: set[str] | None = None,
 ) -> CommandObservation:
     """Aggregate parsed `pf-trace` events into a `CommandObservation` summary.
 
@@ -2256,6 +2272,7 @@ def summarize_trace(
     if is_shared is not None:
         read_first_map = {p: ts for p, ts in read_first_map.items() if not is_shared(p)}
         write_done_map = {p: ts for p, ts in write_done_map.items() if not is_shared(p)}
+    evidence = []
     if compute_causal:
         (
             artifact_input_groups,
@@ -2270,6 +2287,10 @@ def summarize_trace(
             write_mtime_ns=write_mtime_ns,
             stdio_frames=stdio_frames,
             scope_cache=scope_cache,
+            evidence=evidence,
+            reference=reference,
+            graph_stats=graph_stats,
+            uncertain_artifacts=uncertain_artifacts,
         )
     else:
         artifact_input_groups = ()
@@ -2311,7 +2332,7 @@ def summarize_trace(
         truncation_reason=truncation_reason,
         malformed_lines=malformed_lines,
         event_count=raw_event_count,
-        warnings=warnings,
+        warnings=(*warnings, *dict.fromkeys(evidence)),
         read_evidence=normalized.read_evidence,
         read_observations=tuple(read_observations),
     )
@@ -2496,6 +2517,7 @@ def run_observed_command(
     """
     effective_budget = budget if budget is not None else TimeoutBudget(command_timeout_sec=None)
     if cancel_event is not None and cancel_event.is_set():
+        mark("remaining")
         return ObservedCommandResult(
             returncode=143,
             stdout=b"",
@@ -2554,6 +2576,7 @@ def run_observed_command(
         if trace_channel is not None:
             streams.enter_context(receive_stream(trace_channel, host_path))
             streams.enter_context(receive_stream(trace_channel, host_stdio_path))
+        mark("subprocess")
         proc = subprocess.Popen(
             full_argv,
             cwd=os.fspath(cwd) if cwd is not None else None,
@@ -2632,11 +2655,13 @@ def run_observed_command(
         finally:
             if cancel_sent or host_timed_out:
                 _trigger_reap()
+            mark("drain")
             out_thread.join(timeout=2.0)
             err_thread.join(timeout=2.0)
 
     returncode = proc.returncode if proc.returncode is not None else -1
     cancelled = cancel_sent or (cancel_event is not None and cancel_event.is_set())
+    mark("parse")
     if host_path.exists():
         try:
             parsed = parse_trace_file(host_path)
@@ -2679,6 +2704,7 @@ def run_observed_command(
     if (not reaped) and (cancelled or host_timed_out or (obs.truncated and obs.truncation_reason == "timeout")):
         _trigger_reap()
 
+    mark("remaining")
     return ObservedCommandResult(
         returncode=returncode,
         stdout=b"".join(stdout_chunks),

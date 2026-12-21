@@ -483,6 +483,10 @@ def test_single_agent_pf_arm_docker_wiring_wp3_wp4_and_direct_export(
             # Materialize seed file into mountpoint so live edits & freeze export can be verified.
             (self.mountpoint / "README.md").write_text("initial seed\n", encoding="utf-8")
 
+        def current_workspace(self, session, **params):
+            assert session == self.session_id
+            return {}  # This mount double never buffers writes.
+
         def freeze(self) -> None:
             mounted_events.append("freeze")
 

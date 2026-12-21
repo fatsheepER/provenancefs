@@ -998,11 +998,13 @@ def test_l2_r01_adjacent_2s_5s_steps_slow_verifier_and_draft_isolation(
 
 @pytest.mark.parametrize("workers_count", [1, 3])
 @pytest.mark.parametrize("arm", [Arm.GIT, Arm.PF])
+@pytest.mark.parametrize("responses", [False, True])
 def test_l2_r02_hold_10s_segment_cut_crash_and_resume_preserves_remaining_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     workers_count: int,
     arm: Arm,
+    responses: bool,
 ) -> None:
     """R02: 5s Step 1 -> 2s + HOLD (10s downtime excluded) -> 1s segment cap -> crash gap -> 1.5s remainder -> Step 2 full 3s."""
     bin_dir = _patch_host_only_runtimes(monkeypatch, tmp_path)
@@ -1033,10 +1035,15 @@ def test_l2_r02_hold_10s_segment_cut_crash_and_resume_preserves_remaining_budget
     ) -> Any:
         def check_clock(body: str, step: int) -> None:
             # The operator cap may be shorter and a resume may replay an old board carrier.
-            messages = json.loads(body)["messages"]
+            payload = json.loads(body)
+            if responses:
+                content = payload["instructions"]
+                assert "budget remaining at dispatch" not in json.dumps(payload["input"])
+            else:
+                content = payload["messages"][-1]["content"]
             assert body.count("budget remaining at dispatch") == 1
             expected = {"hold": 5.0, "seg_cap": 3.0, "finish_remainder": 1.5}[mode_tag] if step == 1 else 3.0
-            assert messages[-1]["content"].startswith(f"Step {step} budget remaining at dispatch: {expected:.3f} s.")
+            assert content.startswith(f"Step {step} budget remaining at dispatch: {expected:.3f} s.")
 
         if workers_count == 1:
             def _t1(
@@ -1078,7 +1085,7 @@ def test_l2_r02_hold_10s_segment_cut_crash_and_resume_preserves_remaining_budget
                 arm=arm,
                 run_dir=run_dir,
                 run_id=run_id,
-                provider=_dummy_provider(),
+                provider=Provider.openai_gpt_62_sol() if responses else _dummy_provider(),
                 wall_timeout_sec=wall_timeout_sec,
                 native_bin_dir=bin_dir,
                 resume=resume,
@@ -1153,7 +1160,7 @@ def test_l2_r02_hold_10s_segment_cut_crash_and_resume_preserves_remaining_budget
             task_dir=task_dir,
             run_dir=run_dir,
             arm=arm,
-            provider=_dummy_provider(),
+            provider=Provider.openai_gpt_62_sol() if responses else _dummy_provider(),
             mode=RunMode.FREE_COLLAB,
             workers_count=3,
             wall_timeout_sec=wall_timeout_sec,

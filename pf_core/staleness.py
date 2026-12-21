@@ -108,7 +108,9 @@ class LiveFileNode:
 
     @property
     def handle(self) -> str:
-        return format_version_handle(self.path, self.version, is_draft=self.is_draft)
+        return (
+            self.path if self.version_id < 0 else format_version_handle(self.path, self.version, is_draft=self.is_draft)
+        )
 
 
 _NATIVE_EXEC_MAGICS: tuple[bytes, ...] = (b"\x7fELF", b"\x00asm")
@@ -191,22 +193,30 @@ class InputDrift:
     built_from_is_draft: bool = False
 
     def format_short(self) -> str:
-        built_h = format_version_handle(
-            self.input_path, self.built_from_version, is_draft=self.built_from_is_draft
+        built_h = (
+            self.input_path + " (pending)"
+            if self.built_from_version_id <= 0
+            else format_version_handle(self.input_path, self.built_from_version, is_draft=self.built_from_is_draft)
         )
         if self.deleted or self.current_version is None:
             return f"from {built_h}, now deleted"
-        cur_tag = format_version_tag(self.current_version, is_draft=self.is_draft)
+        cur_tag = (
+            "pending"
+            if self.current_version_id is not None and self.current_version_id < 0
+            else format_version_tag(self.current_version, is_draft=self.is_draft)
+        )
         return f"from {built_h}, now {cur_tag}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "input_path": self.input_path,
-            "built_from_version_id": self.built_from_version_id,
-            "built_from_version": self.built_from_version,
+            "built_from_version_id": self.built_from_version_id if self.built_from_version_id > 0 else None,
+            "built_from_version": self.built_from_version if self.built_from_version_id > 0 else None,
+            "built_from_pending": self.built_from_version_id <= 0,
             "built_from_is_draft": self.built_from_is_draft,
-            "current_version_id": self.current_version_id,
-            "current_version": self.current_version,
+            "current_version_id": self.current_version_id if (self.current_version_id or 0) > 0 else None,
+            "current_version": self.current_version if (self.current_version_id or 0) > 0 else None,
+            "pending": (self.current_version_id or 0) < 0,
             "is_draft": self.is_draft,
             "deleted": self.deleted,
         }
@@ -235,6 +245,8 @@ class StaleArtifactDetail:
 
     @property
     def handle(self) -> str:
+        if self.artifact_version <= 0:
+            return self.artifact_path
         return format_version_handle(self.artifact_path, self.artifact_version, is_draft=self.is_draft)
 
     @property
@@ -296,8 +308,9 @@ class StaleArtifactDetail:
     def to_dict(self) -> dict[str, Any]:
         return {
             "artifact_path": self.artifact_path,
-            "artifact_version_id": self.artifact_version_id,
-            "artifact_version": self.artifact_version,
+            "artifact_version_id": self.artifact_version_id if self.artifact_version_id > 0 else None,
+            "artifact_version": self.artifact_version or None,
+            "pending": self.artifact_version <= 0,
             "is_draft": self.is_draft,
             "handle": self.handle,
             "artifact_tier": int(self.artifact_tier),
@@ -348,6 +361,8 @@ class DependentArtifact:
 
     @property
     def handle(self) -> str:
+        if self.artifact_version <= 0:
+            return self.artifact_path
         return format_version_handle(self.artifact_path, self.artifact_version, is_draft=self.is_draft)
 
     def format_compact(self, *, max_cmd_chars: int = 120) -> str:
@@ -357,7 +372,8 @@ class DependentArtifact:
     def to_dict(self) -> dict[str, Any]:
         return {
             "artifact_path": self.artifact_path,
-            "artifact_version": self.artifact_version,
+            "artifact_version": self.artifact_version or None,
+            "pending": self.artifact_version <= 0,
             "is_draft": self.is_draft,
             "handle": self.handle,
             "artifact_tier": int(self.artifact_tier),
@@ -655,6 +671,17 @@ class StalenessEngine:
         self.session = validate_identifier(session, field_name="session")
         self.store.session(self.session)
         self._plugins = plugins
+        from contextvars import ContextVar
+
+        self._pending = ContextVar("pending", default=None)
+
+    @property
+    def pending(self):
+        return self._pending.get() or {}
+
+    @pending.setter
+    def pending(self, rows):
+        self._pending.set(rows)
 
     @property
     def plugins(self) -> PluginRegistry:
@@ -812,6 +839,18 @@ class StalenessEngine:
             """,
             (self.session, *open_by_id.keys()),
         ).fetchall()
+        for path, row in self.pending.items():
+            if row["command_id"] in open_by_id and row["last_write"] and path in live:
+                ev_rows.append(
+                    dict(
+                        command_id=row["command_id"],
+                        path=path,
+                        version=live[path].version_id,
+                        basis=session_basis,
+                        ts_ns=row["last_write"],
+                        id=0,
+                    )
+                )
         if not ev_rows:
             return
 
@@ -893,7 +932,19 @@ class StalenessEngine:
                         ).fetchone()
 
                     in_live = live.get(in_path)
-                    if post_ev is None and post_pub is None:
+                    pending = self.pending.get(in_path)
+                    if post_ev is None and post_pub is None and pending and (pending["last_write"] or 0) > iw.ts_ns:
+                        if (pending["first_write"] or 0) <= iw.ts_ns:
+                            prior = (0, 0, Tier(pending["tier"]), True)
+                        else:
+                            node = self.store.db.execute(
+                                "SELECT version FROM nodes WHERE session=? AND path=?", (self.session, in_path)
+                            ).fetchone()
+                            prior = self._file_version_tuple_by_id(node[0]) if node else None
+                        if prior:
+                            in_flight_reads[in_path] = prior
+                            in_flight_read_ns[in_path] = iw.ts_ns
+                    elif post_ev is None and post_pub is None:
                         if in_live is not None:
                             in_flight_reads[in_path] = (
                                 in_live.version_id,
@@ -1388,6 +1439,21 @@ class StalenessEngine:
                 )
             )
 
+        for path, row in self.pending.items():
+            node = live.get(path)
+            first, last = row["first_write"], row["last_write"]
+            if first is None or last is None:
+                continue
+            transitions = transitions_by_path.setdefault(path, [])
+            if node and first < last:
+                # Earlier pending bytes were overwritten, not archived. A
+                # request-local key keeps them distinct from the current bytes.
+                transitions.append(
+                    _OverlayTransition(ts_ns=first, version=(0, 0, node.tier, True), source="self_write")
+                )
+            version = (node.version_id, node.version, node.tier, node.is_draft) if node else None
+            transitions.append(_OverlayTransition(ts_ns=last, version=version, source="self_write"))
+
         for trs in transitions_by_path.values():
             trs.sort(
                 key=lambda tr: (
@@ -1722,6 +1788,12 @@ class StalenessEngine:
                     is_draft=is_draft,
                 )
 
+            for i, (path, row) in enumerate(sorted(self.pending.items()), 1):
+                if not row["mode"] or stat.S_ISDIR(row["mode"]):
+                    live.pop(path, None)
+                elif path not in live or (live[path].sha256, live[path].mode) != (row["sha256"], row["mode"]):
+                    # Request-local key only; never persisted or formatted as a version.
+                    live[path] = LiveFileNode(path, -i, 0, Tier(row["tier"]), row["mode"], row["sha256"], True)
             # Collect paths that actually existed in this session's trunk history/dispatch
             # or in this session itself so cross-session unpublished private drafts are
             # never leaked as "now deleted".
@@ -3195,7 +3267,7 @@ class StalenessEngine:
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
         if not paths:
             policy = self.store.resolve_policy(self.session)
-            drafts = self.store.drafts(self.session)
+            drafts = [*self.store.drafts(self.session), *self.pending.values()]
             return tuple(
                 sorted(
                     {

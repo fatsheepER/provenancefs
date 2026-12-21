@@ -17,6 +17,7 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import posixpath
 import shlex
@@ -31,6 +32,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -50,6 +52,7 @@ from .contracts import (
     format_version_handle,
     validate_identifier,
 )
+from .current import current
 from .dead_ends import list_dead_ends
 from .mount import MountedSession
 from .observer import (
@@ -60,12 +63,12 @@ from .observer import (
     run_observed_command,
 )
 from .plugin_api import PluginRegistry
-from .publication import freeze_boundary_if_possible
 from .queries import FileQueries
 from .rpc import PFRpcServer, PfRpcServer
 from .snapshot_view import MountedSnapshot
 from .staleness import ImpactReport, StalenessEngine, StalenessReport
 from .store import Store
+from .timing import timed
 from .view import View
 
 DEFAULT_PF_TRACE_HOST_BIN = Path(__file__).resolve().parents[1] / "native" / "build" / "pf-trace"
@@ -117,7 +120,7 @@ class DraftEntry:
     """Summary of an uncommitted draft file in the current session."""
 
     path: str
-    version: int
+    version: int | None
     tier: Tier
     mode: int
     size: int
@@ -126,7 +129,11 @@ class DraftEntry:
 
     @property
     def handle(self) -> str:
-        return format_version_handle(self.path, self.version, is_draft=self.is_draft)
+        return (
+            self.path
+            if self.version is None
+            else format_version_handle(self.path, self.version, is_draft=self.is_draft)
+        )
 
     @property
     def deleted(self) -> bool:
@@ -136,6 +143,7 @@ class DraftEntry:
         return {
             "path": self.path,
             "version": self.version,
+            "pending": self.version is None,
             "is_draft": self.is_draft,
             "handle": self.handle,
             "tier": int(self.tier),
@@ -428,6 +436,20 @@ def _run_subprocess_bounded(
     return rc, b"".join(out_chunks), b"".join(err_chunks), duration_ms, timed_out, cancelled
 
 
+def _with_current(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with current(self.store, self.session, self.boundary) as pending:
+            previous = self.staleness.pending
+            self.staleness.pending = pending
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self.staleness.pending = previous
+
+    return read
+
+
 class ValidationRunner:
     """Host-side universal validation, lineage execution, and query runner."""
 
@@ -477,6 +499,7 @@ class ValidationRunner:
         self.at_base_runner = at_base_runner
         self.allow_other_snapshots = allow_other_snapshots
 
+    @timed(lambda timing, *args, **kwargs: logging.getLogger(__name__).info("validation stages %s", timing))
     def run(
         self,
         argv_or_cmd: Sequence[str] | str,
@@ -817,6 +840,12 @@ class ValidationRunner:
                     is_draft=is_draft,
                 )
             )
+        if pending := self.staleness.pending:
+            entries = [e for e in entries if e.path not in pending]
+            for path, row in sorted(pending.items()):
+                if row["pruned"]:
+                    continue
+                entries.append(DraftEntry(path, None, Tier(row["tier"]), row["mode"], row["size"], is_draft=True))
         return tuple(entries)
 
     def _has_tracked_tests(self) -> bool:
@@ -842,6 +871,7 @@ class ValidationRunner:
         store_path = getattr(self.store, "path", None)
         return ACTIVE_TRACE_REGISTRY.get(store_path, self.session, attempt_id)
 
+    @_with_current
     def status(
         self,
         *,
@@ -851,7 +881,6 @@ class ValidationRunner:
         attempt_id: str | None = None,
     ) -> StatusReport:
         """Compute compact recovery panel: drafts + symbols, peer updates, in-flight peers, staleness, dead-ends."""
-        freeze_boundary_if_possible(self.boundary)
         active_trace = self.resolve_active_trace(attempt_id)
         info = self.store.session(self.session)
         basis = int(info["basis"])
@@ -893,6 +922,7 @@ class ValidationRunner:
             has_tracked_tests=has_tracked_tests,
         )
 
+    @_with_current
     def check(
         self,
         paths: Sequence[str] = (),
@@ -902,7 +932,6 @@ class ValidationRunner:
         attempt_id: str | None = None,
     ) -> CheckReport:
         """Run a non-blocking objective freshness & lineage check across the workspace or paths."""
-        freeze_boundary_if_possible(self.boundary)
         active_trace = self.resolve_active_trace(attempt_id)
         info = self.store.session(self.session)
         basis = int(info["basis"])
@@ -934,6 +963,7 @@ class ValidationRunner:
             has_tracked_tests=has_tracked_tests,
         )
 
+    @_with_current
     def impact(
         self,
         paths: Sequence[str] = (),
@@ -942,7 +972,6 @@ class ValidationRunner:
         attempt_id: str | None = None,
     ) -> ImpactReport:
         """Return impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
-        freeze_boundary_if_possible(self.boundary)
         active_trace = self.resolve_active_trace(attempt_id)
         return self.staleness.impact(paths, cwd=cwd, active_trace=active_trace, attempt_id=attempt_id)
 

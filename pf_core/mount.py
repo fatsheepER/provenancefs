@@ -398,6 +398,10 @@ class _ControlServer:
                 if "transform" in options:
                     options["transform"] = Projection(**options["transform"])
                 resp = {"ok": True, "result": self.view.capture_checkpoint(**options)}
+            elif op == "current":
+                from .current import view_request
+
+                resp = {"ok": True, "result": view_request(self.view, req["session"], **req["params"])}
             elif op == "freeze":
                 self.view.freeze_all()
                 resp = {"ok": True}
@@ -690,6 +694,9 @@ class MountedSession:
 
     def capture_checkpoint(self, **options: Any) -> str | list[dict]:
         return capture_via_control(self.control_sock, options)
+
+    def current_workspace(self, session: str, **params: Any) -> dict:
+        return self._ctl(dict(op="current", session=session, params=params))["result"]
 
     def freeze(self) -> None:
         self._ctl({"op": "freeze"})

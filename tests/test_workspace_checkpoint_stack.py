@@ -206,3 +206,77 @@ def test_checkpoint_multistep_live_model_inputs(tmp_path, monkeypatch, count):
             ("visible", 2),
             ("bound", None),
         ]
+
+
+def test_pending_publication_live_shell(tmp_path, short_sock_dir):
+    import json
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "x").write_text("before")
+    mp = tmp_path / "mp"
+    mp.mkdir()
+    db = tmp_path / "store.sqlite3"
+    with Store.initialize(db, seed) as store:
+        store.dispatch("w1")
+        with MountedSession(db, "w1", mp, allow_other=True, control_sock=short_sock_dir / "m.sock") as mounted:
+            cli = PFCliDispatcher(
+                ValidationRunner(store, "w1", "/workspace", boundary=mounted),
+                checkpoints=Features(True, True, True, True),
+            )
+            sock = short_sock_dir / "rpc/pf.sock"
+            server = PFRpcServer(sock, session_dispatchers={"w1": cli}, sock_mode=0o666, dir_mode=0o755).start()
+            try:
+                cid = mounted.begin_command()
+                script = """
+                ! command -v python && ! command -v python3
+                printf after > x
+                test "$(cat x)" = after
+                test "$(/pf cat x)" = after
+                test "$(/pf cat --at pub:1 x)" = before
+                /pf diff --json
+                /pf diff --from pub:1 --to current --json
+                /pf note x private >/dev/null
+                /pf publish -m change >/dev/null
+                /pf diff --from 1 --to pub:2 --json
+                /pf cat --at pub:0 x >/tmp/out 2>/tmp/error && exit 17
+                test ! -s /tmp/out && test -s /tmp/error
+                /pf cat --at pub:2 x
+                """
+                args = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--user",
+                    f"{os.getuid()}:{os.getgid()}",
+                    "-v",
+                    f"{mp}:/workspace",
+                    "-v",
+                    f"{sock.parent}:/rpc:ro",
+                    "-v",
+                    f"{Path('native/build/pf').resolve()}:/pf:ro",
+                    "-e",
+                    "PF_SESSION_ID=w1",
+                    "-e",
+                    "PF_RPC_SOCK=/rpc/pf.sock",
+                    "-w",
+                    "/workspace",
+                    IMAGE,
+                    "sh",
+                    "-ec",
+                    script,
+                ]
+                proc = subprocess.run(args, capture_output=True, timeout=35)
+                assert not proc.returncode, (proc.stdout, proc.stderr)
+                *reports, final = proc.stdout.splitlines()
+                assert final == b"after" and len(reports) == 3
+                for line in reports:
+                    report = json.loads(line)
+                    item = report.get("items", report.get("changes"))[0]
+                    assert report["complete"] and item["action"] == "modify" and item["kind"] == "text"
+                mounted.end_command(cid)
+                assert cli.dispatch(["cat", "x@v2"]).stdout == "after"
+            finally:
+                server.stop()

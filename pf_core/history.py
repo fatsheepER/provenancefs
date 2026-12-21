@@ -39,6 +39,10 @@ def read_content(store: Store, row: sqlite3.Row | None) -> HistoricalContent:
     size = int(row["size"])
     if size == 0:
         return HistoricalContent("empty", b"")
+    if isinstance(row, dict) and row.get("pending"):
+        return (
+            HistoricalContent("readable", row["data"]) if row["data"] is not None else HistoricalContent("unavailable")
+        )
     if row["sha256"]:
         try:
             data = store.read_version_range(row, 0, size)

@@ -10,7 +10,7 @@
 /* v3: `open` is an observation only; content dependencies come from `read` (positive bytes
  * returned by read/pread64/readv/preadv/preadv2 or the input side of sendfile/splice/
  * copy_file_range). `map` (mmap of a traced file) is an observation, never a read. */
-#define PF_TRACE_SCHEMA_VERSION "pf.trace.v3"
+#define PF_TRACE_SCHEMA_VERSION "pf.trace.v4"
 
 #define PF_MAX_PATH 4096
 #define PF_MAX_SKIP_PREFIXES 32
@@ -49,6 +49,7 @@ typedef struct {
 /* Open file description (kernel `struct file`), shared by dup/fork. */
 typedef struct ofd {
     uint32_t refs;
+    uint64_t pipe_id;
     uint64_t open_id;
     char *path;       /* normalized absolute path when tracked */
     bool tracked;     /* path passes the workspace/outside-written trace filter */
@@ -89,6 +90,7 @@ typedef enum {
 
 typedef enum {
     PENDING_NONE = 0,
+    PENDING_PIPE,
     PENDING_OPEN,
     PENDING_RENAME,
     PENDING_UNLINK,
@@ -101,6 +103,8 @@ typedef enum {
 } pending_kind_t;
 
 typedef struct {
+    uint64_t pipe_read, pipe_write;
+    int64_t pipe_start;
     bool active;
     pending_kind_t kind;
     char syscall_name[16];
@@ -235,6 +239,8 @@ int read_tracee_string(pid_t tid, uintptr_t remote_addr, char *buf, size_t max_l
 int read_proc_link(pid_t tid, const char *subpath, char *buf, size_t buf_size);
 int normalize_abs_path(const char *input, char *out, size_t out_size);
 char *resolve_tracee_path(pid_t tid, int dirfd, const char *raw_path);
+
+int emit_pipe_event(trace_ctx_t *ctx, tracee_t *t, uint64_t id, const char *direction, int64_t count, int64_t ts);
 
 /* fd_table.c */
 ofd_t *ofd_new(uint64_t open_id, const char *path, bool tracked);

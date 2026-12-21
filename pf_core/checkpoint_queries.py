@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .checkpoints import TRACKED, Access, Checkpoints, Entry, Features, Tree, _ref, capture, error, snapshot
+from .current import current
 from .history import HistoryError
 from .policy import REPO_POLICY_RELPATH
 from .queries import parse_file_ref
@@ -60,7 +61,7 @@ def _change(store: Store, path: str, a: Entry | None, b: Entry | None, stat_only
     new = b""
     if b and stat.S_ISREG(b.mode):
         same = a and stat.S_ISREG(a.mode) and (a.tier, a.size, a.sha256) == (b.tier, b.size, b.sha256)
-        new = old if same else b.data(store)
+        new = old if same else None if b.pending_digest_only else b.data(store)
     if a and b and (a.mode, a.size, a.sha256, a.target) == (b.mode, b.size, b.sha256, b.target):
         return None
     changes = []
@@ -80,7 +81,7 @@ def _change(store: Store, path: str, a: Entry | None, b: Entry | None, stat_only
         changes.append("link")
     if ((a and stat.S_ISREG(a.mode)) or (b and stat.S_ISREG(b.mode))) and (not a or not b or a.sha256 != b.sha256):
         try:
-            if b"\0" in old or b"\0" in new:
+            if new is None or b"\0" in old or b"\0" in new:
                 raise ValueError
             left, right = old.decode(), new.decode()
         except ValueError:
@@ -153,12 +154,16 @@ class CheckpointQueries:
 
     def diff(self, left: int | str, right: int | str, paths: list[str], cwd: str, stat_only: bool) -> dict:
         access = self.context()
-        with self.store.cas_ingest_guard():
+        with self.store.cas_ingest_guard():  # noqa: SIM117
             # Lease protects even a now-unlinked current object until its bytes are copied.
-            current = capture(self.store, self.session, self.boundary) if right == "current" else None
-            with self.store.read_transaction():
+            with current(self.store, self.session, self.boundary if right == "current" else None) as pending:
                 a = self.resolve(left, access)
-                b = snapshot(self.store, current, "current") if current is not None else self.resolve(right, access)
+                if right == "current":
+                    rows = {r["path"]: r for r in self.store.snapshot(self.session)}
+                    rows.update(pending)
+                    b = snapshot(self.store, [r for r in rows.values() if r["mode"]], "current")
+                else:
+                    b = self.resolve(right, access)
                 if (a.policy != b.policy and TRACKED not in (a.policy, b.policy)) or (
                     a.policy == b.policy and a.excluded != b.excluded
                 ):
@@ -195,6 +200,18 @@ class CheckpointQueries:
                         check_absence(b, a.entries[path])
                     item = _change(self.store, path, a.entries.get(path), b.entries.get(path), stat_only)
                     if item:
+                        item.update(
+                            action="add" if path not in a.entries else "delete" if path not in b.entries else "modify",
+                            kind=next((c for c in ("text", "binary", "link") if c in item["changes"]), "metadata"),
+                            complete=True,
+                        )
+                        for key, tree in (("left", a), ("right", b)):
+                            e = tree.entries.get(path)
+                            item[key] = dict(
+                                ref=tree.ref,
+                                state="absent" if not e else "pending" if tree is b and path in pending else "readable",
+                                mode=e.mode if e else None,
+                            )
                         items.append(item)
                 if selected and any(
                     not any(k == p or k.startswith(p + "/") for k in a.entries.keys() | b.entries.keys())

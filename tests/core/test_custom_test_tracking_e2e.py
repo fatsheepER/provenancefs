@@ -997,7 +997,9 @@ def test_e2e_wp3_inflight_overlay_pf_run_check_tests_policy_and_temp_exclusion(
         assert [
             (d["input_path"], d["built_from_version"], d["built_from_is_draft"], d["current_version"], d["is_draft"])
             for d in payload5["stale_tests"][0]["direct_drifts"]
-        ] == [("data.txt", 1, True, 2, True)]
+        ] == [("data.txt", None, True, None, True)]
+        drift = payload5["stale_tests"][0]["direct_drifts"][0]
+        assert drift["built_from_pending"] and drift["pending"] and not drift["deleted"]
 
 
 def test_self_written_temp_input_excluded_in_overlay_for_synthetic_o_rdwr(tmp_path: Path) -> None:

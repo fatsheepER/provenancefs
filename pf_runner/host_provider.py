@@ -749,6 +749,41 @@ class Provider:
             ident["protocol"] = self.protocol
         return ident
 
+    def render_clock(self, payload, refs, step, remaining):
+        from pf_runner.cache_observations import digest, join_clock
+
+        supported = (
+            self.protocol == "responses"
+            and self.provider == "openai"
+            and self.endpoint == "https://api.openai.com/v1/responses"
+            and self.model in {"gpt-6.2-sol", "gpt-6.2-astra"}
+        )
+        field = "input" if "input" in payload else "messages"
+        n = len(payload[field]) - len(refs.get("notice_inputs") or []) - int(bool(refs.get("review")))
+        base = payload.get("instructions")
+        refs["render"] = dict(
+            version=1,
+            carrier="instructions" if supported else "message",
+            instructions=base,
+            persistent=digest(payload[field][:n]),
+            size=n,
+        )
+        if remaining is None or step is None:
+            return
+        clock = {
+            "role": "user",
+            "content": (
+                f"Step {step} budget remaining at dispatch: {remaining:.3f} s. "
+                "This host clock supersedes process timers. Tool timeouts and operator wall limits are separate."
+            ),
+        }
+        refs["render"]["timed"] = True
+        refs["step_clock"] = clock
+        if supported:
+            payload["instructions"] = join_clock(base, clock)
+        else:
+            payload[field] = [*payload[field], clock]
+
     def body(
         self,
         messages: list[dict[str, Any]],
@@ -2150,6 +2185,10 @@ def read_responses_stream(
                 partial = _partial_message((resp or {}).get("output"))
                 raise ProviderError("incomplete", f"response.incomplete: {reason}", partial, retryable=False)
             elif event_type == "response.completed":
+                if resp and "prompt_cache_diagnostics" in resp:
+                    from pf_runner.cache_observations import diagnostic
+
+                    observed["prompt_cache_diagnostics"] = diagnostic(resp["prompt_cache_diagnostics"])
                 observed["done"] = True
                 resp_dict = resp or {}
                 if resp_dict.get("status") == "failed":

@@ -98,7 +98,9 @@ class Entry:
     tier: int
     sha256: str | None
     target: bytes | None
-    version_id: int
+    version_id: int | None
+    pending: bytes | None = None
+    pending_digest_only: bool = False
 
     def data(self, store: Store) -> bytes:
         if stat.S_ISDIR(self.mode):
@@ -106,7 +108,9 @@ class Entry:
         if self.size == 0 and self.sha256 == EMPTY and stat.S_ISREG(self.mode):
             # Newly created empty nodes can have no backing blob yet.
             return b""
-        if self.target is not None:
+        if self.pending is not None:
+            data = self.pending
+        elif self.target is not None:
             data = self.target
         else:
             try:
@@ -165,20 +169,36 @@ def snapshot(store: Store, rows: list[dict], ref: str, transform: Projection = P
             if not size and sha is None:
                 sha = EMPTY
         elif stat.S_ISLNK(mode):
-            target = store.read_tier1_bytes(sha) if r["tier"] == 1 else store.cas.read_bytes(sha)
+            target = (
+                r["data"]
+                if r.get("pending")
+                else (store.read_tier1_bytes(sha) if r["tier"] == 1 else store.cas.read_bytes(sha))
+            )
             if len(target) != size or hashlib.sha256(target).hexdigest() != sha:
                 raise error("integrity_error")
         else:
             raise error("unsupported_node")
-        entries[path] = Entry(path, original, mode, size, r["tier"], sha, target, r["version_id"])
+        entries[path] = Entry(
+            path,
+            original,
+            mode,
+            size,
+            r["tier"],
+            sha,
+            target,
+            r.get("version_id"),
+            r.get("data"),
+            bool(r.get("pending") and r.get("data") is None),
+        )
     return Tree(ref, transform.policy, transform.exclude, entries)
 
 
 def parse_ref(value: str, *, current: bool = False) -> int | str:
     if value == "cp:prev" or (current and value == "current"):
         return value
-    if re.fullmatch("[0-9]{1,19}", value) and 0 < int(value) < 2**63:
-        return int(value)
+    publication = re.fullmatch(r"(?:pub:)?([0-9]{1,19})", value)
+    if publication and 0 < int(publication[1]) < 2**63:
+        return int(publication[1])
     match = re.fullmatch(r"(cp:t?)([1-9][0-9]{0,18})", value)
     if not match or int(match[2]) >= 2**63:
         raise ValueError("expected a publication number or checkpoint reference")

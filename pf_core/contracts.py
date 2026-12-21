@@ -28,9 +28,9 @@ from typing import Any
 CHECKPOINT_SCHEMA_VERSION = "pf.tree.v1"
 STORE_SCHEMA_VERSION = "pf.store.v2"
 RPC_SCHEMA_VERSION = "pf.rpc.v2"
-PF_TRACE_SCHEMA_VERSION = "pf.trace.v3"
+PF_TRACE_SCHEMA_VERSION = "pf.trace.v4"
 PF_TRACE_LEGACY_SCHEMA_VERSION = "pf.trace.v2"
-PF_TRACE_SUPPORTED_SCHEMA_VERSIONS = frozenset({PF_TRACE_SCHEMA_VERSION, PF_TRACE_LEGACY_SCHEMA_VERSION})
+PF_TRACE_SUPPORTED_SCHEMA_VERSIONS = frozenset({PF_TRACE_SCHEMA_VERSION, "pf.trace.v3", PF_TRACE_LEGACY_SCHEMA_VERSION})
 
 HANDLE_NUMBERING_MODE_META_KEY = "handle_numbering_mode"
 HANDLE_NUMBERING_MODE_SPLIT_V1 = "split_v1"
@@ -544,6 +544,7 @@ class TraceEventKind(StrEnum):
     descriptor, an observation that never implies content was read).
     """
 
+    PIPE = "pipe"
     CMD_START = "cmd_start"
     OPEN = "open"
     READ = "read"
@@ -637,6 +638,14 @@ class TraceEventFrame:
             TraceEventKind.EXEC,
         ) and not self.path:
             raise ValueError(f"{self.kind} event requires 'path'")
+        if self.kind == TraceEventKind.PIPE and (
+            self.schema_version != PF_TRACE_SCHEMA_VERSION
+            or self.extra.get("direction") not in ("read", "write", "create")
+            or any(type(self.extra.get(k)) is not int for k in ("count", "start", "pipe_id"))
+            or self.extra["pipe_id"] <= 0
+            or self.extra["start"] < 0
+        ):
+            raise ValueError("invalid pipe evidence")
         if self.kind == TraceEventKind.RENAME and (not self.path or not self.dst_path):
             raise ValueError("rename event requires both 'path' and 'dst_path'")
         if self.kind == TraceEventKind.CMD_START and not self.cmd:

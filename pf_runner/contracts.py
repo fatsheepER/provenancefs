@@ -1908,3 +1908,7 @@ class RecoveryTaxLedger:
     @classmethod
     def from_json(cls, raw: str) -> RecoveryTaxLedger:
         return cls.from_dict(json.loads(raw))
+
+
+# Optional session extension. Never part of the resume integrity gate.
+CACHE_OBSERVATION_VERSION = 1
