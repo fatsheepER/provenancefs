@@ -171,6 +171,10 @@ static int build_request_frame(const pf_rpc_opts_t *opts, pf_buf_t *out) {
     if (pf_buf_append_cstr(out, "],\"cwd\":") != 0) return -1;
     if (pf_json_append_cstr(out, opts->cwd != NULL ? opts->cwd : "") != 0) return -1;
 
+    if (opts->request_id != NULL) {
+        if (pf_buf_append_cstr(out, ",\"request_id\":") != 0) return -1;
+        if (pf_json_append_cstr(out, opts->request_id) != 0) return -1;
+    }
     if (opts->attempt_id != NULL && opts->attempt_id[0] != '\0') {
         if (pf_buf_append_cstr(out, ",\"attempt_id\":") != 0) return -1;
         if (pf_json_append_cstr(out, opts->attempt_id) != 0) return -1;

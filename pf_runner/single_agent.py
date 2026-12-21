@@ -43,11 +43,12 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pf_core.cas import try_ficlone
+from pf_core.checkpoints import Features as CheckpointFeatures
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import format_status_text
 from pf_core.contracts import (
@@ -126,6 +127,7 @@ from pf_runner.contracts import (
     utc_now_iso,
     write_run_config,
 )
+from pf_runner.delivery_checkpoints import DeliveryCheckpoints
 from pf_runner.git_runtime import (
     GIT_EVENTS_FILENAME,
     GIT_RPC_DIR,
@@ -1308,6 +1310,10 @@ class _SingleAgentRunner:
             cfg_payload["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_HOST_RPC
             cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
             cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
+        if self.config.arm == Arm.PF:
+            features = CheckpointFeatures.from_env()
+            if features != CheckpointFeatures():
+                cfg_payload["workspace_checkpoints"] = asdict(features)
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -1868,6 +1874,7 @@ class _SingleAgentRunner:
             signal.signal(signal.SIGTERM, _on_signal)
 
         # Resources tracked for guaranteed zero-leak teardown.
+        delivery: DeliveryCheckpoints | None = None
         pf_rpc_server: PFRpcServer | None = None
         git_rpc_server: GitRpcServer | None = None
         has_host_rpc = self.config.arm == Arm.PF or not self.config.use_local_workspace
@@ -2029,6 +2036,7 @@ class _SingleAgentRunner:
                     worker_id=self.worker_id,
                 )
                 pf_store_db_path = store_db_path
+                delivery = DeliveryCheckpoints(store_db_path, self.config.run_id, self.spec.slug, session=self.session_id)
                 pf_active_policy_path = active_policy_path
 
                 _prepare_pf_single_bin_dir(bin_dir, native_bin_dir)
@@ -2096,6 +2104,8 @@ class _SingleAgentRunner:
                     shared_target_prefix=None,
                 )
 
+                delivery.mount = mounted
+
                 def _reload_policy_cb() -> None:
                     if mounted is not None and getattr(mounted, "control_sock", None) is not None:
                         with contextlib.suppress(OSError, ValueError, RuntimeError):
@@ -2132,7 +2142,12 @@ class _SingleAgentRunner:
                         trace_skip_prefixes=trace_skip_prefixes,
                     )
                     dispatcher = _LockedDispatcher(
-                        PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
+                        PFCliDispatcher(
+                            rpc_runner,
+                            on_policy_published=_reload_policy_cb,
+                            checkpoints=delivery.features,
+                            checkpoint_context=delivery.context,
+                        ),
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                         worker_id=self.worker_id,
@@ -2356,7 +2371,12 @@ class _SingleAgentRunner:
                     )
 
                     dispatcher = _LockedDispatcher(
-                        PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb),
+                        PFCliDispatcher(
+                            rpc_runner,
+                            on_policy_published=_reload_policy_cb,
+                            checkpoints=delivery.features,
+                            checkpoint_context=delivery.context,
+                        ),
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                         worker_id=self.worker_id,
@@ -3089,6 +3109,13 @@ class _SingleAgentRunner:
                     if self.config.arm == Arm.PF:
                         lock_ctx: Any = pf_rpc_lock if pf_rpc_lock is not None else contextlib.nullcontext()
                         with lock_ctx:
+                            if delivery and delivery.frozen is not None and pf_store_db_path is not None:
+                                try:
+                                    return materialize_pf_session(
+                                        pf_store_db_path, self.session_id, step_snapshot_dir, frozen=delivery.frozen
+                                    )
+                                except Exception as exc:
+                                    delivery.invalidate_export(step_snapshot_dir, exc)
                             if mounted is not None:
                                 mounted.freeze()
                             if pf_mountpoint is not None and os.path.ismount(pf_mountpoint):
@@ -3389,6 +3416,8 @@ class _SingleAgentRunner:
                         if step.index in completed_step_indices:
                             continue
 
+                        if delivery:
+                            delivery.activate(steps_root_dir, selected_steps[:idx], (self.session_id,))
                         self._active_step_index = step.index
                         self._active_step_name = step.name
                         self._completed_steps = sum(bool(r.get("score_eligible")) for r in step_results)
@@ -3927,6 +3956,7 @@ class _SingleAgentRunner:
                             ),
                             verifier_identity=step_ver_identity,
                             export_fn=_step_export_fn,
+                            delivery_checkpoint=delivery.begin if delivery and delivery.features.capture and not is_cap else None,
                             verify_fn=_step_verify_fn,
                             rebuild_source_fn=_make_n1_immutable_rebuild_fn(step.index),
                             allow_saved_reuse=allow_saved_reuse,
@@ -3940,6 +3970,8 @@ class _SingleAgentRunner:
                             exclude_top_level_git=True,
                             on_lifecycle=_on_step_lc,
                         )
+                        if delivery and not is_cap:
+                            delivery.confirm(step_dir_root, step.index, step.name)
                         if ver_outcome.warnings:
                             _emit_warnings(list(ver_outcome.warnings))
                             self._merge_warnings(ver_outcome.warnings)

@@ -2997,6 +2997,8 @@ class Store:
                 WHERE s.status = 'active' AND v.tier = 2 AND v.sha256 IS NOT NULL
                 """
             ).fetchall()
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoint_entries'").fetchone():
+                rows.extend(self.db.execute("SELECT DISTINCT sha256 FROM checkpoint_entries WHERE tier=2"))
         return {str(r[0]) for r in rows if r[0]}
 
     @overload

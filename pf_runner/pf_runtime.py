@@ -43,6 +43,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pf_core.cas import try_ficlone
+from pf_core.checkpoints import Tree
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import format_cli_error, format_status_text
 from pf_core.contracts import (
@@ -110,6 +111,7 @@ from pf_runner.contracts import (
     container_prefix_for_run_id,
     utc_now_iso,
 )
+from pf_runner.delivery_checkpoints import DeliveryCheckpoints
 from pf_runner.free_board import FinalizeGateResult, render_free_board_compaction_status
 from pf_runner.git_runtime import (
     _DEFAULT_CONTAINER_PATH,
@@ -1373,6 +1375,7 @@ def materialize_pf_session(
     dest_dir: Path,
     *,
     exclude_top_level_git: bool = True,
+    frozen: Tree | None = None,
 ) -> WorkspaceSnapshotResult:
     """Materialize a live PF session snapshot (Tier 1/2 + Tier 3 scratch) without reading via FUSE.
 
@@ -1400,7 +1403,22 @@ def materialize_pf_session(
 
     excluded_git = False
     with Store(store_db_path) as store:
-        entries = store.snapshot(session_id)
+        entries = (
+            store.snapshot(session_id)
+            if frozen is None
+            else [
+                {
+                    "path": e.path,
+                    "mode": e.original_mode,
+                    "sha256": e.sha256,
+                    "size": e.size,
+                    "tier": e.tier,
+                    "target": e.target,
+                    "version_id": e.version_id,
+                }
+                for e in frozen.entries.values()
+            ]
+        )
         dir_modes: list[tuple[Path, int]] = []
         tracked_non_dir_paths: set[str] = set()
         for entry in entries:
@@ -1418,9 +1436,7 @@ def materialize_pf_session(
             elif stat.S_ISLNK(mode):
                 tracked_non_dir_paths.add(rel)
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                link_target = store.read_version_bytes(int(entry["version_id"])).decode(
-                    "utf-8", errors="surrogateescape"
-                )
+                link_target = os.fsdecode(entry["target"] if frozen else store.read_version_bytes(int(entry["version_id"])))
                 if dst.exists() or dst.is_symlink():
                     dst.unlink()
                 os.symlink(link_target, dst)
@@ -2114,6 +2130,8 @@ class PFRuntime:
 
         self.runtime_dir = self.run_dir / "runtime"
         self.bin_dir = self.runtime_dir / "bin"
+        self.delivery = DeliveryCheckpoints(self.store_db_path, self.run_id, self.spec.slug)
+        self._private_rpc: dict[str, PFRpcServer] = {}
         self.pf_rpc_dir = self.runtime_dir / "pf-rpc"
         self.pf_rpc_sock = self.pf_rpc_dir / "pf.sock"
         self.review_root_dir = self.runtime_dir / "review"
@@ -2653,7 +2671,18 @@ class PFRuntime:
             self.review_root_dir.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
                 os.chmod(self.review_root_dir, 0o755)
-            if self._rpc_server is None:
+            if self.delivery.features.manual or self.delivery.features.read:
+                # Only the worker's own socket directory is bind-mounted. Client-supplied
+                # session IDs cannot select a peer dispatcher on this connection.
+                for wid in worker_ids:
+                    if wid not in self._private_rpc:
+                        self._private_rpc[wid] = PFRpcServer(
+                            self.pf_rpc_dir / wid / "pf.sock",
+                            session_dispatchers={},
+                            sock_mode=0o666 if self.effective_allow_other else 0o600,
+                            dir_mode=0o755 if self.effective_allow_other else 0o700,
+                        ).start()
+            elif self._rpc_server is None:
                 # Allow non-root container UIDs to reach pf.sock when needed.
                 sock_mode = 0o666 if self.effective_allow_other else 0o600
                 dir_mode = 0o755 if self.effective_allow_other else 0o700
@@ -2767,7 +2796,8 @@ class PFRuntime:
             if worker_id in self._workers:
                 return self._workers[worker_id]
             assert self._agent_image is not None
-            assert self._rpc_server is not None
+            rpc_server = self._private_rpc.get(worker_id, self._rpc_server)
+            assert rpc_server is not None
 
             session_id = worker_id
             self.pf_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2823,7 +2853,7 @@ class PFRuntime:
             )
             extra_mount_list = [
                 MountSpec(source=str(self.bin_dir), target=CONTAINER_BIN_DIR, read_only=True),
-                MountSpec(source=str(self.pf_rpc_dir), target=PF_RPC_DIR, read_only=False),
+                MountSpec(source=str(rpc_server.sock_path.parent), target=PF_RPC_DIR, read_only=bool(self._private_rpc)),
                 MountSpec(source=str(effective_board_rpc_dir), target=BOARD_RPC_DIR, read_only=False),
                 MountSpec(source=str(trace_channel), target=PF_TRACE_DIR, read_only=True),
             ]
@@ -2979,7 +3009,12 @@ class PFRuntime:
                 )
 
                 dispatcher = _LockedDispatcher(
-                    PFCliDispatcher(rpc_runner, on_policy_published=self._broadcast_reload_policy),
+                    PFCliDispatcher(
+                        rpc_runner,
+                        on_policy_published=self._broadcast_reload_policy,
+                        checkpoints=self.delivery.features,
+                        checkpoint_context=self.delivery.context,
+                    ),
                     frozen_event=self._trunk_frozen,
                     freeze_reason_fn=lambda: self.freeze_reason,
                     worker_id=worker_id,
@@ -2990,7 +3025,7 @@ class PFRuntime:
                     current_trunk_version_fn=self.current_trunk_version,
                     cli_recorder=self._cli_recorder,
                 )
-                self._rpc_server.register_session(session_id, dispatcher)
+                rpc_server.register_session(session_id, dispatcher)
 
                 def _snap_cb(wid: str = worker_id) -> str:
                     return self.compaction_snapshot(wid)
@@ -3061,8 +3096,7 @@ class PFRuntime:
                     handle.tool_store.set_session_idle(handle.session_id, False)
                 return handle
             except Exception:
-                if self._rpc_server is not None:
-                    self._rpc_server.unregister_session(session_id)
+                rpc_server.unregister_session(session_id)
                 if ctr is not None:
                     no_active_peers = len(self._workers) == 0
                     cleanup_paths = (
@@ -3155,7 +3189,7 @@ class PFRuntime:
         """Stop a single worker's container FIRST, then unmount FUSE and close its Store handles."""
         with self._lock:
             handle = self._workers.pop(worker_id, None)
-            rpc_srv = self._rpc_server
+            rpc_srv = getattr(self, "_private_rpc", {}).get(worker_id, self._rpc_server)
             is_last_worker = len(self._workers) == 0
 
         if handle is None:
@@ -3313,13 +3347,16 @@ class PFRuntime:
         # Phase 1: Freeze trunk writes and stop PFRpcServer (close socket + drain in-flight threads).
         self.freeze_trunk("runtime_closing")
         with self._lock:
-            srv = self._rpc_server
+            servers = list(getattr(self, "_private_rpc", {}).values())
+            self._private_rpc = {}
+            if self._rpc_server is not None:
+                servers.append(self._rpc_server)
             self._rpc_server = None
             handles = list(self._workers.values())
             self._workers.clear()
             already_closed = self._closed
 
-        if srv is not None:
+        for srv in servers:
             with contextlib.suppress(Exception):
                 srv.stop()
 
@@ -3395,7 +3432,7 @@ class PFRuntime:
             if handle.ctl_sock_tmp_dir is not None:
                 shutil.rmtree(handle.ctl_sock_tmp_dir, ignore_errors=True)
 
-        if srv is not None or handles or not already_closed:
+        if servers or handles or not already_closed:
             self.checkpoint_state()
         with self._lock:
             self._closed = True

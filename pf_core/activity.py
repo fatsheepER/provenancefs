@@ -82,6 +82,9 @@ class ViewBoundary:
     def __init__(self, view: View) -> None:
         self._view = view
 
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        return self._view.capture_checkpoint(**options)
+
     def begin_command(self, command_id: str | None = None) -> str:
         return self._view.begin_command(command_id)
 
@@ -96,6 +99,9 @@ class MountedSessionBoundary:
     def __init__(self, mounted: MountedSession) -> None:
         self._mounted = mounted
 
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        return self._mounted.capture_checkpoint(**options)
+
     def begin_command(self, command_id: str | None = None) -> str:
         return self._mounted.begin_command(command_id)
 
@@ -109,6 +115,11 @@ class ControlSockBoundary:
     def __init__(self, sock_path: str | Path, *, timeout: float = 120.0) -> None:
         self._sock_path = Path(sock_path)
         self._timeout = timeout
+
+    def capture_checkpoint(self, **options: Any) -> str | list[dict]:
+        from .mount import capture_via_control
+
+        return capture_via_control(self._sock_path, options)
 
     def begin_command(self, command_id: str | None = None) -> str:
         resp = send_control_request(

@@ -25,6 +25,7 @@ from typing import Any
 # Schema & wire protocol versions
 # ---------------------------------------------------------------------------
 
+CHECKPOINT_SCHEMA_VERSION = "pf.tree.v1"
 STORE_SCHEMA_VERSION = "pf.store.v2"
 RPC_SCHEMA_VERSION = "pf.rpc.v2"
 PF_TRACE_SCHEMA_VERSION = "pf.trace.v3"
@@ -305,12 +306,15 @@ class RpcRequestFrame:
     worker_id: str | None = None
     stdin_b64: str | None = None
     schema_version: str = RPC_SCHEMA_VERSION
+    request_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.argv, tuple) or not all(isinstance(a, str) for a in self.argv):
             raise ValueError("argv must be a tuple of strings")
         if not isinstance(self.cwd, str):
             raise ValueError("cwd must be a string")
+        if self.request_id is not None:
+            validate_identifier(self.request_id, field_name="request_id")
         if self.attempt_id is not None:
             validate_identifier(self.attempt_id, field_name="attempt_id")
         if self.session_id is not None:
@@ -335,6 +339,8 @@ class RpcRequestFrame:
         }
         if self.attempt_id is not None:
             payload["attempt_id"] = self.attempt_id
+        if self.request_id is not None:
+            payload["request_id"] = self.request_id
         if self.session_id is not None:
             payload["session_id"] = self.session_id
         if self.worker_id is not None:
@@ -360,6 +366,7 @@ class RpcRequestFrame:
             argv=tuple(raw_argv),
             cwd=str(data.get("cwd", "")),
             attempt_id=attempt_id if attempt_id else None,
+            request_id=data.get("request_id"),
             session_id=data.get("session_id") or None,
             worker_id=data.get("worker_id") or None,
             stdin_b64=data.get("stdin_b64") or None,

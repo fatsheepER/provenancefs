@@ -36,11 +36,12 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pf_core.checkpoints import Features as CheckpointFeatures
 from pf_core.contracts import (
     STORE_DB_FILENAME,
     STORE_REQUIRED_TABLES,
@@ -2209,6 +2210,10 @@ class MultiWorkerOrchestrator:
             cfg_payload["cli_measurement_source"] = CLI_MEASUREMENT_SOURCE_HOST_RPC
             cfg_payload["cli_measurement_version"] = CLI_MEASUREMENT_SCHEMA_VERSION
             cfg_payload["cli_exec_coverage"] = self._cli_recorder.coverage_snapshot()
+        if self.config.arm == Arm.PF:
+            features = CheckpointFeatures.from_env()
+            if features != CheckpointFeatures():
+                cfg_payload["workspace_checkpoints"] = asdict(features)
         write_run_config(self.run_dir, cfg_payload)
 
     def _persist_run_state_snapshot(
@@ -4878,6 +4883,21 @@ class MultiWorkerOrchestrator:
             else (str(PauseReason.WALL_TIMEOUT) if cap_reached else str(StepClosureKind.FINALIZED))
         )
 
+        delivery = getattr(self._runtime, "delivery", None) if self.config.arm == Arm.PF else None
+
+        confirmed_source = (
+            ((fin_ep.bound_trunk_version if fin_ep is not None else None) or bs_fin.finalized_trunk_version)
+            if is_finalized_normally
+            else None
+        )
+        capture_delivery = (
+            delivery
+            and delivery.features.capture
+            and not cap_reached
+            and expected_ver
+            and (step_timeout_reached or confirmed_source == expected_ver)
+        )
+
         def _n3_export_fn(dst_ws: Path) -> None:
             if (
                 expected_ver
@@ -4947,6 +4967,7 @@ class MultiWorkerOrchestrator:
             ),
             verifier_identity=step_ver_identity,
             export_fn=_n3_export_fn,
+            delivery_checkpoint=delivery.begin if capture_delivery else None,
             verify_fn=_n3_verify_fn,
             rebuild_source_fn=_n3_rebuild_source_fn,
             allow_saved_reuse=allow_saved_reuse,
@@ -4966,6 +4987,8 @@ class MultiWorkerOrchestrator:
             on_lifecycle=_on_n3_lc,
             extra_mismatch_paths=(self.run_dir / VERIFIER_DIRNAME / "export_manifest_mismatch.json",),
         )
+        if delivery and not cap_reached:
+            delivery.confirm(step_root, step.index, step.name)
         if ver_outcome.warnings:
             _emit_warnings(list(ver_outcome.warnings))
             self._merge_warnings(ver_outcome.warnings)
@@ -5472,6 +5495,9 @@ class MultiWorkerOrchestrator:
                         revealed_steps.append((step.index, step.name))
                     continue
 
+                delivery = getattr(self._runtime, "delivery", None) if self.config.arm == Arm.PF else None
+                if delivery:
+                    delivery.activate(self.run_dir / "steps", selected_steps[:step_pos], self.worker_ids)
                 self._multi_step_active_step = step
                 if self._cli_recorder is not None:
                     self._cli_recorder.set_step_index(step.index)

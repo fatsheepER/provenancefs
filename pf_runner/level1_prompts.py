@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from pf_core.checkpoints import Features
 from pf_runner.contracts import DEFAULT_BOARD_NOTE_MAX_CHARS, Arm
 from pf_runner.host_loop import SYSTEM
 
@@ -179,16 +180,31 @@ def build_level1_workspace_reference(
         )
 
     # ProvenanceFS (PF) arm
+    features = Features.from_env()
+    extra = ""
+    if features.manual:
+        extra += "pf checkpoint [-m TEXT] saves your tracked workspace privately. "
+    if features.read or features.manual:
+        extra += "pf checkpoints lists visible trees. Use pf cat --at REF PATH or pf diff --from REF --to current [PATH...]. "
+    if features.read:
+        extra += "cp:prev refers to the previous confirmed delivery when available. "
+        if features.execute:
+            extra += "pf run --at REF -- COMMAND uses an isolated delivery copy. "
+    if extra:
+        extra = "- Workspace trees: " + extra.strip() + "\n"
     if is_single:
+        versions = "Published versions" if extra else "Checkpoints"
+        saved = "version" if extra else "checkpoint"
         return (
             "Workspace Tool Reference (PF)\n"
             "ProvenanceFS starts at the task seed. "
             "Delivery uses your active workspace directly, including unpublished drafts; publishing is optional. "
             "PF tracks files, commands and supported tests. "
-            "Checkpoints use `path@vN`; local drafts use `path@~N`.\n\n"
+            f"{versions} use `path@vN`; local drafts use `path@~N`.\n\n"
+            f"{extra}"
             "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications: `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
             "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
-            '- Record: `pf publish [paths...] -m "<message>"` saves a local checkpoint.\n'
+            f'- Record: `pf publish [paths...] -m "<message>"` saves a local {saved}.\n'
             "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
             'Use `-m "<lesson>"` to record context. Remove temporary files with `rm`.\n'
             "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
@@ -205,6 +221,7 @@ def build_level1_workspace_reference(
         "Trunk versions use `path@vN`; private drafts use `path@~N`. "
         "In-flight reminders show metadata about unpublished peer work, never draft contents. "
         "They do not reserve files.\n\n"
+        f"{extra}"
         "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications: `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
         "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
         '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '

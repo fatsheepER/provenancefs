@@ -31,6 +31,7 @@ typedef struct {
     char *const *argv;          /* Arguments after binary name */
     int argc;                   /* Count of arguments in argv */
     const char *cwd;            /* Current working directory (nullable) */
+    const char *request_id;     /* Per invocation, independent of the outer shell attempt */
     const char *attempt_id;     /* Optional PF_ATTEMPT_ID */
     const char *session_id;     /* Optional PF_SESSION_ID */
     const char *worker_id;      /* Optional PF_WORKER_ID */

@@ -23,6 +23,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -615,6 +616,57 @@ class ValidationRunner:
             activity=activity,
             staleness=staleness,
         )
+
+    def run_at_checkpoint(
+        self,
+        queries: Any,
+        ref: str,
+        argv: Sequence[str],
+        *,
+        cwd: str,
+        timeout: float | None,
+        stdin_bytes: bytes | None,
+        cancel_event: threading.Event | None,
+    ) -> tuple[str, Any]:
+        """Use a verified private lower store and the normal ephemeral container/COW backend."""
+        from .checkpoints import TRACKED, error
+
+        if self.at_base_runner is None:
+            raise error("isolation_unavailable")
+        cwd = relative_cwd(cwd)
+        if stdin_bytes is not None and len(stdin_bytes) > MAX_AT_BASE_STDIN_BYTES:
+            raise ValueError("stdin too large")
+        with tempfile.TemporaryDirectory(dir=self.store.state_dir, prefix=".pf-replay-") as tmp:
+            root = Path(tmp)
+            seed = root / "empty"
+            seed.mkdir()
+            # Seed an empty database, then populate it explicitly. Re-importing a directory
+            # would re-evaluate pf.toml and could silently drop files from an exact tree.
+            with Store.initialize(root / "store.sqlite3", seed) as lower:
+                with self.store.cas_ingest_guard(), self.store.read_transaction(), lower.transaction():
+                    tree = queries.resolve(ref, queries.context())
+                    if tree.policy == TRACKED:
+                        raise error("exact_delivery_required")
+                    for entry in tree.entries.values():
+                        if entry.target is not None:
+                            target = PurePosixPath(os.fsdecode(entry.target))
+                            if target.is_absolute() or ".." in target.parts:
+                                raise error("unsafe_link")
+                        data = None if stat.S_ISDIR(entry.mode) else entry.data(self.store)
+                        vid = lower.create_version(entry.path, entry.tier, entry.mode, 0, data=data, is_trunk=True)
+                        lower.db.execute(
+                            "INSERT INTO history(publication,path,version) VALUES(1,?,?)", (entry.path, vid)
+                        )
+                return tree.ref, self.at_base_runner(
+                    store=lower,
+                    publication=1,
+                    argv=argv,
+                    command=shlex.join(argv),
+                    cwd=cwd,
+                    timeout=timeout,
+                    stdin_bytes=stdin_bytes,
+                    cancel_event=cancel_event,
+                )
 
     def run_at_base(
         self,
