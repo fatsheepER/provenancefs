@@ -710,6 +710,13 @@ def build_parser() -> argparse.ArgumentParser:
             "ProvenanceFS v2 symmetric multi-worker, single-agent, and Track B fork CLI "
             "(Git worktree vs PF)."
         ),
+        epilog=(
+            "New PF runs enable delivery capture, checkpoint reads, private saves and isolated "
+            "delivery execution by default. Override individual settings with PF_CHECKPOINT_CAPTURE, "
+            "PF_CHECKPOINT_READ, PF_CHECKPOINT_MANUAL or PF_CHECKPOINT_EXECUTE (0/1). "
+            "Execution requires read access. Resume inherits run_config.json workspace_checkpoints "
+            "unless explicitly overridden. Missing legacy flags stay off."
+        ),
     )
     parser.add_argument(
         "--mode",

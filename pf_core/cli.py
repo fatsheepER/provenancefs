@@ -63,29 +63,6 @@ from .publication import normalize_workspace_path, publish, sync
 from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries, parse_file_ref
 from .staleness import StalenessEngine
 
-VALID_COMMANDS = (
-    "status",
-    "publish",
-    "sync",
-    "discard",
-    "note",
-    "log",
-    "show",
-    "diff",
-    "cat",
-    "impact",
-    "check",
-    "run",
-)
-
-_VALID_COMMANDS_CSV = ", ".join(VALID_COMMANDS)
-_GLOBAL_FLAGS_HINT = (
-    f"valid global flags: --json, --cwd DIR, --version, --help; "
-    f"commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
-)
-_UNKNOWN_COMMAND_HINT = (
-    f"valid commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
-)
 _BOARD_MISUSE_ERROR = (
     "unknown command 'board' (board is a standalone CLI, not a pf subcommand)"
 )
@@ -94,7 +71,7 @@ _BOARD_MISUSE_HINT = (
     "run 'pf --help' for pf commands"
 )
 
-_TOP_HELP = """\
+_BASE_TOP_HELP = """\
 usage: pf [--json] [--cwd DIR] <command> [args...]
 
 commands:
@@ -126,7 +103,7 @@ config:
   pf.toml (repo root)     Configure scratch ([scratch] ignore = ["..."]) like .gitignore, derived ([derived] include = ["..."]), and tests ([tests] include = ["..."])
 """
 
-_SUB_HELP: dict[str, str] = {
+_BASE_SUB_HELP: dict[str, str] = {
     "status": (
         "usage: pf status [--all] [--json]\n"
         "Show compact recovery panel: drafts, peer updates, in-flight peers, staleness, and recent dead-ends.\n"
@@ -209,6 +186,51 @@ _SUB_HELP: dict[str, str] = {
         "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
     ),
 }
+
+
+def _command_help(features: Features) -> tuple[str, dict[str, str]]:
+    commands = _BASE_SUB_HELP.copy()
+    if not (features.read or features.manual):
+        return _BASE_TOP_HELP, commands
+    summary = "  pf checkpoints          List visible workspace trees, newest first.\n"
+    if features.manual:
+        summary += "  pf checkpoint [-m TEXT] Save tracked files and drafts privately without publishing.\n"
+        commands["checkpoint"] = (
+            "usage: pf checkpoint [-m TEXT] [--json]\n"
+            "Save tracked files and drafts privately without publishing.\n"
+            "flags: -m, --json, --help\n"
+        )
+    commands["checkpoints"] = (
+        "usage: pf checkpoints [--event manual|delivery] [--limit N] [--cursor N] [--fields LIST] [--json]\n"
+        "Newest first, default 10. Fields: " + ",".join(FIELDS) + ".\n"
+        "flags: --event, --limit, --cursor, --fields, --json, --help\n"
+    )
+    refs = (
+        "pf cat --at REF PATH | pf diff --from REF --to REF|current [PATH...] [--name-only]\n"
+        "REF: N or pub:N for publications, cp:N for private checkpoints. current includes drafts.\n"
+    )
+    if features.read:
+        refs += "cp:tN names a team delivery. cp:prev is the previous confirmed delivery when available.\n"
+    for name in ("checkpoint", "checkpoints", "cat", "diff"):
+        if name in commands:
+            commands[name] += refs
+    if features.read and features.execute:
+        run = "pf run --at cp:prev -- COMMAND runs on an isolated copy of a confirmed delivery."
+        if features.manual:
+            run += " Manual checkpoints support cat and diff only."
+        commands["run"] += run + "\n"
+        summary += "  " + run + "\n"
+    return _BASE_TOP_HELP.replace("\nexamples:", summary + "\nexamples:"), commands
+
+
+def _command_hints(commands: dict[str, str]) -> tuple[str, str]:
+    listing = f"commands: {', '.join(commands)} (run 'pf --help' for details)"
+    return f"valid global flags: --json, --cwd DIR, --version, --help; {listing}", f"valid {listing}"
+
+
+_TOP_HELP, _SUB_HELP = _command_help(Features())
+VALID_COMMANDS = tuple(_SUB_HELP)
+_GLOBAL_FLAGS_HINT, _UNKNOWN_COMMAND_HINT = _command_hints(_SUB_HELP)
 
 
 def _relative_cwd(value: str | None) -> str:
@@ -356,12 +378,6 @@ def _subcmd_usage(subcmd: str, msg: str, *, json_mode: bool) -> RpcResponseFrame
     return result
 
 
-def _unknown_command_error(subcmd: str, *, json_mode: bool) -> RpcResponseFrame:
-    if subcmd == "board":
-        return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode)
-    return _usage_hint(f"unknown command {subcmd!r}", _UNKNOWN_COMMAND_HINT, json_mode=json_mode)
-
-
 def _consume_value(tokens: list[str], idx: int, flag: str, subcmd: str, *, json_mode: bool) -> tuple[str | None, int, RpcResponseFrame | None]:
     tok = tokens[idx]
     if "=" in tok:
@@ -395,8 +411,10 @@ class PFCliDispatcher:
         checkpoint_context: Callable[[], Access] = Access,
     ) -> None:
         self.runner = runner
-        self.features = checkpoints or Features()
+        self.features = checkpoints or Features.from_env()
         self.checkpoint_context = checkpoint_context
+        self._top_help, self._sub_help = _command_help(self.features)
+        self._global_hint, self._unknown_hint = _command_hints(self._sub_help)
         # A host-executed validator and a container client may name the same mount differently.
         self.client_workspace_root = client_workspace_root or getattr(runner, "workspace_root", "/")
         self._on_policy_published = on_policy_published
@@ -417,22 +435,12 @@ class PFCliDispatcher:
         return CheckpointQueries(self.store, self.session, self.boundary, self.features, self.checkpoint_context)
 
     def _help(self, target: str = "") -> str:
-        base = "" if target in ("checkpoint", "checkpoints") else _SUB_HELP.get(target, _TOP_HELP)
-        if not (self.features.read or self.features.manual):
-            return base
-        if not target or target == "checkpoints":
-            base += "\n  pf checkpoints [--event manual|delivery] [--limit N] [--cursor N] [--fields LIST] [--json]\n"
-            base += "  Newest first, default 10. Fields: " + ",".join(FIELDS) + ".\n"
-        if self.features.manual and target in ("", "checkpoint"):
-            base += "  pf checkpoint [-m TEXT] [--json]  Save your tracked tree privately.\n"
-        if target in ("", "cat", "diff", "checkpoints", "checkpoint"):
-            base += "  pf cat --at REF PATH | pf diff --from REF --to REF|current [PATH...] [--name-only]\n"
-            base += "  REF: a publication number or visible cp:N.\n"
-            if self.features.read:
-                base += "  cp:tN names a team delivery. cp:prev is the previous confirmed delivery when available.\n"
-        if target in ("", "run") and self.features.execute and self.features.read:
-            base += "  pf run --at cp:prev -- COMMAND  Run on an isolated exact delivery.\n"
-        return base
+        return self._sub_help[target] if target else self._top_help
+
+    def _unknown_command_error(self, subcmd: str, *, json_mode: bool) -> RpcResponseFrame:
+        if subcmd == "board":
+            return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode)
+        return _usage_hint(f"unknown command {subcmd!r}", self._unknown_hint, json_mode=json_mode)
 
     def _queries(self) -> FileQueries:
         return FileQueries(self.store, self.session, self.boundary)
@@ -551,7 +559,7 @@ class PFCliDispatcher:
                 if i + 1 >= len(tokens):
                     return _usage_hint(
                         "--cwd requires a value",
-                        _GLOBAL_FLAGS_HINT,
+                        self._global_hint,
                         json_mode=json_mode,
                     )
                 cwd_override = tokens[i + 1]
@@ -563,7 +571,7 @@ class PFCliDispatcher:
                 eff_json = json_mode or _has_json_flag_before_dd(tokens[i + 1 :])
                 return _usage_hint(
                     f"unknown flag {tok!r}",
-                    _GLOBAL_FLAGS_HINT,
+                    self._global_hint,
                     json_mode=eff_json,
                 )
 
@@ -637,7 +645,7 @@ class PFCliDispatcher:
                     cancel_event=cancel_event,
                 )
             eff_json = json_mode or _has_json_flag_before_dd(rest)
-            return _unknown_command_error(subcmd, json_mode=eff_json)
+            return self._unknown_command_error(subcmd, json_mode=eff_json)
         except (ValueError, FileNotFoundError, OSError, sqlite3.Error) as exc:
             if isinstance(exc, sqlite3.Error) and subcmd not in ("checkpoint", "checkpoints", "cat", "diff", "run"):
                 raise
@@ -702,19 +710,15 @@ class PFCliDispatcher:
         if len(pos) > 1:
             return _usage_hint(
                 "help accepts at most one <command> argument",
-                f"usage: pf help [<command>]; {_UNKNOWN_COMMAND_HINT}",
+                f"usage: pf help [<command>]; {self._unknown_hint}",
                 json_mode=json_mode,
             )
         target = pos[0]
         if target == "help":
             return RpcResponseFrame(exit_code=0, stdout=self._help())
-        if (target == "checkpoints" and (self.features.read or self.features.manual)) or (
-            target == "checkpoint" and self.features.manual
-        ):
+        if target in self._sub_help:
             return RpcResponseFrame(exit_code=0, stdout=self._help(target))
-        if target in _SUB_HELP:
-            return RpcResponseFrame(exit_code=0, stdout=self._help(target))
-        return _unknown_command_error(target, json_mode=json_mode)
+        return self._unknown_command_error(target, json_mode=json_mode)
 
     def _handle_status(
         self,
@@ -726,7 +730,7 @@ class PFCliDispatcher:
         show_all = False
         for tok in rest:
             if tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["status"])
+                return RpcResponseFrame(exit_code=0, stdout=self._sub_help["status"])
             if tok == "--json":
                 json_mode = True
             elif tok == "--all":
@@ -803,7 +807,7 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["publish"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["publish"])
                 if flag == "--json":
                     json_mode = True
                     i += 1
@@ -911,7 +915,7 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["sync"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["sync"])
                 if flag == "--json":
                     json_mode = True
                     i += 1
@@ -1004,7 +1008,7 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["discard"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["discard"])
                 if flag == "--json":
                     json_mode = True
                     i += 1
@@ -1050,7 +1054,7 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["note"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["note"])
                 if flag == "--json":
                     json_mode = True
                     i += 1
@@ -1095,7 +1099,7 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["log"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["log"])
                 if flag == "--json":
                     json_mode = True
                     i += 1
@@ -1157,7 +1161,7 @@ class PFCliDispatcher:
                 continue
             if not end_opts and tok.startswith("-"):
                 if tok in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["show"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["show"])
                 if tok == "--json":
                     json_mode = True
                     continue
@@ -1184,7 +1188,7 @@ class PFCliDispatcher:
     ) -> RpcResponseFrame:
         manual = cmd == "checkpoint"
         if not (self.features.manual or (not manual and self.features.read)):
-            return _unknown_command_error(cmd, json_mode=json_mode)
+            return self._unknown_command_error(cmd, json_mode=json_mode)
         options = {}
         args = iter(rest)
         allowed = {"-m"} if manual else {"--event", "--limit", "--cursor", "--fields"}
@@ -1196,7 +1200,7 @@ class PFCliDispatcher:
             key, sep, value = token.partition("=")
             value = value if sep else next(args, "")
             if key not in allowed or key in options or not value or len(value.encode()) > 1024:
-                return _usage_hint(f"invalid option {key!r}", f"pf {cmd} --help", json_mode=json_mode)
+                return _subcmd_usage(cmd, f"invalid option {key!r}", json_mode=json_mode)
             options[key] = value
         q = self._trees()
         if manual:
@@ -1349,7 +1353,7 @@ class PFCliDispatcher:
                 end_opts = True
                 continue
             if not end_opts and tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["impact"])
+                return RpcResponseFrame(exit_code=0, stdout=self._sub_help["impact"])
             if not end_opts and tok == "--json":
                 json_mode = True
                 continue
@@ -1386,7 +1390,7 @@ class PFCliDispatcher:
                 end_opts = True
                 continue
             if not end_opts and tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["check"])
+                return RpcResponseFrame(exit_code=0, stdout=self._sub_help["check"])
             if not end_opts and tok == "--json":
                 json_mode = True
                 continue

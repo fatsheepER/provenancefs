@@ -1817,7 +1817,9 @@ class MultiWorkerOrchestrator:
                 )
         self._resume_saved_state = saved_state
         if self.config.arm == Arm.PF:
-            self._checkpoint_features = resolve_checkpoint_features(saved_cfg, warnings)
+            self._checkpoint_features = resolve_checkpoint_features(
+                (saved_cfg or {}) if self.config.resume else None, warnings
+            )
 
         seg_info = init_segment_tracking(
             resume=self.config.resume,

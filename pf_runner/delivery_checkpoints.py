@@ -41,10 +41,11 @@ def resolve_checkpoint_features(saved_cfg: dict | None, warnings: list[Integrity
     if not isinstance(saved, dict):
         warnings.append(IntegrityWarning(
             code="workspace_checkpoints_invalid",
-            message="Invalid saved workspace_checkpoints. Using launch defaults with environment overrides.",
+            message="Invalid saved workspace_checkpoints. Keeping features off unless explicitly enabled.",
         ))
-        return Features.from_env()
-    defaults = asdict(Features())
+        saved = {}
+    # Pre-checkpoint runs had no flags. Never upgrade a resumed run to fresh-run defaults.
+    defaults = dict.fromkeys(asdict(Features()), False)
     for key in defaults:
         value = saved.get(key, False)
         if isinstance(value, bool):

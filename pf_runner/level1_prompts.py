@@ -137,21 +137,30 @@ def build_level1_workspace_reference(
     is_single = int(workers_count) <= 1
 
     if resolved == Arm.GIT:
+        history = (
+            "- Inspect: `git status -sb`, `git diff` (unstaged), `git diff --cached` (staged), `git ls-files`.\n"
+            "- History: `git log --oneline [-- <path>]` lists commits. `git show <ref>:<path>` reads a committed file. "
+            "`git rev-parse HEAD` gives the current commit ID.\n"
+            "- Compare: `git diff <ref> -- [paths...]` compares tracked working files with a commit. "
+            "`git diff <ref> <ref> -- [paths...]` compares commits. Add `--name-only` for paths only.\n"
+        )
+        snapshot = (
+            "- Snapshot: `git archive <ref> | tar -x -C <tmp_dir>` extracts a committed tree into an empty directory. "
+            "Run commands there with `(cd <tmp_dir> && <cmd>)`. The archive excludes uncommitted edits.\n"
+        )
         if is_single:
             return (
                 "Workspace Tool Reference (Git)\n"
                 "Your local repository starts at the task seed. Delivery uses your active workspace directly, "
                 "including uncommitted files; committing or pushing is optional.\n\n"
-                "- Inspect: `git status -sb`, `git diff` (unstaged), `git diff --cached` (staged), "
-                "`git diff <ref> -- <path>`.\n"
-                "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`. Compare commits with `git diff <ref> <ref> -- [paths...]`.\n"
+                f"{history}"
                 '- Record: `git add <paths>` stages files. `git commit -m "<message>"` records the index. '
                 "`.gitignore` filters untracked paths.\n"
                 "- Restore: `git restore <paths>` restores working files from the index. "
                 "`git restore --source=HEAD <paths>` restores from HEAD. Neither changes the index.\n"
-                "- Stash: `git stash` sets aside tracked edits; `git stash pop` reapplies them. "
+                "- Stash: `git stash` sets aside tracked edits (`-u` includes untracked files); `git stash pop` reapplies them. "
                 "Remove untracked temporary files with `rm`.\n"
-                "- Snapshot: `git archive <ref> | tar -x -C <tmp_dir>` extracts a commit into an empty directory.\n"
+                f"{snapshot}"
                 "- Git runs through a host bridge. Run it from the workspace. "
                 "Container paths outside the workspace and host remote paths may be unavailable."
             )
@@ -159,17 +168,15 @@ def build_level1_workspace_reference(
             "Workspace Tool Reference (Git)\n"
             "Your worktree is on `worker/<id>`, tracking `origin/main` (the sole shared trunk; "
             "`origin` does not host peers' private branches). Local commits stay private until pushed.\n\n"
-            "- Inspect: `git status -sb`, `git diff` (unstaged), `git diff --cached` (staged), "
-            "`git diff <ref> -- <path>`.\n"
-            "- History: `git log --oneline [-- <path>]`, `git show <ref>:<path>`, `git ls-files`. Compare commits with `git diff <ref> <ref> -- [paths...]`.\n"
+            f"{history}"
             '- Record: `git add <paths>` stages files. `git commit -m "<message>"` records the index. '
             "`.gitignore` filters untracked paths.\n"
             "- Restore: `git restore <paths>` restores working files from the index. "
             "`git restore --source=HEAD <paths>` restores from HEAD. Neither changes the index.\n"
-            "- Stash: `git stash` sets aside tracked edits; `git stash pop` reapplies them "
+            "- Stash: `git stash` sets aside tracked edits (`-u` includes untracked files); `git stash pop` reapplies them "
             "(linked worktrees share `git stash list`; specify `stash@{n}` if needed). "
             "Remove untracked temporary files with `rm`.\n"
-            "- Snapshot: `git archive <ref> | tar -x -C <tmp_dir>` extracts a commit into an empty directory.\n"
+            f"{snapshot}"
             "- Share: `git fetch origin` updates remote refs. `git pull` merges trunk (`git merge` also merges "
             "a fetched ref). `git pull --rebase --autostash` replays commits and reapplies tracked edits. "
             "`git push` publishes to `main`.\n"
@@ -182,37 +189,46 @@ def build_level1_workspace_reference(
 
     # ProvenanceFS (PF) arm
     features = checkpoint_features or Features.from_env()
-    extra = ""
+    trees = "- Trees: PUB = N or pub:N. "
     if features.manual:
-        extra += "pf checkpoint [-m TEXT] saves your tracked workspace privately. "
+        trees += "`pf checkpoint [-m TEXT]` privately saves tracked files including drafts. "
     if features.read or features.manual:
-        extra += "pf checkpoints lists visible trees. Use pf cat --at REF PATH or pf diff --from REF --to current [PATH...]. "
-    if features.read:
-        extra += "cp:prev refers to the previous confirmed delivery when available. "
-        if features.execute:
-            extra += "pf run --at REF -- COMMAND uses an isolated delivery copy. "
-    if extra:
-        extra = "- Workspace trees: " + extra.strip() + "\n"
+        trees += "`pf checkpoints` lists visible refs. "
+        if features.read:
+            trees += "`cp:prev` names the previous confirmed delivery when available. "
+        trees += (
+            "REF = PUB or checkpoint. `pf cat --at REF PATH`, "
+            "`pf diff --from REF --to REF|current [paths...] [--name-only]`. `current` includes drafts."
+        )
+    else:
+        trees += "`pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...] [--name-only]`."
+    inspect = (
+        "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`.\n"
+        "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, "
+        "`pf cat <path@vN>` (raw bytes, check exit status).\n"
+        f"{trees}\n"
+    )
+    verification = (
+        "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
+        "Isolated runs leave drafts and current results unchanged: "
+        "`pf run --at-base -- <cmd>` (baseline), `pf run --at PUB -- <cmd>` (publication)"
+    )
+    if features.execute and features.read:
+        verification += ", `pf run --at cp:prev -- <cmd>` (confirmed deliveries only)"
+    verification += ".\n"
     if is_single:
-        versions = "Published versions" if extra else "Checkpoints"
-        saved = "version" if extra else "checkpoint"
         return (
             "Workspace Tool Reference (PF)\n"
-            "ProvenanceFS starts at the task seed. "
-            "Delivery uses your active workspace directly, including unpublished drafts; publishing is optional. "
-            "PF tracks files, commands and supported tests. "
-            f"{versions} use `path@vN`; local drafts use `path@~N`.\n\n"
-            f"{extra}"
-            "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications (PUB = N or pub:N, literal paths): `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
-            "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
-            f'- Record: `pf publish [paths...] -m "<message>"` saves a local {saved}.\n'
+            "ProvenanceFS starts at the task seed. Delivery uses your active workspace directly, "
+            "including unpublished drafts; publishing is optional. "
+            "Published versions use `path@vN`; local drafts use `path@~N`.\n\n"
+            f"{inspect}"
+            '- Record: `pf publish [paths...] -m "<message>"` saves a local version.\n'
             "- Restore: `pf discard [paths...]` reverts drafts to baseline and records the attempt (`dN`). "
             'Use `-m "<lesson>"` to record context. Remove temporary files with `rm`.\n'
             "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
             "Stale means an upstream input changed; it does not imply failure or block publication.\n"
-            "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
-            "`pf run --at-base -- <cmd>` runs on an isolated baseline "
-            "without changing drafts or refreshing current results.\n"
+            f"{verification}"
             "- Policy: root `pf.toml` configures `[scratch] ignore`, `[derived] include`, and `[tests] include`."
         )
     return (
@@ -222,9 +238,7 @@ def build_level1_workspace_reference(
         "Trunk versions use `path@vN`; private drafts use `path@~N`. "
         "In-flight reminders show metadata about unpublished peer work, never draft contents. "
         "They do not reserve files.\n\n"
-        f"{extra}"
-        "- Inspect: `pf status [--all]`, `pf diff [paths...]`, `pf diff path@vA path@vB`. Publications (PUB = N or pub:N, literal paths): `pf cat --at PUB path`, `pf diff --from PUB --to PUB [paths...]`.\n"
-        "- History: `pf log [path] [--dead-ends]`, `pf show <path@vN|dN|aN>`, `pf cat <path@vN>` (raw bytes, check exit status).\n"
+        f"{inspect}"
         '- Record: `pf publish [paths...] -m "<message>"` merges drafts into trunk. '
         "`pf sync` integrates trunk updates while preserving nonconflicting drafts.\n"
         '- File notes: `pf note <path> "<text>"` attaches a note to the current file version. '
@@ -236,9 +250,7 @@ def build_level1_workspace_reference(
         'An optional `-m "<lesson>"` can notify peers touching the same path. Remove temporary files with `rm`.\n'
         "- Dependencies: `pf impact [paths...]` and `pf check [paths...]` show affected artifacts and checks. "
         "Stale means an upstream input changed; it does not imply failure or block publication.\n"
-        "- Verification: `pf run --check -- <cmd>` tracks a custom check. "
-        "`pf run --at-base -- <cmd>` runs on an isolated baseline "
-        "without changing drafts or refreshing current results.\n"
+        f"{verification}"
         "- Policy: root `pf.toml` configures `[scratch] ignore`, `[derived] include`, and `[tests] include`.\n"
         "- Conflicts: edit conflict markers and retry the operation. `pf sync --theirs <paths>` adopts trunk; "
         "`pf sync --ours <paths>` keeps local output for binary/artifact conflicts (passing path arguments to "

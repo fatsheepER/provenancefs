@@ -30,7 +30,6 @@ def project(tmp_path):
 
         def cli(session="w1", access=None, features=None):
             access = access or Access(first=True)
-            features = features or Features(True, True, True, True)
             return PFCliDispatcher(
                 ValidationRunner(store, session, tmp_path, boundary=view if session == "w1" else None),
                 checkpoints=features,
@@ -93,7 +92,7 @@ def test_checkpoint_manual(project):
         ["cat", "--at", "cp:9", "new.py"]
     )
     assert c.dispatch(["checkpoints", "--event", "delivery"]).stdout == "total: 0\n"
-    assert p.cli(features=Features()).dispatch(["checkpoint"]).exit_code == 2
+    assert p.cli(features=Features(manual=False)).dispatch(["checkpoint"]).exit_code == 2
     assert "no_previous_delivery" in c.dispatch(["cat", "--at", "cp:prev", "new.py"]).stderr
 
 
@@ -442,16 +441,34 @@ def test_checkpoint_feature_prompts(monkeypatch, n):
     for key in ("CAPTURE", "READ", "MANUAL", "EXECUTE"):
         monkeypatch.delenv("PF_CHECKPOINT_" + key, raising=False)
     git, default = prompt(Arm.GIT), prompt()
-    assert "cp:prev" not in default
-    monkeypatch.setenv("PF_CHECKPOINT_CAPTURE", "1")
-    assert prompt() == default
-    monkeypatch.setenv("PF_CHECKPOINT_READ", "1")
-    assert "cp:prev" in prompt() and "pf checkpoint [" not in prompt() and "pf run --at REF" not in prompt()
-    monkeypatch.setenv("PF_CHECKPOINT_MANUAL", "1")
-    monkeypatch.setenv("PF_CHECKPOINT_EXECUTE", "1")
-    assert "pf checkpoint [" in prompt() and "pf run --at REF" in prompt()
+    assert "git archive <ref>" in git and "(cd <tmp_dir> && <cmd>)" in git
+    assert "cp:prev" not in git and "pf checkpoint" not in git
+    assert "cp:prev" in default and "pf checkpoint [" in default and "pf run --at cp:prev" in default
+    assert "confirmed deliveries only" in default
+    assert "pf run --at PUB" in default and "--to REF|current" in default
+    monkeypatch.setenv("PF_CHECKPOINT_EXECUTE", "0")
+    assert "pf run --at cp:prev" not in prompt() and "cp:prev" in prompt()
+    monkeypatch.setenv("PF_CHECKPOINT_MANUAL", "0")
+    assert "pf checkpoint [" not in prompt() and "pf checkpoints" in prompt()
+    monkeypatch.setenv("PF_CHECKPOINT_READ", "0")
+    assert "cp:prev" not in prompt() and "pf checkpoints" not in prompt()
+    assert "pf run --at PUB" in prompt()
     assert prompt(Arm.GIT) == git
     assert build_level1_workspace_reference(Arm.PF, workers_count=n, checkpoint_features=Features()) == default
+
+
+def test_default_checkpoint_cli_help_and_overrides(project, monkeypatch):
+    for key in ("CAPTURE", "READ", "MANUAL", "EXECUTE"):
+        monkeypatch.delenv("PF_CHECKPOINT_" + key, raising=False)
+    cli = project.cli()
+    assert "pf checkpoint [" in cli.dispatch(["--help"]).stdout
+    assert "pf run --at cp:prev" in cli.dispatch(["run", "--help"]).stdout
+    monkeypatch.setenv("PF_CHECKPOINT_READ", "0")
+    private = project.cli()
+    assert "cp:prev" not in private.dispatch(["--help"]).stdout
+    assert private.dispatch(["checkpoint"]).exit_code == 0
+    monkeypatch.setenv("PF_CHECKPOINT_MANUAL", "0")
+    assert "pf checkpoint" not in project.cli().dispatch(["--help"]).stdout
 
 
 def test_resume_checkpoint_invalid_and_legacy_settings(monkeypatch, caplog):
@@ -460,10 +477,12 @@ def test_resume_checkpoint_invalid_and_legacy_settings(monkeypatch, caplog):
     for key in ("CAPTURE", "READ", "MANUAL", "EXECUTE"):
         monkeypatch.delenv("PF_CHECKPOINT_" + key, raising=False)
     warnings = []
-    assert resolve_checkpoint_features({}, warnings) == Features() and not warnings
+    off = Features(False, False, False, False)
+    assert resolve_checkpoint_features(None, warnings) == Features(True, True, True, True)
+    assert resolve_checkpoint_features({}, warnings) == off and not warnings
     monkeypatch.setenv("PF_CHECKPOINT_READ", "invalid-value")
     config = {"workspace_checkpoints": {"capture": "0", "read": True, "execute": 1}}
-    assert resolve_checkpoint_features(config, warnings) == Features(read=True)
+    assert resolve_checkpoint_features(config, warnings) == Features(False, True, False, False)
     assert [w.code for w in warnings] == ["workspace_checkpoints_invalid"] * 2
     assert "PF_CHECKPOINT_READ" in caplog.text and "invalid-value" not in caplog.text
-    assert resolve_checkpoint_features({"workspace_checkpoints": []}, warnings) == Features()
+    assert resolve_checkpoint_features({"workspace_checkpoints": []}, warnings) == off

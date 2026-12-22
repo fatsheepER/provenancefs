@@ -180,8 +180,8 @@ def test_checkpoint_fuse_concurrent_gc(tmp_path, short_sock_dir):
 def test_checkpoint_multistep_live_model_inputs(tmp_path, monkeypatch, count):
     from tests import test_tb4_r3_4_5_multistep_progression as fixture
 
-    for flag in ("CAPTURE", "READ"):
-        monkeypatch.setenv("PF_CHECKPOINT_" + flag, "1")
+    for flag in ("CAPTURE", "READ", "MANUAL", "EXECUTE"):
+        monkeypatch.delenv("PF_CHECKPOINT_" + flag, raising=False)
     original = fixture._tool_call_msg
 
     def scripted(call_id, cmd):
@@ -197,7 +197,8 @@ def test_checkpoint_multistep_live_model_inputs(tmp_path, monkeypatch, count):
     records = fixture._extract_worker_attempt_records(run, members)
     assert set(records) == set(members)
     for attempts in records.values():
-        assert all("cp:prev refers" in row["blob"] for row in attempts)
+        for command in ("pf checkpoint [", "pf checkpoints", "pf run --at cp:prev", "pf run --at PUB"):
+            assert all(command in row["blob"] for row in attempts)
         for value in ("S1_PASS", "S2_FAIL"):
             assert any(f"previous={value}" in row["blob"] for row in attempts)
     with Store(run / "pf-state/store.sqlite3", read_only=True) as store:

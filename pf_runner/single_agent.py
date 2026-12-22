@@ -1663,7 +1663,9 @@ class _SingleAgentRunner:
             )
 
         if self.config.arm == Arm.PF:
-            self._checkpoint_features = resolve_checkpoint_features(saved_cfg, warnings)
+            self._checkpoint_features = resolve_checkpoint_features(
+                (saved_cfg or {}) if self.config.resume else None, warnings
+            )
 
         seg_info = init_segment_tracking(
             resume=self.config.resume,

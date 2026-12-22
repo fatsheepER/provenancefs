@@ -54,10 +54,10 @@ def error(code: str = "checkpoint_unavailable") -> HistoryError:
 
 @dataclass(frozen=True)
 class Features:
-    capture: bool = False
-    read: bool = False
-    manual: bool = False
-    execute: bool = False
+    capture: bool = True
+    read: bool = True
+    manual: bool = True
+    execute: bool = True
 
     @classmethod
     def from_env(cls, defaults: Features | None = None) -> Features:
