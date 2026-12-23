@@ -190,7 +190,9 @@ CREATE TABLE activities(
     trace_overhead_ms INTEGER,
     started_ns INTEGER NOT NULL,
     ended_ns INTEGER,
-    read_evidence TEXT
+    read_evidence TEXT,
+    input_completeness TEXT,
+    workspace_scope TEXT
 );
 CREATE INDEX activities_session ON activities(session_id, started_ns);
 
@@ -294,6 +296,7 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     file_complete INTEGER NOT NULL DEFAULT 0,
     scope TEXT NOT NULL DEFAULT 'case',
     suite_key TEXT,
+    input_completeness TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -501,6 +504,7 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     file_complete INTEGER NOT NULL DEFAULT 0,
     scope TEXT NOT NULL DEFAULT 'case',
     suite_key TEXT,
+    input_completeness TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -1111,6 +1115,8 @@ class Store:
             ("pf_dead_ends", "discarded_versions", "TEXT"),
             ("activities", "trace_overhead_ms", "INTEGER"),
             ("activities", "read_evidence", "TEXT"),
+            ("activities", "input_completeness", "TEXT"),
+            ("activities", "workspace_scope", "TEXT"),
             ("pf_activity_reads", "first_read_ns", "INTEGER"),
             ("pf_activity_writes", "write_done_ns", "INTEGER"),
             ("pf_activity_writes", "exact_causal", "INTEGER"),
@@ -1120,6 +1126,7 @@ class Store:
             ("pf_activity_test_cases", "file_complete", "INTEGER"),
             ("pf_activity_test_cases", "scope", "TEXT NOT NULL DEFAULT 'case'"),
             ("pf_activity_test_cases", "suite_key", "TEXT"),
+            ("pf_activity_test_cases", "input_completeness", "TEXT"),
         ):
             cols = {
                 str(row["name"])
@@ -2032,15 +2039,16 @@ class Store:
                 1 if case.file_complete else 0,
                 case.scope,
                 case.suite_key,
+                case.input_completeness,
             )
             for case in result.cases
         ]
         sql = """
             INSERT INTO pf_activity_test_cases(
                 act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                test_group, test_ended_ns, file_complete, scope, suite_key
+                test_group, test_ended_ns, file_complete, scope, suite_key, input_completeness
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(act_id, nodeid) DO UPDATE SET
                 framework=excluded.framework,
                 status=excluded.status,
@@ -2051,7 +2059,8 @@ class Store:
                 test_ended_ns=excluded.test_ended_ns,
                 file_complete=excluded.file_complete,
                 scope=excluded.scope,
-                suite_key=excluded.suite_key
+                suite_key=excluded.suite_key,
+                input_completeness=excluded.input_completeness
         """
         if self.db.in_transaction:
             self.db.executemany(sql, rows)
@@ -2073,10 +2082,11 @@ class Store:
             fc_select = "file_complete" if "file_complete" in cols else "0 AS file_complete"
             sc_select = "scope" if "scope" in cols else "'case' AS scope"
             sk_select = "suite_key" if "suite_key" in cols else "NULL AS suite_key"
+            ic_select = "input_completeness" if "input_completeness" in cols else "NULL AS input_completeness"
             rows = self.db.execute(
                 f"""
                 SELECT framework, nodeid, status, duration_ms, message_head, file_path,
-                       {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}
+                       {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}, {ic_select}
                 FROM pf_activity_test_cases
                 WHERE act_id = ?
                 ORDER BY rowid ASC
@@ -2101,6 +2111,9 @@ class Store:
                 file_complete=bool(r["file_complete"]),
                 scope=str(r["scope"]) if r["scope"] else "case",
                 suite_key=str(r["suite_key"]) if r["suite_key"] is not None else None,
+                input_completeness=(
+                    str(r["input_completeness"]) if r["input_completeness"] is not None else None
+                ),
             )
             for r in rows
         )

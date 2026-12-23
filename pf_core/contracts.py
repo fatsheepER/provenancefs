@@ -92,6 +92,12 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 # - pf_activity_read_observations(act_id, path, kind, version, first_ts_ns) [TB4-R3-7.7]
 # - activities.read_evidence: `ReadEvidence` value; NULL on rows recorded before TB4-R3-7.7
 #   (those rows used legacy open-implies-read semantics and are never re-tagged).
+# - activities.input_completeness: `InputCompleteness` value (`observed` | `confirmed_empty` |
+#   `partial` | `unobserved`); NULL on rows recorded before TB4-R4-2.1 (never backfilled).
+# - activities.workspace_scope: `WorkspaceScope` value (`in_tree` | `foreign_tree` |
+#   `snapshot_isolated` | `unknown`); NULL on rows recorded before TB4-R4-2.1 (never backfilled).
+# - pf_activity_test_cases.input_completeness: per-test-case `InputCompleteness` value; NULL on
+#   rows recorded before TB4-R4-2.1 (never backfilled).
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -568,6 +574,45 @@ class ReadEvidence(StrEnum):
 
     SYSCALL = "syscall"
     LEGACY_OPEN = "legacy_open"
+
+
+class InputCompleteness(StrEnum):
+    """Four-state input observation completeness for an activity or test unit.
+
+    - `OBSERVED`: >= 1 proven workspace causal read recorded with no truncation, malformed
+      trace lines, `MAP`/`UNPROVEN` read observation, or unseparated compound-command
+      sub-operation pollution.
+    - `CONFIRMED_EMPTY`: Complete untruncated `pf.trace.v3` / `pf.trace.v4` lifecycle
+      (`CMD_START` + `CMD_END`, `malformed_lines == 0`, no `TRUNCATED`, no `MAP`/`UNPROVEN`,
+      `read_evidence == "syscall"`) proving 0 workspace input reads.
+    - `PARTIAL`: Observation present but incomplete — truncated/malformed trace, `MAP`/
+      `UNPROVEN` read observation, uncertain artifact lineage, incomplete trace lifecycle,
+      or unseparated compound shell command whose reads remain at the activity layer.
+    - `UNOBSERVED`: No valid `pf-trace` stream (untraced command, synthetic 0-read
+      observation without trace, or legacy SQLite row with NULL evidence).
+    """
+
+    OBSERVED = "observed"
+    CONFIRMED_EMPTY = "confirmed_empty"
+    PARTIAL = "partial"
+    UNOBSERVED = "unobserved"
+
+
+class WorkspaceScope(StrEnum):
+    """Execution tree scope for an activity or test record.
+
+    - `IN_TREE`: Executed against the session's active workspace tree.
+    - `FOREIGN_TREE`: Executed against an external directory/copy outside the session's
+      active workspace tree.
+    - `SNAPSHOT_ISOLATED`: Executed via isolated snapshot (`pf run --at-base`, `--at PUB`,
+      `--at cp:prev`); never overwrites active-tree conclusions.
+    - `UNKNOWN`: Legacy row or incomplete provenance where tree scope cannot be established.
+    """
+
+    IN_TREE = "in_tree"
+    FOREIGN_TREE = "foreign_tree"
+    SNAPSHOT_ISOLATED = "snapshot_isolated"
+    UNKNOWN = "unknown"
 
 
 class ReadObservationKind(StrEnum):

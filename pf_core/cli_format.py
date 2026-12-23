@@ -1125,6 +1125,15 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
     )
     if act.get("read_evidence") == "legacy_open":
         lines.append("read_evidence: legacy_open (recorded before read-syscall tracing; opens counted as reads)")
+    comp = act.get("input_completeness")
+    ws_scope = act.get("workspace_scope")
+    if comp or (ws_scope and ws_scope != "in_tree"):
+        meta_parts: list[str] = []
+        if comp:
+            meta_parts.append(f"input_completeness={comp}")
+        if ws_scope and ws_scope != "in_tree":
+            meta_parts.append(f"workspace_scope={ws_scope}")
+        lines.append("evidence: " + ", ".join(meta_parts))
     observed = act.get("read_observations") or ()
     if observed:
         _append_section_lines(

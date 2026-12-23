@@ -25,12 +25,22 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from .active_trace import ActiveTraceEntry
+from .activity import (
+    classify_activity_completeness,
+    classify_workspace_scope,
+    resolve_persisted_activity_completeness,
+    resolve_persisted_workspace_scope,
+)
 from .contracts import (
+    PARTIAL_READ_OBSERVATION_KINDS,
     AccessMode,
+    InputCompleteness,
+    ReadEvidence,
     StaleArtifactRecord,
     Tier,
     TraceEventFrame,
     TraceEventKind,
+    WorkspaceScope,
     format_version_handle,
     format_version_tag,
     normalize_relpath,
@@ -46,6 +56,7 @@ from .plugin_api import (
 )
 from .policy import PolicyEngine
 from .read_evidence import normalize_read_evidence
+from .shell_syntax import is_unseparated_compound_command
 from .store import Store, parent_path
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
@@ -488,6 +499,39 @@ class DependentTest:
 
 
 @dataclass(frozen=True, slots=True)
+class UnknownCoverageRecord:
+    """Explicit evidence-gap record for a live target whose causal inputs are unobserved or partial."""
+
+    act_id: str
+    target_kind: str  # "test" | "artifact"
+    target_id: str
+    reason: str  # "unobserved_inputs" | "legacy_missing_evidence" | "unseparated_compound" | "partial_inputs"
+    input_completeness: str
+    framework: str | None = None
+    file_path: str | None = None
+    last_status: TestCaseStatus | None = None
+    workspace_scope: str = str(WorkspaceScope.UNKNOWN)
+
+    def format_compact(self) -> str:
+        status_part = f"{self.last_status}, " if self.last_status is not None else ""
+        return f"{self.target_id} [{status_part}{self.act_id}] ({self.input_completeness}: {self.reason})"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "act_id": self.act_id,
+            "target_kind": self.target_kind,
+            "target_id": self.target_id,
+            "reason": self.reason,
+            "input_completeness": self.input_completeness,
+            "framework": self.framework,
+            "file_path": self.file_path,
+            "last_status": str(self.last_status) if self.last_status is not None else None,
+            "workspace_scope": self.workspace_scope,
+            "compact": self.format_compact(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StalenessReport:
     """Complete non-blocking staleness snapshot for a session."""
 
@@ -495,6 +539,7 @@ class StalenessReport:
     stale_artifacts: tuple[StaleArtifactDetail, ...]
     stale_tests: tuple[StaleTestRecord, ...] = ()
     enclosing_in_flight_act_id: str | None = None
+    unknown_coverage: tuple[UnknownCoverageRecord, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
@@ -509,6 +554,9 @@ class StalenessReport:
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
             "stale_tests": [t.to_dict() for t in self.stale_tests],
         }
+        if self.unknown_coverage:
+            payload["unknown_coverage_count"] = len(self.unknown_coverage)
+            payload["unknown_coverage"] = [u.to_dict() for u in self.unknown_coverage]
         if self.enclosing_in_flight_act_id is not None:
             payload["enclosing_in_flight_act_id"] = self.enclosing_in_flight_act_id
         return payload
@@ -525,6 +573,7 @@ class ImpactReport:
     stale_tests: tuple[StaleTestRecord, ...] = ()
     fresh_tests: tuple[DependentTest, ...] = ()
     enclosing_in_flight_act_id: str | None = None
+    unknown_coverage: tuple[UnknownCoverageRecord, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
@@ -542,6 +591,9 @@ class ImpactReport:
             "fresh_artifacts": [a.to_dict() for a in self.fresh_artifacts],
             "fresh_tests": [t.to_dict() for t in self.fresh_tests],
         }
+        if self.unknown_coverage:
+            payload["unknown_coverage_count"] = len(self.unknown_coverage)
+            payload["unknown_coverage"] = [u.to_dict() for u in self.unknown_coverage]
         if self.enclosing_in_flight_act_id is not None:
             payload["enclosing_in_flight_act_id"] = self.enclosing_in_flight_act_id
         return payload
@@ -607,6 +659,9 @@ class _ActivityInfo:
     test_framework: str | None = None
     test_cases: list[TestCaseOutcome] = field(default_factory=list)
     read_evidence: str | None = None
+    input_completeness: str = str(InputCompleteness.UNOBSERVED)
+    workspace_scope: str = str(WorkspaceScope.UNKNOWN)
+    raw_input_completeness: str | None = None
 
 
 def _producer_read_evidence(act: _ActivityInfo) -> str | None:
@@ -984,6 +1039,16 @@ class StalenessEngine:
                 write_done_ns={art_path: iw.ts_ns},
                 exact_artifact_inputs=in_flight_exact,
                 read_evidence=prior_prod.read_evidence if prior_prod is not None else None,
+                input_completeness=(
+                    prior_prod.input_completeness
+                    if prior_prod is not None
+                    else (
+                        str(InputCompleteness.OBSERVED)
+                        if in_flight_reads
+                        else str(InputCompleteness.UNOBSERVED)
+                    )
+                ),
+                workspace_scope=str(WorkspaceScope.IN_TREE),
             )
 
     def _file_version_tuple_by_id(self, version_id: int) -> tuple[int, int, Tier, bool] | None:
@@ -1727,6 +1792,73 @@ class StalenessEngine:
         )
         started_ns = int(open_row["started_ns"]) if open_row is not None else int(active_trace.started_ns)
 
+        has_partial_overlay = bool(
+            obs.truncated
+            or parsed.malformed_lines > 0
+            or any(kind in PARTIAL_READ_OBSERVATION_KINDS for _, kind, _ in obs.read_observations)
+        )
+        overlay_read_evidence = (
+            str(normalized.read_evidence) if normalized.read_evidence is not None else None
+        )
+        overlay_compound = is_unseparated_compound_command(active_trace.cmd)
+        tagged_overlay_cases: list[TestCaseOutcome] = []
+        for case in parsed_test.cases:
+            if case.test_group is not None and case.test_group in unit_by_group:
+                if has_partial_overlay:
+                    c_comp = InputCompleteness.PARTIAL
+                elif test_inputs.get(case.test_group):
+                    c_comp = InputCompleteness.OBSERVED
+                elif overlay_read_evidence == str(ReadEvidence.SYSCALL):
+                    c_comp = InputCompleteness.CONFIRMED_EMPTY
+                else:
+                    c_comp = InputCompleteness.UNOBSERVED
+            else:
+                if has_partial_overlay or overlay_compound:
+                    c_comp = InputCompleteness.PARTIAL
+                elif combined_reads:
+                    c_comp = InputCompleteness.OBSERVED
+                elif overlay_read_evidence == str(ReadEvidence.SYSCALL):
+                    c_comp = InputCompleteness.CONFIRMED_EMPTY
+                else:
+                    c_comp = InputCompleteness.UNOBSERVED
+            tagged_overlay_cases.append(
+                TestCaseOutcome(
+                    nodeid=case.nodeid,
+                    status=case.status,
+                    duration_ms=case.duration_ms,
+                    message_head=case.message_head,
+                    file_path=case.file_path,
+                    test_group=case.test_group,
+                    test_ended_ns=case.test_ended_ns,
+                    framework=case.framework,
+                    file_complete=case.file_complete,
+                    scope=case.scope,
+                    suite_key=case.suite_key,
+                    input_completeness=str(c_comp),
+                )
+            )
+
+        overlay_unseparated = bool(
+            overlay_compound
+            and any(c.test_group is None or c.test_group not in unit_by_group for c in tagged_overlay_cases)
+        )
+        overlay_completeness = classify_activity_completeness(
+            has_trace_stream=True,
+            has_cmd_start=obs.has_cmd_start,
+            has_cmd_end=True,  # All overlaid units are already-exited terminal units
+            read_evidence=overlay_read_evidence,
+            has_proven_reads=bool(combined_reads or any(test_inputs.values())),
+            has_partial_trace=has_partial_overlay,
+            unseparated_compound=overlay_unseparated,
+        )
+        overlay_scope = classify_workspace_scope(
+            cmd=active_trace.cmd,
+            cwd=active_trace.cwd,
+            workspace_root=active_trace.workspace_root,
+            exec_units=exited_units,
+            has_workspace_io=bool(combined_reads or in_flight_writes),
+        )
+
         activities[active_trace.act_id] = _ActivityInfo(
             act_id=active_trace.act_id,
             session_id=self.session,
@@ -1739,10 +1871,13 @@ class StalenessEngine:
             rowid=rowid,
             reads=combined_reads,
             writes={},
-            read_evidence=str(normalized.read_evidence) if normalized.read_evidence is not None else None,
+            read_evidence=overlay_read_evidence,
+            input_completeness=str(overlay_completeness),
+            workspace_scope=str(overlay_scope),
+            raw_input_completeness=str(overlay_completeness),
             test_inputs=test_inputs,
             test_framework=parsed_test.framework,
-            test_cases=list(parsed_test.cases),
+            test_cases=tagged_overlay_cases,
         )
         return True
 
@@ -1863,10 +1998,12 @@ class StalenessEngine:
                 str(c["name"]) for c in self.store.db.execute("PRAGMA table_info(activities)").fetchall()
             }
             evidence_select = "read_evidence" if "read_evidence" in act_cols else "NULL AS read_evidence"
+            comp_select = "input_completeness" if "input_completeness" in act_cols else "NULL AS input_completeness"
+            scope_select = "workspace_scope" if "workspace_scope" in act_cols else "NULL AS workspace_scope"
             act_rows = self.store.db.execute(
                 f"""
                 SELECT rowid, act_id, session_id, cmd, cwd, exit_code, duration_ms, started_ns, ended_ns,
-                       {evidence_select}
+                       {evidence_select}, {comp_select}, {scope_select}
                 FROM activities
                 WHERE ended_ns IS NOT NULL
                 ORDER BY COALESCE(ended_ns, started_ns) ASC, rowid ASC
@@ -1876,6 +2013,8 @@ class StalenessEngine:
             activities: dict[str, _ActivityInfo] = {}
             for r in act_rows:
                 aid = str(r["act_id"])
+                raw_comp = str(r["input_completeness"]) if r["input_completeness"] is not None else None
+                raw_scope = str(r["workspace_scope"]) if r["workspace_scope"] is not None else None
                 activities[aid] = _ActivityInfo(
                     act_id=aid,
                     session_id=str(r["session_id"]),
@@ -1889,6 +2028,9 @@ class StalenessEngine:
                     reads={},
                     writes={},
                     read_evidence=str(r["read_evidence"]) if r["read_evidence"] is not None else None,
+                    input_completeness=raw_comp or str(InputCompleteness.UNOBSERVED),
+                    workspace_scope=resolve_persisted_workspace_scope(raw_scope),
+                    raw_input_completeness=raw_comp,
                 )
 
             if activities:
@@ -2138,12 +2280,13 @@ class StalenessEngine:
                     fc_select = "file_complete" if "file_complete" in tc_cols else "0 AS file_complete"
                     sc_select = "scope" if "scope" in tc_cols else "'case' AS scope"
                     sk_select = "suite_key" if "suite_key" in tc_cols else "NULL AS suite_key"
+                    ic_select = "input_completeness" if "input_completeness" in tc_cols else "NULL AS input_completeness"
                     for chunk in _iter_chunks(act_ids):
                         placeholders = ",".join("?" for _ in chunk)
                         case_rows = self.store.db.execute(
                             f"""
                             SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                                   {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}
+                                   {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}, {ic_select}
                             FROM pf_activity_test_cases
                             WHERE act_id IN ({placeholders})
                             ORDER BY rowid ASC
@@ -2171,10 +2314,46 @@ class StalenessEngine:
                                         file_complete=bool(cr["file_complete"]),
                                         scope=str(cr["scope"]) if cr["scope"] else "case",
                                         suite_key=str(cr["suite_key"]) if cr["suite_key"] is not None else None,
+                                        input_completeness=(
+                                            str(cr["input_completeness"])
+                                            if cr["input_completeness"] is not None
+                                            else None
+                                        ),
                                     )
                                 )
                 except sqlite3.OperationalError:
                     pass
+
+                # Resolve persisted `input_completeness` on every loaded activity (including legacy NULL rows).
+                partial_obs_acts: set[str] = set()
+                try:
+                    obs_tbl = self.store.db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pf_activity_read_observations'"
+                    ).fetchone()
+                    if obs_tbl is not None:
+                        partial_kinds = tuple(str(k) for k in sorted(PARTIAL_READ_OBSERVATION_KINDS))
+                        kind_ph = ",".join("?" for _ in partial_kinds)
+                        for chunk in _iter_chunks(act_ids):
+                            aid_ph = ",".join("?" for _ in chunk)
+                            for pr in self.store.db.execute(
+                                f"""
+                                SELECT DISTINCT act_id
+                                FROM pf_activity_read_observations
+                                WHERE kind IN ({kind_ph}) AND act_id IN ({aid_ph})
+                                """,
+                                (*partial_kinds, *chunk),
+                            ).fetchall():
+                                partial_obs_acts.add(str(pr["act_id"]))
+                except sqlite3.OperationalError:
+                    pass
+                for aid, info in activities.items():
+                    has_any_reads = bool(info.reads or info.test_inputs or info.exact_artifact_inputs)
+                    info.input_completeness = resolve_persisted_activity_completeness(
+                        info.raw_input_completeness,
+                        info.read_evidence,
+                        has_reads=has_any_reads,
+                        has_partial_observations=(aid in partial_obs_acts),
+                    )
 
             # Record paths observed in this session's own activities as session-known.
             seen_exact_maps: set[int] = set()
@@ -2996,6 +3175,78 @@ class StalenessEngine:
             }
         return latest
 
+    @staticmethod
+    def _resolve_test_case_inputs(
+        act: _ActivityInfo,
+        case: TestCaseOutcome,
+    ) -> tuple[Mapping[str, tuple[int, int, Tier, bool]], bool, str | None, str]:
+        """Resolve `(causal_inputs, is_unknown_or_partial, unknown_reason, completeness)` for `(act, case)`.
+
+        Enforces unified semantics across in-flight overlay, committed stores, reopened stores,
+        and legacy read-only DBs:
+        - `confirmed_empty` test units keep an empty input map and NEVER fall back to `act.reads`.
+        - Unseparated compound commands without per-unit `test_group` isolation keep unrelated
+          reads at the activity layer rather than fabricating direct per-test edges, while
+          surfacing an explicit `unseparated_compound` gap in `unknown_coverage`.
+        - Legacy rows with NULL `read_evidence` and 0 inputs surface as `legacy_missing_evidence`
+          in `unknown_coverage` instead of silently appearing `verified_clean`.
+        """
+        if act.read_evidence is None and not act.reads and not act.test_inputs:
+            eff_comp = str(InputCompleteness.UNOBSERVED)
+        elif case.input_completeness is not None:
+            eff_comp = str(case.input_completeness)
+        else:
+            eff_comp = str(act.input_completeness)
+
+        if case.test_group is not None:
+            if case.test_group in act.test_inputs:
+                group_map = act.test_inputs[case.test_group]
+                if eff_comp == str(InputCompleteness.PARTIAL):
+                    return group_map, True, "partial_inputs", eff_comp
+                return group_map, False, None, eff_comp
+            if case.input_completeness == str(InputCompleteness.CONFIRMED_EMPTY):
+                return {}, False, None, eff_comp
+            if case.input_completeness == str(InputCompleteness.UNOBSERVED):
+                reason = "legacy_missing_evidence" if act.read_evidence is None else "unobserved_inputs"
+                return {}, True, reason, eff_comp
+            if case.input_completeness == str(InputCompleteness.PARTIAL):
+                return {}, True, "partial_inputs", eff_comp
+            # Legacy/manual rows with explicit `test_group` and NULL `case.input_completeness`
+            if act.reads:
+                return act.reads, False, None, eff_comp
+            if eff_comp == str(InputCompleteness.UNOBSERVED):
+                reason = "legacy_missing_evidence" if act.read_evidence is None else "unobserved_inputs"
+                return {}, True, reason, eff_comp
+            return {}, False, None, eff_comp
+
+        # No per-unit test_group isolation
+        if eff_comp == str(InputCompleteness.CONFIRMED_EMPTY):
+            return {}, False, None, eff_comp
+        if eff_comp == str(InputCompleteness.UNOBSERVED):
+            reason = "legacy_missing_evidence" if act.read_evidence is None else "unobserved_inputs"
+            return {}, True, reason, eff_comp
+        if eff_comp == str(InputCompleteness.PARTIAL):
+            is_unseparated_case = is_unseparated_compound_command(act.cmd) and (
+                case.input_completeness == str(InputCompleteness.PARTIAL)
+                or (case.input_completeness is None and act.raw_input_completeness is None)
+            )
+            if is_unseparated_case:
+                # Do NOT fabricate direct per-test edges from unrelated compound-command reads.
+                # Only the test's own proven definition file (if explicitly known and read) is kept.
+                narrow: dict[str, tuple[int, int, Tier, bool]] = {}
+                if case.file_path:
+                    norm_fp = _safe_relpath(case.file_path)
+                    if norm_fp and norm_fp in act.reads:
+                        narrow[norm_fp] = act.reads[norm_fp]
+                return narrow, True, "unseparated_compound", eff_comp
+            if case.input_completeness is None and act.reads:
+                # Legacy/manual row without per-case partial tagging: keep recorded reads.
+                return act.reads, False, None, eff_comp
+            return act.reads, True, "partial_inputs", eff_comp
+        if not act.reads and act.read_evidence is None:
+            return {}, True, "legacy_missing_evidence", str(InputCompleteness.UNOBSERVED)
+        return act.reads, False, None, eff_comp
+
     def _activity_staleness_detail(
         self,
         act: _ActivityInfo,
@@ -3005,11 +3256,16 @@ class StalenessEngine:
         *,
         test_group: str | None = None,
         test_ended_ns: int | None = None,
+        resolved_inputs: Mapping[str, tuple[int, int, Tier, bool]] | None = None,
         version_meta: dict[int, tuple[str | None, int]] | None = None,
         policy: PolicyEngine | None = None,
     ) -> tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]]:
-        group_inputs = act.test_inputs.get(test_group) if test_group is not None else None
-        active_inputs = group_inputs if group_inputs is not None else act.reads
+        if resolved_inputs is not None:
+            group_inputs: Mapping[str, tuple[int, int, Tier, bool]] | None = resolved_inputs
+            active_inputs = resolved_inputs
+        else:
+            group_inputs = act.test_inputs.get(test_group) if test_group is not None else None
+            active_inputs = group_inputs if group_inputs is not None else act.reads
         if not active_inputs:
             return (), (), ()
         eff_version_meta = version_meta if version_meta is not None else {}
@@ -3115,7 +3371,7 @@ class StalenessEngine:
         trunk_dirs: set[str] | None = None,
         policy: PolicyEngine | None = None,
         version_meta: dict[int, tuple[str | None, int]] | None = None,
-    ) -> list[StaleTestRecord]:
+    ) -> tuple[list[StaleTestRecord], list[UnknownCoverageRecord]]:
         trunk_path_set = trunk_paths or set()
         trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
         eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
@@ -3139,12 +3395,31 @@ class StalenessEngine:
 
         latest_cases = self._latest_test_cases(activities, producers, live=live)
         stale_tests: list[StaleTestRecord] = []
+        unknown_coverage: list[UnknownCoverageRecord] = []
         act_cache: dict[
-            tuple[str, str | None],
+            tuple[str, str | None, str | None],
             tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]],
         ] = {}
         for (framework, _nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-            cache_key = (act.act_id, case.test_group)
+            active_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
+            if is_unknown and unknown_reason is not None:
+                unknown_coverage.append(
+                    UnknownCoverageRecord(
+                        act_id=act.act_id,
+                        target_kind="test",
+                        target_id=case.nodeid,
+                        reason=unknown_reason,
+                        input_completeness=eff_comp,
+                        framework=framework,
+                        file_path=case.file_path,
+                        last_status=case.status,
+                        workspace_scope=act.workspace_scope,
+                    )
+                )
+            norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
+            # For unseparated compound commands, active_inputs is narrowed per case.file_path.
+            narrow_key = norm_case_fp if unknown_reason == "unseparated_compound" else None
+            cache_key = (act.act_id, case.test_group, narrow_key)
             if cache_key not in act_cache:
                 act_cache[cache_key] = self._activity_staleness_detail(
                     act,
@@ -3153,13 +3428,11 @@ class StalenessEngine:
                     known_paths=known_paths,
                     test_group=case.test_group,
                     test_ended_ns=case.test_ended_ns,
+                    resolved_inputs=active_inputs,
                     version_meta=eff_version_meta,
                     policy=eff_policy,
                 )
             direct, via, _roots = act_cache[cache_key]
-            norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
-            group_inputs = act.test_inputs.get(case.test_group) if case.test_group is not None else None
-            active_inputs = group_inputs if group_inputs is not None else act.reads
             filtered_direct = tuple(
                 d
                 for d in direct
@@ -3214,7 +3487,8 @@ class StalenessEngine:
                 )
             )
         stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
-        return stale_tests
+        unknown_coverage.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
+        return stale_tests, unknown_coverage
 
     def analyze(
         self,
@@ -3243,7 +3517,7 @@ class StalenessEngine:
             policy=policy,
             version_meta=version_meta,
         )
-        stale_tests = self._compute_stale_tests(
+        stale_tests, unknown_coverage = self._compute_stale_tests(
             live,
             activities,
             producers,
@@ -3262,6 +3536,7 @@ class StalenessEngine:
             stale_artifacts=ordered_artifacts,
             stale_tests=tuple(stale_tests),
             enclosing_in_flight_act_id=enclosing_act_id,
+            unknown_coverage=tuple(unknown_coverage),
         )
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
@@ -3328,7 +3603,7 @@ class StalenessEngine:
             policy=policy,
             version_meta=version_meta,
         )
-        all_stale_tests = self._compute_stale_tests(
+        all_stale_tests, all_unknown_coverage = self._compute_stale_tests(
             live,
             activities,
             producers,
@@ -3353,6 +3628,7 @@ class StalenessEngine:
                 stale_tests=tuple(all_stale_tests),
                 fresh_tests=(),
                 enclosing_in_flight_act_id=enclosing_act_id,
+                unknown_coverage=tuple(all_unknown_coverage),
             )
 
         target_set = set(targets)
@@ -3407,13 +3683,31 @@ class StalenessEngine:
         latest_cases = self._latest_test_cases(activities, producers, live=live)
         impacted_stale_tests: list[StaleTestRecord] = []
         impacted_fresh_tests: list[DependentTest] = []
+        impacted_unknown: list[UnknownCoverageRecord] = []
 
         for (framework, nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-            case_inputs = (
-                act.test_inputs[case.test_group]
-                if case.test_group is not None and case.test_group in act.test_inputs
-                else act.reads
-            )
+            case_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
+            if is_unknown and unknown_reason is not None:
+                norm_fp = _safe_relpath(case.file_path) if case.file_path else None
+                touches_target = (
+                    (norm_fp is not None and norm_fp in closure_paths)
+                    or any(p in closure_paths for p in act.reads)
+                    or unknown_reason in ("unobserved_inputs", "legacy_missing_evidence")
+                )
+                if touches_target:
+                    impacted_unknown.append(
+                        UnknownCoverageRecord(
+                            act_id=act.act_id,
+                            target_kind="test",
+                            target_id=case.nodeid,
+                            reason=unknown_reason,
+                            input_completeness=eff_comp,
+                            framework=framework,
+                            file_path=case.file_path,
+                            last_status=case.status,
+                            workspace_scope=act.workspace_scope,
+                        )
+                    )
             matched_reads = sorted(p for p in case_inputs if p in closure_paths)
             if not matched_reads:
                 continue
@@ -3442,6 +3736,7 @@ class StalenessEngine:
 
         impacted_stale_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
         impacted_stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
+        impacted_unknown.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
 
         return ImpactReport(
             session_id=self.session,
@@ -3451,4 +3746,5 @@ class StalenessEngine:
             stale_tests=tuple(impacted_stale_tests),
             fresh_tests=tuple(impacted_fresh_tests),
             enclosing_in_flight_act_id=enclosing_act_id,
+            unknown_coverage=tuple(impacted_unknown),
         )

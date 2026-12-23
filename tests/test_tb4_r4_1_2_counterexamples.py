@@ -643,13 +643,6 @@ def test_ctl_03b_partial_rerun_and_new_failure_preserve_exact_state(tmp_path: Pa
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-2.1): without per-unit test_inputs, "
-        "unrelated earlier reads in a compound shell command pollute the test case."
-    ),
-)
 def test_ce_04a_compound_command_unrelated_read_does_not_pollute_subcommand_test(
     tmp_path: Path,
 ) -> None:
@@ -687,13 +680,6 @@ def test_ce_04a_compound_command_unrelated_read_does_not_pollute_subcommand_test
         assert eng.analyze().stale_tests == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-2.1): store/activity lacks explicit "
-        "4-state input completeness distinguishing unobserved vs confirmed_empty."
-    ),
-)
 def test_ce_04b_distinguish_unobserved_from_confirmed_empty_inputs(tmp_path: Path) -> None:
     """CE-04b (cross-language): Activity persistence must distinguish unobserved vs confirmed-empty inputs.
 
@@ -1163,13 +1149,6 @@ def test_ce_07a_stale_notice_events_persist_event_id_and_delivery_state_across_r
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-2.1 / TB4-R4-3.1): legacy activity rows "
-        "missing completeness/read_evidence are silently treated as verified-clean instead of unknown."
-    ),
-)
 def test_ce_07b_legacy_row_missing_evidence_reports_unknown_not_verified_clean(
     tmp_path: Path,
 ) -> None:

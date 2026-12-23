@@ -31,7 +31,7 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from .contracts import normalize_relpath
+from .contracts import InputCompleteness, normalize_relpath
 
 if TYPE_CHECKING:
     from .observer import ExecutionUnitSummary
@@ -124,6 +124,7 @@ class TestCaseOutcome:
     file_complete: bool = False
     scope: str = "case"
     suite_key: str | None = None
+    input_completeness: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.nodeid, str) or not self.nodeid.strip():
@@ -139,6 +140,8 @@ class TestCaseOutcome:
         if self.suite_key is not None:
             cleaned_sk = str(self.suite_key).strip()
             object.__setattr__(self, "suite_key", cleaned_sk or None)
+        if self.input_completeness is not None:
+            object.__setattr__(self, "input_completeness", str(InputCompleteness(str(self.input_completeness))))
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -163,6 +166,8 @@ class TestCaseOutcome:
             payload["scope"] = self.scope
         if self.suite_key is not None:
             payload["suite_key"] = self.suite_key
+        if self.input_completeness is not None:
+            payload["input_completeness"] = self.input_completeness
         return payload
 
 
@@ -993,6 +998,7 @@ class PluginRegistry:
                                     file_complete=case.file_complete,
                                     scope=case.scope,
                                     suite_key=case.suite_key,
+                                    input_completeness=case.input_completeness,
                                 )
                                 if tagged.nodeid not in by_nodeid:
                                     order.append(tagged.nodeid)

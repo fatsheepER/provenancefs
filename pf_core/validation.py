@@ -944,6 +944,7 @@ class ValidationRunner:
                 stale_artifacts=imp.stale_artifacts,
                 stale_tests=imp.stale_tests,
                 enclosing_in_flight_act_id=imp.enclosing_in_flight_act_id,
+                unknown_coverage=imp.unknown_coverage,
             )
             target_paths = imp.target_paths
         else:

@@ -32,10 +32,12 @@ from typing import Any
 from pf_core.contracts import (
     CONTAINER_FSOP_BIN,
     CONTAINER_TRACE_BIN,
+    PARTIAL_READ_OBSERVATION_KINDS,
     PF_EXEC_TOKEN_ENV,
     PF_TRACE_SCHEMA_VERSION,
     PF_TRACE_SUPPORTED_SCHEMA_VERSIONS,
     AccessMode,
+    InputCompleteness,
     ReadEvidence,
     TraceEventFrame,
     TraceEventKind,
@@ -271,6 +273,10 @@ class CommandObservation:
     # Workspace-relative paths without an exact read edge: (path, kind, first_ts_ns), where
     # kind is a `ReadObservationKind` (open / eof / error / map / unproven).
     read_observations: tuple[tuple[str, str, int], ...] = ()
+    has_trace_stream: bool = False
+    has_cmd_start: bool = False
+    has_cmd_end: bool = False
+    input_completeness: str | None = None
 
     def __getattribute__(self, name: str) -> Any:
         val = object.__getattribute__(self, name)
@@ -363,6 +369,10 @@ class CommandObservation:
             "read_observations": [
                 {"path": p, "kind": k, "first_ts_ns": ts} for p, k, ts in self.read_observations
             ],
+            "has_trace_stream": self.has_trace_stream,
+            "has_cmd_start": self.has_cmd_start,
+            "has_cmd_end": self.has_cmd_end,
+            "input_completeness": self.input_completeness,
         }
 
 
@@ -2189,6 +2199,8 @@ def summarize_trace(
     duration_ms: int | None = None
     truncated = False
     truncation_reason: str | None = None
+    has_cmd_start = False
+    has_cmd_end = False
 
     read_seen: dict[str, None] = {}
     write_seen: dict[str, None] = {}
@@ -2201,6 +2213,7 @@ def summarize_trace(
             attempt_id = ev.attempt_id
 
         if ev.kind == TraceEventKind.CMD_START:
+            has_cmd_start = True
             if cmd is None:
                 cmd = ev.cmd
             if cwd is None:
@@ -2267,6 +2280,7 @@ def summarize_trace(
             if ev.duration_ms is not None and duration_ms is None:
                 duration_ms = ev.duration_ms
         elif ev.kind == TraceEventKind.CMD_END:
+            has_cmd_end = True
             if root_pid is None:
                 root_pid = ev.pid
             exit_code = ev.exit_code
@@ -2318,6 +2332,25 @@ def summarize_trace(
         for kind, first_ts in kinds.items():
             read_observations.append((scoped_obs, str(kind), int(first_ts)))
     read_observations.sort()
+    has_trace_stream = raw_event_count > 0
+    has_partial_obs = any(kind in PARTIAL_READ_OBSERVATION_KINDS for _, kind, _ in read_observations)
+    has_uncertain = bool(uncertain_artifacts)
+    if not has_trace_stream:
+        obs_completeness = str(InputCompleteness.UNOBSERVED)
+    elif truncated or malformed_lines > 0 or has_partial_obs or has_uncertain:
+        obs_completeness = str(InputCompleteness.PARTIAL)
+    elif read_seen or exec_seen:
+        obs_completeness = (
+            str(InputCompleteness.PARTIAL)
+            if (normalized.read_evidence == ReadEvidence.SYSCALL and has_cmd_start and not has_cmd_end)
+            else str(InputCompleteness.OBSERVED)
+        )
+    elif normalized.read_evidence == ReadEvidence.SYSCALL and has_cmd_start and has_cmd_end:
+        obs_completeness = str(InputCompleteness.CONFIRMED_EMPTY)
+    elif has_cmd_start and not has_cmd_end:
+        obs_completeness = str(InputCompleteness.PARTIAL)
+    else:
+        obs_completeness = str(InputCompleteness.UNOBSERVED)
 
     return CommandObservation(
         attempt_id=attempt_id,
@@ -2347,6 +2380,10 @@ def summarize_trace(
         warnings=(*warnings, *dict.fromkeys(evidence)),
         read_evidence=normalized.read_evidence,
         read_observations=tuple(read_observations),
+        has_trace_stream=has_trace_stream,
+        has_cmd_start=has_cmd_start,
+        has_cmd_end=has_cmd_end,
+        input_completeness=obs_completeness,
     )
 
 

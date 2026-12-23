@@ -48,10 +48,12 @@ from .contracts import (
     RPC_SCHEMA_VERSION,
     STORE_SCHEMA_VERSION,
     DeadEndRecord,
+    InputCompleteness,
     PassiveNoticeKind,
     ReadEvidence,
     ReadObservationKind,
     Tier,
+    WorkspaceScope,
 )
 from .dead_ends import (
     DeadEndDetail,
@@ -108,6 +110,7 @@ from .staleness import (
     StalenessEngine,
     StalenessReport,
     StaleTestRecord,
+    UnknownCoverageRecord,
 )
 from .store import Store
 from .validation import (
@@ -152,6 +155,7 @@ __all__ = [
     "FileQueries",
     "ImpactReport",
     "InFlightPeer",
+    "InputCompleteness",
     "InputDrift",
     "LiveFileNode",
     "LogResult",
@@ -202,10 +206,12 @@ __all__ = [
     "TestParserPlugin",
     "Tier",
     "TrunkLogResult",
+    "UnknownCoverageRecord",
     "ValidationRunner",
     "VersionSnapshot",
     "View",
     "ViewBoundary",
+    "WorkspaceScope",
     "coerce_boundary",
     "compute_symbol_delta",
     "conflict_markers_present",

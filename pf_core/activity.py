@@ -35,11 +35,13 @@ from typing import Any, Protocol, runtime_checkable
 from .contracts import (
     PARTIAL_READ_OBSERVATION_KINDS,
     AccessMode,
+    InputCompleteness,
     ReadEvidence,
     ReadObservationKind,
     Tier,
     TraceEventFrame,
     TraceEventKind,
+    WorkspaceScope,
     format_version_handle,
     normalize_relpath,
     validate_identifier,
@@ -54,11 +56,17 @@ from .observer import (
 )
 from .plugin_api import (
     PluginRegistry,
+    TestCaseOutcome,
     TestParseContext,
     TestParseResult,
     extract_explicit_check_unit_ids,
 )
 from .read_evidence import RW_OPEN_MARKER, normalize_read_evidence
+from .shell_syntax import (
+    extract_cd_target,
+    is_snapshot_isolated_pf_command,
+    is_unseparated_compound_command,
+)
 from .store import Store
 from .timing import mark
 from .view import CommandFreezeResult, View
@@ -390,6 +398,8 @@ class ActivityRecord:
     resolved_read_paths: tuple[str, ...] = ()
     read_evidence: str | None = None
     read_observations: tuple[ActivityReadObservation, ...] = ()
+    input_completeness: str = str(InputCompleteness.UNOBSERVED)
+    workspace_scope: str = str(WorkspaceScope.UNKNOWN)
 
     @property
     def read_handles(self) -> tuple[str, ...]:
@@ -417,6 +427,8 @@ class ActivityRecord:
             "excluded_scratch_paths": list(self.excluded_scratch_paths),
             "resolved_read_paths": list(self.resolved_read_paths),
             "read_evidence": self.read_evidence,
+            "input_completeness": self.input_completeness,
+            "workspace_scope": self.workspace_scope,
             "read_observations": [o.to_dict() for o in self.read_observations],
             "freeze_result": self.freeze_result,
             "truncated": self.truncated,
@@ -424,6 +436,121 @@ class ActivityRecord:
             "test_result": self.test_result.to_dict() if self.test_result is not None else None,
         }
         return payload
+
+
+def classify_activity_completeness(
+    *,
+    has_trace_stream: bool,
+    has_cmd_start: bool,
+    has_cmd_end: bool,
+    read_evidence: str | None,
+    has_proven_reads: bool,
+    has_partial_trace: bool,
+    unseparated_compound: bool,
+) -> InputCompleteness:
+    """Classify an activity's four-state `InputCompleteness` from objective observation facts."""
+    if has_partial_trace or unseparated_compound:
+        return InputCompleteness.PARTIAL
+    if has_proven_reads:
+        if has_trace_stream and read_evidence == str(ReadEvidence.SYSCALL) and has_cmd_start and not has_cmd_end:
+            return InputCompleteness.PARTIAL
+        return InputCompleteness.OBSERVED
+    if (
+        has_trace_stream
+        and read_evidence == str(ReadEvidence.SYSCALL)
+        and has_cmd_start
+        and has_cmd_end
+    ):
+        return InputCompleteness.CONFIRMED_EMPTY
+    if has_trace_stream and has_cmd_start and not has_cmd_end:
+        return InputCompleteness.PARTIAL
+    return InputCompleteness.UNOBSERVED
+
+
+def classify_workspace_scope(
+    *,
+    cmd: str,
+    cwd: str,
+    workspace_root: str | Path | None,
+    exec_units: Sequence[ExecutionUnitSummary],
+    has_workspace_io: bool,
+    explicit_scope: str | None = None,
+) -> WorkspaceScope:
+    """Classify whether an activity ran `in_tree`, `foreign_tree`, or `snapshot_isolated`."""
+    if explicit_scope:
+        try:
+            return WorkspaceScope(str(explicit_scope))
+        except ValueError:
+            pass
+    if is_snapshot_isolated_pf_command(cmd):
+        return WorkspaceScope.SNAPSHOT_ISOLATED
+
+    root_posix = (
+        PurePosixPath(posixpath.normpath(os.fspath(workspace_root)))
+        if workspace_root is not None and os.fspath(workspace_root)
+        else None
+    )
+
+    def _is_outside_root(raw_dir: str) -> bool:
+        norm = posixpath.normpath(raw_dir)
+        if not norm.startswith("/"):
+            return False
+        if root_posix is None:
+            return True
+        cand = PurePosixPath(norm)
+        return cand != root_posix and not cand.is_relative_to(root_posix)
+
+    if exec_units and root_posix is not None:
+        unit_cwds = [u.cwd for u in exec_units if u.cwd]
+        if unit_cwds and all(_is_outside_root(c) for c in unit_cwds) and not has_workspace_io:
+            return WorkspaceScope.FOREIGN_TREE
+        return WorkspaceScope.IN_TREE
+
+    if has_workspace_io:
+        return WorkspaceScope.IN_TREE
+
+    if cwd and cwd.startswith("/") and _is_outside_root(cwd):
+        return WorkspaceScope.FOREIGN_TREE
+
+    cd_target = extract_cd_target(cmd)
+    if cd_target and cd_target.startswith("/") and _is_outside_root(cd_target):
+        return WorkspaceScope.FOREIGN_TREE
+
+    return WorkspaceScope.IN_TREE
+
+
+def resolve_persisted_activity_completeness(
+    raw_completeness: str | None,
+    raw_read_evidence: str | None,
+    *,
+    has_reads: bool,
+    has_partial_observations: bool = False,
+) -> str:
+    """Resolve `InputCompleteness` for a persisted row without backfilling legacy NULLs."""
+    if raw_completeness is not None:
+        if raw_read_evidence is None and not has_reads:
+            return str(InputCompleteness.UNOBSERVED)
+        try:
+            return str(InputCompleteness(str(raw_completeness)))
+        except ValueError:
+            return str(InputCompleteness.UNOBSERVED)
+    if not has_reads:
+        return str(InputCompleteness.UNOBSERVED)
+    if has_partial_observations:
+        return str(InputCompleteness.PARTIAL)
+    if raw_read_evidence is None:
+        return str(InputCompleteness.PARTIAL)
+    return str(InputCompleteness.OBSERVED)
+
+
+def resolve_persisted_workspace_scope(raw_scope: str | None) -> str:
+    """Resolve `WorkspaceScope` for a persisted row; legacy NULL stays `unknown`."""
+    if raw_scope is None:
+        return str(WorkspaceScope.UNKNOWN)
+    try:
+        return str(WorkspaceScope(str(raw_scope)))
+    except ValueError:
+        return str(WorkspaceScope.UNKNOWN)
 
 
 def _normalize_cwd(cwd: str | Path | None) -> str:
@@ -2146,16 +2273,9 @@ class ActivityRecorder:
         )
         parsed_test = None if incomplete else self.plugins.parse_test_activity(parse_ctx)
         test_input_rows: list[tuple[str, str, str, int]] = []
+        test_input_counts_by_group: dict[str, int] = {}
+        unit_by_group = {f"u{u.unit_id}": u for u in exec_units}
         if parsed_test is not None and parsed_test.cases:
-            if resolved_read_targets and not parsed_test.resolved_reads:
-                parsed_test = TestParseResult(
-                    framework=parsed_test.framework,
-                    act_id=parsed_test.act_id,
-                    cases=parsed_test.cases,
-                    resolved_reads=tuple(sorted(resolved_read_targets)),
-                )
-
-            unit_by_group = {f"u{u.unit_id}": u for u in exec_units}
             seen_groups: dict[str, None] = {}
             for case in parsed_test.cases:
                 if case.test_group and case.test_group in unit_by_group:
@@ -2177,6 +2297,7 @@ class ActivityRecorder:
                     for mapped_target in resolved_read_map.get(in_rel, ()):
                         unit_inputs.add(mapped_target)
 
+                group_count = 0
                 for in_rel in sorted(unit_inputs):
                     if in_rel in excluded_scratch or in_rel in pruned_ephemeral or policy.is_untracked(in_rel):
                         continue
@@ -2199,6 +2320,118 @@ class ActivityRecorder:
                         eff_ts = in_ts_list[idx - 1] if idx > 0 else unit_end_ns
                         in_vid = _resolve_in_vid_at_ts(in_rel, eff_ts)
                     test_input_rows.append((scope.act_id, group, in_rel, in_vid))
+                    group_count += 1
+                test_input_counts_by_group[group] = group_count
+
+        has_trace_stream = bool(events) or bool(getattr(observation, "has_trace_stream", False))
+        if events:
+            has_cmd_start = any(ev.kind == TraceEventKind.CMD_START for ev in events)
+            has_cmd_end = any(ev.kind == TraceEventKind.CMD_END for ev in events)
+        else:
+            has_cmd_start = bool(getattr(observation, "has_cmd_start", False))
+            has_cmd_end = bool(getattr(observation, "has_cmd_end", False))
+
+        has_partial_trace = bool(partial) or bool(uncertain_artifacts) or bool(parse_extra.get("cancelled"))
+        compound_cmd = is_unseparated_compound_command(scope.cmd)
+        unseparated_test_compound = bool(
+            compound_cmd
+            and parsed_test is not None
+            and any(case.test_group is None or case.test_group not in unit_by_group for case in parsed_test.cases)
+        )
+        unseparated_artifact_compound = bool(compound_cmd and write_rows and exact_source_obs is None)
+        unseparated_read_compound = bool(compound_cmd and read_rows and not exec_units and exact_source_obs is None)
+        unseparated_compound = (
+            unseparated_test_compound or unseparated_artifact_compound or unseparated_read_compound
+        )
+
+        # Distinguish genuine untraced 0-read synthetic observations from real syscall/legacy traces.
+        if (
+            not has_trace_stream
+            and not read_rows
+            and not test_input_rows
+            and not artifact_group_rows
+            and (
+                observation is None
+                or (
+                    getattr(observation, "event_count", 0) == 0
+                    and not getattr(observation, "has_trace_stream", False)
+                )
+            )
+        ):
+            act_read_evidence = None
+
+        act_completeness = classify_activity_completeness(
+            has_trace_stream=has_trace_stream,
+            has_cmd_start=has_cmd_start,
+            has_cmd_end=has_cmd_end,
+            read_evidence=act_read_evidence,
+            has_proven_reads=bool(read_rows or test_input_rows or artifact_group_rows),
+            has_partial_trace=has_partial_trace,
+            unseparated_compound=unseparated_compound,
+        )
+        act_workspace_scope = classify_workspace_scope(
+            cmd=scope.cmd,
+            cwd=scope.cwd,
+            workspace_root=workspace_root,
+            exec_units=exec_units,
+            has_workspace_io=bool(read_rows or write_rows),
+            explicit_scope=str(parse_extra["workspace_scope"]) if parse_extra.get("workspace_scope") else None,
+        )
+
+        if parsed_test is not None and parsed_test.cases:
+            clean_v3_lifecycle = bool(
+                has_trace_stream
+                and act_read_evidence == str(ReadEvidence.SYSCALL)
+                and has_cmd_start
+                and has_cmd_end
+                and not has_partial_trace
+            )
+            tagged_cases: list[TestCaseOutcome] = []
+            for case in parsed_test.cases:
+                if case.test_group is not None and case.test_group in unit_by_group:
+                    if has_partial_trace:
+                        c_comp = InputCompleteness.PARTIAL
+                    elif test_input_counts_by_group.get(case.test_group, 0) > 0:
+                        c_comp = InputCompleteness.OBSERVED
+                    elif clean_v3_lifecycle:
+                        c_comp = InputCompleteness.CONFIRMED_EMPTY
+                    else:
+                        c_comp = InputCompleteness.UNOBSERVED
+                else:
+                    if has_partial_trace or compound_cmd:
+                        c_comp = InputCompleteness.PARTIAL
+                    elif read_rows:
+                        c_comp = InputCompleteness.OBSERVED
+                    elif act_completeness == InputCompleteness.CONFIRMED_EMPTY:
+                        c_comp = InputCompleteness.CONFIRMED_EMPTY
+                    else:
+                        c_comp = InputCompleteness.UNOBSERVED
+                tagged_cases.append(
+                    TestCaseOutcome(
+                        nodeid=case.nodeid,
+                        status=case.status,
+                        duration_ms=case.duration_ms,
+                        message_head=case.message_head,
+                        file_path=case.file_path,
+                        test_group=case.test_group,
+                        test_ended_ns=case.test_ended_ns,
+                        framework=case.framework,
+                        file_complete=case.file_complete,
+                        scope=case.scope,
+                        suite_key=case.suite_key,
+                        input_completeness=str(c_comp),
+                    )
+                )
+            parsed_test = TestParseResult(
+                framework=parsed_test.framework,
+                act_id=parsed_test.act_id,
+                cases=tuple(tagged_cases),
+                resolved_reads=(
+                    parsed_test.resolved_reads
+                    if parsed_test.resolved_reads
+                    else tuple(sorted(resolved_read_targets))
+                ),
+            )
 
         eff_overhead_ms = max(0, int(trace_overhead_ms)) if trace_overhead_ms is not None else None
         # Persist atomically: ONLY pure SQL writes inside BEGIN IMMEDIATE.
@@ -2207,10 +2440,20 @@ class ActivityRecorder:
             self.store.db.execute(
                 """
                 UPDATE activities
-                SET exit_code = ?, duration_ms = ?, trace_overhead_ms = ?, ended_ns = ?, read_evidence = ?
+                SET exit_code = ?, duration_ms = ?, trace_overhead_ms = ?, ended_ns = ?,
+                    read_evidence = ?, input_completeness = ?, workspace_scope = ?
                 WHERE act_id = ?
                 """,
-                (eff_exit_code, eff_duration_ms, eff_overhead_ms, ended_ns, act_read_evidence, scope.act_id),
+                (
+                    eff_exit_code,
+                    eff_duration_ms,
+                    eff_overhead_ms,
+                    ended_ns,
+                    act_read_evidence,
+                    str(act_completeness),
+                    str(act_workspace_scope),
+                    scope.act_id,
+                ),
             )
             if observation_db_rows:
                 self.store.db.executemany(
@@ -2281,6 +2524,8 @@ class ActivityRecorder:
             resolved_read_paths=tuple(sorted(resolved_read_targets)),
             read_evidence=act_read_evidence,
             read_observations=tuple(observation_refs),
+            input_completeness=str(act_completeness),
+            workspace_scope=str(act_workspace_scope),
         )
 
     @contextmanager
@@ -2386,6 +2631,28 @@ def _row_read_evidence(row: sqlite3.Row, reads: tuple[ActivityFileRef, ...]) -> 
     return str(ReadEvidence.LEGACY_OPEN) if reads else None
 
 
+def _row_input_completeness(
+    row: sqlite3.Row,
+    reads: tuple[ActivityFileRef, ...],
+    read_obs: tuple[ActivityReadObservation, ...],
+) -> str:
+    keys = row.keys()
+    raw_comp = row["input_completeness"] if "input_completeness" in keys else None
+    raw_ev = row["read_evidence"] if "read_evidence" in keys else None
+    return resolve_persisted_activity_completeness(
+        str(raw_comp) if raw_comp is not None else None,
+        str(raw_ev) if raw_ev is not None else None,
+        has_reads=bool(reads),
+        has_partial_observations=any(o.is_partial for o in read_obs),
+    )
+
+
+def _row_workspace_scope(row: sqlite3.Row) -> str:
+    keys = row.keys()
+    raw_scope = row["workspace_scope"] if "workspace_scope" in keys else None
+    return resolve_persisted_workspace_scope(str(raw_scope) if raw_scope is not None else None)
+
+
 def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
     """Load a single persisted `ActivityRecord` with its read/write version edges."""
     with store.read_transaction():
@@ -2410,6 +2677,8 @@ def get_activity(store: Store, act_id: str) -> ActivityRecord | None:
         test_result=test_res,
         read_evidence=_row_read_evidence(row, reads),
         read_observations=read_obs,
+        input_completeness=_row_input_completeness(row, reads, read_obs),
+        workspace_scope=_row_workspace_scope(row),
     )
 
 
@@ -2446,6 +2715,7 @@ def list_activities(
             reads = _load_activity_edges(store, "pf_activity_reads", aid)
             writes = _load_activity_edges(store, "pf_activity_writes", aid)
             test_res = store.get_activity_test_cases(aid)
+            read_obs = _load_read_observations(store, aid)
             result.append(
                 ActivityRecord(
                     act_id=aid,
@@ -2460,7 +2730,9 @@ def list_activities(
                     writes=writes,
                     test_result=test_res,
                     read_evidence=_row_read_evidence(row, reads),
-                    read_observations=_load_read_observations(store, aid),
+                    read_observations=read_obs,
+                    input_completeness=_row_input_completeness(row, reads, read_obs),
+                    workspace_scope=_row_workspace_scope(row),
                 )
             )
     return result
