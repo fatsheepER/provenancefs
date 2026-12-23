@@ -952,14 +952,6 @@ def test_ce_06a_peer_reverification_on_same_trunk_updates_synced_member(tmp_path
         assert StalenessEngine(store, "w1").analyze().stale_tests == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-4.2): in-flight dedupe key "
-        "`f'{peer.session_id}:{peer.path}'` has no edit-cycle generation, so after peer "
-        "publishes and starts a new draft cycle, in-flight notices are silenced forever."
-    ),
-)
 def test_ce_06b_in_flight_rearms_after_peer_publishes_and_edits_again(tmp_path: Path) -> None:
     """CE-06b (Case D `in-flight` lifecycle): In-flight awareness must re-arm on a new edit cycle after publish.
 

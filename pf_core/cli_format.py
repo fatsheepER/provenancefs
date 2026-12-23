@@ -459,7 +459,9 @@ def format_status_text(
             syms = item.get("symbols") or []
             sym_part = f" ({', '.join(syms[:4])})" if syms else ""
             disp_path = format_display_path(item.get("path"), max_len=path_limit)
-            return f"{item.get('author_label')} {item.get('action')} {disp_path}{sym_part} [unpublished]"
+            ck = item.get("collision_kind")
+            tag = f"[{ck}; unpublished]" if ck else "[unpublished]"
+            return f"{item.get('author_label')} {item.get('action')} {disp_path}{sym_part} {tag}"
 
         tier_a = [item for item in in_flight if item.get("tier", "A") != "B"]
         tier_b = [item for item in in_flight if item.get("tier", "A") == "B"]
