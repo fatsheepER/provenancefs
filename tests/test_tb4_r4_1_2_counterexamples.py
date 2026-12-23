@@ -897,13 +897,6 @@ def test_ctl_05b_rerun_then_new_drift_retriggers_stale(tmp_path: Path) -> None:
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-3.3): _latest_test_cases ignores "
-        "shareable peer test runs on the exact same synced trunk publication."
-    ),
-)
 def test_ce_06a_peer_reverification_on_same_trunk_updates_synced_member(tmp_path: Path) -> None:
     """CE-06a (peer re-verification): Shareable peer pass on identical trunk version should satisfy synced member.
 

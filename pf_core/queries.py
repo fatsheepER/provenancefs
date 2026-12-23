@@ -35,8 +35,11 @@ from typing import Any
 
 from .activity import get_activity
 from .contracts import (
+    DefinitionResolution,
+    InputCompleteness,
     PassiveNoticeKind,
     Tier,
+    WorkspaceScope,
     format_version_handle,
     validate_identifier,
 )
@@ -48,6 +51,7 @@ from .dead_ends import (
     list_dead_ends,
 )
 from .history import HistoricalContent, HistoryError, published_row, read_content, require_publication
+from .plugin_api import TestCaseStatus
 from .policy import REPO_POLICY_RELPATH, PolicyEngine
 from .publication import normalize_workspace_path
 from .reconcile import lineage, short_session_label
@@ -1064,8 +1068,102 @@ class FileQueries:
             include_dead_ends=dead_ends,
         )
 
+    def _is_shareable_peer_test_activity_in_tx(self, act: Any) -> bool:
+        """Return True iff peer activity `act` is a trunk-only, observed, in-tree passing test
+        whose reads, writes, and observations contain zero unpublished private state relative to `self.session`."""
+        if act.ended_ns is None:
+            return False
+        if act.workspace_scope != str(WorkspaceScope.IN_TREE):
+            return False
+        if act.input_completeness != str(InputCompleteness.OBSERVED):
+            return False
+        test_res = getattr(act, "test_result", None)
+        if test_res is None or not test_res.cases:
+            return False
+
+        has_shareable_pass = False
+        for case in test_res.cases:
+            if case.status != TestCaseStatus.PASS:
+                continue
+            c_scope = case.workspace_scope or act.workspace_scope
+            c_comp = case.input_completeness or act.input_completeness
+            if c_scope != str(WorkspaceScope.IN_TREE) or c_comp != str(InputCompleteness.OBSERVED):
+                continue
+            if case.scope == "suite":
+                if case.suite_key and case.file_complete:
+                    has_shareable_pass = True
+                    break
+            elif case.file_path is not None and case.definition_resolution != str(DefinitionResolution.UNKNOWN):
+                has_shareable_pass = True
+                break
+        if not has_shareable_pass:
+            return False
+
+        sess = self.store.session(self.session)
+        viewer_max_pub = max(int(sess["basis"]), int(sess["dispatch"]))
+        policy = self.store.resolve_policy(self.session)
+
+        def _is_published_in_view(version_id: int) -> bool:
+            if version_id <= 0:
+                return False
+            hit = self.db.execute(
+                "SELECT 1 FROM history WHERE version = ? AND publication <= ? LIMIT 1",
+                (int(version_id), viewer_max_pub),
+            ).fetchone()
+            return hit is not None
+
+        non_shared_read_count = 0
+        for ref in act.reads:
+            if policy.is_shared(ref.path):
+                continue
+            non_shared_read_count += 1
+            if not _is_published_in_view(int(ref.version_id)):
+                return False
+
+        try:
+            ti_rows = self.db.execute(
+                "SELECT input_path, input_version FROM pf_test_inputs WHERE act_id = ?",
+                (act.act_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            ti_rows = ()
+        for tir in ti_rows:
+            in_path = str(tir["input_path"])
+            if policy.is_shared(in_path):
+                continue
+            non_shared_read_count += 1
+            if not _is_published_in_view(int(tir["input_version"])):
+                return False
+
+        if non_shared_read_count == 0:
+            return False
+
+        for ref in act.writes:
+            if policy.is_shared(ref.path):
+                continue
+            if not _is_published_in_view(int(ref.version_id)):
+                return False
+
+        for obs in getattr(act, "read_observations", ()) or ():
+            if policy.is_shared(obs.path):
+                continue
+            pub_path_hit = self.db.execute(
+                """
+                SELECT 1
+                FROM history h
+                JOIN versions v ON v.id = h.version
+                WHERE h.path = ? AND h.publication <= ? AND v.mode != 0
+                LIMIT 1
+                """,
+                (obs.path, viewer_max_pub),
+            ).fetchone()
+            if pub_path_hit is None:
+                return False
+
+        return True
+
     def _is_activity_visible_in_tx(self, act: Any) -> bool:
-        """Enforce cross-session isolation for `pf show aN` (own or trunk-published write)."""
+        """Enforce cross-session isolation for `pf show aN` (own, trunk-published write, or shareable trunk test)."""
         if act.session_id == self.session:
             return True
         row = self.db.execute(
@@ -1080,7 +1178,9 @@ class FileQueries:
             """,
             (act.act_id,),
         ).fetchone()
-        return row is not None
+        if row is not None:
+            return True
+        return self._is_shareable_peer_test_activity_in_tx(act)
 
     def show(self, handle: str, *, cwd: str = ".") -> tuple[str, Any]:
         """Inspect `dN` (dead-end author note and private diff), `aN` (activity), or `path@vN` / `path@~N`."""

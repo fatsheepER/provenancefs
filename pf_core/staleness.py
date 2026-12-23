@@ -59,6 +59,7 @@ from .plugin_api import (
 )
 from .policy import PolicyEngine
 from .read_evidence import normalize_read_evidence
+from .reconcile import short_session_label
 from .shell_syntax import is_unseparated_compound_command
 from .store import Store, parent_path
 
@@ -410,6 +411,7 @@ class TestEvidenceRef:
     definition_resolution: str | None = None
     file_path: str | None = None
     message_head: str | None = None
+    session_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -418,6 +420,8 @@ class TestEvidenceRef:
             "workspace_scope": self.workspace_scope,
             "input_completeness": self.input_completeness,
         }
+        if self.session_id is not None:
+            payload["session_id"] = self.session_id
         if self.definition_resolution is not None:
             payload["definition_resolution"] = self.definition_resolution
         if self.file_path is not None:
@@ -595,10 +599,19 @@ class DependentTest:
     definition_resolution: str | None = None
     latest_attempt: TestEvidenceRef | None = None
     last_trusted_evidence: TestEvidenceRef | None = None
+    session_id: str | None = None
+    author_label: str | None = None
+    peer_verified: bool = False
 
     def format_compact(self) -> str:
-        tail = f" - {self.message_head}" if self.message_head and self.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR) else ""
-        return f"{self.nodeid} [{self.status}, {self.act_id}]{tail}"
+        tail = (
+            f" - {self.message_head}"
+            if self.message_head and self.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR)
+            else ""
+        )
+        peer_label = self.author_label or self.session_id
+        peer_tag = f", peer {peer_label}" if self.peer_verified and peer_label else ""
+        return f"{self.nodeid} [{self.status}, {self.act_id}{peer_tag}]{tail}"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -611,6 +624,12 @@ class DependentTest:
             "via_paths": list(self.via_paths),
             "compact": self.format_compact(),
         }
+        if self.session_id is not None:
+            payload["session_id"] = self.session_id
+        if self.peer_verified:
+            payload["peer_verified"] = True
+            if self.author_label is not None:
+                payload["author_label"] = self.author_label
         if self.definition_resolution is not None:
             payload["definition_resolution"] = self.definition_resolution
         if self.latest_attempt is not None:
@@ -1021,6 +1040,10 @@ class _GraphState:
     max_pub: int
     merge_parents: dict[int, list[int]]
     version_previous: dict[int, int | None]
+    session_draft_paths: set[str] = field(default_factory=set)
+    session_conflict_paths: set[str] = field(default_factory=set)
+    session_labels: dict[str, str] = field(default_factory=dict)
+    peer_unpublished_obs_acts: set[str] = field(default_factory=set)
 
 
 def _producer_read_evidence(act: _ActivityInfo) -> str | None:
@@ -2368,6 +2391,7 @@ class StalenessEngine:
                     merge_parents.setdefault(int(mpr["version"]), []).append(int(mpr["parent"]))
             except sqlite3.OperationalError:
                 pass
+            published_paths_at_max_pub: set[str] = set()
             for hr in self.store.db.execute(
                 """
                 SELECT DISTINCT h.path
@@ -2377,7 +2401,9 @@ class StalenessEngine:
                 """,
                 (max_pub,),
             ).fetchall():
-                known_paths.add(str(hr["path"]))
+                h_rel = str(hr["path"])
+                known_paths.add(h_rel)
+                published_paths_at_max_pub.add(h_rel)
             for thr in self.store.db.execute(
                 """
                 WITH latest_h AS (
@@ -2402,11 +2428,27 @@ class StalenessEngine:
                 while anc and anc != "/":
                     trunk_dirs.add(anc)
                     anc = parent_path(anc)
+            session_draft_paths: set[str] = set(self.pending.keys())
             for cr in self.store.db.execute(
                 "SELECT DISTINCT path FROM changes WHERE session = ?",
                 (self.session,),
             ).fetchall():
-                known_paths.add(str(cr["path"]))
+                c_rel = str(cr["path"])
+                known_paths.add(c_rel)
+                session_draft_paths.add(c_rel)
+            session_conflict_paths: set[str] = set()
+            try:
+                for pcr in self.store.db.execute(
+                    "SELECT DISTINCT path FROM pf_conflicts WHERE session = ?",
+                    (self.session,),
+                ).fetchall():
+                    session_conflict_paths.add(str(pcr["path"]))
+            except sqlite3.OperationalError:
+                pass
+            session_labels: dict[str, str] = {}
+            for sr in self.store.db.execute("SELECT id, worker_id FROM sessions").fetchall():
+                sid = str(sr["id"])
+                session_labels[sid] = short_session_label(sid, sr["worker_id"])
             for er in self.store.db.execute(
                 "SELECT DISTINCT path FROM events WHERE session = ?",
                 (self.session,),
@@ -2820,6 +2862,36 @@ class StalenessEngine:
             #    workspace before breaking ties by own-session priority, exact version_id match,
             #    and recency.
             policy = self.store.resolve_policy(self.session)
+            peer_unpublished_obs_acts: set[str] = set()
+            peer_candidate_test_aids = [
+                aid
+                for aid, info in activities.items()
+                if info.session_id != self.session
+                and info.test_cases
+                and info.workspace_scope == str(WorkspaceScope.IN_TREE)
+                and info.input_completeness == str(InputCompleteness.OBSERVED)
+            ]
+            if peer_candidate_test_aids:
+                try:
+                    obs_tbl = self.store.db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pf_activity_read_observations'"
+                    ).fetchone()
+                    if obs_tbl is not None:
+                        for chunk in _iter_chunks(peer_candidate_test_aids):
+                            aid_ph = ",".join("?" for _ in chunk)
+                            for orow in self.store.db.execute(
+                                f"""
+                                SELECT DISTINCT act_id, path
+                                FROM pf_activity_read_observations
+                                WHERE act_id IN ({aid_ph})
+                                """,
+                                chunk,
+                            ).fetchall():
+                                obs_path = str(orow["path"])
+                                if not policy.is_shared(obs_path) and obs_path not in published_paths_at_max_pub:
+                                    peer_unpublished_obs_acts.add(str(orow["act_id"]))
+                except sqlite3.OperationalError:
+                    pass
             producers: dict[str, _ActivityInfo] = {}
             latest_prior_producer_by_path: dict[str, _ActivityInfo] = {}
             producer_candidates: dict[str, list[tuple[_ActivityInfo, int]]] = {}
@@ -2923,6 +2995,10 @@ class StalenessEngine:
             max_pub=max_pub,
             merge_parents=merge_parents,
             version_previous=version_previous,
+            session_draft_paths=session_draft_paths,
+            session_conflict_paths=session_conflict_paths,
+            session_labels=session_labels,
+            peer_unpublished_obs_acts=peer_unpublished_obs_acts,
         )
 
     def _load_graph_state(
@@ -3967,6 +4043,7 @@ class StalenessEngine:
             definition_resolution=eff_def,
             file_path=case.file_path,
             message_head=case.message_head,
+            session_id=act.session_id,
         )
 
     @staticmethod
@@ -4031,22 +4108,160 @@ class StalenessEngine:
             return bool(case_direct or case_via)
         return True
 
+    def _is_peer_case_shareable(
+        self,
+        act: _ActivityInfo,
+        case: TestCaseOutcome,
+        peer_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+        peer_is_unknown: bool,
+        peer_comp: str,
+        ctx: _GraphState,
+        stale_artifacts: dict[str, StaleArtifactDetail],
+        roots_cache: dict[int, frozenset[int]],
+    ) -> bool:
+        """Enforce the 5-condition peer re-verification sharing gate and zero-leakage boundary.
+
+        A peer's passing test case `R_peer` may update `self.session`'s conclusion ONLY when:
+          1. All non-shared causal inputs (and all reads/writes/observations of `act`) are
+             published trunk versions at `publication <= ctx.max_pub` (zero unpublished drafts).
+          2. Target identity and scope are verifiable (no unknown-definition case-level runs;
+             suite-level runs require `suite_key` and `file_complete=True`).
+          3. Every non-shared input in `peer_inputs` exists in `ctx.live`, has NO local draft or
+             conflict in `self.session`, is content+exec equivalent to `R_peer`'s read version,
+             and is not itself a stale artifact in `self.session`.
+          4. Evidence is complete and trustworthy (`ended_ns is not None`, `in_tree`, `observed`,
+             `status == PASS`, non-empty non-shared inputs, same live incarnation).
+          5. Zero private leakage: unpublished peer paths, directories, or bytes never enter.
+        """
+        if act.session_id == self.session:
+            return False
+        # Condition 4: complete, in-tree, observed, passing activity.
+        if act.ended_ns is None or case.status != TestCaseStatus.PASS:
+            return False
+        if act.act_id in ctx.peer_unpublished_obs_acts:
+            return False
+        eff_scope = case.workspace_scope or act.workspace_scope
+        if eff_scope != str(WorkspaceScope.IN_TREE) or act.workspace_scope != str(WorkspaceScope.IN_TREE):
+            return False
+        if peer_is_unknown or peer_comp != str(InputCompleteness.OBSERVED):
+            return False
+        if act.input_completeness != str(InputCompleteness.OBSERVED):
+            return False
+
+        # Condition 2 (definition & scope certifiability: unknown never turns into pass).
+        scope = self._effective_case_scope(case)
+        fp = self._case_fp(case)
+        if scope == "suite":
+            if not case.suite_key or not case.file_complete:
+                return False
+        else:
+            if fp is None or case.file_path is None:
+                return False
+            if case.definition_resolution == str(DefinitionResolution.UNKNOWN):
+                return False
+            fp_live = ctx.live.get(fp)
+            if (
+                fp_live is None
+                or fp_live.is_draft
+                or fp in ctx.session_draft_paths
+                or fp in ctx.session_conflict_paths
+            ):
+                return False
+            if fp not in ctx.trunk_paths and fp not in peer_inputs:
+                return False
+
+        non_shared_inputs = [
+            (in_path, entry)
+            for in_path, entry in peer_inputs.items()
+            if not ctx.policy.is_shared(in_path)
+        ]
+        if not non_shared_inputs:
+            return False
+
+        # Condition 1: every non-shared read, write, and case input of `act` is published <= max_pub.
+        for _in_path, (read_vid, _, _, _) in non_shared_inputs:
+            min_pub = ctx.published_min_pub.get(read_vid)
+            if read_vid <= 0 or min_pub is None or min_pub > ctx.max_pub:
+                return False
+        for r_path, (r_vid, _, _, _) in act.reads.items():
+            if ctx.policy.is_shared(r_path):
+                continue
+            min_pub = ctx.published_min_pub.get(r_vid)
+            if r_vid <= 0 or min_pub is None or min_pub > ctx.max_pub:
+                return False
+        for w_path, (w_vid, _, _, _) in act.writes.items():
+            if ctx.policy.is_shared(w_path):
+                continue
+            min_pub = ctx.published_min_pub.get(w_vid)
+            if w_vid <= 0 or min_pub is None or min_pub > ctx.max_pub:
+                return False
+
+        # Condition 3: 100% live content+exec equivalence in `self.session` with zero local drafts/conflicts.
+        for in_path, (read_vid, _, _, _) in non_shared_inputs:
+            live_node = ctx.live.get(in_path)
+            if live_node is None:
+                return False
+            if (
+                live_node.is_draft
+                or in_path in ctx.session_draft_paths
+                or in_path in ctx.session_conflict_paths
+            ):
+                return False
+            if not self._is_content_and_exec_equivalent(live_node, read_vid, ctx.version_meta):
+                return False
+            if in_path in stale_artifacts:
+                return False
+
+        # Liveness & same-incarnation guard on the test definition file (if known).
+        return self._is_case_live_and_same_incarnation(act, case, peer_inputs, ctx, roots_cache)
+
+    def _has_uncovered_local_inputs(
+        self,
+        old_act: _ActivityInfo,
+        old_case: TestCaseOutcome,
+        old_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+        peer_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+        ctx: _GraphState,
+        stale_artifacts: Mapping[str, StaleArtifactDetail],
+    ) -> bool:
+        """Return True iff `old_inputs` contains any live local-draft, conflicted, non-trunk,
+        or locally-stale artifact path not in `peer_inputs` (excluding sibling test files)."""
+        siblings = self._sibling_case_files(old_act, old_case)
+        for p in old_inputs:
+            if ctx.policy.is_shared(p) or p in peer_inputs or p in siblings:
+                continue
+            live_node = ctx.live.get(p)
+            if live_node is None:
+                continue
+            if (
+                live_node.is_draft
+                or p in ctx.session_draft_paths
+                or p in ctx.session_conflict_paths
+                or p not in ctx.trunk_paths
+                or p in stale_artifacts
+            ):
+                return True
+        return False
+
     def _resolve_test_targets(
         self,
         ctx: _GraphState,
         stale_artifacts: dict[str, StaleArtifactDetail],
     ) -> dict[tuple[str, str], _TargetTestState]:
-        """Resolve each live active-tree `(framework, nodeid)` target under the 4-factor superseding gate."""
+        """Resolve each live active-tree `(framework, nodeid)` target under the 4-factor superseding gate
+        and 5-condition peer re-verification sharing gate.
+
+        Phase 1 resolves `self.session`'s own activities strictly in chronological order.
+        Phase 2 applies qualifying shareable peer `PASS` runs (all inputs published <= max_pub,
+        100% equivalent to `self.session`'s live view with zero local drafts/conflicts) without
+        ever overwriting `self.session`'s own non-drifted results or leaking private peer state.
+        """
         activities = ctx.activities
-        producers = ctx.producers
         live = ctx.live
         roots_cache: dict[int, frozenset[int]] = {}
 
-        relevant_act_ids: set[str] = {a.act_id for a in activities.values() if a.session_id == self.session}
-        relevant_act_ids.update(p.act_id for p in producers.values() if p.act_id in activities)
-        targets: dict[tuple[str, str], _TargetTestState] = {}
-        ordered = sorted(
-            (activities[aid] for aid in relevant_act_ids if activities[aid].test_cases),
+        own_ordered = sorted(
+            (a for a in activities.values() if a.session_id == self.session and a.test_cases),
             key=lambda a: (
                 a.ended_ns
                 if a.ended_ns is not None
@@ -4054,10 +4269,10 @@ class StalenessEngine:
                     (c.test_ended_ns for c in a.test_cases if c.test_ended_ns is not None),
                     default=a.started_ns,
                 ),
-                1 if a.session_id == self.session else 0,
                 a.rowid,
             ),
         )
+        targets: dict[tuple[str, str], _TargetTestState] = {}
 
         def _case_inputs_set(a: _ActivityInfo, c: TestCaseOutcome) -> set[str]:
             m, _, _, _ = self._resolve_test_case_inputs(a, c)
@@ -4123,7 +4338,7 @@ class StalenessEngine:
                 new_inputs,
             )
 
-        for act in ordered:
+        for act in own_ordered:
             grouped: dict[str | None, list[TestCaseOutcome]] = {}
             group_order: dict[str | None, int] = {}
             for idx, case in enumerate(act.test_cases):
@@ -4422,15 +4637,240 @@ class StalenessEngine:
                         last_trusted_case=case if is_trusted_pass else prev_trusted_case,
                     )
 
-        # Gate 2: Post-superseding liveness & same-incarnation filter.
-        live_targets: dict[tuple[str, str], _TargetTestState] = {}
+        # Gate 2 (after Phase 1): retain only live same-incarnation own targets before Phase 2.
+        own_live_targets: dict[tuple[str, str], _TargetTestState] = {}
         for key, state in targets.items():
             gov_inputs, _, _, _ = self._resolve_test_case_inputs(state.governing_act, state.governing_case)
             if self._is_case_live_and_same_incarnation(
                 state.governing_act, state.governing_case, gov_inputs, ctx, roots_cache
             ):
-                live_targets[key] = state
-        return live_targets
+                own_live_targets[key] = state
+        targets = own_live_targets
+
+        # Phase 2: Qualifying shareable peer PASS activities (strictly gated by the 5 sharing conditions).
+        peer_ordered = sorted(
+            (
+                a
+                for a in activities.values()
+                if a.session_id != self.session
+                and a.ended_ns is not None
+                and a.test_cases
+                and a.workspace_scope == str(WorkspaceScope.IN_TREE)
+                and a.input_completeness == str(InputCompleteness.OBSERVED)
+            ),
+            key=lambda a: (a.ended_ns or a.started_ns, a.rowid),
+        )
+
+        def _can_peer_replace_or_prune_state(
+            old_state: _TargetTestState,
+            peer_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+            *,
+            require_file_in_inputs: bool = False,
+            allow_unknown_case_prune: bool = False,
+        ) -> bool:
+            if old_state.governing_act.session_id != self.session:
+                return True
+            old_act = old_state.governing_act
+            old_case = old_state.governing_case
+            old_inputs, old_unknown, _, _ = self._resolve_test_case_inputs(old_act, old_case)
+            old_fp = self._case_fp(old_case)
+            old_scope = self._effective_case_scope(old_case)
+            if require_file_in_inputs and old_fp is not None and old_fp not in peer_inputs:
+                return False
+            if not allow_unknown_case_prune and old_scope == "case" and old_fp is None:
+                return False
+            if self._has_uncovered_local_inputs(
+                old_act, old_case, old_inputs, peer_inputs, ctx, stale_artifacts
+            ):
+                return False
+            old_drifted = self._case_has_effective_drift(old_act, old_case, old_inputs, ctx, stale_artifacts)
+            # Never overwrite `self.session`'s own non-drifted FAIL/ERROR or verified clean PASS.
+            return bool(
+                old_drifted
+                or (
+                    old_state.failed_override_act is None
+                    and old_case.status not in (TestCaseStatus.FAIL, TestCaseStatus.ERROR)
+                    and not (old_case.status == TestCaseStatus.PASS and not old_unknown)
+                )
+            )
+
+        for act in peer_ordered:
+            grouped_peer: dict[str | None, list[TestCaseOutcome]] = {}
+            group_order_peer: dict[str | None, int] = {}
+            for idx, case in enumerate(act.test_cases):
+                if case.test_group not in grouped_peer:
+                    grouped_peer[case.test_group] = []
+                    group_order_peer[case.test_group] = idx
+                grouped_peer[case.test_group].append(case)
+
+            ordered_peer_groups = sorted(
+                grouped_peer.items(),
+                key=lambda kv: (
+                    max((c.test_ended_ns for c in kv[1] if c.test_ended_ns is not None), default=act.started_ns),
+                    group_order_peer[kv[0]],
+                ),
+            )
+            for tg, group_cases in ordered_peer_groups:
+                group_in_map = (
+                    act.test_inputs.get(tg)
+                    if tg is not None and tg in act.test_inputs
+                    else act.reads
+                )
+                current_group_inputs: set[str] = set(group_in_map)
+                for gc in group_cases:
+                    if gc.file_path:
+                        current_group_inputs.add(_safe_relpath(gc.file_path) or gc.file_path)
+
+                for case in group_cases:
+                    peer_inputs, peer_is_unknown, _, peer_comp = self._resolve_test_case_inputs(act, case)
+                    if not self._is_peer_case_shareable(
+                        act,
+                        case,
+                        peer_inputs,
+                        peer_is_unknown,
+                        peer_comp,
+                        ctx,
+                        stale_artifacts,
+                        roots_cache,
+                    ):
+                        continue
+
+                    fw = case.framework or act.test_framework or "unknown"
+                    key = (fw, case.nodeid)
+                    cur_group_id = (act.act_id, case.test_group)
+                    scope = self._effective_case_scope(case)
+                    fp = self._case_fp(case)
+
+                    inc = targets.get(key)
+                    if inc is not None:
+                        if not _can_peer_replace_or_prune_state(
+                            inc,
+                            peer_inputs,
+                            require_file_in_inputs=False,
+                            allow_unknown_case_prune=True,
+                        ):
+                            continue
+                        if (
+                            scope in ("file", "suite")
+                            and not case.file_complete
+                            and inc.governing_case.file_complete
+                            and self._effective_case_scope(inc.governing_case) in ("file", "suite")
+                        ):
+                            continue
+
+                    # Scoped Rule A / Rule B pruning for complete peer runs (strictly bounded to covered drifted targets).
+                    if scope in ("file", "case") and case.file_complete:
+                        if fp:
+                            # A peer `scope="file"` pass may prune covered drifted cases/files in `fp`;
+                            # a peer `scope="case"` pass only prunes coarser `file` summaries (never
+                            # unmentioned sibling `case` entries, since covered cases match by exact key).
+                            prunable_scopes = ("case", "file") if scope == "file" else ("file",)
+                            to_drop = [
+                                old_key
+                                for old_key, old_state in targets.items()
+                                if old_key != key
+                                and old_key[0] == fw
+                                and (old_state.governing_act.act_id, old_state.governing_case.test_group)
+                                != cur_group_id
+                                and self._effective_case_scope(old_state.governing_case) in prunable_scopes
+                                and self._case_fp(old_state.governing_case) == fp
+                                and _can_peer_replace_or_prune_state(
+                                    old_state,
+                                    peer_inputs,
+                                    require_file_in_inputs=True,
+                                    allow_unknown_case_prune=False,
+                                )
+                            ]
+                            for old_key in to_drop:
+                                del targets[old_key]
+                        if case.suite_key:
+                            to_drop = []
+                            for old_key, old_state in targets.items():
+                                old_act = old_state.governing_act
+                                old_case = old_state.governing_case
+                                if (
+                                    old_key == key
+                                    or old_key[0] != fw
+                                    or (old_act.act_id, old_case.test_group) == cur_group_id
+                                    or self._effective_case_scope(old_case) != "suite"
+                                ):
+                                    continue
+                                if not _can_peer_replace_or_prune_state(
+                                    old_state,
+                                    peer_inputs,
+                                    require_file_in_inputs=True,
+                                    allow_unknown_case_prune=False,
+                                ):
+                                    continue
+                                if old_case.suite_key == case.suite_key:
+                                    to_drop.append(old_key)
+                                    continue
+                                is_sup, old_dir = self._suite_key_is_superset(case.suite_key, old_case.suite_key)
+                                if (
+                                    is_sup
+                                    and old_dir is not None
+                                    and _covers_old_suite_dir(old_act, old_case, old_dir, current_group_inputs)
+                                ):
+                                    to_drop.append(old_key)
+                            for old_key in to_drop:
+                                del targets[old_key]
+                    elif scope == "suite" and case.file_complete:
+                        to_drop = []
+                        for old_key, old_state in targets.items():
+                            old_act = old_state.governing_act
+                            old_case = old_state.governing_case
+                            if (
+                                old_key == key
+                                or old_key[0] != fw
+                                or (old_act.act_id, old_case.test_group) == cur_group_id
+                            ):
+                                continue
+                            if not _can_peer_replace_or_prune_state(
+                                old_state,
+                                peer_inputs,
+                                require_file_in_inputs=True,
+                                allow_unknown_case_prune=False,
+                            ):
+                                continue
+                            old_scope = self._effective_case_scope(old_case)
+                            if old_scope == "suite":
+                                if case.suite_key and old_case.suite_key == case.suite_key:
+                                    to_drop.append(old_key)
+                                    continue
+                                is_sup, old_dir = self._suite_key_is_superset(case.suite_key, old_case.suite_key)
+                                if (
+                                    is_sup
+                                    and old_dir is not None
+                                    and _covers_old_suite_dir(old_act, old_case, old_dir, current_group_inputs)
+                                ):
+                                    to_drop.append(old_key)
+                            else:
+                                old_fp = self._case_fp(old_case)
+                                if old_fp is not None and old_fp in current_group_inputs:
+                                    to_drop.append(old_key)
+                                    continue
+                                if (
+                                    case.suite_key is not None
+                                    and old_case.suite_key is not None
+                                    and old_fp is not None
+                                    and old_fp in current_group_inputs
+                                ):
+                                    is_sup, _ = self._suite_key_is_superset(case.suite_key, old_case.suite_key)
+                                    if is_sup:
+                                        to_drop.append(old_key)
+                        for old_key in to_drop:
+                            del targets[old_key]
+
+                    targets[key] = _TargetTestState(
+                        governing_act=act,
+                        governing_case=case,
+                        latest_attempt_act=act,
+                        latest_attempt_case=case,
+                        last_trusted_act=act,
+                        last_trusted_case=case,
+                    )
+
+        return targets
 
     def _latest_test_cases(
         self,
@@ -5412,6 +5852,9 @@ class StalenessEngine:
                         definition_resolution=ft.definition_resolution,
                         latest_attempt=latest_ref,
                         last_trusted_evidence=trusted_ref,
+                        session_id=act.session_id,
+                        author_label=ctx.session_labels.get(act.session_id),
+                        peer_verified=(act.session_id != self.session),
                     )
                 )
             else:
@@ -5427,6 +5870,9 @@ class StalenessEngine:
                         definition_resolution=eff_def_res,
                         latest_attempt=latest_ref,
                         last_trusted_evidence=trusted_ref,
+                        session_id=act.session_id,
+                        author_label=ctx.session_labels.get(act.session_id),
+                        peer_verified=(act.session_id != self.session),
                     )
                 )
 
