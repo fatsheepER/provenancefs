@@ -1880,24 +1880,36 @@ class FileQueries:
         _ = attempt_id
         if self.store._read_only or not pending:
             return
-        stale_event_ids: list[str] = []
         passive_keys: list[tuple[str, str, str, str | None, str | None]] = []
         for group in pending:
             if group.get("session") != self.session:
                 continue
             channel = str(group.get("channel") or "pf_context")
             if channel == "stale_notice":
-                for eid in group.get("event_ids") or ():
-                    if eid:
-                        stale_event_ids.append(str(eid))
+                if not group.get("sha256") or not group.get("in_request"):
+                    continue
+                # An explicit query in the same shell can have staged the same target
+                # last, even if its stdout was redirected. Rebind to the surviving RPC.
+                (eid,) = group["event_ids"]
+                targets = [
+                    (t["target_key"], t["basis_act_id"], t["drift_fingerprint"], t["drifts"]) for t in group["targets"]
+                ]
+                self.store.record_stale_notice_targets(
+                    self.session,
+                    eid,
+                    targets,
+                    attempt_id=group["attempt_id"],
+                    logical_id=logical_id,
+                    call_id=group.get("call_id"),
+                    delivery_state=str(NoticeDeliveryState.SELECTED_FOR_REQUEST),
+                )
+                self.store.mark_stale_notices_selected([eid], logical_id=logical_id, call_id=group.get("call_id"))
             else:
                 grp_lid = group.get("logical_id") or logical_id
                 grp_cid = group.get("call_id")
                 for kind, key in group.get("keys") or ():
                     eid = stable_passive_notice_event_id(self.session, str(kind), str(key))
                     passive_keys.append((str(kind), str(key), eid, grp_lid, grp_cid))
-        if stale_event_ids:
-            self.store.mark_stale_notices_selected(stale_event_ids, logical_id=logical_id)
         if passive_keys and self.store.has_notice_delivery_state_columns():
             with self.store.transaction(invalidate_meta=False):
                 for kind, key, eid, grp_lid, grp_cid in passive_keys:
@@ -1935,7 +1947,7 @@ class FileQueries:
             channel = str(group.get("channel") or "pf_context")
             if channel == "stale_notice":
                 eids = [str(e) for e in (group.get("event_ids") or ()) if e]
-                if eids:
+                if eids and group.get("sha256") and group.get("in_request"):
                     stale_groups.append((eids, group.get("logical_id"), group.get("call_id")))
             else:
                 passive_groups.append(group)

@@ -3517,21 +3517,14 @@ class Store:
                         attempt_id, logical_id, call_id, created_at_ns, delivered_at_ns
                     ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, target_key, basis_act_id, drift_fingerprint) DO UPDATE SET
-                        event_id = CASE
-                            WHEN pf_stale_notice_targets.delivery_state = 'delivered'
-                            THEN pf_stale_notice_targets.event_id
-                            ELSE excluded.event_id
-                        END,
-                        delivery_state = CASE
-                            WHEN pf_stale_notice_targets.delivery_state = 'delivered'
-                            THEN 'delivered'
-                            ELSE excluded.delivery_state
-                        END,
+                        event_id = excluded.event_id,
+                        delivery_state = excluded.delivery_state,
                         drifts_json = excluded.drifts_json,
                         attempt_id = COALESCE(excluded.attempt_id, pf_stale_notice_targets.attempt_id),
                         logical_id = COALESCE(excluded.logical_id, pf_stale_notice_targets.logical_id),
                         call_id = COALESCE(excluded.call_id, pf_stale_notice_targets.call_id),
-                        delivered_at_ns = COALESCE(pf_stale_notice_targets.delivered_at_ns, excluded.delivered_at_ns)
+                        delivered_at_ns = excluded.delivered_at_ns
+                    WHERE pf_stale_notice_targets.delivery_state != 'delivered'
                     """,
                     (
                         str(session_id),

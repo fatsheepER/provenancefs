@@ -46,8 +46,6 @@ from pf_core.cas import try_ficlone
 from pf_core.checkpoints import Features, Tree
 from pf_core.cli import PFCliDispatcher
 from pf_core.cli_format import (
-    dedupe_multi_command_receipt_output,
-    enforce_receipt_auto_reminder_budget,
     format_cli_error,
     format_status_text,
 )
@@ -77,6 +75,7 @@ from pf_core.mount import (
     is_user_allow_other_enabled,
     send_control_request,
 )
+from pf_core.notice_receipts import assemble_receipt
 from pf_core.observer import MAX_PF_TRACE_SKIP_PREFIXES
 from pf_core.policy import PolicySource, load_pf_toml_file
 from pf_core.publication import sync_session_overlay
@@ -1198,7 +1197,13 @@ class PFAnnotatedToolWorkspace:
         active_attempt_ids: list[str] = []
         self._call_ctx.active_attempt_ids = active_attempt_ids
         try:
-            receipt = self._inner.call(name, arguments)
+            capture = (
+                self._cli_dispatcher.capture_notice_frames()
+                if name == "bash" and self._cli_dispatcher is not None
+                else contextlib.nullcontext([])
+            )
+            with capture as frames:
+                receipt = self._inner.call(name, arguments)
         finally:
             self._call_ctx.active_attempt_ids = None
             if self._cli_recorder is not None:
@@ -1211,43 +1216,26 @@ class PFAnnotatedToolWorkspace:
                 receipt = self._queries.after_tool(touch, receipt, logical_id=lid, call_id=cid)
             except Exception:
                 logger.debug("PF after_tool hook failed for %s", name, exc_info=True)
-            if name == "bash":
-                if isinstance(receipt.get("output"), str) and (
-                    "STALE TESTS" in receipt["output"] or "STALE ARTIFACTS" in receipt["output"]
-                ):
-                    deduped_out = dedupe_multi_command_receipt_output(receipt["output"])
-                    bounded_out = enforce_receipt_auto_reminder_budget(
-                        deduped_out,
-                        pf_context=str(receipt.get("pf_context") or ""),
-                    )
-                    if bounded_out != receipt["output"]:
-                        receipt = {**receipt, "output": bounded_out}
+            if frames and isinstance(receipt.get("output"), str):
                 act_id = receipt.get("act_id")
-                if isinstance(act_id, str) and act_id.strip():
-                    try:
-                        stale_events = self._store.stale_notice_events_for_attempt(
-                            self._session_id, act_id.strip()
+                output, witnesses = assemble_receipt(
+                    receipt["output"], frames, act_id, str(receipt.get("pf_context") or "")
+                )
+                receipt = {**receipt, "output": output}
+                if self._queries.pending_notices is not None:
+                    for witness in witnesses:
+                        self._queries.pending_notices.append(
+                            {
+                                "channel": "stale_notice",
+                                "session": self._session_id,
+                                "logical_id": lid,
+                                "call_id": cid,
+                                "attempt_id": act_id,
+                                "text": "",
+                                "keys": [],
+                                **witness,
+                            }
                         )
-                    except Exception:
-                        stale_events = []
-                    if stale_events and self._queries.pending_notices is not None:
-                        eids = [str(ev["event_id"]) for ev in stale_events if ev.get("event_id")]
-                        if eids:
-                            self._queries.pending_notices.append(
-                                {
-                                    "channel": "stale_notice",
-                                    "session": self._session_id,
-                                    "logical_id": lid,
-                                    "call_id": cid,
-                                    "attempt_id": act_id.strip(),
-                                    "event_ids": eids,
-                                    "targets": [
-                                        t for ev in stale_events for t in (ev.get("targets") or ())
-                                    ],
-                                    "text": "",
-                                    "keys": [],
-                                }
-                            )
         return receipt
 
 

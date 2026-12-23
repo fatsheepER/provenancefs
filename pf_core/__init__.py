@@ -18,8 +18,6 @@ from .cli import PFCliDispatcher
 from .cli_format import (
     AUTO_REMINDER_MAX_CHARS,
     EXPLICIT_RISK_SUMMARY_MAX_CHARS,
-    dedupe_multi_command_receipt_output,
-    enforce_receipt_auto_reminder_budget,
     extract_mutation_auto_stale_blocks,
     format_check_text,
     format_cli_error,
@@ -250,8 +248,6 @@ __all__ = [
     "format_show_activity_text",
     "AUTO_REMINDER_MAX_CHARS",
     "EXPLICIT_RISK_SUMMARY_MAX_CHARS",
-    "dedupe_multi_command_receipt_output",
-    "enforce_receipt_auto_reminder_budget",
     "extract_mutation_auto_stale_blocks",
     "format_show_dead_end_text",
     "format_show_version_text",

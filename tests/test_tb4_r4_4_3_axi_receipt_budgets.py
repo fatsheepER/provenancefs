@@ -30,8 +30,6 @@ from pf_core.cli import VALID_COMMANDS, PFCliDispatcher
 from pf_core.cli_format import (
     AUTO_REMINDER_MAX_CHARS,
     EXPLICIT_RISK_SUMMARY_MAX_CHARS,
-    dedupe_multi_command_receipt_output,
-    enforce_receipt_auto_reminder_budget,
     extract_mutation_auto_stale_blocks,
     format_check_text,
     format_impact_text,
@@ -39,6 +37,7 @@ from pf_core.cli_format import (
     format_status_text,
 )
 from pf_core.contracts import CoverageStatus, InputCompleteness, Tier, WorkspaceScope
+from pf_core.notice_receipts import assemble_receipt
 from pf_core.observer import CommandObservation
 from pf_core.plugin_api import TestCaseStatus
 from pf_core.publication import PublishResult, publish
@@ -591,12 +590,6 @@ def test_a4_and_a6_shared_600_auto_reminder_pool_preserves_priority_and_command_
 
         # w1 runs a compound bash command that reads engine.py + manifest.py AND runs `pf publish docs/note.md`.
         _write_via_view(v1, "docs/note.md", "v2\n")
-        pub_resp = cli1.dispatch(["publish", "-m", "doc update", "docs/note.md"])
-        assert pub_resp.exit_code == 0
-
-        # Peer w2 publishes a newer manifest.py (unsynced peer update) while keeping unpublished draft on engine.py (in-flight).
-        _write_via_view(v2, "src/manifest.py", "M = 3\n")
-        assert publish(store, "w2", "peer manifest v3", ["src/manifest.py"], boundary=v2).state == "published"
 
         s_bash = r1.begin_activity("cat src/engine.py src/manifest.py && pf publish -m 'doc update' docs/note.md", ".")
         r1.finish_activity(
@@ -604,9 +597,16 @@ def test_a4_and_a6_shared_600_auto_reminder_pool_preserves_priority_and_command_
             observation=CommandObservation(read_paths=("src/engine.py", "src/manifest.py"), exit_code=0),
         )
 
-        raw_bash_output = "X = 1\nM = 1\n" + pub_resp.stdout
-        inner = _FakeInnerToolWorkspace({"exit_code": 0, "output": raw_bash_output, "act_id": s_bash.act_id})
-        wrapped = PFAnnotatedToolWorkspace(inner, store, "w1", "/app")  # type: ignore[arg-type]
+        class Publisher(_FakeInnerToolWorkspace):
+            def call(self, name, arguments):
+                response = cli1.dispatch(["publish", "-m", "doc update", "docs/note.md"], attempt_id=s_bash.act_id)
+                assert response.exit_code == 0
+                # Peer w2 publishes a newer manifest.py (unsynced peer update) while keeping unpublished draft on engine.py (in-flight).
+                _write_via_view(v2, "src/manifest.py", "M = 3\n")
+                assert publish(store, "w2", "peer manifest v3", ["src/manifest.py"], boundary=v2).state == "published"
+                return {"exit_code": 0, "output": "X = 1\nM = 1\n" + response.stdout, "act_id": s_bash.act_id}
+
+        wrapped = PFAnnotatedToolWorkspace(Publisher({}), store, "w1", "/app", cli_dispatcher=cli1)  # type: ignore[arg-type]
         final_receipt = wrapped.call(
             "bash",
             {"command": "cat src/engine.py src/manifest.py && pf publish -m 'doc update' docs/note.md"},
@@ -791,16 +791,17 @@ def test_multi_command_elided_dedupe_and_tool_layer_truncation_safety(tmp_path: 
         assert publish(store, "w2", "peer long update", long_inputs, boundary=v2).state == "published"
 
         # `pf sync` formats at 64-char auto path elision; `pf status` formats at 96-char explicit path elision.
-        r_sync = cli1.dispatch(["sync"])
-        r_status = cli1.dispatch(["status"])
+        with cli1.capture_notice_frames() as frames:
+            r_sync = cli1.dispatch(["sync"], attempt_id="bash")
+            r_status = cli1.dispatch(["status"], attempt_id="bash")
         assert r_sync.exit_code == 0 and "STALE TESTS (1):" in r_sync.stdout
         assert r_status.exit_code == 0 and "STALE TESTS:" in r_status.stdout
 
         # 1. Even though the elided path strings differ between `sync` (64-char) and `status` (96-char),
-        # `dedupe_multi_command_receipt_output` deduplicates the earlier mutation block while preserving
+        # `assemble_receipt` deduplicates the earlier mutation block while preserving
         # `synced:`, `PULLED:`, `local:`, `status`, and trailing errors!
         combined = r_sync.stdout + r_status.stdout + "error: unknown flag '--bad' for `check`\n"
-        deduped = dedupe_multi_command_receipt_output(combined)
+        deduped, _ = assemble_receipt(combined, frames, "bash")
         assert deduped.count(f"[pass, {s1.act_id}]") == 1
         assert "synced: basis #1 -> head #2" in deduped
         assert "PULLED" in deduped
@@ -808,15 +809,15 @@ def test_multi_command_elided_dedupe_and_tool_layer_truncation_safety(tmp_path: 
         assert "session: w1 |" in deduped
         assert "error: unknown flag '--bad' for `check`" in deduped
 
-        # 2. Repeated identical mutation auto blocks in one receipt collapse to 1 occurrence.
+        # 2. One RPC and two identical byte copies are ambiguous. Preserve historical text.
         dup_mut = r_sync.stdout + r_sync.stdout
-        deduped_mut = dedupe_multi_command_receipt_output(dup_mut)
-        assert deduped_mut.count(f"[pass, {s1.act_id}]") == 1
+        deduped_mut, events = assemble_receipt(dup_mut, frames, "bash")
+        assert deduped_mut == dup_mut and not events
         assert deduped_mut.count("synced: basis #1 -> head #2") == 2
 
         # 3. Non-overlapping `pf sync && pf impact docs/a.md` preserves sync's unique risk.
         r_imp_unrel = cli1.dispatch(["impact", "docs/a.md"])
-        kept_non_overlap = dedupe_multi_command_receipt_output(r_sync.stdout + r_imp_unrel.stdout)
+        kept_non_overlap, _ = assemble_receipt(r_sync.stdout + r_imp_unrel.stdout, frames, "bash")
         assert f"[pass, {s1.act_id}]" in kept_non_overlap
 
         # 4. Tool-layer head/tail truncation (`truncate_head_tail` + `truncate_tool_result`):
@@ -830,8 +831,7 @@ def test_multi_command_elided_dedupe_and_tool_layer_truncation_safety(tmp_path: 
         assert "FINAL_ERROR_MARKER" in bounded_out
 
         pf_ctx_text = "! in-flight: w2 editing src/core.py [read_then_peer_write; unpublished]"
-        post_dedupe = dedupe_multi_command_receipt_output(bounded_out)
-        post_budget = enforce_receipt_auto_reminder_budget(post_dedupe, pf_context=pf_ctx_text)
+        post_budget, _ = assemble_receipt(bounded_out, frames, "bash", pf_ctx_text)
         assert "... [truncated " in post_budget
         assert "BUILD_START_MARKER" in post_budget
         assert "FINAL_ERROR_MARKER" in post_budget

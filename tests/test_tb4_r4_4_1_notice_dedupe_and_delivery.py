@@ -33,9 +33,9 @@ from typing import Any
 
 from pf_core.activity import ActivityRecorder
 from pf_core.cli import PFCliDispatcher
-from pf_core.cli_format import dedupe_multi_command_receipt_output
 from pf_core.contracts import NoticeDeliveryState, RpcRequestFrame
 from pf_core.dead_ends import discard
+from pf_core.notice_receipts import assemble_receipt
 from pf_core.observer import CommandObservation
 from pf_core.publication import publish
 from pf_core.queries import FileQueries
@@ -300,7 +300,8 @@ def test_multi_command_bash_dedupes_auto_reminders_while_preserving_results_and_
         # Case A: `pf sync && pf publish` sharing the exact same `attempt_id="a_cmd1"`:
         # sync emits STALE TESTS once; publish in same attempt_id suppresses duplicate; both results kept.
         _write_via_view(v1, "docs/a.md", "a2\n")
-        r_sync = cli1.dispatch_request(RpcRequestFrame(argv=("sync",), cwd=".", attempt_id="a_cmd1"))
+        with cli1.capture_notice_frames() as r_sync_frames:
+            r_sync = cli1.dispatch_request(RpcRequestFrame(argv=("sync",), cwd=".", attempt_id="a_cmd1"))
         r_pub = cli1.dispatch_request(
             RpcRequestFrame(argv=("publish", "-m", "doc a", "docs/a.md"), cwd=".", attempt_id="a_cmd1")
         )
@@ -310,10 +311,12 @@ def test_multi_command_bash_dedupes_auto_reminders_while_preserving_results_and_
         # Case B: `pf sync && pf status` (Case B rec #295) + trailing error in one receipt:
         # earlier sync's duplicate STALE TESTS block is stripped while synced/PULLED/local,
         # explicit status, and error lines are preserved 100% verbatim!
-        r_st = cli1.dispatch_request(RpcRequestFrame(argv=("status",), cwd=".", attempt_id="a_cmd1"))
+        with cli1.capture_notice_frames() as r_st_frames:
+            r_st = cli1.dispatch_request(RpcRequestFrame(argv=("status",), cwd=".", attempt_id="a_cmd1"))
         assert r_st.exit_code == 0 and "STALE TESTS:" in r_st.stdout
         combined_with_err = r_sync.stdout + r_st.stdout + "error: unknown command 'bogus'\n"
-        deduped = dedupe_multi_command_receipt_output(combined_with_err)
+        deduped, events = assemble_receipt(combined_with_err, r_sync_frames + r_st_frames, "a_cmd1")
+        assert len(events) == 1
         assert deduped.count("tests/test_lib.py::test_v") == 1
         assert "synced: basis #1 -> head #2" in deduped
         assert "PULLED: src/lib.py@v2" in deduped
@@ -323,9 +326,10 @@ def test_multi_command_bash_dedupes_auto_reminders_while_preserving_results_and_
         assert "error: unknown command 'bogus'" in deduped
 
         # Case C: Non-overlapping `pf sync && pf impact docs/a.md` must NOT strip sync's unique risk!
-        r_imp = cli1.dispatch_request(RpcRequestFrame(argv=("impact", "docs/a.md"), cwd=".", attempt_id="a_cmd1"))
+        with cli1.capture_notice_frames() as r_imp_frames:
+            r_imp = cli1.dispatch_request(RpcRequestFrame(argv=("impact", "docs/a.md"), cwd=".", attempt_id="a_cmd1"))
         combined_non_overlap = r_sync.stdout + r_imp.stdout
-        kept = dedupe_multi_command_receipt_output(combined_non_overlap)
+        kept, _ = assemble_receipt(combined_non_overlap, r_sync_frames + r_imp_frames, "a_cmd1")
         assert "STALE TESTS (1):" in kept and "tests/test_lib.py::test_v" in kept
 
         # Case D: `pf status && pf publish` in a new attempt_id (after confirming nothing yet):

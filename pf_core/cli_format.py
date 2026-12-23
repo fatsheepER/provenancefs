@@ -894,6 +894,42 @@ def _render_explicit_risk_sections(
     return out
 
 
+def visible_stale_rows(
+    artifacts: Sequence[Any],
+    tests: Sequence[Any],
+    sections: dict[str, list[str]],
+    *,
+    show_all: bool = False,
+    automatic: bool = False,
+) -> list[tuple[Any, bool, str]]:
+    """Pair renderer inputs with their intact output rows before any shell processing.
+
+    Sections retain sorted prefixes. A shortened first row can have lost every
+    reason, so count only complete rows, excluding counts, hints and overflow.
+    """
+    rows = []
+    for is_test, items, key, formatter, header in (
+        (False, artifacts, "stale_artifacts", _format_stale_artifact_line, "STALE ARTIFACTS"),
+        (True, tests, "stale_tests", _format_stale_test_line, "STALE TESTS"),
+    ):
+        lines = sections[key]
+        if not lines:
+            continue
+        inline = lines[0].startswith(header + ": ")
+        for item, line in zip(items, lines if inline else lines[1:], strict=False):
+            rendered, _, _ = formatter(
+                item,
+                show_all=show_all,
+                max_path_len=AUTO_REMINDER_MAX_PATH_CHARS if automatic else EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+                cjk_path_len=AUTO_REMINDER_CJK_MAX_PATH_CHARS if automatic else EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+                max_drifts=AUTO_MAX_DRIFTS_PER_ITEM if automatic else EXPLICIT_MAX_DRIFTS_PER_ITEM,
+            )
+            if line != (header + ": " if inline else "  ") + rendered:
+                break
+            rows.append((item, is_test, line + "\n"))
+    return rows
+
+
 def render_mutation_stale_blocks(
     stale_artifacts: Sequence[Any],
     stale_tests: Sequence[Any],
@@ -1296,6 +1332,7 @@ def format_status_text(
     show_all: bool = False,
     shared_patterns: Sequence[str] = (),
     pending_shared_change: bool = False,
+    visible: list | None = None,
 ) -> str:
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
     tier_a_stale, tier_b_stale = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
@@ -1367,6 +1404,9 @@ def format_status_text(
         expand_cmd="pf status --all",
         emit_empty_stale_artifacts=True,
     )
+    if visible is not None:
+        visible.extend(visible_stale_rows(tier_a_stale, tier_a_tests, risk_sections, show_all=show_all))
+
 
     # 2. STALE ARTIFACTS (Tier A default max 5 + Tier B collapsed summary; lossless on --all).
     lines.extend(risk_sections["stale_artifacts"])
@@ -1534,7 +1574,7 @@ def format_status_text(
     return "\n".join(lines) + "\n"
 
 
-def format_impact_text(report: ImpactReport, *, show_all: bool = False) -> str:
+def format_impact_text(report: ImpactReport, *, show_all: bool = False, visible: list | None = None) -> str:
     lines: list[str] = []
     if report.target_paths:
         if show_all:
@@ -1584,6 +1624,9 @@ def format_impact_text(report: ImpactReport, *, show_all: bool = False) -> str:
         expand_cmd="pf impact --all",
         emit_empty_stale_artifacts=True,
     )
+    if visible is not None:
+        visible.extend(visible_stale_rows(ordered_stale, ordered_stale_tests, risk_sections, show_all=show_all))
+
     lines.extend(risk_sections["stale_artifacts"])
     lines.extend(risk_sections["ambiguous_artifacts"])
     lines.extend(risk_sections["stale_tests"])
@@ -1627,7 +1670,7 @@ def format_impact_text(report: ImpactReport, *, show_all: bool = False) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_check_text(report: Any, *, show_all: bool = False) -> str:
+def format_check_text(report: Any, *, show_all: bool = False, visible: list | None = None) -> str:
     failed_tests = tuple(getattr(report.staleness, "failed_tests", ()) or ())
     state = "failed" if failed_tests else ("fresh" if report.is_fresh else "stale")
     if report.target_paths:
@@ -1672,6 +1715,9 @@ def format_check_text(report: Any, *, show_all: bool = False) -> str:
         expand_cmd="pf check --all",
         emit_empty_stale_artifacts=True,
     )
+    if visible is not None:
+        visible.extend(visible_stale_rows(ordered_stale, ordered_stale_tests, risk_sections, show_all=show_all))
+
     lines.extend(risk_sections["stale_artifacts"])
     lines.extend(risk_sections["ambiguous_artifacts"])
     lines.extend(risk_sections["stale_tests"])
@@ -2394,37 +2440,13 @@ def format_diff_versions_text(data: dict[str, Any], *, stat_only: bool = False) 
 
 
 # ---------------------------------------------------------------------------
-# Multi-command bash receipt automatic-reminder deduplication & shared budget (TB4-R4-4.1 / 4.3)
+# Offline measurement of rendered mutation sections. Not used for delivery or editing.
 # ---------------------------------------------------------------------------
 
 _MUTATION_HEADER_RE = re.compile(r"^(?:synced: |published: #)")
 _EXPLICIT_HEADER_RE = re.compile(r"^(?:session: |check: |impact: )")
 _STALE_SECTION_RE = re.compile(r"^(STALE ARTIFACTS|STALE TESTS)(?: \(\d+\))?:(.*)$")
 _TOOL_TRUNCATION_MARKER_RE = re.compile(r"^\.\.\. \[truncated \d+ chars; total \d+ chars\] \.\.\.$")
-_TEST_ITEM_KEY_RE = re.compile(r"^(\S+)\s+(\[[^\]]+\])")
-_ARTIFACT_ITEM_KEY_RE = re.compile(r"^(\S+@[v~]\d+)\b")
-
-
-def _canonical_stale_item_key(kind: str, item_line: str) -> str:
-    """Build an elision-resilient identity key for matching auto (64-char) vs explicit (96-char) stale lines."""
-    clean = item_line.strip()
-    if kind == "STALE TESTS":
-        m = _TEST_ITEM_KEY_RE.match(clean)
-        if m is not None:
-            target, badge = m.group(1), m.group(2)
-            if "::" in target:
-                path_part, case_part = target.split("::", 1)
-                tail = f"{path_part[-8:]}::{case_part}"
-            else:
-                tail = target[-12:]
-            return f"T:{tail}:{badge}"
-    elif kind == "STALE ARTIFACTS":
-        m = _ARTIFACT_ITEM_KEY_RE.match(clean)
-        if m is not None:
-            handle = m.group(1)
-            path_part, _, ver = handle.rpartition("@")
-            return f"A:{path_part[-8:]}@{ver}"
-    return clean
 
 
 def _extract_stale_section_items(lines: Sequence[str], start_idx: int) -> tuple[str, list[str], int]:
@@ -2449,99 +2471,6 @@ def _extract_stale_section_items(lines: Sequence[str], start_idx: int) -> tuple[
             items.append(stripped)
         end_idx += 1
     return kind, items, end_idx
-
-
-def dedupe_multi_command_receipt_output(output: str) -> str:
-    """Remove duplicate automatic stale blocks from earlier `pf sync`/`pf publish` outputs in one receipt.
-
-    Preserves every command's own result (`synced:`, `published:`, `PULLED:`, `CHANGES:`, `local:`),
-    all stderr/error lines, tool-layer truncation markers, and every explicit `pf status` / `pf check` /
-    `pf impact` snapshot verbatim. Handles both exact line matches and path-elided handle matches across
-    auto (64-char) and explicit (96-char) formatting, as well as repeated identical mutation blocks.
-    """
-    if not output or ("STALE TESTS" not in output and "STALE ARTIFACTS" not in output):
-        return output
-    trailing_nl = output.endswith("\n")
-    lines = output.splitlines()
-
-    # Collect items shown by explicit snapshot sections (`session:` / `check:` / `impact:`).
-    explicit_keys_by_kind: dict[str, set[str]] = {"STALE ARTIFACTS": set(), "STALE TESTS": set()}
-    explicit_sections_after: dict[str, int] = {}
-    in_explicit = False
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if _TOOL_TRUNCATION_MARKER_RE.match(line):
-            in_explicit = False
-            i += 1
-            continue
-        if _EXPLICIT_HEADER_RE.match(line):
-            in_explicit = True
-            i += 1
-            continue
-        if _MUTATION_HEADER_RE.match(line) or line.startswith("local: basis #"):
-            in_explicit = False
-            i += 1
-            continue
-        if in_explicit and _STALE_SECTION_RE.match(line):
-            kind, items, end_idx = _extract_stale_section_items(lines, i)
-            if items:
-                explicit_keys_by_kind[kind].update(_canonical_stale_item_key(kind, it) for it in items)
-                explicit_sections_after[kind] = max(explicit_sections_after.get(kind, -1), i)
-            i = end_idx
-            continue
-        i += 1
-
-    # Also track seen mutation auto-stale keys to strip duplicate earlier/repeated mutation blocks.
-    seen_mutation_keys: dict[str, set[str]] = {"STALE ARTIFACTS": set(), "STALE TESTS": set()}
-    out_lines: list[str] = []
-    in_mutation = False
-    changed = False
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if _TOOL_TRUNCATION_MARKER_RE.match(line):
-            in_mutation = False
-            out_lines.append(line)
-            i += 1
-            continue
-        if _MUTATION_HEADER_RE.match(line):
-            in_mutation = True
-            out_lines.append(line)
-            i += 1
-            continue
-        if line.startswith("local: basis #"):
-            in_mutation = False
-            out_lines.append(line)
-            i += 1
-            continue
-        if _EXPLICIT_HEADER_RE.match(line):
-            in_mutation = False
-            out_lines.append(line)
-            i += 1
-            continue
-        if in_mutation and _STALE_SECTION_RE.match(line):
-            kind, items, end_idx = _extract_stale_section_items(lines, i)
-            item_keys = {_canonical_stale_item_key(kind, it) for it in items}
-            later_pos = explicit_sections_after.get(kind, -1)
-            if later_pos > i and item_keys and item_keys.issubset(explicit_keys_by_kind[kind]):
-                changed = True
-                i = end_idx
-                continue
-            if item_keys and item_keys.issubset(seen_mutation_keys[kind]):
-                changed = True
-                i = end_idx
-                continue
-            seen_mutation_keys[kind].update(item_keys)
-            out_lines.extend(lines[i:end_idx])
-            i = end_idx
-            continue
-        out_lines.append(line)
-        i += 1
-
-    if not changed:
-        return output
-    return "\n".join(out_lines) + ("\n" if trailing_nl else "")
 
 
 def extract_mutation_auto_stale_blocks(output: str) -> list[tuple[int, int, str, list[str]]]:
@@ -2569,97 +2498,3 @@ def extract_mutation_auto_stale_blocks(output: str) -> list[tuple[int, int, str,
             continue
         i += 1
     return blocks
-
-
-def _shrink_rendered_auto_stale_block(block_lines: Sequence[str], budget_chars: int) -> list[str]:
-    """Shrink an already-rendered mutation auto-stale block strictly to `<= budget_chars`."""
-    if not block_lines or budget_chars <= 0:
-        return []
-    raw_len = len("\n".join(block_lines))
-    if raw_len <= budget_chars:
-        return list(block_lines)
-    header = block_lines[0]
-    m = _STALE_SECTION_RE.match(header)
-    if m is None:
-        return []
-    kind = m.group(1)
-    cnt_match = re.search(r"\((\d+)\):$", header)
-    total_count = int(cnt_match.group(1)) if cnt_match else max(1, len(block_lines) - 1)
-    if len(header) > budget_chars:
-        return []
-    raw_items = [
-        ln[2:] if ln.startswith("  ") else ln
-        for ln in block_lines[1:]
-        if ln.strip()
-        and not ln.strip().startswith("... (+")
-        and not ln.strip().startswith("(+")
-        and not ln.strip().startswith("+")
-        and not ln.strip().startswith("hint:")
-    ]
-    shrunk, _ = _render_budgeted_list_section(
-        kind,
-        raw_items,
-        total_count=total_count,
-        budget_chars=budget_chars,
-        item_limit=len(raw_items) or 1,
-        expand_cmd="pf status",
-        allow_inline_single=False,
-    )
-    if shrunk and len("\n".join(shrunk)) <= budget_chars:
-        return shrunk
-    return []
-
-
-def enforce_receipt_auto_reminder_budget(
-    output: str,
-    *,
-    pf_context: str = "",
-    max_chars: int = AUTO_REMINDER_MAX_CHARS,
-) -> str:
-    """Enforce the frozen 600-char shared auto-reminder budget across `pf_context` + mutation auto-stale blocks.
-
-    Priority order (frozen TB4-R4-1.3): `conflict > in_flight > peer_update/file_note > dead_end > new stale delta`.
-    NEVER truncates command stdout/stderr, errors, `published:`/`synced:`/`CHANGES:`/`PULLED:`/`local:` lines,
-    tool-layer truncation markers, or explicit `pf status`/`pf impact`/`pf check` outputs.
-    """
-    blocks = extract_mutation_auto_stale_blocks(output)
-    if not blocks:
-        return output
-    pf_ctx_len = len(pf_context)
-    total_block_chars = sum(len("\n".join(b[3])) for b in blocks) + max(0, len(blocks) - 1)
-    sep = 2 if (pf_ctx_len > 0 and total_block_chars > 0) else 0
-    if pf_ctx_len + sep + total_block_chars <= max_chars:
-        return output
-
-    rem_total = max(0, max_chars - pf_ctx_len - (2 if pf_ctx_len > 0 else 0))
-    # Allocate remaining budget across mutation auto-stale blocks (prioritizing STALE TESTS).
-    n_blocks = len(blocks)
-    avail_for_blocks = max(0, rem_total - max(0, n_blocks - 1))
-    replacements: dict[int, list[str]] = {}
-    if avail_for_blocks < 32:
-        for idx in range(n_blocks):
-            replacements[idx] = []
-    else:
-        # Prioritize STALE TESTS over STALE ARTIFACTS when budget is tight.
-        order = sorted(range(n_blocks), key=lambda idx: (0 if blocks[idx][2] == "STALE TESTS" else 1, idx))
-        remaining = avail_for_blocks
-        for pos, idx in enumerate(order):
-            left_blocks = len(order) - pos
-            share = remaining if left_blocks == 1 else max(0, remaining // left_blocks)
-            block_len = len("\n".join(blocks[idx][3]))
-            alloc = min(block_len, share)
-            shrunk = _shrink_rendered_auto_stale_block(blocks[idx][3], alloc)
-            replacements[idx] = shrunk
-            used = len("\n".join(shrunk)) if shrunk else 0
-            remaining = max(0, remaining - used)
-
-    trailing_nl = output.endswith("\n")
-    lines = output.splitlines()
-    out_lines: list[str] = []
-    cursor = 0
-    for idx, (start_i, end_i, _, _) in enumerate(blocks):
-        out_lines.extend(lines[cursor:start_i])
-        out_lines.extend(replacements[idx])
-        cursor = end_i
-    out_lines.extend(lines[cursor:])
-    return "\n".join(out_lines) + ("\n" if trailing_nl else "")

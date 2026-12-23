@@ -538,4 +538,3 @@ def test_in_flight_permission_and_scope_controls_never_trigger_or_leak(tmp_path:
         assert q1.in_flight_peers(paths=["src/shared_trunk.py"], now_ns=future_ns) == []
     finally:
         store.close()
-

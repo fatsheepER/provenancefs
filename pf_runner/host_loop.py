@@ -70,6 +70,7 @@ from pf_runner.compaction import (
     compact_tier2,
     estimate_messages_tokens,
     replace_compacted_pinned_context,
+    retained_ends,
     should_run_tier1_fold,
     truncate_head_tail,
     truncate_tool_result,
@@ -1274,32 +1275,67 @@ def _with_turn_updates(messages: list[dict], block: str) -> tuple[list[dict], st
     return [*messages, {"role": "user", "content": block}], "context"
 
 
-def _ensure_notice_inputs(payload: dict, pending: list[dict], clean: Callable) -> list[dict]:
-    """Retain a notice in its tool result or supply it after compaction, never both.
+def _contains_notice(result: dict, group: dict) -> bool:
+    """Verify an intact RPC span at its original head or tail position after truncation."""
+    output = result.get("output")
+    if (
+        not isinstance(output, str)
+        or not group.get("attempt_id")
+        or result.get("act_id") != group["attempt_id"]
+        or not group.get("sha256")
+    ):
+        return False
+    size = group["length"]
+    start = group["start"]
+    return (
+        len(output) == group["output_length"]
+        and 0 <= start <= len(output) - size
+        and hashlib.sha256(output[start : start + size].encode()).hexdigest() == group["sha256"]
+    )
 
-    For `channel == "stale_notice"` groups (CLI receipts already inside `bash` output),
-    records `group["in_request"]` based on whether the carrying tool call survived into
-    `payload` without synthesizing a duplicate `pf_context` user message.
-    """
+
+def _map_notice_spans(pending: list[dict], cid: str, result: dict, limit: int) -> None:
+    """Carry offsets through the known head/tail cut. Never relocate by searching for a lookalike."""
+    for group in pending:
+        if group.get("channel") != "stale_notice" or group.get("call_id") != cid:
+            continue
+        if group.get("sha256") and result.get("tier1_truncated"):
+            head, tail = retained_ends(limit)
+            size = len(result.get("output", ""))
+            if group["start"] >= group["output_length"] - tail:
+                group["start"] += size - group["output_length"]
+            elif group["start"] + group["length"] > head:
+                group["in_request"] = False
+                group.pop("sha256")
+                continue
+            group["output_length"] = size
+        group["in_request"] = _contains_notice(result, group)
+
+
+def _ensure_notice_inputs(payload: dict, pending: list[dict], clean: Callable) -> list[dict]:
+    """Recover passive context after compaction, but never synthesize a CLI receipt."""
     field = "messages" if "messages" in payload else "input"
     represented = set()
-    present_call_ids: set[str] = set()
+    results: dict[str, list[dict]] = {}
     for item in payload[field]:
         cid = item.get("tool_call_id") or item.get("call_id")
         if not cid or not (item.get("role") == "tool" or item.get("type") == "function_call_output"):
             continue
-        present_call_ids.add(str(cid))
         try:
             result = json.loads(item.get("output", item.get("content")))
         except (ValueError, TypeError):
             continue
+        if isinstance(result, dict):
+            results.setdefault(str(cid), []).append(result)
         if isinstance(result, dict) and isinstance(result.get("pf_context"), str):
             represented.add((cid, result["pf_context"]))
     extra = []
     for group in pending:
         if str(group.get("channel") or "pf_context") == "stale_notice":
             cid = group.get("call_id")
-            group["in_request"] = (str(cid) in present_call_ids) if cid else True
+            group["in_request"] = bool(cid) and any(
+                _contains_notice(result, group) for result in results.get(str(cid), ())
+            )
             continue
         group["in_request"] = True
         text = clean(group["text"])
@@ -1371,6 +1407,7 @@ def _execute_next_tool(
         if isinstance(result, dict):
             orig_result = result
             result, truncated = truncate_tool_result(result, max_chars=tier1_max_tool_chars)
+            _map_notice_spans(state.get("pf_pending", []), call.get("id"), result, tier1_max_tool_chars)
             if truncated:
                 tier1_truncation_saved = max(0, len(encode(orig_result)) - len(encode(result)))
     except ToolCancelled:
