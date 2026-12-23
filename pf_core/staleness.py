@@ -108,6 +108,46 @@ def compact_cmd(cmd: str, max_chars: int = 120) -> str:
     return cleaned[: max_chars - 3] + "..."
 
 
+def _coverage_empty_reason(
+    coverage_status: str,
+    *,
+    has_results: bool,
+) -> str | None:
+    """Distinguish why an active query returned zero proven dependents/risks."""
+    if has_results:
+        return None
+    if coverage_status == str(CoverageStatus.UNVERIFIED):
+        return "no_recorded_dependents"
+    if coverage_status == str(CoverageStatus.UNKNOWN):
+        return "missing_evidence"
+    if coverage_status == str(CoverageStatus.RETIRED):
+        return "target_retired"
+    return None
+
+
+def _format_input_edge(path: str, entry: tuple[int, int, Tier, bool]) -> dict[str, Any]:
+    vid, disp_ver, tier, is_draft = entry
+    handle = path if vid <= 0 else format_version_handle(path, disp_ver, is_draft=is_draft)
+    return {
+        "path": path,
+        "version_id": vid if vid > 0 else None,
+        "version": disp_ver if vid > 0 else None,
+        "is_draft": is_draft,
+        "tier": int(tier),
+        "handle": handle,
+    }
+
+
+def _record_retained_over(
+    retained: list[dict[str, str]],
+    act_id: str,
+    reason: str,
+) -> None:
+    item = {"act_id": act_id, "reason": reason}
+    if item not in retained:
+        retained.append(item)
+
+
 @dataclass(frozen=True, slots=True)
 class LiveFileNode:
     """Snapshot of a live non-directory file in a session."""
@@ -445,6 +485,8 @@ class FailedTestRecord:
     input_completeness: str = str(InputCompleteness.OBSERVED)
     latest_attempt: TestEvidenceRef | None = None
     last_trusted_evidence: TestEvidenceRef | None = None
+    selection_reason: str | None = None
+    retained_over: tuple[dict[str, str], ...] = ()
 
     @property
     def scope_rank(self) -> int:
@@ -494,6 +536,10 @@ class FailedTestRecord:
             payload["latest_attempt"] = self.latest_attempt.to_dict()
         if self.last_trusted_evidence is not None:
             payload["last_trusted_evidence"] = self.last_trusted_evidence.to_dict()
+        if self.selection_reason is not None:
+            payload["selection_reason"] = self.selection_reason
+        if self.retained_over:
+            payload["retained_over"] = [dict(r) for r in self.retained_over]
         return payload
 
 
@@ -515,6 +561,8 @@ class StaleTestRecord:
     definition_resolution: str | None = None
     latest_attempt: TestEvidenceRef | None = None
     last_trusted_evidence: TestEvidenceRef | None = None
+    selection_reason: str | None = None
+    retained_over: tuple[dict[str, str], ...] = ()
 
     @property
     def is_transitive(self) -> bool:
@@ -578,6 +626,10 @@ class StaleTestRecord:
             payload["latest_attempt"] = self.latest_attempt.to_dict()
         if self.last_trusted_evidence is not None:
             payload["last_trusted_evidence"] = self.last_trusted_evidence.to_dict()
+        if self.selection_reason is not None:
+            payload["selection_reason"] = self.selection_reason
+        if self.retained_over:
+            payload["retained_over"] = [dict(r) for r in self.retained_over]
         return payload
 
 
@@ -595,6 +647,8 @@ class DependentTest:
     definition_resolution: str | None = None
     latest_attempt: TestEvidenceRef | None = None
     last_trusted_evidence: TestEvidenceRef | None = None
+    selection_reason: str | None = None
+    retained_over: tuple[dict[str, str], ...] = ()
 
     def format_compact(self) -> str:
         tail = f" - {self.message_head}" if self.message_head and self.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR) else ""
@@ -617,6 +671,10 @@ class DependentTest:
             payload["latest_attempt"] = self.latest_attempt.to_dict()
         if self.last_trusted_evidence is not None:
             payload["last_trusted_evidence"] = self.last_trusted_evidence.to_dict()
+        if self.selection_reason is not None:
+            payload["selection_reason"] = self.selection_reason
+        if self.retained_over:
+            payload["retained_over"] = [dict(r) for r in self.retained_over]
         return payload
 
 
@@ -802,6 +860,9 @@ class StalenessReport:
     ambiguous_artifacts: tuple[AmbiguousArtifactDetail, ...] = ()
     failed_tests: tuple[FailedTestRecord, ...] = ()
     coverage_status: str | None = None
+    verified_artifact_count: int = 0
+    verified_test_count: int = 0
+    empty_reason: str | None = None
 
     @property
     def is_fresh(self) -> bool:
@@ -819,22 +880,44 @@ class StalenessReport:
             return str(CoverageStatus.FAILED)
         if not self.is_fresh:
             return str(CoverageStatus.STALE)
+        has_verified = self.verified_artifact_count > 0 or self.verified_test_count > 0
         if self.unknown_coverage:
-            return str(CoverageStatus.UNKNOWN)
+            return str(CoverageStatus.PARTIAL if has_verified else CoverageStatus.UNKNOWN)
         if self.ambiguous_artifacts:
             return str(CoverageStatus.PARTIAL)
+        if has_verified:
+            return str(CoverageStatus.VERIFIED_CLEAN)
         return str(CoverageStatus.UNVERIFIED)
+
+    @property
+    def effective_empty_reason(self) -> str | None:
+        if self.empty_reason is not None:
+            return self.empty_reason
+        has_results = bool(
+            self.stale_artifacts
+            or self.stale_tests
+            or self.failed_tests
+            or self.ambiguous_artifacts
+            or self.verified_artifact_count > 0
+            or self.verified_test_count > 0
+        )
+        return _coverage_empty_reason(self.effective_coverage_status, has_results=has_results)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "session_id": self.session_id,
             "fresh": self.is_fresh,
             "coverage_status": self.effective_coverage_status,
+            "verified_artifact_count": self.verified_artifact_count,
+            "verified_test_count": self.verified_test_count,
             "stale_artifact_count": len(self.stale_artifacts),
             "stale_test_count": len(self.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
             "stale_tests": [t.to_dict() for t in self.stale_tests],
         }
+        eff_empty = self.effective_empty_reason
+        if eff_empty is not None:
+            payload["empty_reason"] = eff_empty
         if self.failed_tests:
             payload["failed_test_count"] = len(self.failed_tests)
             payload["failed_tests"] = [t.to_dict() for t in self.failed_tests]
@@ -864,6 +947,7 @@ class ImpactReport:
     ambiguous_artifacts: tuple[AmbiguousArtifactDetail, ...] = ()
     failed_tests: tuple[FailedTestRecord, ...] = ()
     coverage_status: str | None = None
+    empty_reason: str | None = None
 
     @property
     def is_fresh(self) -> bool:
@@ -872,6 +956,14 @@ class ImpactReport:
             and not self.stale_tests
             and not any(a.has_stale_candidate for a in self.ambiguous_artifacts)
         )
+
+    @property
+    def verified_artifact_count(self) -> int:
+        return len(self.fresh_artifacts)
+
+    @property
+    def verified_test_count(self) -> int:
+        return sum(1 for t in self.fresh_tests if t.status == TestCaseStatus.PASS)
 
     @property
     def effective_coverage_status(self) -> str:
@@ -894,12 +986,28 @@ class ImpactReport:
             return str(CoverageStatus.VERIFIED_CLEAN)
         return str(CoverageStatus.UNVERIFIED)
 
+    @property
+    def effective_empty_reason(self) -> str | None:
+        if self.empty_reason is not None:
+            return self.empty_reason
+        has_results = bool(
+            self.stale_artifacts
+            or self.fresh_artifacts
+            or self.stale_tests
+            or self.fresh_tests
+            or self.failed_tests
+            or self.ambiguous_artifacts
+        )
+        return _coverage_empty_reason(self.effective_coverage_status, has_results=has_results)
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "session_id": self.session_id,
             "target_paths": list(self.target_paths),
             "fresh": self.is_fresh,
             "coverage_status": self.effective_coverage_status,
+            "verified_artifact_count": self.verified_artifact_count,
+            "verified_test_count": self.verified_test_count,
             "stale_artifact_count": len(self.stale_artifacts),
             "stale_test_count": len(self.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
@@ -907,6 +1015,9 @@ class ImpactReport:
             "fresh_artifacts": [a.to_dict() for a in self.fresh_artifacts],
             "fresh_tests": [t.to_dict() for t in self.fresh_tests],
         }
+        eff_empty = self.effective_empty_reason
+        if eff_empty is not None:
+            payload["empty_reason"] = eff_empty
         if self.failed_tests:
             payload["failed_test_count"] = len(self.failed_tests)
             payload["failed_tests"] = [t.to_dict() for t in self.failed_tests]
@@ -1001,6 +1112,44 @@ class _TargetTestState:
     failed_override_act: _ActivityInfo | None = None
     failed_override_case: TestCaseOutcome | None = None
     extra_unknown_records: list[UnknownCoverageRecord] = field(default_factory=list)
+    selection_reason: str = "latest_in_tree_proven"
+    retained_over: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _TestDecisionRecord:
+    """Non-governing or retired test outcome recorded for detail/reverse inspection (`pf show`)."""
+
+    act_id: str
+    framework: str
+    nodeid: str
+    status: TestCaseStatus
+    file_path: str | None
+    definition_resolution: str | None
+    workspace_scope: str
+    input_completeness: str
+    role: str  # "retained_history" | "superseded" | "retired" | "partial_override_fail"
+    reason: str
+    superseded_by: str | None = None
+    case: TestCaseOutcome | None = None
+
+
+@dataclass(slots=True)
+class _SessionEvaluation:
+    """Single unified session snapshot evaluation shared by status, impact, check, and show."""
+
+    ctx: _GraphState
+    stale_artifacts_map: dict[str, StaleArtifactDetail]
+    ambiguous_artifacts_map: dict[str, AmbiguousArtifactDetail]
+    ambig_acts_by_path: dict[str, list[_ActivityInfo]]
+    artifact_unknown: list[UnknownCoverageRecord]
+    resolved_targets: dict[tuple[str, str], _TargetTestState]
+    stale_tests: list[StaleTestRecord]
+    failed_tests: list[FailedTestRecord]
+    fresh_tests: list[DependentTest]
+    test_unknown: list[UnknownCoverageRecord]
+    verified_artifact_paths: list[str]
+    decision_log: list[_TestDecisionRecord] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -3454,6 +3603,104 @@ class StalenessEngine:
                 )
         return gaps
 
+    def _producer_candidates_for_version_in_ctx(
+        self,
+        ctx: _GraphState,
+        norm: str,
+        version_id: int,
+        *,
+        stale_artifacts_map: Mapping[str, StaleArtifactDetail] | None = None,
+    ) -> tuple[tuple[ProducerCandidate, ...], bool, bool]:
+        """Return `(visible_candidates, is_ambiguous, is_live_target)` using an already-loaded graph."""
+        with self.store.read_transaction():
+            v_cols = self.store.version_handle_cols("v")
+            v_row = self.store.db.execute(
+                f"SELECT v.id, v.version, {v_cols}, v.tier, v.mode, v.sha256 FROM versions v WHERE v.id = ?",
+                (int(version_id),),
+            ).fetchone()
+            if v_row is None or not _is_file_mode(int(v_row["mode"])):
+                return (), False, False
+            disp_ver, is_draft = self.store.resolve_row_display_version(v_row)
+            target_node = LiveFileNode(
+                path=norm,
+                version_id=int(v_row["id"]),
+                version=disp_ver,
+                tier=Tier(int(v_row["tier"])),
+                mode=int(v_row["mode"]),
+                sha256=v_row["sha256"],
+                is_draft=is_draft,
+            )
+            lineage_vids = self._same_content_merge_lineage_vids(
+                target_node,
+                ctx.merge_parents,
+                ctx.version_meta,
+                version_previous=ctx.version_previous,
+            )
+
+        live_node = ctx.live.get(norm)
+        is_live_target = live_node is not None and live_node.version_id == target_node.version_id
+
+        raw_cands: list[tuple[_ActivityInfo, int]] = []
+        for act in sorted(
+            ctx.activities.values(),
+            key=lambda a: (
+                1 if a.session_id == self.session else 0,
+                a.ended_ns or a.started_ns,
+                a.rowid,
+            ),
+        ):
+            w_entry = act.writes.get(norm)
+            if w_entry is not None and w_entry[0] in lineage_vids:
+                raw_cands.append((act, w_entry[0]))
+        if not raw_cands:
+            return (), False, is_live_target
+
+        primary_act = ctx.producers.get(norm) if is_live_target else None
+        reps = self._dedupe_visible_producer_candidates(
+            norm,
+            raw_cands,
+            primary_act=primary_act,
+            live=ctx.live,
+            known_paths=ctx.known_paths,
+            version_meta=ctx.version_meta,
+            policy=ctx.policy,
+            published_min_pub=ctx.published_min_pub,
+            max_pub=ctx.max_pub,
+        )
+        if not reps:
+            return (), False, is_live_target
+        if stale_artifacts_map is None:
+            eff_stale_map = (
+                self._compute_stale_artifacts(
+                    ctx.live,
+                    ctx.producers,
+                    known_paths=ctx.known_paths,
+                    trunk_paths=ctx.trunk_paths,
+                    trunk_dirs=ctx.trunk_dirs,
+                    policy=ctx.policy,
+                    version_meta=ctx.version_meta,
+                )
+                if is_live_target
+                else {}
+            )
+        else:
+            eff_stale_map = stale_artifacts_map if is_live_target else {}
+        primary_id = primary_act.act_id if primary_act is not None else reps[0].act_id
+        candidates = tuple(
+            self._build_producer_candidate_record(
+                norm,
+                act,
+                is_primary=(act.act_id == primary_id),
+                live=ctx.live,
+                stale_artifacts=eff_stale_map,
+                known_paths=ctx.known_paths,
+                policy=ctx.policy,
+                version_meta=ctx.version_meta,
+            )
+            for act in reps
+        )
+        return candidates, len(candidates) >= 2, is_live_target
+
     def producer_candidates_for_version(
         self,
         path: str,
@@ -3470,91 +3717,9 @@ class StalenessEngine:
             ).fetchone()
             if has_write is None:
                 return (), False
-            v_cols = self.store.version_handle_cols("v")
-            v_row = self.store.db.execute(
-                f"SELECT v.id, v.version, {v_cols}, v.tier, v.mode, v.sha256 FROM versions v WHERE v.id = ?",
-                (int(version_id),),
-            ).fetchone()
-            if v_row is None or not _is_file_mode(int(v_row["mode"])):
-                return (), False
-            disp_ver, is_draft = self.store.resolve_row_display_version(v_row)
-            target_node = LiveFileNode(
-                path=norm,
-                version_id=int(v_row["id"]),
-                version=disp_ver,
-                tier=Tier(int(v_row["tier"])),
-                mode=int(v_row["mode"]),
-                sha256=v_row["sha256"],
-                is_draft=is_draft,
-            )
-
         ctx = self._load_graph_context()
-        with self.store.read_transaction():
-            lineage_vids = self._same_content_merge_lineage_vids(
-                target_node,
-                ctx.merge_parents,
-                ctx.version_meta,
-                version_previous=ctx.version_previous,
-            )
-        raw_cands: list[tuple[_ActivityInfo, int]] = []
-        for act in sorted(
-            ctx.activities.values(),
-            key=lambda a: (
-                1 if a.session_id == self.session else 0,
-                a.ended_ns or a.started_ns,
-                a.rowid,
-            ),
-        ):
-            w_entry = act.writes.get(norm)
-            if w_entry is not None and w_entry[0] in lineage_vids:
-                raw_cands.append((act, w_entry[0]))
-        if not raw_cands:
-            return (), False
-
-        live_node = ctx.live.get(norm)
-        is_live_target = live_node is not None and live_node.version_id == target_node.version_id
-        primary_act = ctx.producers.get(norm) if is_live_target else None
-        reps = self._dedupe_visible_producer_candidates(
-            norm,
-            raw_cands,
-            primary_act=primary_act,
-            live=ctx.live,
-            known_paths=ctx.known_paths,
-            version_meta=ctx.version_meta,
-            policy=ctx.policy,
-            published_min_pub=ctx.published_min_pub,
-            max_pub=ctx.max_pub,
-        )
-        if not reps:
-            return (), False
-        stale_artifacts_map = (
-            self._compute_stale_artifacts(
-                ctx.live,
-                ctx.producers,
-                known_paths=ctx.known_paths,
-                trunk_paths=ctx.trunk_paths,
-                trunk_dirs=ctx.trunk_dirs,
-                policy=ctx.policy,
-                version_meta=ctx.version_meta,
-            )
-            if is_live_target
-            else {}
-        )
-        primary_id = primary_act.act_id if primary_act is not None else reps[0].act_id
-        candidates = tuple(
-            self._build_producer_candidate_record(
-                norm,
-                act,
-                is_primary=(act.act_id == primary_id),
-                live=ctx.live,
-                stale_artifacts=stale_artifacts_map,
-                known_paths=ctx.known_paths,
-                policy=ctx.policy,
-                version_meta=ctx.version_meta,
-            )
-            for act in reps
-        )
-        return candidates, len(candidates) >= 2
+        candidates, is_ambig, _ = self._producer_candidates_for_version_in_ctx(ctx, norm, version_id)
+        return candidates, is_ambig
 
     def _select_best_producer(
         self,
@@ -4035,6 +4200,8 @@ class StalenessEngine:
         self,
         ctx: _GraphState,
         stale_artifacts: dict[str, StaleArtifactDetail],
+        *,
+        decision_log: list[_TestDecisionRecord] | None = None,
     ) -> dict[tuple[str, str], _TargetTestState]:
         """Resolve each live active-tree `(framework, nodeid)` target under the 4-factor superseding gate."""
         activities = ctx.activities
@@ -4051,13 +4218,53 @@ class StalenessEngine:
                 a.ended_ns
                 if a.ended_ns is not None
                 else max(
-                    (c.test_ended_ns for c in a.test_cases if c.test_ended_ns is not None),
-                    default=a.started_ns,
+                    a.started_ns,
+                    max(
+                        (c.test_ended_ns for c in a.test_cases if c.test_ended_ns is not None),
+                        default=a.started_ns,
+                    ),
                 ),
                 1 if a.session_id == self.session else 0,
                 a.rowid,
             ),
         )
+
+        def _log_decision(
+            d_act: _ActivityInfo,
+            d_case: TestCaseOutcome,
+            *,
+            role: str,
+            reason: str,
+            superseded_by: str | None = None,
+            resolved_comp: str | None = None,
+        ) -> None:
+            if decision_log is None:
+                return
+            d_fw = d_case.framework or d_act.test_framework or "unknown"
+            d_scope = d_case.workspace_scope or d_act.workspace_scope
+            if resolved_comp is None:
+                _, _, _, resolved_comp = self._resolve_test_case_inputs(d_act, d_case)
+            d_def = (
+                d_case.definition_resolution
+                if d_case.definition_resolution is not None
+                else (str(DefinitionResolution.UNKNOWN) if d_case.file_path is None else None)
+            )
+            decision_log.append(
+                _TestDecisionRecord(
+                    act_id=d_act.act_id,
+                    framework=d_fw,
+                    nodeid=d_case.nodeid,
+                    status=d_case.status,
+                    file_path=d_case.file_path,
+                    definition_resolution=d_def,
+                    workspace_scope=d_scope,
+                    input_completeness=resolved_comp,
+                    role=role,
+                    reason=reason,
+                    superseded_by=superseded_by,
+                    case=d_case,
+                )
+            )
 
         def _case_inputs_set(a: _ActivityInfo, c: TestCaseOutcome) -> set[str]:
             m, _, _, _ = self._resolve_test_case_inputs(a, c)
@@ -4156,13 +4363,24 @@ class StalenessEngine:
                         current_group_inputs.add(_safe_relpath(gc.file_path) or gc.file_path)
 
                 for case in group_cases:
-                    # Gate 1: Tree scope — foreign-tree and snapshot-isolated runs never govern active tree.
-                    eff_scope = case.workspace_scope or act.workspace_scope
-                    if eff_scope in (str(WorkspaceScope.FOREIGN_TREE), str(WorkspaceScope.SNAPSHOT_ISOLATED)):
-                        continue
-
                     fw = case.framework or act.test_framework or "unknown"
                     key = (fw, case.nodeid)
+                    eff_scope = case.workspace_scope or act.workspace_scope
+
+                    # Gate 1: Tree scope — foreign-tree and snapshot-isolated runs never govern active tree.
+                    if eff_scope in (str(WorkspaceScope.FOREIGN_TREE), str(WorkspaceScope.SNAPSHOT_ISOLATED)):
+                        scope_reason = (
+                            "foreign_tree_non_governing"
+                            if eff_scope == str(WorkspaceScope.FOREIGN_TREE)
+                            else "snapshot_isolated_non_governing"
+                        )
+                        inc_existing = targets.get(key)
+                        if inc_existing is not None:
+                            _record_retained_over(inc_existing.retained_over, act.act_id, scope_reason)
+                            inc_existing.selection_reason = "retained_over_non_superseding"
+                        _log_decision(act, case, role="retained_history", reason=scope_reason)
+                        continue
+
                     cur_group_id = (act.act_id, case.test_group)
                     scope = self._effective_case_scope(case)
                     fp = self._case_fp(case)
@@ -4189,6 +4407,13 @@ class StalenessEngine:
                             new_comp == str(InputCompleteness.UNOBSERVED)
                             or (new_comp == str(InputCompleteness.CONFIRMED_EMPTY) and not new_inputs)
                         ):
+                            gate3a_reason = (
+                                "unobserved_does_not_mask_proven"
+                                if new_comp == str(InputCompleteness.UNOBSERVED)
+                                else "confirmed_empty_does_not_mask_proven"
+                            )
+                            _record_retained_over(inc.retained_over, act.act_id, gate3a_reason)
+                            inc.selection_reason = "retained_over_non_superseding"
                             if (
                                 eff_scope == str(WorkspaceScope.IN_TREE)
                                 and new_is_unknown
@@ -4210,6 +4435,13 @@ class StalenessEngine:
                                 )
                                 if gap not in inc.extra_unknown_records:
                                     inc.extra_unknown_records.append(gap)
+                            _log_decision(
+                                act,
+                                case,
+                                role="retained_history",
+                                reason=gate3a_reason,
+                                resolved_comp=new_comp,
+                            )
                             continue
 
                         # Gate 3b: Coverage-shrinking partial run keeps proven incumbent dependencies
@@ -4220,6 +4452,8 @@ class StalenessEngine:
                                 bool(inc_live_inputs) and not inc_live_inputs.issubset(set(new_inputs))
                             )
                             if coverage_shrunk:
+                                _record_retained_over(inc.retained_over, act.act_id, "partial_coverage_shrunk")
+                                inc.selection_reason = "retained_over_non_superseding"
                                 inc.latest_attempt_act = act
                                 inc.latest_attempt_case = case
                                 gap = UnknownCoverageRecord(
@@ -4236,9 +4470,17 @@ class StalenessEngine:
                                 )
                                 if gap not in inc.extra_unknown_records:
                                     inc.extra_unknown_records.append(gap)
-                                if case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
+                                is_fail_override = case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR)
+                                if is_fail_override:
                                     inc.failed_override_act = act
                                     inc.failed_override_case = case
+                                _log_decision(
+                                    act,
+                                    case,
+                                    role="partial_override_fail" if is_fail_override else "retained_history",
+                                    reason="partial_coverage_shrunk",
+                                    resolved_comp=new_comp,
+                                )
                                 continue
 
                         # Gate 4: Concurrent completion ordering.
@@ -4250,6 +4492,15 @@ class StalenessEngine:
                             case,
                             new_inputs,
                         ):
+                            _record_retained_over(inc.retained_over, act.act_id, "concurrent_older_snapshot")
+                            inc.selection_reason = "retained_over_non_superseding"
+                            _log_decision(
+                                act,
+                                case,
+                                role="retained_history",
+                                reason="concurrent_older_snapshot",
+                                resolved_comp=new_comp,
+                            )
                             continue
 
                     # Rule A & Rule B scope pruning (guarded by non-degradation & concurrency checks).
@@ -4266,7 +4517,14 @@ class StalenessEngine:
                                 and _can_prune_old(old_state, act, case, new_inputs, new_proven)
                             ]
                             for old_key in to_drop:
-                                del targets[old_key]
+                                dropped = targets.pop(old_key)
+                                _log_decision(
+                                    dropped.governing_act,
+                                    dropped.governing_case,
+                                    role="superseded",
+                                    reason="superseded_by_full_scope_rerun",
+                                    superseded_by=act.act_id,
+                                )
                         if case.status == TestCaseStatus.PASS and case.file_complete and case.suite_key:
                             to_drop = []
                             for old_key, old_state in targets.items():
@@ -4291,7 +4549,14 @@ class StalenessEngine:
                                 ):
                                     to_drop.append(old_key)
                             for old_key in to_drop:
-                                del targets[old_key]
+                                dropped = targets.pop(old_key)
+                                _log_decision(
+                                    dropped.governing_act,
+                                    dropped.governing_case,
+                                    role="superseded",
+                                    reason="superseded_by_full_scope_rerun",
+                                    superseded_by=act.act_id,
+                                )
                     elif scope == "case":
                         if fp and case.file_complete:
                             to_drop = [
@@ -4305,7 +4570,14 @@ class StalenessEngine:
                                 and _can_prune_old(old_state, act, case, new_inputs, new_proven)
                             ]
                             for old_key in to_drop:
-                                del targets[old_key]
+                                dropped = targets.pop(old_key)
+                                _log_decision(
+                                    dropped.governing_act,
+                                    dropped.governing_case,
+                                    role="superseded",
+                                    reason="superseded_by_full_scope_rerun",
+                                    superseded_by=act.act_id,
+                                )
                         elif fp is None and case.file_complete and case.suite_key:
                             to_drop = [
                                 old_key
@@ -4319,7 +4591,14 @@ class StalenessEngine:
                                 and _can_prune_old(old_state, act, case, new_inputs, new_proven)
                             ]
                             for old_key in to_drop:
-                                del targets[old_key]
+                                dropped = targets.pop(old_key)
+                                _log_decision(
+                                    dropped.governing_act,
+                                    dropped.governing_case,
+                                    role="superseded",
+                                    reason="superseded_by_full_scope_rerun",
+                                    superseded_by=act.act_id,
+                                )
                         if case.file_complete and case.suite_key:
                             to_drop = []
                             for old_key, old_state in targets.items():
@@ -4344,7 +4623,14 @@ class StalenessEngine:
                                 ):
                                     to_drop.append(old_key)
                             for old_key in to_drop:
-                                del targets[old_key]
+                                dropped = targets.pop(old_key)
+                                _log_decision(
+                                    dropped.governing_act,
+                                    dropped.governing_case,
+                                    role="superseded",
+                                    reason="superseded_by_full_scope_rerun",
+                                    superseded_by=act.act_id,
+                                )
                     elif scope == "suite" and case.status == TestCaseStatus.PASS and case.file_complete:
                         to_drop = []
                         for old_key, old_state in targets.items():
@@ -4385,7 +4671,14 @@ class StalenessEngine:
                                     if is_sup and (old_fp is None or old_fp in current_group_inputs):
                                         to_drop.append(old_key)
                         for old_key in to_drop:
-                            del targets[old_key]
+                            dropped = targets.pop(old_key)
+                            _log_decision(
+                                dropped.governing_act,
+                                dropped.governing_case,
+                                role="superseded",
+                                reason="superseded_by_full_scope_rerun",
+                                superseded_by=act.act_id,
+                            )
 
                     # Safety guard: a filtered (`file_complete=False`) passing file/suite record must never
                     # overwrite an earlier unfiltered (`file_complete=True`) file/suite record.
@@ -4398,7 +4691,30 @@ class StalenessEngine:
                             and prev_state.governing_case.file_complete
                             and self._effective_case_scope(prev_state.governing_case) in ("file", "suite")
                         ):
+                            _record_retained_over(
+                                prev_state.retained_over,
+                                act.act_id,
+                                "filtered_subset_does_not_mask_full",
+                            )
+                            prev_state.selection_reason = "retained_over_non_superseding"
+                            _log_decision(
+                                act,
+                                case,
+                                role="retained_history",
+                                reason="filtered_subset_does_not_mask_full",
+                                resolved_comp=new_comp,
+                            )
                             continue
+
+                    prev_for_key = targets.get(key)
+                    if prev_for_key is not None and prev_for_key.governing_act.act_id != act.act_id:
+                        _log_decision(
+                            prev_for_key.governing_act,
+                            prev_for_key.governing_case,
+                            role="superseded",
+                            reason="superseded_by_in_tree_rerun",
+                            superseded_by=act.act_id,
+                        )
 
                     if inc is not None and inc.last_trusted_act is not None:
                         prev_trusted_act = inc.last_trusted_act
@@ -4413,6 +4729,14 @@ class StalenessEngine:
                         and not new_is_unknown
                         and new_comp in (str(InputCompleteness.OBSERVED), str(InputCompleteness.CONFIRMED_EMPTY))
                     )
+                    if new_is_unknown:
+                        sel_reason = new_unknown_reason or "incomplete_evidence"
+                    elif case.file_path is None or case.definition_resolution == str(DefinitionResolution.UNKNOWN):
+                        sel_reason = "in_tree_unknown_definition"
+                    elif case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
+                        sel_reason = "latest_in_tree_failure"
+                    else:
+                        sel_reason = "latest_in_tree_proven"
                     targets[key] = _TargetTestState(
                         governing_act=act,
                         governing_case=case,
@@ -4420,16 +4744,31 @@ class StalenessEngine:
                         latest_attempt_case=case,
                         last_trusted_act=act if is_trusted_pass else prev_trusted_act,
                         last_trusted_case=case if is_trusted_pass else prev_trusted_case,
+                        selection_reason=sel_reason,
                     )
 
         # Gate 2: Post-superseding liveness & same-incarnation filter.
         live_targets: dict[tuple[str, str], _TargetTestState] = {}
         for key, state in targets.items():
-            gov_inputs, _, _, _ = self._resolve_test_case_inputs(state.governing_act, state.governing_case)
+            gov_inputs, _, _, gov_comp = self._resolve_test_case_inputs(state.governing_act, state.governing_case)
             if self._is_case_live_and_same_incarnation(
                 state.governing_act, state.governing_case, gov_inputs, ctx, roots_cache
             ):
                 live_targets[key] = state
+            else:
+                fp = _safe_relpath(state.governing_case.file_path) if state.governing_case.file_path else None
+                retire_reason = (
+                    "definition_deleted"
+                    if (fp is not None and fp not in live)
+                    else "definition_recreated_new_incarnation"
+                )
+                _log_decision(
+                    state.governing_act,
+                    state.governing_case,
+                    role="retired",
+                    reason=retire_reason,
+                    resolved_comp=gov_comp,
+                )
         return live_targets
 
     def _latest_test_cases(
@@ -4643,13 +4982,35 @@ class StalenessEngine:
                 return True
         return bool(not drift.deleted and parent_path(p) in trunk_dirs)
 
+    def _effective_causal_inputs_for_case(
+        self,
+        act: _ActivityInfo,
+        case: TestCaseOutcome,
+        *,
+        policy: PolicyEngine,
+    ) -> tuple[list[dict[str, Any]], bool, str | None, str]:
+        """Return `(causal_inputs_list, is_unknown, unknown_reason, eff_comp)` aligned with `impact()`."""
+        active_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
+        siblings = self._sibling_case_files(act, case)
+        edges = [
+            _format_input_edge(p, entry)
+            for p, entry in sorted(active_inputs.items())
+            if not policy.is_shared(p) and p not in siblings
+        ]
+        return edges, is_unknown, unknown_reason, eff_comp
+
     def _evaluate_test_targets(
         self,
         ctx: _GraphState,
         stale_artifacts: dict[str, StaleArtifactDetail],
         *,
         resolved_targets: Mapping[tuple[str, str], _TargetTestState] | None = None,
-    ) -> tuple[list[StaleTestRecord], list[FailedTestRecord], list[UnknownCoverageRecord], bool]:
+    ) -> tuple[
+        list[StaleTestRecord],
+        list[FailedTestRecord],
+        list[DependentTest],
+        list[UnknownCoverageRecord],
+    ]:
         live = ctx.live
         known_paths = ctx.known_paths
         trunk_path_set = ctx.trunk_paths
@@ -4680,9 +5041,9 @@ class StalenessEngine:
         )
         stale_tests: list[StaleTestRecord] = []
         failed_tests: list[FailedTestRecord] = []
+        fresh_tests: list[DependentTest] = []
         unknown_coverage: list[UnknownCoverageRecord] = []
         seen_unknown: set[tuple[str, str, str, str]] = set()
-        has_verified_clean_test = False
         act_cache: dict[
             tuple[str, str | None, str | None],
             tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]],
@@ -4714,6 +5075,8 @@ class StalenessEngine:
                 if state.last_trusted_act is not None and state.last_trusted_case is not None
                 else None
             )
+            sel_reason = state.selection_reason
+            ret_over = tuple(dict(r) for r in state.retained_over)
 
             for extra_u in state.extra_unknown_records:
                 _add_unknown(extra_u)
@@ -4792,6 +5155,8 @@ class StalenessEngine:
                         input_completeness=f_comp,
                         latest_attempt=latest_ref,
                         last_trusted_evidence=trusted_ref,
+                        selection_reason="partial_coverage_shrunk_fail_override",
+                        retained_over=ret_over,
                     )
                 )
 
@@ -4827,11 +5192,11 @@ class StalenessEngine:
             case_direct: tuple[InputDrift, ...] = ()
             case_via: tuple[str, ...] = ()
             case_roots: tuple[InputDrift, ...] = ()
+            siblings = self._sibling_case_files(act, case)
             if has_drift:
                 filtered_roots = _build_case_roots(filtered_direct, via)
                 drift_paths = {d.input_path for d in (filtered_direct if filtered_direct else filtered_roots)}
                 if self._case_matches_paths(act, case, drift_paths):
-                    siblings = self._sibling_case_files(act, case)
                     if siblings:
                         case_direct = tuple(d for d in filtered_direct if d.input_path not in siblings)
                         case_via = tuple(p for p in via if p not in siblings)
@@ -4856,6 +5221,8 @@ class StalenessEngine:
                         definition_resolution=eff_def_res,
                         latest_attempt=latest_ref,
                         last_trusted_evidence=trusted_ref,
+                        selection_reason=sel_reason,
+                        retained_over=ret_over,
                     )
                 )
             elif case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
@@ -4868,7 +5235,11 @@ class StalenessEngine:
                             status=case.status,
                             message_head=case.message_head,
                             file_path=case.file_path,
-                            via_paths=tuple(sorted(active_inputs)),
+                            via_paths=tuple(
+                                sorted(
+                                    p for p in active_inputs if not eff_policy.is_shared(p) and p not in siblings
+                                )
+                            ),
                             in_trunk=in_trunk,
                             in_trunk_dir=in_trunk_dir,
                             definition_resolution=eff_def_res,
@@ -4876,6 +5247,8 @@ class StalenessEngine:
                             input_completeness=eff_comp,
                             latest_attempt=latest_ref,
                             last_trusted_evidence=trusted_ref,
+                            selection_reason=sel_reason,
+                            retained_over=ret_over,
                         )
                     )
             elif (
@@ -4884,12 +5257,30 @@ class StalenessEngine:
                 and not has_unknown_def
                 and state.failed_override_act is None
             ):
-                has_verified_clean_test = True
+                fresh_tests.append(
+                    DependentTest(
+                        act_id=act.act_id,
+                        framework=framework,
+                        nodeid=case.nodeid,
+                        status=case.status,
+                        message_head=case.message_head,
+                        file_path=case.file_path,
+                        via_paths=tuple(
+                            sorted(p for p in active_inputs if not eff_policy.is_shared(p) and p not in siblings)
+                        ),
+                        definition_resolution=eff_def_res,
+                        latest_attempt=latest_ref,
+                        last_trusted_evidence=trusted_ref,
+                        selection_reason=sel_reason,
+                        retained_over=ret_over,
+                    )
+                )
 
         stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
         failed_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
+        fresh_tests.sort(key=lambda t: (t.nodeid, t.framework))
         unknown_coverage.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
-        return stale_tests, failed_tests, unknown_coverage, has_verified_clean_test
+        return stale_tests, failed_tests, fresh_tests, unknown_coverage
 
     def _compute_stale_tests(
         self,
@@ -4919,16 +5310,17 @@ class StalenessEngine:
             merge_parents={},
             version_previous={},
         )
-        stale_tests, _, unknown_coverage, _ = self._evaluate_test_targets(ctx, stale_artifacts)
+        stale_tests, _, _, unknown_coverage = self._evaluate_test_targets(ctx, stale_artifacts)
         return stale_tests, unknown_coverage
 
-    def analyze(
+    def _evaluate_session(
         self,
         *,
         active_trace: ActiveTraceEntry | None = None,
         attempt_id: str | None = None,
-    ) -> StalenessReport:
-        """Return full non-blocking `STALE ARTIFACTS`, `STALE TESTS`, `FAILED TESTS`, and coverage status."""
+        collect_decisions: bool = False,
+    ) -> _SessionEvaluation:
+        """Compute one canonical session evaluation shared across `analyze`, `impact`, `check`, and `show`."""
         ctx = self._load_graph_context(active_trace=active_trace, attempt_id=attempt_id)
         stale_artifacts_map = self._compute_stale_artifacts(
             ctx.live,
@@ -4939,35 +5331,63 @@ class StalenessEngine:
             policy=ctx.policy,
             version_meta=ctx.version_meta,
         )
-        ambiguous_artifacts_map = self._compute_ambiguous_artifacts(ctx, stale_artifacts_map)
+        ambig_acts_by_path = self._visible_distinct_producer_acts_by_path(ctx)
+        ambiguous_artifacts_map = self._compute_ambiguous_artifacts(
+            ctx,
+            stale_artifacts_map,
+            distinct_acts_by_path=ambig_acts_by_path,
+        )
         artifact_unknown = self._compute_artifact_unknown_coverage(ctx)
-        resolved_targets = self._resolve_test_targets(ctx, stale_artifacts_map)
-        stale_tests, failed_tests, test_unknown, has_verified_clean_test = self._evaluate_test_targets(
+        decision_log: list[_TestDecisionRecord] | None = [] if collect_decisions else None
+        resolved_targets = self._resolve_test_targets(ctx, stale_artifacts_map, decision_log=decision_log)
+        stale_tests, failed_tests, fresh_tests, test_unknown = self._evaluate_test_targets(
             ctx,
             stale_artifacts_map,
             resolved_targets=resolved_targets,
         )
-        ordered_artifacts = tuple(
-            sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
-        )
-        ordered_ambiguous = tuple(
-            sorted(ambiguous_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
-        )
-        all_unknown = sorted(
-            [*artifact_unknown, *test_unknown],
-            key=lambda u: (u.target_kind, u.target_id, u.act_id),
-        )
         artifact_unknown_paths = {u.target_id for u in artifact_unknown}
-        has_verified_clean_target = has_verified_clean_test or any(
-            art_path in ctx.live
+        verified_artifact_paths = sorted(
+            art_path
+            for art_path in ctx.producers
+            if art_path in ctx.live
             and art_path not in stale_artifacts_map
             and art_path not in ambiguous_artifacts_map
             and art_path not in artifact_unknown_paths
-            for art_path in ctx.producers
         )
-        if failed_tests:
+        return _SessionEvaluation(
+            ctx=ctx,
+            stale_artifacts_map=stale_artifacts_map,
+            ambiguous_artifacts_map=ambiguous_artifacts_map,
+            ambig_acts_by_path=ambig_acts_by_path,
+            artifact_unknown=artifact_unknown,
+            resolved_targets=resolved_targets,
+            stale_tests=stale_tests,
+            failed_tests=failed_tests,
+            fresh_tests=fresh_tests,
+            test_unknown=test_unknown,
+            verified_artifact_paths=verified_artifact_paths,
+            decision_log=decision_log if decision_log is not None else [],
+        )
+
+    def _staleness_report_from_eval(self, ev: _SessionEvaluation) -> StalenessReport:
+        ordered_artifacts = tuple(
+            sorted(ev.stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
+        )
+        ordered_ambiguous = tuple(
+            sorted(ev.ambiguous_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
+        )
+        all_unknown = tuple(
+            sorted(
+                [*ev.artifact_unknown, *ev.test_unknown],
+                key=lambda u: (u.target_kind, u.target_id, u.act_id),
+            )
+        )
+        ver_a = len(ev.verified_artifact_paths)
+        ver_t = len(ev.fresh_tests)
+        has_verified_clean_target = ver_a > 0 or ver_t > 0
+        if ev.failed_tests:
             cov_status = str(CoverageStatus.FAILED)
-        elif ordered_artifacts or stale_tests or any(a.has_stale_candidate for a in ordered_ambiguous):
+        elif ordered_artifacts or ev.stale_tests or any(a.has_stale_candidate for a in ordered_ambiguous):
             cov_status = str(CoverageStatus.STALE)
         elif all_unknown:
             cov_status = str(CoverageStatus.PARTIAL if has_verified_clean_target else CoverageStatus.UNKNOWN)
@@ -4977,16 +5397,36 @@ class StalenessEngine:
             cov_status = str(CoverageStatus.VERIFIED_CLEAN)
         else:
             cov_status = str(CoverageStatus.UNVERIFIED)
+        has_results = bool(
+            ordered_artifacts
+            or ev.stale_tests
+            or ev.failed_tests
+            or ordered_ambiguous
+            or has_verified_clean_target
+        )
         return StalenessReport(
             session_id=self.session,
             stale_artifacts=ordered_artifacts,
-            stale_tests=tuple(stale_tests),
-            enclosing_in_flight_act_id=ctx.enclosing_in_flight_act_id,
-            unknown_coverage=tuple(all_unknown),
+            stale_tests=tuple(ev.stale_tests),
+            enclosing_in_flight_act_id=ev.ctx.enclosing_in_flight_act_id,
+            unknown_coverage=all_unknown,
             ambiguous_artifacts=ordered_ambiguous,
-            failed_tests=tuple(failed_tests),
+            failed_tests=tuple(ev.failed_tests),
             coverage_status=cov_status,
+            verified_artifact_count=ver_a,
+            verified_test_count=ver_t,
+            empty_reason=_coverage_empty_reason(cov_status, has_results=has_results),
         )
+
+    def analyze(
+        self,
+        *,
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
+    ) -> StalenessReport:
+        """Return full non-blocking `STALE ARTIFACTS`, `STALE TESTS`, `FAILED TESTS`, and coverage status."""
+        ev = self._evaluate_session(active_trace=active_trace, attempt_id=attempt_id)
+        return self._staleness_report_from_eval(ev)
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
         if not paths:
@@ -5056,66 +5496,52 @@ class StalenessEngine:
         cache[key] = False
         return False
 
-    def impact(
+    def _impact_from_eval(
         self,
+        ev: _SessionEvaluation,
         paths: Sequence[str] = (),
         *,
         cwd: str = ".",
-        active_trace: ActiveTraceEntry | None = None,
-        attempt_id: str | None = None,
     ) -> ImpactReport:
-        """Compute impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
-        ctx = self._load_graph_context(active_trace=active_trace, attempt_id=attempt_id)
+        """Compute path-scoped `ImpactReport` from an already-evaluated session snapshot."""
+        ctx = ev.ctx
         live = ctx.live
         activities = ctx.activities
         producers = ctx.producers
         known_paths = ctx.known_paths
-        trunk_paths = ctx.trunk_paths
-        trunk_dirs = ctx.trunk_dirs
         enclosing_act_id = ctx.enclosing_in_flight_act_id
         policy = ctx.policy
         version_meta = ctx.version_meta
 
-        stale_artifacts_map = self._compute_stale_artifacts(
-            live,
-            producers,
-            known_paths=known_paths,
-            trunk_paths=trunk_paths,
-            trunk_dirs=trunk_dirs,
-            policy=policy,
-            version_meta=version_meta,
-        )
-        ambig_acts_by_path = self._visible_distinct_producer_acts_by_path(ctx)
-        ambiguous_artifacts_map = self._compute_ambiguous_artifacts(
-            ctx,
-            stale_artifacts_map,
-            distinct_acts_by_path=ambig_acts_by_path,
-        )
-        all_artifact_unknown = self._compute_artifact_unknown_coverage(ctx)
-        resolved_targets = self._resolve_test_targets(ctx, stale_artifacts_map)
-        all_stale_tests, all_failed_tests, all_test_unknown, has_global_verified_test = (
-            self._evaluate_test_targets(
-                ctx,
-                stale_artifacts_map,
-                resolved_targets=resolved_targets,
-            )
-        )
+        stale_artifacts_map = ev.stale_artifacts_map
+        ambig_acts_by_path = ev.ambig_acts_by_path
+        ambiguous_artifacts_map = ev.ambiguous_artifacts_map
+        all_artifact_unknown = ev.artifact_unknown
+        resolved_targets = ev.resolved_targets
+        all_stale_tests = ev.stale_tests
+        all_failed_tests = ev.failed_tests
+        all_fresh_tests = ev.fresh_tests
         all_unknown_coverage = sorted(
-            [*all_artifact_unknown, *all_test_unknown],
+            [*ev.artifact_unknown, *ev.test_unknown],
             key=lambda u: (u.target_kind, u.target_id, u.act_id),
         )
         targets = self._resolve_target_paths(paths, cwd=cwd)
 
         if not paths and not targets:
-            # No explicit paths and no local drafts: return global session staleness (e.g. from peer updates).
-            artifact_unknown_paths = {u.target_id for u in all_artifact_unknown}
-            has_global_verified = has_global_verified_test or any(
-                art_path in live
-                and art_path not in stale_artifacts_map
-                and art_path not in ambiguous_artifacts_map
-                and art_path not in artifact_unknown_paths
-                for art_path in producers
+            # No explicit paths and no local drafts: return global session staleness + verified scope.
+            global_fresh_artifacts = tuple(
+                DependentArtifact(
+                    artifact_path=art_path,
+                    artifact_version=live[art_path].version,
+                    artifact_tier=live[art_path].tier,
+                    producer_act_id=producers[art_path].act_id,
+                    producer_cmd=producers[art_path].cmd,
+                    via_paths=(),
+                    is_draft=live[art_path].is_draft,
+                )
+                for art_path in ev.verified_artifact_paths
             )
+            has_global_verified = bool(global_fresh_artifacts) or bool(all_fresh_tests)
             if all_failed_tests:
                 global_cov = str(CoverageStatus.FAILED)
             elif (
@@ -5132,15 +5558,23 @@ class StalenessEngine:
                 global_cov = str(CoverageStatus.VERIFIED_CLEAN)
             else:
                 global_cov = str(CoverageStatus.UNVERIFIED)
+            has_results = bool(
+                stale_artifacts_map
+                or global_fresh_artifacts
+                or all_stale_tests
+                or all_fresh_tests
+                or all_failed_tests
+                or ambiguous_artifacts_map
+            )
             return ImpactReport(
                 session_id=self.session,
                 target_paths=(),
                 stale_artifacts=tuple(
                     sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
                 ),
-                fresh_artifacts=(),
+                fresh_artifacts=global_fresh_artifacts,
                 stale_tests=tuple(all_stale_tests),
-                fresh_tests=(),
+                fresh_tests=tuple(all_fresh_tests),
                 enclosing_in_flight_act_id=enclosing_act_id,
                 unknown_coverage=tuple(all_unknown_coverage),
                 ambiguous_artifacts=tuple(
@@ -5148,6 +5582,7 @@ class StalenessEngine:
                 ),
                 failed_tests=tuple(all_failed_tests),
                 coverage_status=global_cov,
+                empty_reason=_coverage_empty_reason(global_cov, has_results=has_results),
             )
 
         target_set = set(targets)
@@ -5245,9 +5680,10 @@ class StalenessEngine:
         impacted_fresh_artifacts: list[DependentArtifact] = []
         impacted_ambiguous_artifacts: list[AmbiguousArtifactDetail] = []
 
-        # Include any queried path itself if it is a stale/ambiguous artifact, plus all downstream closure artifacts.
+        # Include any queried live tracked artifact itself (fresh, stale, or ambiguous), plus downstream closure.
         candidate_artifact_paths = sorted(
             set(artifact_via)
+            | (target_set & set(producers))
             | (target_set & set(stale_artifacts_map))
             | (target_set & set(ambiguous_artifacts_map))
         )
@@ -5260,8 +5696,12 @@ class StalenessEngine:
                 impacted_stale_artifacts.append(stale_detail)
             elif art_path in producers and art_path in live:
                 # Never falsely classify an ambiguous artifact as fresh when matched solely via an
-                # alternate candidate producer (or when the matched alternate candidate is stale).
-                if ambig_detail is not None and art_path not in primary_matched_artifacts:
+                # alternate candidate producer (or when queried directly while ambiguous).
+                if ambig_detail is not None and (
+                    art_path not in primary_matched_artifacts and art_path not in target_set
+                ):
+                    continue
+                if ambig_detail is not None and ambig_detail.has_stale_candidate and art_path in target_set:
                     continue
                 node = live[art_path]
                 prod = producers[art_path]
@@ -5278,6 +5718,9 @@ class StalenessEngine:
                 )
 
         # Select impacted stale, failed, and fresh resolved test cases (per (framework, nodeid)).
+        all_targets_retired = bool(targets) and all(
+            (p not in live) and (p in known_paths) for p in targets
+        )
         stale_test_by_key = {(st.framework, st.nodeid): st for st in all_stale_tests}
         failed_test_by_key = {(ft.framework, ft.nodeid): ft for ft in all_failed_tests}
         impacted_stale_tests: list[StaleTestRecord] = []
@@ -5317,7 +5760,10 @@ class StalenessEngine:
                 touches_target = (
                     (norm_fp is not None and norm_fp in closure_paths)
                     or any(p in closure_paths for p in act.reads)
-                    or unknown_reason in ("unobserved_inputs", "legacy_missing_evidence")
+                    or (
+                        not all_targets_retired
+                        and unknown_reason in ("unobserved_inputs", "legacy_missing_evidence")
+                    )
                 )
                 if touches_target:
                     _add_impacted_unknown(
@@ -5356,7 +5802,9 @@ class StalenessEngine:
                             definition_resolution=str(DefinitionResolution.UNKNOWN),
                         )
                     )
-            matched_reads = sorted(p for p in case_inputs if p in closure_paths)
+            matched_reads = sorted(p for p in case_inputs if p in closure_paths and not policy.is_shared(p))
+            if not matched_reads and norm_fp is not None and norm_fp in closure_paths and not is_unknown:
+                matched_reads = [norm_fp]
             if not matched_reads:
                 continue
             if not self._case_matches_paths(act, case, set(matched_reads)):
@@ -5376,6 +5824,8 @@ class StalenessEngine:
                 if state.last_trusted_act is not None and state.last_trusted_case is not None
                 else None
             )
+            sel_reason = state.selection_reason
+            ret_over = tuple(dict(r) for r in state.retained_over)
             st = stale_test_by_key.get((framework, nodeid))
             ft = failed_test_by_key.get((framework, nodeid))
             if ft is not None:
@@ -5395,6 +5845,8 @@ class StalenessEngine:
                         input_completeness=ft.input_completeness,
                         latest_attempt=ft.latest_attempt,
                         last_trusted_evidence=ft.last_trusted_evidence,
+                        selection_reason=ft.selection_reason,
+                        retained_over=ft.retained_over,
                     )
                 )
             if st is not None:
@@ -5412,6 +5864,8 @@ class StalenessEngine:
                         definition_resolution=ft.definition_resolution,
                         latest_attempt=latest_ref,
                         last_trusted_evidence=trusted_ref,
+                        selection_reason=ft.selection_reason,
+                        retained_over=ft.retained_over,
                     )
                 )
             else:
@@ -5427,6 +5881,8 @@ class StalenessEngine:
                         definition_resolution=eff_def_res,
                         latest_attempt=latest_ref,
                         last_trusted_evidence=trusted_ref,
+                        selection_reason=sel_reason,
+                        retained_over=ret_over,
                     )
                 )
 
@@ -5436,9 +5892,6 @@ class StalenessEngine:
         impacted_failed_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
         impacted_unknown.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
 
-        all_targets_retired = bool(targets) and all(
-            (p not in live) and (p in known_paths) for p in targets
-        )
         has_verified_clean = bool(impacted_fresh_artifacts) or any(
             t.status == TestCaseStatus.PASS for t in impacted_fresh_tests
         )
@@ -5461,6 +5914,14 @@ class StalenessEngine:
         else:
             cov_status = str(CoverageStatus.UNVERIFIED)
 
+        has_results = bool(
+            impacted_stale_artifacts
+            or impacted_fresh_artifacts
+            or impacted_stale_tests
+            or impacted_fresh_tests
+            or impacted_failed_tests
+            or impacted_ambiguous_artifacts
+        )
         return ImpactReport(
             session_id=self.session,
             target_paths=targets,
@@ -5473,4 +5934,388 @@ class StalenessEngine:
             ambiguous_artifacts=tuple(impacted_ambiguous_artifacts),
             failed_tests=tuple(impacted_failed_tests),
             coverage_status=cov_status,
+            empty_reason=_coverage_empty_reason(cov_status, has_results=has_results),
         )
+
+    def impact(
+        self,
+        paths: Sequence[str] = (),
+        *,
+        cwd: str = ".",
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
+    ) -> ImpactReport:
+        """Compute impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
+        ev = self._evaluate_session(active_trace=active_trace, attempt_id=attempt_id)
+        return self._impact_from_eval(ev, paths, cwd=cwd)
+
+    def _build_governing_test_evidence_dict(
+        self,
+        framework: str,
+        state: _TargetTestState,
+        ev: _SessionEvaluation,
+        stale_test_by_key: Mapping[tuple[str, str], StaleTestRecord],
+        failed_test_by_key: Mapping[tuple[str, str], FailedTestRecord],
+    ) -> dict[str, Any]:
+        act = state.governing_act
+        case = state.governing_case
+        causal_inputs, is_unknown, unknown_reason, eff_comp = self._effective_causal_inputs_for_case(
+            act, case, policy=ev.ctx.policy
+        )
+        eff_scope = case.workspace_scope or act.workspace_scope
+        has_unknown_def = (
+            case.file_path is None or case.definition_resolution == str(DefinitionResolution.UNKNOWN)
+        )
+        eff_def_res = (
+            case.definition_resolution
+            if case.definition_resolution is not None
+            else (str(DefinitionResolution.UNKNOWN) if case.file_path is None else None)
+        )
+        key = (framework, case.nodeid)
+        st = stale_test_by_key.get(key)
+        ft = failed_test_by_key.get(key)
+        unknown_reasons: list[str] = []
+        if is_unknown and unknown_reason is not None:
+            unknown_reasons.append(unknown_reason)
+        elif has_unknown_def:
+            unknown_reasons.append("unknown_definition")
+        for extra_u in state.extra_unknown_records:
+            if extra_u.reason not in unknown_reasons:
+                unknown_reasons.append(extra_u.reason)
+
+        if ft is not None:
+            cov = str(CoverageStatus.FAILED)
+        elif st is not None:
+            cov = str(CoverageStatus.STALE)
+        elif unknown_reasons:
+            cov = str(CoverageStatus.PARTIAL if (causal_inputs and not is_unknown) else CoverageStatus.UNKNOWN)
+        elif case.status == TestCaseStatus.PASS:
+            cov = str(CoverageStatus.VERIFIED_CLEAN)
+        else:
+            cov = str(CoverageStatus.UNVERIFIED)
+
+        latest_ref = self._make_evidence_ref(state.latest_attempt_act, state.latest_attempt_case)
+        trusted_ref = (
+            self._make_evidence_ref(state.last_trusted_act, state.last_trusted_case)
+            if state.last_trusted_act is not None and state.last_trusted_case is not None
+            else None
+        )
+        entry: dict[str, Any] = {
+            "act_id": act.act_id,
+            "framework": framework,
+            "nodeid": case.nodeid,
+            "status": str(case.status),
+            "file_path": case.file_path,
+            "definition_resolution": eff_def_res,
+            "workspace_scope": eff_scope,
+            "input_completeness": eff_comp,
+            "evidence_role": "governing",
+            "coverage_status": cov,
+            "selection_reason": state.selection_reason,
+            "causal_inputs": causal_inputs,
+            "latest_attempt": latest_ref.to_dict(),
+        }
+        if trusted_ref is not None:
+            entry["last_trusted_evidence"] = trusted_ref.to_dict()
+        if state.retained_over:
+            entry["retained_over"] = [dict(r) for r in state.retained_over]
+        if unknown_reasons:
+            entry["unknown_reasons"] = unknown_reasons
+        if st is not None:
+            entry["direct_drifts"] = [d.to_dict() for d in st.direct_drifts]
+            entry["transitive_via"] = list(st.transitive_via)
+            entry["root_drifts"] = [d.to_dict() for d in st.root_drifts]
+        if ft is not None and ft.act_id != act.act_id:
+            entry["failed_override_act_id"] = ft.act_id
+        return entry
+
+    def inspect_activity(
+        self,
+        act_id: str,
+        *,
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Reverse/detail evidence inspection for an activity `aN` using the unified session evaluation."""
+        ev = self._evaluate_session(
+            active_trace=active_trace,
+            attempt_id=attempt_id,
+            collect_decisions=True,
+        )
+        act = ev.ctx.activities.get(act_id)
+        if act is None:
+            return {"test_evaluations": [], "artifact_evaluations": []}
+
+        stale_test_by_key = {(st.framework, st.nodeid): st for st in ev.stale_tests}
+        failed_test_by_key = {(ft.framework, ft.nodeid): ft for ft in ev.failed_tests}
+        artifact_unknown_by_path = {u.target_id: u for u in ev.artifact_unknown}
+
+        test_evals: list[dict[str, Any]] = []
+        seen_test_keys: set[tuple[str, str]] = set()
+
+        # 1. Governing live test cases produced by this activity.
+        for (framework, nodeid), state in sorted(ev.resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+            if state.governing_act.act_id == act_id:
+                seen_test_keys.add((framework, nodeid))
+                test_evals.append(
+                    self._build_governing_test_evidence_dict(
+                        framework, state, ev, stale_test_by_key, failed_test_by_key
+                    )
+                )
+            elif state.failed_override_act is not None and state.failed_override_act.act_id == act_id:
+                seen_test_keys.add((framework, nodeid))
+                f_case = state.failed_override_case
+                assert f_case is not None
+                f_inputs, _, _, f_comp = self._effective_causal_inputs_for_case(
+                    act, f_case, policy=ev.ctx.policy
+                )
+                test_evals.append(
+                    {
+                        "act_id": act_id,
+                        "framework": framework,
+                        "nodeid": nodeid,
+                        "status": str(f_case.status),
+                        "file_path": f_case.file_path,
+                        "definition_resolution": f_case.definition_resolution,
+                        "workspace_scope": f_case.workspace_scope or act.workspace_scope,
+                        "input_completeness": f_comp,
+                        "evidence_role": "partial_override_fail",
+                        "coverage_status": str(CoverageStatus.FAILED),
+                        "selection_reason": "partial_coverage_shrunk_fail_override",
+                        "governed_by": state.governing_act.act_id,
+                        "causal_inputs": f_inputs,
+                    }
+                )
+
+        # 2. Non-governing / superseded / retired test cases produced by this activity.
+        for dec in ev.decision_log:
+            if dec.act_id != act_id:
+                continue
+            key = (dec.framework, dec.nodeid)
+            if key in seen_test_keys:
+                continue
+            seen_test_keys.add(key)
+            cur_state = ev.resolved_targets.get(key)
+            causal_inputs: list[dict[str, Any]] = []
+            if dec.case is not None:
+                causal_inputs, _, _, _ = self._effective_causal_inputs_for_case(
+                    act, dec.case, policy=ev.ctx.policy
+                )
+            item: dict[str, Any] = {
+                "act_id": act_id,
+                "framework": dec.framework,
+                "nodeid": dec.nodeid,
+                "status": str(dec.status),
+                "file_path": dec.file_path,
+                "definition_resolution": dec.definition_resolution,
+                "workspace_scope": dec.workspace_scope,
+                "input_completeness": dec.input_completeness,
+                "evidence_role": dec.role,
+                "coverage_status": str(CoverageStatus.RETIRED) if dec.role == "retired" else "non_governing",
+                "selection_reason": dec.reason,
+                "causal_inputs": causal_inputs,
+            }
+            if dec.superseded_by is not None:
+                item["superseded_by"] = dec.superseded_by
+            if cur_state is not None:
+                item["governed_by"] = cur_state.governing_act.act_id
+            test_evals.append(item)
+
+        # 3. Artifact evaluations for tracked derived outputs written by this activity.
+        artifact_evals: list[dict[str, Any]] = []
+        policy = ev.ctx.policy
+        for wpath, (wvid, wver, wtier, wis_draft) in sorted(act.writes.items()):
+            live_node = ev.ctx.live.get(wpath)
+            is_live_derived = live_node is not None and is_tracked_derived(
+                live_node, policy, in_trunk=(wpath in ev.ctx.trunk_paths), store=self.store
+            )
+            is_hist_derived = (
+                wpath in ev.ctx.producers
+                or wpath in ev.ambiguous_artifacts_map
+                or wtier == Tier.ARTIFACT
+                or policy.is_derived(wpath)
+            )
+            if not (is_live_derived or is_hist_derived):
+                continue
+            causal_inputs = [
+                _format_input_edge(in_path, in_entry)
+                for in_path, in_entry in sorted(_causal_read_items_for_artifact(act, wpath))
+                if not policy.is_shared(in_path)
+            ]
+            art_handle = wpath if wvid <= 0 else format_version_handle(wpath, wver, is_draft=wis_draft)
+            amb = ev.ambiguous_artifacts_map.get(wpath)
+            primary = ev.ctx.producers.get(wpath)
+            art_item: dict[str, Any] = {
+                "artifact_path": wpath,
+                "artifact_handle": art_handle,
+                "input_completeness": act.input_completeness,
+                "causal_inputs": causal_inputs,
+            }
+            if live_node is None:
+                art_item["evidence_role"] = "retired"
+                art_item["coverage_status"] = str(CoverageStatus.RETIRED)
+                art_item["selection_reason"] = "artifact_deleted_or_renamed"
+            elif primary is not None and primary.act_id == act_id:
+                art_item["evidence_role"] = "primary_producer"
+                st_art = ev.stale_artifacts_map.get(wpath)
+                unk_art = artifact_unknown_by_path.get(wpath)
+                if st_art is not None:
+                    art_item["coverage_status"] = str(CoverageStatus.STALE)
+                    art_item["direct_drifts"] = [d.to_dict() for d in st_art.direct_drifts]
+                    art_item["transitive_via"] = list(st_art.transitive_via)
+                    art_item["root_drifts"] = [d.to_dict() for d in st_art.root_drifts]
+                elif amb is not None:
+                    art_item["coverage_status"] = (
+                        str(CoverageStatus.STALE) if amb.has_stale_candidate else str(CoverageStatus.PARTIAL)
+                    )
+                    art_item["ambiguous_candidates"] = [c.act_id for c in amb.candidates]
+                elif unk_art is not None:
+                    art_item["coverage_status"] = str(CoverageStatus.PARTIAL)
+                    art_item["unknown_reason"] = unk_art.reason
+                else:
+                    art_item["coverage_status"] = str(CoverageStatus.VERIFIED_CLEAN)
+                art_item["selection_reason"] = (
+                    "primary_producer_ambiguous_multi_source"
+                    if amb is not None
+                    else "primary_producer_selected"
+                )
+            elif amb is not None and any(c.act_id == act_id for c in amb.candidates):
+                cand = next(c for c in amb.candidates if c.act_id == act_id)
+                art_item["evidence_role"] = "ambiguous_candidate"
+                art_item["coverage_status"] = (
+                    str(CoverageStatus.STALE) if cand.is_stale else str(CoverageStatus.PARTIAL)
+                )
+                art_item["primary_act_id"] = amb.primary_act_id
+                art_item["selection_reason"] = "byte_identical_distinct_inputs_candidate"
+                if cand.direct_drifts:
+                    art_item["direct_drifts"] = [d.to_dict() for d in cand.direct_drifts]
+                if cand.transitive_via:
+                    art_item["transitive_via"] = list(cand.transitive_via)
+                if cand.root_drifts:
+                    art_item["root_drifts"] = [d.to_dict() for d in cand.root_drifts]
+            elif primary is not None:
+                art_item["evidence_role"] = "superseded"
+                art_item["coverage_status"] = "non_governing"
+                art_item["primary_act_id"] = primary.act_id
+                art_item["selection_reason"] = "superseded_by_newer_artifact_version"
+            else:
+                art_item["evidence_role"] = "retired"
+                art_item["coverage_status"] = str(CoverageStatus.RETIRED)
+                art_item["selection_reason"] = "artifact_recreated_new_incarnation"
+            artifact_evals.append(art_item)
+
+        return {
+            "test_evaluations": test_evals,
+            "artifact_evaluations": artifact_evals,
+        }
+
+    def inspect_path(
+        self,
+        path: str,
+        version_id: int,
+        *,
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Unified reverse-evidence & impact inspection for `pf show <path[@vN]>` in a single graph pass."""
+        norm = _safe_relpath(path)
+        if not norm:
+            return {}
+        with self.store.read_transaction():
+            has_any_act = self.store.db.execute("SELECT 1 FROM activities LIMIT 1").fetchone() is not None
+        if not has_any_act:
+            with self.store.read_transaction():
+                node_row = self.store.db.execute(
+                    "SELECT version FROM nodes WHERE session = ? AND path = ?",
+                    (self.session, norm),
+                ).fetchone()
+                chg_row = self.store.db.execute(
+                    "SELECT version FROM changes WHERE session = ? AND path = ?",
+                    (self.session, norm),
+                ).fetchone()
+            cur_vid = int(chg_row["version"]) if chg_row is not None else (int(node_row["version"]) if node_row is not None else None)
+            if cur_vid == int(version_id):
+                return {
+                    "is_live_target": True,
+                    "coverage_status": str(CoverageStatus.UNVERIFIED),
+                    "empty_reason": "no_recorded_dependents",
+                }
+            return {"is_live_target": False}
+
+        ev = self._evaluate_session(active_trace=active_trace, attempt_id=attempt_id)
+        candidates, is_ambig, is_live_target = self._producer_candidates_for_version_in_ctx(
+            ev.ctx,
+            norm,
+            version_id,
+            stale_artifacts_map=ev.stale_artifacts_map,
+        )
+        out: dict[str, Any] = {"is_live_target": is_live_target}
+        if candidates:
+            out["producer_candidates"] = [c.to_dict() for c in candidates]
+            out["producer_ambiguous"] = is_ambig
+
+        if not is_live_target:
+            return out
+
+        # 1. Artifact evidence (when `norm` is a live tracked artifact with producer(s)).
+        primary = ev.ctx.producers.get(norm)
+        if primary is not None:
+            causal_inputs = [
+                _format_input_edge(in_path, in_entry)
+                for in_path, in_entry in sorted(_causal_read_items_for_artifact(primary, norm))
+                if not ev.ctx.policy.is_shared(in_path)
+            ]
+            st_art = ev.stale_artifacts_map.get(norm)
+            amb_art = ev.ambiguous_artifacts_map.get(norm)
+            art_unknowns = [u.to_dict() for u in ev.artifact_unknown if u.target_id == norm]
+            if st_art is not None:
+                art_cov = str(CoverageStatus.STALE)
+            elif amb_art is not None:
+                art_cov = str(CoverageStatus.STALE) if amb_art.has_stale_candidate else str(CoverageStatus.PARTIAL)
+            elif art_unknowns:
+                art_cov = str(CoverageStatus.PARTIAL)
+            else:
+                art_cov = str(CoverageStatus.VERIFIED_CLEAN)
+            art_ev: dict[str, Any] = {
+                "primary_act_id": primary.act_id,
+                "primary_cmd": primary.cmd,
+                "input_completeness": primary.input_completeness,
+                "coverage_status": art_cov,
+                "producer_ambiguous": bool(amb_art is not None),
+                "selection_reason": (
+                    "primary_producer_ambiguous_multi_source"
+                    if amb_art is not None
+                    else "primary_producer_selected"
+                ),
+                "causal_inputs": causal_inputs,
+            }
+            if st_art is not None:
+                art_ev["direct_drifts"] = [d.to_dict() for d in st_art.direct_drifts]
+                art_ev["transitive_via"] = list(st_art.transitive_via)
+                art_ev["root_drifts"] = [d.to_dict() for d in st_art.root_drifts]
+            if art_unknowns:
+                art_ev["unknown_coverage"] = art_unknowns
+            out["artifact_evidence"] = art_ev
+
+        # 2. Live test cases defined in `norm`.
+        stale_test_by_key = {(st.framework, st.nodeid): st for st in ev.stale_tests}
+        failed_test_by_key = {(ft.framework, ft.nodeid): ft for ft in ev.failed_tests}
+        defined_tests: list[dict[str, Any]] = []
+        for (framework, _nodeid), state in sorted(ev.resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+            fp = _safe_relpath(state.governing_case.file_path) if state.governing_case.file_path else None
+            if fp == norm:
+                defined_tests.append(
+                    self._build_governing_test_evidence_dict(
+                        framework, state, ev, stale_test_by_key, failed_test_by_key
+                    )
+                )
+        if defined_tests:
+            out["defined_tests"] = defined_tests
+
+        # 3. Unified forward impact summary from the exact same evaluation snapshot.
+        imp = self._impact_from_eval(ev, [norm])
+        out["coverage_status"] = imp.effective_coverage_status
+        if imp.effective_empty_reason is not None:
+            out["empty_reason"] = imp.effective_empty_reason
+        out["impact_summary"] = imp.to_dict()
+        return out

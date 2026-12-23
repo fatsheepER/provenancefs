@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .contracts import Tier
@@ -348,6 +348,49 @@ def format_cli_error(message: str, *, hint: str | None = None, json_mode: bool =
     return "\n".join(lines) + "\n"
 
 
+_EMPTY_REASON_TEXT: dict[str, str] = {
+    "no_recorded_dependents": "no recorded artifacts or tests depend on this scope",
+    "missing_evidence": "evidence incomplete (see UNKNOWN COVERAGE; do not assume verified_clean)",
+    "target_retired": "target path is no longer live (history remains queryable via pf log / pf show)",
+}
+
+
+def _format_empty_reason_text(empty_reason: str | None) -> str | None:
+    if not empty_reason:
+        return None
+    return _EMPTY_REASON_TEXT.get(empty_reason, empty_reason)
+
+
+def _format_evidence_inputs_preview(inputs: Sequence[Mapping[str, Any]] | None, *, limit: int = 6) -> str:
+    if not inputs:
+        return "(0 inputs)"
+    handles = [format_display_handle(it.get("handle") or it.get("path")) for it in inputs]
+    if len(handles) <= limit:
+        return ", ".join(handles)
+    return ", ".join(handles[:limit]) + f" (+{len(handles) - limit} more)"
+
+
+def _format_evidence_drifts_preview(
+    direct_drifts: Sequence[Mapping[str, Any]] | None,
+    transitive_via: Sequence[str] | None,
+    *,
+    limit: int = 3,
+) -> str:
+    parts: list[str] = []
+    if direct_drifts:
+        for d in direct_drifts[:limit]:
+            in_p = format_display_path(d.get("input_path"))
+            if d.get("deleted"):
+                parts.append(f"{in_p} (deleted)")
+            else:
+                parts.append(in_p)
+        if len(direct_drifts) > limit:
+            parts.append(f"+{len(direct_drifts) - limit} more")
+    if transitive_via:
+        parts.append("via " + ", ".join(format_display_path(p) for p in transitive_via[:limit]))
+    return "; ".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Upgraded `pf status` compact objective recovery panel
 # ---------------------------------------------------------------------------
@@ -373,12 +416,21 @@ def format_status_text(
         if tier_b_tests
         else str(len(tier_a_tests))
     )
+    cov_status = getattr(report.staleness, "effective_coverage_status", None)
+    ver_a = int(getattr(report.staleness, "verified_artifact_count", 0) or 0)
+    ver_t = int(getattr(report.staleness, "verified_test_count", 0) or 0)
+    unknown_cov = tuple(getattr(report.staleness, "unknown_coverage", ()) or ())
+    cov_part = (
+        f" | coverage: {cov_status} | verified: {ver_a}a/{ver_t}t | unknown: {len(unknown_cov)}"
+        if cov_status
+        else ""
+    )
     behind = f" (behind by {report.trunk_head - report.basis})" if report.behind_trunk else ""
     lines: list[str] = [
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
             f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
-            f"| stale_tests: {stale_test_summary} | scope: local workspace"
+            f"| stale_tests: {stale_test_summary}{cov_part} | scope: local workspace"
         ),
     ]
     eff_shared = tuple(shared_patterns) if shared_patterns else tuple(getattr(report, "shared_patterns", ()) or ())
@@ -555,6 +607,15 @@ def format_status_text(
             limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
         )
 
+    # 6c. UNKNOWN COVERAGE (explicit evidence gaps; never silently treated as verified_clean).
+    if unknown_cov:
+        _append_section_lines(
+            lines,
+            "UNKNOWN COVERAGE",
+            [u.format_compact() for u in unknown_cov],
+            limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
+        )
+
     # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
     raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
     recent_de = raw_recent_de if show_all else tuple(d for d in raw_recent_de if not _is_silent_dead_end(d))
@@ -608,8 +669,17 @@ def format_status_text(
 def format_impact_text(report: ImpactReport) -> str:
     lines: list[str] = []
     targets_label = ", ".join(report.target_paths) if report.target_paths else "(workspace)"
+    cov_status = getattr(report, "effective_coverage_status", None)
+    ver_a = int(getattr(report, "verified_artifact_count", len(report.fresh_artifacts)) or 0)
+    ver_t = int(getattr(report, "verified_test_count", 0) or 0)
+    unknown_cov = tuple(getattr(report, "unknown_coverage", ()) or ())
+    cov_part = (
+        f" | coverage: {cov_status} | verified: {ver_a}a/{ver_t}t | unknown: {len(unknown_cov)}"
+        if cov_status
+        else ""
+    )
     lines.append(
-        f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_tests: {len(report.stale_tests)}"
+        f"impact: {targets_label}{cov_part} | stale_artifacts: {len(report.stale_artifacts)} | stale_tests: {len(report.stale_tests)}"
     )
     ordered_stale = sorted(report.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
@@ -652,15 +722,28 @@ def format_impact_text(report: ImpactReport) -> str:
             "FRESH TESTS",
             [t.format_compact() for t in report.fresh_tests],
         )
+    if unknown_cov:
+        _append_section_lines(
+            lines,
+            "UNKNOWN COVERAGE",
+            [u.format_compact() for u in unknown_cov],
+        )
+    reason_txt = _format_empty_reason_text(getattr(report, "effective_empty_reason", None))
+    if reason_txt:
+        lines.append(f"reason: {reason_txt}")
     return "\n".join(lines) + "\n"
 
 
 def format_check_text(report: Any) -> str:
-    state = "fresh" if report.is_fresh else "stale"
+    failed_tests = tuple(getattr(report.staleness, "failed_tests", ()) or ())
+    state = "failed" if failed_tests else ("fresh" if report.is_fresh else "stale")
     scope = ", ".join(report.target_paths) if report.target_paths else "all"
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
+    cov_status = getattr(report.staleness, "effective_coverage_status", None)
+    unknown_cov = tuple(getattr(report.staleness, "unknown_coverage", ()) or ())
+    cov_part = f" | coverage: {cov_status} | unknown: {len(unknown_cov)}" if cov_status else ""
     lines: list[str] = [
-        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_tests: {len(report.staleness.stale_tests)}",
+        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_tests: {len(report.staleness.stale_tests)}{cov_part}",
     ]
     ordered_stale = sorted(report.staleness.stale_artifacts, key=_stale_artifact_sort_key)
     _append_section_lines(
@@ -683,7 +766,6 @@ def format_check_text(report: Any) -> str:
             "STALE TESTS",
             [t.format_compact() for t in ordered_stale_tests],
         )
-    failed_tests = tuple(getattr(report.staleness, "failed_tests", ()) or ())
     if failed_tests:
         ordered_failed = sorted(failed_tests, key=_stale_test_sort_key)
         _append_section_lines(
@@ -691,6 +773,15 @@ def format_check_text(report: Any) -> str:
             "FAILED TESTS",
             [t.format_compact() for t in ordered_failed],
         )
+    if unknown_cov:
+        _append_section_lines(
+            lines,
+            "UNKNOWN COVERAGE",
+            [u.format_compact() for u in unknown_cov],
+        )
+    reason_txt = _format_empty_reason_text(getattr(report.staleness, "effective_empty_reason", None))
+    if reason_txt:
+        lines.append(f"reason: {reason_txt}")
     if report.recent_activities:
         act_items = [
             (
@@ -1202,6 +1293,55 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
     _append_section_lines(
         lines, "WRITES", [w["handle"] for w in writes], limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand
     )
+    evidence = data.get("evidence") or {}
+    art_evals = evidence.get("artifact_evaluations") or ()
+    if art_evals:
+        art_lines: list[str] = []
+        for ae in art_evals:
+            in_str = _format_evidence_inputs_preview(ae.get("causal_inputs"))
+            parts = [f"inputs: {in_str}", f"why: {ae.get('selection_reason')}"]
+            if ae.get("primary_act_id"):
+                parts.append(f"primary: {ae['primary_act_id']}")
+            drifts_str = _format_evidence_drifts_preview(ae.get("direct_drifts"), ae.get("transitive_via"))
+            if drifts_str:
+                parts.append(f"drifted: {drifts_str}")
+            art_lines.append(
+                f"{format_display_handle(ae.get('artifact_handle'))} "
+                f"[{ae.get('evidence_role')}, coverage={ae.get('coverage_status')}] ({'; '.join(parts)})"
+            )
+        _append_section_lines(lines, "ARTIFACT LINEAGE", art_lines, limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand)
+    test_evals = evidence.get("test_evaluations") or ()
+    if test_evals:
+        test_lines: list[str] = []
+        for te in test_evals:
+            in_str = _format_evidence_inputs_preview(te.get("causal_inputs"))
+            parts = [f"inputs: {in_str}", f"why: {te.get('selection_reason')}"]
+            if te.get("retained_over"):
+                ret_str = ", ".join(f"{r['act_id']} ({r['reason']})" for r in te["retained_over"][:3])
+                parts.append(f"retained over: {ret_str}")
+            if te.get("governed_by"):
+                parts.append(f"governed_by: {te['governed_by']}")
+            if te.get("superseded_by"):
+                parts.append(f"superseded_by: {te['superseded_by']}")
+            drifts_str = _format_evidence_drifts_preview(te.get("direct_drifts"), te.get("transitive_via"))
+            if drifts_str:
+                parts.append(f"drifted: {drifts_str}")
+            test_lines.append(
+                f"{te.get('nodeid')} [{te.get('status')}, {te.get('evidence_role')}, "
+                f"coverage={te.get('coverage_status')}] ({'; '.join(parts)})"
+            )
+        _append_section_lines(lines, "TEST RESULTS", test_lines, limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand)
+    elif act.get("test_result"):
+        tr = act["test_result"]
+        cases = tr.get("cases") or ()
+        if cases:
+            _append_section_lines(
+                lines,
+                "TEST RESULTS",
+                [f"{c.get('nodeid')} [{c.get('status')}]" for c in cases],
+                limit=DEFAULT_ACTIVITY_EDGES_LIMIT,
+                overflow_cmd=expand,
+            )
     if data.get("stdout", "").strip():
         lines.append("STDOUT:")
         lines.append(data["stdout"].rstrip("\n"))
@@ -1262,10 +1402,69 @@ def format_show_version_text(data: dict[str, Any]) -> str:
         mp = ", ".join(f"{p['role']}:{p['handle']}({p['author_label']})" for p in data["merge_parents"])
         lines.append(f"merge_parents: {mp}")
     prod_cands = data.get("producer_candidates") or ()
+    art_ev = data.get("artifact_evidence")
     if prod_cands and data.get("producer_ambiguous"):
         lines.append(f"PRODUCER CANDIDATES (ambiguous, {len(prod_cands)}):")
         for cand in prod_cands:
             lines.append(f"  {cand.get('compact') or cand.get('act_id')}")
+    elif isinstance(art_ev, dict):
+        in_str = _format_evidence_inputs_preview(art_ev.get("causal_inputs"))
+        parts = [f"inputs: {in_str}", f"why: {art_ev.get('selection_reason')}"]
+        drifts_str = _format_evidence_drifts_preview(art_ev.get("direct_drifts"), art_ev.get("transitive_via"))
+        if drifts_str:
+            parts.append(f"drifted: {drifts_str}")
+        lines.append(
+            f"PRODUCER: {art_ev.get('primary_act_id')} [coverage={art_ev.get('coverage_status')}] ({'; '.join(parts)})"
+        )
+    defined_tests = data.get("defined_tests") or ()
+    if defined_tests:
+        dt_lines: list[str] = []
+        for dt in defined_tests:
+            in_str = _format_evidence_inputs_preview(dt.get("causal_inputs"))
+            parts = [f"inputs: {in_str}", f"why: {dt.get('selection_reason')}"]
+            if dt.get("retained_over"):
+                ret_str = ", ".join(f"{r['act_id']} ({r['reason']})" for r in dt["retained_over"][:3])
+                parts.append(f"retained over: {ret_str}")
+            drifts_str = _format_evidence_drifts_preview(dt.get("direct_drifts"), dt.get("transitive_via"))
+            if drifts_str:
+                parts.append(f"drifted: {drifts_str}")
+            dt_lines.append(
+                f"{dt.get('nodeid')} [{dt.get('status')}, {dt.get('act_id')}, "
+                f"coverage={dt.get('coverage_status')}] ({'; '.join(parts)})"
+            )
+        _append_section_lines(
+            lines,
+            "DEFINED TESTS",
+            dt_lines,
+            limit=DEFAULT_ACTIVITY_EDGES_LIMIT,
+            overflow_cmd=f"pf show {data['handle']} --json",
+        )
+    imp_sum = data.get("impact_summary")
+    if isinstance(imp_sum, dict):
+        dep_items: list[str] = []
+        for item in imp_sum.get("stale_artifacts") or ():
+            dep_items.append(f"stale artifact: {item.get('compact') or item.get('handle')}")
+        for item in imp_sum.get("ambiguous_artifacts") or ():
+            dep_items.append(f"ambiguous artifact: {item.get('compact') or item.get('handle')}")
+        for item in imp_sum.get("stale_tests") or ():
+            dep_items.append(f"stale test: {item.get('compact') or item.get('nodeid')}")
+        for item in imp_sum.get("failed_tests") or ():
+            dep_items.append(f"failed test: {item.get('compact') or item.get('nodeid')}")
+        for item in imp_sum.get("fresh_artifacts") or ():
+            dep_items.append(f"fresh artifact: {item.get('compact') or item.get('handle')}")
+        for item in imp_sum.get("fresh_tests") or ():
+            if item.get("status") not in ("fail", "error"):
+                dep_items.append(f"fresh test: {item.get('compact') or item.get('nodeid')}")
+        for item in imp_sum.get("unknown_coverage") or ():
+            dep_items.append(f"unknown: {item.get('compact') or item.get('target_id')}")
+        if dep_items:
+            _append_section_lines(
+                lines,
+                f"DEPENDENTS (coverage={imp_sum.get('coverage_status')})",
+                dep_items,
+                limit=5,
+                overflow_cmd=f"pf impact {data['path']}",
+            )
     for n in data.get("notes") or ():
         lines.append(f'note [{n["session"]}]: "{n["note"]}"')
     if data.get("content"):

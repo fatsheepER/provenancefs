@@ -1082,7 +1082,14 @@ class FileQueries:
         ).fetchone()
         return row is not None
 
-    def show(self, handle: str, *, cwd: str = ".") -> tuple[str, Any]:
+    def show(
+        self,
+        handle: str,
+        *,
+        cwd: str = ".",
+        active_trace: Any = None,
+        attempt_id: str | None = None,
+    ) -> tuple[str, Any]:
         """Inspect `dN` (dead-end author note and private diff), `aN` (activity), or `path@vN` / `path@~N`."""
         clean = handle.strip()
         if _DEAD_END_HANDLE_RE.match(clean):
@@ -1093,7 +1100,19 @@ class FileQueries:
                 if act is None or not self._is_activity_visible_in_tx(act):
                     raise ValueError(f"unknown activity handle: {clean!r}")
                 out = self.store.get_activity_output(clean) or {"stdout": "", "stderr": ""}
-            return "activity", {"activity": act.to_dict(), "stdout": out["stdout"], "stderr": out["stderr"]}
+            from .staleness import StalenessEngine
+
+            evidence = StalenessEngine(self.store, self.session).inspect_activity(
+                clean,
+                active_trace=active_trace,
+                attempt_id=attempt_id,
+            )
+            return "activity", {
+                "activity": act.to_dict(),
+                "stdout": out["stdout"],
+                "stderr": out["stderr"],
+                "evidence": evidence,
+            }
         from .current import current
 
         path, explicit_ver, _ = parse_file_ref(clean, cwd=cwd)
@@ -1159,16 +1178,16 @@ class FileQueries:
             if value.data and not content:
                 content = f"[{len(value.data)} bytes, use pf cat for raw content]"
         disp_ver, is_draft = self.store.resolve_row_display_version(row)
-        producer_candidates: list[dict[str, Any]] = []
-        producer_ambiguous = False
+        path_inspection: dict[str, Any] = {}
         if int(row["mode"]) and (stat.S_ISREG(int(row["mode"])) or stat.S_ISLNK(int(row["mode"]))):
             from .staleness import StalenessEngine
 
-            cand_objs, producer_ambiguous = StalenessEngine(
-                self.store, self.session
-            ).producer_candidates_for_version(resolved_path, vid)
-            if cand_objs:
-                producer_candidates = [c.to_dict() for c in cand_objs]
+            path_inspection = StalenessEngine(self.store, self.session).inspect_path(
+                resolved_path,
+                vid,
+                active_trace=active_trace,
+                attempt_id=attempt_id,
+            )
         payload_out: dict[str, Any] = {
             "handle": format_version_handle(resolved_path, disp_ver, is_draft=is_draft),
             "version_id": vid,
@@ -1192,9 +1211,19 @@ class FileQueries:
             "state": value.state,
             "content": content,
         }
-        if producer_candidates:
-            payload_out["producer_candidates"] = producer_candidates
-            payload_out["producer_ambiguous"] = producer_ambiguous
+        if path_inspection.get("producer_candidates"):
+            payload_out["producer_candidates"] = path_inspection["producer_candidates"]
+            payload_out["producer_ambiguous"] = bool(path_inspection.get("producer_ambiguous", False))
+        if path_inspection.get("artifact_evidence") is not None:
+            payload_out["artifact_evidence"] = path_inspection["artifact_evidence"]
+        if path_inspection.get("defined_tests"):
+            payload_out["defined_tests"] = path_inspection["defined_tests"]
+        if path_inspection.get("coverage_status") is not None:
+            payload_out["coverage_status"] = path_inspection["coverage_status"]
+        if path_inspection.get("empty_reason") is not None:
+            payload_out["empty_reason"] = path_inspection["empty_reason"]
+        if path_inspection.get("impact_summary") is not None:
+            payload_out["impact_summary"] = path_inspection["impact_summary"]
         return ("version", payload_out)
 
     # ------------------------------------------------------------------

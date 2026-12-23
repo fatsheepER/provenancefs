@@ -624,7 +624,7 @@ class PFCliDispatcher:
             if subcmd == "log":
                 return self._handle_log(rest, rel_cwd=rel_cwd, json_mode=json_mode)
             if subcmd == "show":
-                return self._handle_show(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_show(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
             if subcmd == "diff":
                 return self._handle_history("diff", rest, rel_cwd=rel_cwd, json_mode=json_mode)
             if subcmd == "cat":
@@ -1152,7 +1152,14 @@ class PFCliDispatcher:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
         return RpcResponseFrame(exit_code=0, stdout=format_log_text(res))
 
-    def _handle_show(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_show(
+        self,
+        rest: list[str],
+        *,
+        rel_cwd: str,
+        json_mode: bool,
+        attempt_id: str | None = None,
+    ) -> RpcResponseFrame:
         pos: list[str] = []
         end_opts = False
         for tok in rest:
@@ -1171,7 +1178,17 @@ class PFCliDispatcher:
         if len(pos) != 1:
             return _subcmd_usage("show", "show requires exactly one handle (<dN>, <aN>, or <path>[@vN])", json_mode=json_mode)
 
-        kind, payload = self._queries().show(pos[0], cwd=rel_cwd)
+        active_trace = (
+            self.runner.resolve_active_trace(attempt_id)
+            if attempt_id and hasattr(self.runner, "resolve_active_trace")
+            else None
+        )
+        kind, payload = self._queries().show(
+            pos[0],
+            cwd=rel_cwd,
+            active_trace=active_trace,
+            attempt_id=attempt_id,
+        )
         if json_mode:
             data = payload.to_dict() if hasattr(payload, "to_dict") else payload
             return RpcResponseFrame(exit_code=0, stdout=json.dumps({"kind": kind, **data}, ensure_ascii=False) + "\n")
