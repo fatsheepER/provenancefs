@@ -44,12 +44,88 @@ CREATE TABLE IF NOT EXISTS checkpoint_bindings(
 CREATE UNIQUE INDEX IF NOT EXISTS checkpoint_prev ON checkpoint_bindings(session,context) WHERE previous=1;
 """
 TRACKED = "tracked.v1"
-HELP = "pf checkpoints --event delivery"
+HELP = "pf checkpoints"
 EMPTY = hashlib.sha256(b"").hexdigest()
+
+_ERROR_DETAILS: dict[str, tuple[str, str]] = {
+    "checkpoint_unavailable": (
+        "checkpoint_unavailable: requested checkpoint is not visible or unavailable in this session",
+        "Run 'pf checkpoints' to list visible references.",
+    ),
+    "no_previous_delivery": (
+        "no_previous_delivery: no confirmed previous delivery is available yet",
+        "Run 'pf checkpoints' to list visible references.",
+    ),
+    "exact_delivery_required": (
+        "exact_delivery_required: manual checkpoints support cat/diff only; isolated execution requires a confirmed delivery (cp:prev) or publication (PUB)",
+        "Run 'pf checkpoints --event delivery' or 'pf log' to list executable references.",
+    ),
+    "unsafe_link": (
+        "unsafe_link: checkpoint contains an absolute or escaping symlink and cannot run in isolation",
+        "Inspect files with 'pf cat --at <ref> <path>' or 'pf diff --from <ref> --to current'.",
+    ),
+    "incomparable_scope": (
+        "incomparable_scope: trees have incompatible scratch/export scope for the requested path",
+        "Compare tracked paths present in both scopes, or inspect files individually with 'pf cat --at <ref> <path>'.",
+    ),
+    "path_missing": (
+        "path_missing: path does not exist in that snapshot",
+        "Run 'pf checkpoints --fields ref,paths' or 'pf diff --from <ref> --to current --name-only' to inspect paths.",
+    ),
+    "is_directory": (
+        "is_directory: target path is a directory, not a regular file",
+        "List paths with 'pf checkpoints --fields ref,paths' or compare trees with 'pf diff'.",
+    ),
+    "is_symlink": (
+        "is_symlink: target path is a symlink, not a regular file",
+        "Use 'pf diff --from <ref> --to current <path>' to inspect symlink targets.",
+    ),
+    "intermediate_symlink": (
+        "intermediate_symlink: path traverses a symlink inside the snapshot",
+        "Resolve the symlink target first and pass the canonical workspace path.",
+    ),
+    "outside_workspace": (
+        "outside_workspace: path escapes the workspace root",
+        "Pass a path inside the workspace root.",
+    ),
+    "conflicting_reference": (
+        "conflicting_reference: cannot combine a tree ref (--at/--from/--to) with a @vN suffix",
+        "Omit @vN when using --at/--from/--to, or use 'literal:PATH' for a literal '@' in the filename.",
+    ),
+    "checkpoint_quota": (
+        "checkpoint_quota: private manual checkpoint count or byte quota exceeded",
+        "Use 'pf checkpoints' to review existing manual checkpoints.",
+    ),
+    "isolation_unavailable": (
+        "isolation_unavailable: isolated snapshot execution is unavailable in this environment",
+        "Inspect the checkpoint with 'pf cat --at <ref> <path>' or 'pf diff'.",
+    ),
+    "isolation_failed": (
+        "isolation_failed: isolated snapshot execution failed to start",
+        "Retry or inspect the checkpoint with 'pf cat --at <ref> <path>' or 'pf diff'.",
+    ),
+    "integrity_error": (
+        "integrity_error: stored checkpoint content failed integrity verification",
+        "Inspect history with 'pf log' or 'pf checkpoints'.",
+    ),
+    "event_conflict": (
+        "event_conflict: checkpoint event key collided with a different source",
+        "Run 'pf checkpoints' to list currently valid references.",
+    ),
+    "invalid_source": (
+        "invalid_source: invalid checkpoint source specification",
+        "Run 'pf checkpoints --help' for valid options.",
+    ),
+    "unsupported_node": (
+        "unsupported_node: unsupported non-regular filesystem node in snapshot",
+        "Inspect tracked regular files with 'pf status' or 'pf diff'.",
+    ),
+}
 
 
 def error(code: str = "checkpoint_unavailable") -> HistoryError:
-    return HistoryError(code, code, HELP)
+    message, hint = _ERROR_DETAILS.get(code, (code, HELP))
+    return HistoryError(code, message, hint)
 
 
 @dataclass(frozen=True)

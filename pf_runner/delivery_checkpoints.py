@@ -105,7 +105,7 @@ class DeliveryCheckpoints:
         self.task_slug = task_slug
         self.session = session
         self.features = features or Features.from_env()
-        self.access = Access()
+        self.access = Access(first=True)
         self.mount = None
         self.frozen: Tree | None = None
         self._pending: PendingCheckpoint | None = None
