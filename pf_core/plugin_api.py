@@ -31,7 +31,7 @@ from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from .contracts import InputCompleteness, normalize_relpath
+from .contracts import DefinitionResolution, InputCompleteness, WorkspaceScope, normalize_relpath
 
 if TYPE_CHECKING:
     from .observer import ExecutionUnitSummary
@@ -125,6 +125,8 @@ class TestCaseOutcome:
     scope: str = "case"
     suite_key: str | None = None
     input_completeness: str | None = None
+    definition_resolution: str | None = None
+    workspace_scope: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.nodeid, str) or not self.nodeid.strip():
@@ -142,6 +144,14 @@ class TestCaseOutcome:
             object.__setattr__(self, "suite_key", cleaned_sk or None)
         if self.input_completeness is not None:
             object.__setattr__(self, "input_completeness", str(InputCompleteness(str(self.input_completeness))))
+        if self.definition_resolution is not None:
+            object.__setattr__(
+                self,
+                "definition_resolution",
+                str(DefinitionResolution(str(self.definition_resolution))),
+            )
+        if self.workspace_scope is not None:
+            object.__setattr__(self, "workspace_scope", str(WorkspaceScope(str(self.workspace_scope))))
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -168,6 +178,10 @@ class TestCaseOutcome:
             payload["suite_key"] = self.suite_key
         if self.input_completeness is not None:
             payload["input_completeness"] = self.input_completeness
+        if self.definition_resolution is not None:
+            payload["definition_resolution"] = self.definition_resolution
+        if self.workspace_scope is not None:
+            payload["workspace_scope"] = self.workspace_scope
         return payload
 
 
@@ -429,7 +443,31 @@ def _build_unit_parse_context(
     use_outer_stdio_fallback: bool,
 ) -> TestParseContext:
     unit_cmd = shlex.join(unit.argv) if unit.argv else (unit.exec_path or outer_ctx.cmd)
-    unit_cwd = unit.cwd if (unit.cwd and not unit.cwd.startswith("/")) else outer_ctx.cwd
+    raw_ws_root = outer_ctx.extra.get("workspace_root") if outer_ctx.extra else None
+    ws_root_posix = (
+        PurePosixPath(str(raw_ws_root).rstrip("/") or "/")
+        if raw_ws_root is not None and str(raw_ws_root).startswith("/")
+        else None
+    )
+    unit_is_foreign = False
+    if unit.cwd:
+        if not unit.cwd.startswith("/"):
+            unit_cwd = unit.cwd
+        elif ws_root_posix is not None:
+            cand_cwd = PurePosixPath(unit.cwd)
+            if cand_cwd == ws_root_posix:
+                unit_cwd = "."
+            elif cand_cwd.is_relative_to(ws_root_posix):
+                unit_cwd = cand_cwd.relative_to(ws_root_posix).as_posix() or "."
+            else:
+                unit_cwd = unit.cwd
+                if not unit.causal_read_paths and not unit.written_paths:
+                    unit_is_foreign = True
+        else:
+            unit_cwd = outer_ctx.cwd
+    else:
+        unit_cwd = outer_ctx.cwd
+
     unit_exit = unit.effective_exit_code if unit.effective_exit_code is not None else outer_ctx.exit_code
     if unit.stdio_stdout or unit.stdio_stderr:
         u_stdout = unit.stdio_stdout
@@ -441,7 +479,9 @@ def _build_unit_parse_context(
         u_stdout = ""
         u_stderr = ""
     resolved_read_map = outer_ctx.extra.get("resolved_read_map") if outer_ctx.extra else None
-    if unit.causal_read_paths:
+    if unit_is_foreign:
+        u_reads: tuple[str, ...] = ()
+    elif unit.causal_read_paths:
         if isinstance(resolved_read_map, Mapping) and resolved_read_map:
             expanded_reads: list[str] = []
             seen_reads: set[str] = set()
@@ -464,6 +504,27 @@ def _build_unit_parse_context(
     else:
         u_reads = outer_ctx.read_paths
     u_extra: dict[str, Any] = dict(outer_ctx.extra)
+    if unit_is_foreign:
+        u_extra["workspace_scope"] = str(WorkspaceScope.FOREIGN_TREE)
+    elif u_extra.get("workspace_scope") == str(WorkspaceScope.FOREIGN_TREE) and (
+        unit.causal_read_paths or unit.written_paths
+    ):
+        u_extra["workspace_scope"] = str(WorkspaceScope.IN_TREE)
+    outer_reader = outer_ctx.extra.get("read_observed_file") if outer_ctx.extra else None
+    if callable(outer_reader):
+        if unit_is_foreign:
+            u_extra["read_observed_file"] = lambda _p: None
+        elif unit.causal_read_paths or unit.written_paths:
+            allowed_unit_paths = set(u_reads)
+            for raw_w in unit.written_paths:
+                w_rel = _safe_relpath(raw_w)
+                if w_rel:
+                    allowed_unit_paths.add(w_rel)
+            u_extra["read_observed_file"] = (
+                lambda p, _allowed=allowed_unit_paths, _fn=outer_reader: _fn(p)
+                if (_safe_relpath(p) or p) in _allowed
+                else None
+            )
     if unit.stdio_combined:
         u_extra["unit_stdio_combined"] = unit.stdio_combined
     if "explicit_check_unit_ids" not in u_extra and outer_ctx.exec_units:
@@ -478,7 +539,7 @@ def _build_unit_parse_context(
         stdout=u_stdout,
         stderr=u_stderr,
         read_paths=u_reads,
-        write_paths=outer_ctx.write_paths,
+        write_paths=() if unit_is_foreign else outer_ctx.write_paths,
         exec_paths=(unit.exec_path,) if unit.exec_path else outer_ctx.exec_paths,
         extra=u_extra,
         exec_units=(unit,),
@@ -999,6 +1060,8 @@ class PluginRegistry:
                                     scope=case.scope,
                                     suite_key=case.suite_key,
                                     input_completeness=case.input_completeness,
+                                    definition_resolution=case.definition_resolution,
+                                    workspace_scope=case.workspace_scope,
                                 )
                                 if tagged.nodeid not in by_nodeid:
                                     order.append(tagged.nodeid)

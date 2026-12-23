@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
 
-from pf_core.contracts import normalize_relpath
+from pf_core.contracts import DefinitionResolution, WorkspaceScope, normalize_relpath
 from pf_core.plugin_api import TestCaseOutcome, TestCaseStatus, clean_message_head
 from pf_core.queries import parse_shell_command
 
@@ -312,8 +313,42 @@ def normalize_target_path(raw_path: str | None, *, cwd: str = ".") -> str:
         return joined
 
 
-def normalize_case_file_path(raw_path: str | None, *, cwd: str = ".") -> str | None:
-    """Normalize a framework-reported test file path to workspace-relative POSIX form."""
+def parse_workspace_root(extra: Mapping[str, object] | object | None) -> PurePosixPath | None:
+    """Extract normalized absolute `workspace_root` from `TestParseContext.extra`, or `None`."""
+    if extra is None or (not isinstance(extra, Mapping) and not hasattr(extra, "get")):
+        return None
+    raw = extra.get("workspace_root")  # type: ignore[union-attr]
+    if raw is None:
+        return None
+    try:
+        text = os.fspath(raw)  # type: ignore[arg-type]
+    except TypeError:
+        return None
+    if not text or "\x00" in text:
+        return None
+    norm = posixpath.normpath(text)
+    if not norm.startswith("/"):
+        return None
+    return PurePosixPath(norm)
+
+
+def is_foreign_workspace_scope(extra: Mapping[str, object] | object | None) -> bool:
+    """Return True when `TestParseContext.extra` explicitly marks execution in a foreign tree."""
+    if extra is None or (not isinstance(extra, Mapping) and not hasattr(extra, "get")):
+        return False
+    return str(extra.get("workspace_scope") or "") == str(WorkspaceScope.FOREIGN_TREE)  # type: ignore[union-attr]
+
+
+def normalize_case_file_path(
+    raw_path: str | None,
+    *,
+    cwd: str = ".",
+    workspace_root: PurePosixPath | None = None,
+) -> str | None:
+    """Normalize a framework-reported test file path to workspace-relative POSIX form.
+
+    Rejects foreign absolute paths and foreign absolute `cwd` values outside `workspace_root`.
+    """
     if not raw_path:
         return None
     cleaned = raw_path.strip().replace("\\", "/")
@@ -324,14 +359,44 @@ def normalize_case_file_path(raw_path: str | None, *, cwd: str = ".") -> str | N
         head, _, tail = cleaned.rpartition(":")
         if tail.isdigit() and head:
             cleaned = head
-    norm_cwd = "" if cwd in ("", ".", "/") else cwd.strip("/")
+
     try:
         if cleaned.startswith("/"):
-            return None
+            if workspace_root is None:
+                return None
+            cand = PurePosixPath(posixpath.normpath(cleaned))
+            if cand == workspace_root or not cand.is_relative_to(workspace_root):
+                return None
+            return normalize_relpath(cand.relative_to(workspace_root).as_posix())
+
+        if cwd.startswith("/"):
+            if workspace_root is None:
+                return None
+            cwd_norm = PurePosixPath(posixpath.normpath(cwd))
+            if cwd_norm == workspace_root:
+                norm_cwd = ""
+            elif cwd_norm.is_relative_to(workspace_root):
+                norm_cwd = cwd_norm.relative_to(workspace_root).as_posix()
+            else:
+                return None
+        else:
+            norm_cwd = "" if cwd in ("", ".") else cwd.strip("/")
+
         joined = posixpath.normpath(posixpath.join(norm_cwd, cleaned)) if norm_cwd else posixpath.normpath(cleaned)
         return normalize_relpath(joined)
     except ValueError:
         return None
+
+
+def _pick_file_path_and_resolution(
+    primary: TestCaseOutcome,
+    secondary: TestCaseOutcome,
+) -> tuple[str | None, str | None]:
+    if primary.file_path:
+        return primary.file_path, primary.definition_resolution
+    if secondary.file_path:
+        return secondary.file_path, secondary.definition_resolution
+    return None, primary.definition_resolution or secondary.definition_resolution
 
 
 def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, ...]:
@@ -348,28 +413,33 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
         prev_rank, prev_case = existing
         if rank > prev_rank:
             # Prefer higher-severity status while preserving duration/file_path/message if missing.
+            fp, def_res = _pick_file_path_and_resolution(case, prev_case)
             merged = TestCaseOutcome(
                 nodeid=case.nodeid,
                 status=case.status,
                 duration_ms=case.duration_ms if case.duration_ms is not None else prev_case.duration_ms,
                 message_head=case.message_head or prev_case.message_head,
-                file_path=case.file_path or prev_case.file_path,
+                file_path=fp,
                 test_group=case.test_group or prev_case.test_group,
                 test_ended_ns=case.test_ended_ns if case.test_ended_ns is not None else prev_case.test_ended_ns,
                 framework=case.framework or prev_case.framework,
                 file_complete=case.file_complete or prev_case.file_complete,
                 scope=case.scope if case.scope != "case" else prev_case.scope,
                 suite_key=case.suite_key or prev_case.suite_key,
+                input_completeness=case.input_completeness or prev_case.input_completeness,
+                definition_resolution=def_res,
+                workspace_scope=case.workspace_scope or prev_case.workspace_scope,
             )
             best[case.nodeid] = (rank, merged)
         elif rank == prev_rank:
             # Enrich missing fields (e.g. summary line added message_head after verbose line).
+            fp, def_res = _pick_file_path_and_resolution(prev_case, case)
             merged = TestCaseOutcome(
                 nodeid=prev_case.nodeid,
                 status=prev_case.status,
                 duration_ms=prev_case.duration_ms if prev_case.duration_ms is not None else case.duration_ms,
                 message_head=prev_case.message_head or case.message_head,
-                file_path=prev_case.file_path or case.file_path,
+                file_path=fp,
                 test_group=prev_case.test_group or case.test_group,
                 test_ended_ns=(
                     prev_case.test_ended_ns if prev_case.test_ended_ns is not None else case.test_ended_ns
@@ -378,6 +448,9 @@ def fold_test_cases(cases: Iterable[TestCaseOutcome]) -> tuple[TestCaseOutcome, 
                 file_complete=prev_case.file_complete or case.file_complete,
                 scope=prev_case.scope if prev_case.scope != "case" else case.scope,
                 suite_key=prev_case.suite_key or case.suite_key,
+                input_completeness=prev_case.input_completeness or case.input_completeness,
+                definition_resolution=def_res,
+                workspace_scope=prev_case.workspace_scope or case.workspace_scope,
             )
             best[case.nodeid] = (prev_rank, merged)
     return tuple(best[nid][1] for nid in order)
@@ -409,7 +482,12 @@ def make_case(
     file_complete: bool = False,
     scope: str = "case",
     suite_key: str | None = None,
+    definition_resolution: str | None = None,
+    workspace_scope: str | None = None,
 ) -> TestCaseOutcome:
+    eff_res = definition_resolution
+    if eff_res is None and file_path is None:
+        eff_res = str(DefinitionResolution.UNKNOWN)
     return TestCaseOutcome(
         nodeid=nodeid.strip(),
         status=status,
@@ -419,4 +497,6 @@ def make_case(
         file_complete=file_complete,
         scope=scope,
         suite_key=suite_key,
+        definition_resolution=eff_res,
+        workspace_scope=workspace_scope,
     )

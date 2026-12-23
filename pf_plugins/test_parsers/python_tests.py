@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
+from pf_core.contracts import DefinitionResolution
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
     TestCaseOutcome,
@@ -41,10 +42,12 @@ from ._cmd_utils import (
     COMMON_INFO_ARGS,
     PYTEST_INFO_ARGS,
     fold_test_cases,
+    is_foreign_workspace_scope,
     is_python_interpreter,
     make_case,
     normalize_case_file_path,
     normalize_target_path,
+    parse_workspace_root,
     split_command_segments,
     strip_ansi,
     strip_python_flags,
@@ -215,7 +218,13 @@ def _match_failure_msg(nodeid: str, failure_msgs: dict[str, str]) -> str | None:
     return None
 
 
-def _parse_ctrf_cases(ctrf_payload: object, *, cwd: str) -> list[TestCaseOutcome]:
+def _parse_ctrf_cases(
+    ctrf_payload: object,
+    *,
+    cwd: str,
+    workspace_root: PurePosixPath | None = None,
+    is_foreign: bool = False,
+) -> list[TestCaseOutcome]:
     if isinstance(ctrf_payload, (str, bytes)):
         try:
             ctrf_payload = json.loads(ctrf_payload)
@@ -246,16 +255,41 @@ def _parse_ctrf_cases(ctrf_payload: object, *, cwd: str) -> list[TestCaseOutcome
         msg = item.get("message") or item.get("trace")
         msg_head = clean_message_head(str(msg).splitlines()[0]) if isinstance(msg, str) and msg.strip() else None
         raw_file = item.get("filePath")
-        fp = (
-            normalize_case_file_path(str(raw_file), cwd=cwd)
-            if isinstance(raw_file, str)
-            else normalize_case_file_path(raw_name.split("::", 1)[0] if "::" in raw_name else None, cwd=cwd)
+        if is_foreign:
+            fp = None
+        elif isinstance(raw_file, str):
+            fp = normalize_case_file_path(str(raw_file), cwd=cwd, workspace_root=workspace_root)
+        else:
+            fp = normalize_case_file_path(
+                raw_name.split("::", 1)[0] if "::" in raw_name else None,
+                cwd=cwd,
+                workspace_root=workspace_root,
+            )
+        def_res = (
+            str(DefinitionResolution.FRAMEWORK_DIRECT)
+            if fp is not None
+            else str(DefinitionResolution.UNKNOWN)
         )
-        out.append(make_case(raw_name, status, duration_ms=duration_ms, message_head=msg_head, file_path=fp))
+        out.append(
+            make_case(
+                raw_name,
+                status,
+                duration_ms=duration_ms,
+                message_head=msg_head,
+                file_path=fp,
+                definition_resolution=def_res,
+            )
+        )
     return out
 
 
-def _parse_extra_case_jsonl(payload: object, *, cwd: str) -> list[TestCaseOutcome]:
+def _parse_extra_case_jsonl(
+    payload: object,
+    *,
+    cwd: str,
+    workspace_root: PurePosixPath | None = None,
+    is_foreign: bool = False,
+) -> list[TestCaseOutcome]:
     items: list[dict[str, object]] = []
     if isinstance(payload, str):
         for line in payload.splitlines():
@@ -281,13 +315,27 @@ def _parse_extra_case_jsonl(payload: object, *, cwd: str) -> list[TestCaseOutcom
         except ValueError:
             continue
         raw_msg = item.get("message_head")
-        fp = normalize_case_file_path(nodeid.split("::", 1)[0] if "::" in nodeid else None, cwd=cwd)
+        fp = (
+            None
+            if is_foreign
+            else normalize_case_file_path(
+                nodeid.split("::", 1)[0] if "::" in nodeid else None,
+                cwd=cwd,
+                workspace_root=workspace_root,
+            )
+        )
+        def_res = (
+            str(DefinitionResolution.FRAMEWORK_DIRECT)
+            if fp is not None
+            else str(DefinitionResolution.UNKNOWN)
+        )
         out.append(
             make_case(
                 nodeid,
                 status,
                 message_head=str(raw_msg) if raw_msg is not None else None,
                 file_path=fp,
+                definition_resolution=def_res,
             )
         )
     return out
@@ -556,20 +604,46 @@ class PytestParserPlugin(BaseTestParserPlugin):
         file_complete: bool = False,
         suite_key: str | None = None,
     ) -> TestParseResult | None:
+        ws_root = parse_workspace_root(ctx.extra)
+        is_foreign = is_foreign_workspace_scope(ctx.extra)
         cases: list[TestCaseOutcome] = []
 
         # Optional structured sideband inputs (e.g., CTRF JSON or hook JSONL in ctx.extra).
         if ctx.extra:
             if "ctrf_json" in ctx.extra:
-                cases.extend(_parse_ctrf_cases(ctx.extra["ctrf_json"], cwd=ctx.cwd))
+                cases.extend(
+                    _parse_ctrf_cases(
+                        ctx.extra["ctrf_json"],
+                        cwd=ctx.cwd,
+                        workspace_root=ws_root,
+                        is_foreign=is_foreign,
+                    )
+                )
             if "pytest_cases_jsonl" in ctx.extra:
-                cases.extend(_parse_extra_case_jsonl(ctx.extra["pytest_cases_jsonl"], cwd=ctx.cwd))
+                cases.extend(
+                    _parse_extra_case_jsonl(
+                        ctx.extra["pytest_cases_jsonl"],
+                        cwd=ctx.cwd,
+                        workspace_root=ws_root,
+                        is_foreign=is_foreign,
+                    )
+                )
 
         text = strip_ansi(ctx.combined_output)
         failure_msgs = _extract_pytest_failure_messages(text)
         footer_info = _extract_pytest_summary_footer(text)
         deselected_count = footer_info[0].get("deselected", 0) if footer_info is not None else 0
         eff_complete = bool(file_complete and deselected_count == 0)
+
+        def _norm_fp(raw_path: str | None) -> tuple[str | None, str]:
+            if is_foreign:
+                return None, str(DefinitionResolution.UNKNOWN)
+            fp = normalize_case_file_path(raw_path, cwd=ctx.cwd, workspace_root=ws_root)
+            return fp, (
+                str(DefinitionResolution.FRAMEWORK_DIRECT)
+                if fp is not None
+                else str(DefinitionResolution.UNKNOWN)
+            )
 
         summary_skipped_fallback: list[TestCaseOutcome] = []
         skipped_files_seen: set[str] = set()
@@ -593,7 +667,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 msg = clean_message_head(reason) if reason else None
                 if msg is None and status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
                     msg = _match_failure_msg(nodeid, failure_msgs)
-                fp = normalize_case_file_path(nodeid.split("::", 1)[0], cwd=ctx.cwd)
+                fp, def_res = _norm_fp(nodeid.split("::", 1)[0])
                 if fp:
                     case_level_files.add(fp)
                 if status == TestCaseStatus.SKIP and fp:
@@ -607,6 +681,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                         file_complete=bool(eff_complete and fp),
                         scope="case",
                         suite_key=suite_key,
+                        definition_resolution=def_res,
                     )
                 )
                 continue
@@ -619,7 +694,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 msg = m_summary.group("msg")
                 if not msg and status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
                     msg = _match_failure_msg(nodeid, failure_msgs)
-                fp = normalize_case_file_path(nodeid.split("::", 1)[0], cwd=ctx.cwd)
+                fp, def_res = _norm_fp(nodeid.split("::", 1)[0])
                 if fp:
                     case_level_files.add(fp)
                 cases.append(
@@ -631,6 +706,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                         file_complete=bool(eff_complete and fp),
                         scope="case",
                         suite_key=suite_key,
+                        definition_resolution=def_res,
                     )
                 )
                 continue
@@ -640,7 +716,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 last_progress_file = None
                 raw_nid = m_skip.group("nodeid").strip()
                 # Skip summary format can be `tests/test_a.py:12` (aggregated by line) or `tests/test_a.py::test_x`.
-                fp = normalize_case_file_path(raw_nid.split("::", 1)[0], cwd=ctx.cwd)
+                fp, def_res = _norm_fp(raw_nid.split("::", 1)[0])
                 outcome = make_case(
                     raw_nid,
                     TestCaseStatus.SKIP,
@@ -649,6 +725,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                     file_complete=bool(eff_complete and fp),
                     scope="case",
                     suite_key=suite_key,
+                    definition_resolution=def_res,
                 )
                 if "::" in raw_nid:
                     if fp:
@@ -664,7 +741,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 last_progress_file = None
                 target = m_collect.group("target").strip()
                 msg = failure_msgs.get(f"ERROR collecting {target}") or _match_failure_msg(target, failure_msgs)
-                fp = normalize_case_file_path(target, cwd=ctx.cwd)
+                fp, def_res = _norm_fp(target)
                 if fp:
                     case_level_files.add(fp)
                 cases.append(
@@ -676,13 +753,14 @@ class PytestParserPlugin(BaseTestParserPlugin):
                         file_complete=False,
                         scope="file",
                         suite_key=suite_key,
+                        definition_resolution=def_res,
                     )
                 )
                 continue
 
             m_prog = _PYTEST_PROGRESS_LINE_RE.match(line)
             if m_prog and "::" not in m_prog.group("file"):
-                fp = normalize_case_file_path(m_prog.group("file"), cwd=ctx.cwd)
+                fp, _ = _norm_fp(m_prog.group("file"))
                 if fp:
                     if fp not in progress_files:
                         progress_files[fp] = []
@@ -720,6 +798,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                     file_complete=bool(eff_complete and fp),
                     scope="file",
                     suite_key=suite_key,
+                    definition_resolution=str(DefinitionResolution.FRAMEWORK_DIRECT),
                 )
             )
 
@@ -741,6 +820,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
                         file_complete=True,
                         scope="suite",
                         suite_key=sk,
+                        definition_resolution=str(DefinitionResolution.UNKNOWN),
                     )
                 )
 
@@ -769,6 +849,7 @@ class _UnittestInvocation:
     file_complete: bool
     suite_key: str | None
     single_file_target: str | None
+    single_file_direct: bool = False
 
 
 def _extract_unittest_args_from_tokens(toks: Sequence[str]) -> list[str] | None:
@@ -931,29 +1012,31 @@ def _parse_unittest_invocation(
         )
 
     # Explicit targets: determine whether every target is a whole file/module or a class/method sub-target.
+    ws_root = parse_workspace_root(ctx.extra)
+    is_foreign = is_foreign_workspace_scope(ctx.extra)
     read_set = set(ctx.read_paths)
-    resolved_files: list[str] = []
+    resolved_files: list[tuple[str, bool]] = []  # (path, is_direct_cli_file)
     has_subtarget = False
     has_package_target = False
 
     for tgt in targets:
         if tgt.endswith(".py") or "/" in tgt:
-            fp = normalize_case_file_path(tgt, cwd=ctx.cwd)
+            fp = None if is_foreign else normalize_case_file_path(tgt, cwd=ctx.cwd, workspace_root=ws_root)
             if fp:
-                resolved_files.append(fp)
+                resolved_files.append((fp, True))
             else:
                 has_subtarget = True
             continue
         # Dotted module/class/method specifier: resolve strictly against observed reads.
         mod_rel = tgt.replace(".", "/") + ".py"
-        cwd_mod_rel = normalize_case_file_path(mod_rel, cwd=ctx.cwd)
+        cwd_mod_rel = None if is_foreign else normalize_case_file_path(mod_rel, cwd=ctx.cwd, workspace_root=ws_root)
         pkg_rel = tgt.replace(".", "/") + "/__init__.py"
-        cwd_pkg_rel = normalize_case_file_path(pkg_rel, cwd=ctx.cwd)
+        cwd_pkg_rel = None if is_foreign else normalize_case_file_path(pkg_rel, cwd=ctx.cwd, workspace_root=ws_root)
         if cwd_mod_rel and cwd_mod_rel in read_set:
-            resolved_files.append(cwd_mod_rel)
-        elif mod_rel in read_set:
-            resolved_files.append(mod_rel)
-        elif (cwd_pkg_rel and cwd_pkg_rel in read_set) or pkg_rel in read_set:
+            resolved_files.append((cwd_mod_rel, False))
+        elif not is_foreign and mod_rel in read_set:
+            resolved_files.append((mod_rel, False))
+        elif not is_foreign and ((cwd_pkg_rel and cwd_pkg_rel in read_set) or pkg_rel in read_set):
             has_package_target = True
         else:
             has_subtarget = True
@@ -966,7 +1049,10 @@ def _parse_unittest_invocation(
             single_file_target=None,
         )
 
-    unique_files = sorted(set(resolved_files))
+    unique_by_path: dict[str, bool] = {}
+    for fp, is_direct in resolved_files:
+        unique_by_path[fp] = unique_by_path.get(fp, False) or is_direct
+    unique_files = sorted(unique_by_path)
     if not has_package_target and len(unique_files) == 1:
         single_fp = unique_files[0]
         return _UnittestInvocation(
@@ -974,6 +1060,7 @@ def _parse_unittest_invocation(
             file_complete=not has_filter,
             suite_key=f"unittest:{single_fp}",
             single_file_target=single_fp,
+            single_file_direct=unique_by_path[single_fp],
         )
 
     norm_tgts = sorted(set(unique_files) | ({t for t in targets if not t.endswith(".py") and "/" not in t} if has_package_target else set()))
@@ -995,36 +1082,59 @@ def _unittest_nodeid(qual: str, method: str) -> str:
     return f"{clean_qual}::{method}"
 
 
-def _unittest_file_path(qual: str, method: str, read_paths: Iterable[str]) -> str | None:
+def _unittest_file_path(
+    qual: str,
+    method: str,
+    read_paths: Iterable[str],
+    *,
+    cwd: str = ".",
+    workspace_root: PurePosixPath | None = None,
+    is_foreign: bool = False,
+) -> tuple[str | None, str]:
+    """Uniquely resolve a unittest qualified name against observed `read_paths`; never guess on ties."""
+    if is_foreign:
+        return None, str(DefinitionResolution.UNKNOWN)
     clean_qual = qual.strip()
     read_set = set(read_paths)
+
+    def _match_module_parts(mod_parts: list[str]) -> tuple[str | None, bool]:
+        """Return `(resolved_path_or_None, is_ambiguous)` for a module path prefix."""
+        for suffix in (".py", "/__init__.py"):
+            cand = "/".join(mod_parts) + suffix
+            cwd_cand = normalize_case_file_path(cand, cwd=cwd, workspace_root=workspace_root)
+            if cwd_cand and cwd_cand in read_set:
+                return cwd_cand, False
+            if cand in read_set:
+                return cand, False
+            matches = sorted(rp for rp in read_set if rp.endswith("/" + cand))
+            if len(matches) == 1:
+                return matches[0], False
+            if len(matches) > 1:
+                return None, True
+        return None, False
+
     if "unittest.loader._FailedTest" in clean_qual:
         mod_parts = [p for p in method.strip().split(".") if p]
         for end in range(len(mod_parts), 0, -1):
-            for suffix in (".py", "/__init__.py"):
-                cand = "/".join(mod_parts[:end]) + suffix
-                if cand in read_set:
-                    return cand
-                matches = [rp for rp in read_set if rp.endswith("/" + cand)]
-                if matches:
-                    return sorted(matches)[0]
-        return None
+            resolved, ambiguous = _match_module_parts(mod_parts[:end])
+            if ambiguous:
+                return None, str(DefinitionResolution.UNKNOWN)
+            if resolved is not None:
+                return resolved, str(DefinitionResolution.UNIQUE_BUILD_RESOLVED)
+        return None, str(DefinitionResolution.UNKNOWN)
     if clean_qual.endswith(f".{method}"):
         clean_qual = clean_qual[: -(len(method) + 1)]
     parts = clean_qual.split(".")
     if len(parts) < 2:
-        return None
+        return None, str(DefinitionResolution.UNKNOWN)
     # Strip trailing class/nested-class names; try progressively shorter prefixes against observed reads.
     for end in range(len(parts) - 1, 0, -1):
-        mod_parts = parts[:end]
-        for suffix in (".py", "/__init__.py"):
-            cand = "/".join(mod_parts) + suffix
-            if cand in read_set:
-                return cand
-            matches = [rp for rp in read_set if rp.endswith("/" + cand)]
-            if matches:
-                return sorted(matches)[0]
-    return None
+        resolved, ambiguous = _match_module_parts(parts[:end])
+        if ambiguous:
+            return None, str(DefinitionResolution.UNKNOWN)
+        if resolved is not None:
+            return resolved, str(DefinitionResolution.UNIQUE_BUILD_RESOLVED)
+    return None, str(DefinitionResolution.UNKNOWN)
 
 
 def _parse_unittest_failure_blocks(text: str) -> dict[str, tuple[str, str, TestCaseStatus, str | None]]:
@@ -1095,9 +1205,30 @@ class UnittestParserPlugin(BaseTestParserPlugin):
         return self._parse_body(ctx, inv=inv)
 
     def _parse_body(self, ctx: TestParseContext, *, inv: _UnittestInvocation) -> TestParseResult | None:
+        ws_root = parse_workspace_root(ctx.extra)
+        is_foreign = is_foreign_workspace_scope(ctx.extra)
         text = strip_ansi(ctx.combined_output)
         failure_blocks = _parse_unittest_failure_blocks(text)
         cases: list[TestCaseOutcome] = []
+
+        def _resolve_case_fp(qual: str, method: str) -> tuple[str | None, str]:
+            fp, def_res = _unittest_file_path(
+                qual,
+                method,
+                ctx.read_paths,
+                cwd=ctx.cwd,
+                workspace_root=ws_root,
+                is_foreign=is_foreign,
+            )
+            if fp is not None:
+                return fp, def_res
+            if not is_foreign and inv.single_file_target is not None:
+                return inv.single_file_target, (
+                    str(DefinitionResolution.FRAMEWORK_DIRECT)
+                    if inv.single_file_direct
+                    else str(DefinitionResolution.UNIQUE_BUILD_RESOLVED)
+                )
+            return None, str(DefinitionResolution.UNKNOWN)
 
         lines = text.splitlines()
         pending_hdr: tuple[str, str] | None = None  # (method, qual) for 2-line docstring output
@@ -1146,7 +1277,7 @@ class UnittestParserPlugin(BaseTestParserPlugin):
             if msg is None and nid in failure_blocks:
                 msg = failure_blocks[nid][3]
             is_loader_err = "unittest.loader._FailedTest" in qual
-            fp = _unittest_file_path(qual, method, ctx.read_paths) or inv.single_file_target
+            fp, def_res = _resolve_case_fp(qual, method)
             cases.append(
                 make_case(
                     nid,
@@ -1156,13 +1287,14 @@ class UnittestParserPlugin(BaseTestParserPlugin):
                     file_complete=bool(inv.file_complete and not is_loader_err),
                     scope="case",
                     suite_key=inv.suite_key,
+                    definition_resolution=def_res,
                 )
             )
 
         # Include any non-verbose FAIL/ERROR blocks not seen in verbose output.
         for nid, (qual, method, status, msg) in failure_blocks.items():
             is_loader_err = "unittest.loader._FailedTest" in qual
-            fp = _unittest_file_path(qual, method, ctx.read_paths) or inv.single_file_target
+            fp, def_res = _resolve_case_fp(qual, method)
             cases.append(
                 make_case(
                     nid,
@@ -1172,12 +1304,13 @@ class UnittestParserPlugin(BaseTestParserPlugin):
                     file_complete=bool(inv.file_complete and not is_loader_err),
                     scope="case",
                     suite_key=inv.suite_key,
+                    definition_resolution=def_res,
                 )
             )
 
         # Non-`-v` passing summary (`Ran N tests in X.XXXs` + `OK`, `N > 0`, `exit_code == 0`).
         if not cases and ran_count is not None and ran_count > 0 and saw_ok and ctx.exit_code in (None, 0):
-            if inv.single_file_target is not None:
+            if not is_foreign and inv.single_file_target is not None:
                 cases.append(
                     make_case(
                         inv.single_file_target,
@@ -1187,6 +1320,11 @@ class UnittestParserPlugin(BaseTestParserPlugin):
                         file_complete=inv.file_complete,
                         scope="file",
                         suite_key=inv.suite_key,
+                        definition_resolution=(
+                            str(DefinitionResolution.FRAMEWORK_DIRECT)
+                            if inv.single_file_direct
+                            else str(DefinitionResolution.UNIQUE_BUILD_RESOLVED)
+                        ),
                     )
                 )
             else:
@@ -1200,6 +1338,7 @@ class UnittestParserPlugin(BaseTestParserPlugin):
                         file_complete=inv.file_complete,
                         scope="suite",
                         suite_key=sk,
+                        definition_resolution=str(DefinitionResolution.UNKNOWN),
                     )
                 )
 

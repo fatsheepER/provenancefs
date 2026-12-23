@@ -110,13 +110,6 @@ def _make_minimal_c_seed(tmp_path: Path) -> Path:
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-2.2): go_test parser leaves "
-        "file_path=None and _is_live_test_case keeps deleted Go test definitions alive forever."
-    ),
-)
 def test_ce_01a_deleted_go_test_definition_exits_stale_reminders(tmp_path: Path) -> None:
     """CE-01a (Go): Deleted test definition file must exit current stale_tests while history stays queryable.
 
@@ -177,14 +170,6 @@ def test_ce_01a_deleted_go_test_definition_exits_stale_reminders(tmp_path: Path)
         assert imp.fresh_tests == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-2.2 / TB4-R4-3.2): test cases "
-        "whose definition location is genuinely unknown are reported as ordinary live "
-        "stale tests rather than surfaced via an explicit uncertainty / coverage-gap summary."
-    ),
-)
 def test_ce_01b_unknown_definition_location_reports_uncertainty_not_specific_deleted_test(
     tmp_path: Path,
 ) -> None:

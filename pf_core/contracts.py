@@ -98,6 +98,10 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 #   `snapshot_isolated` | `unknown`); NULL on rows recorded before TB4-R4-2.1 (never backfilled).
 # - pf_activity_test_cases.input_completeness: per-test-case `InputCompleteness` value; NULL on
 #   rows recorded before TB4-R4-2.1 (never backfilled).
+# - pf_activity_test_cases.definition_resolution: `DefinitionResolution` value (`framework_direct` |
+#   `unique_build_resolved` | `unknown`); NULL on rows recorded before TB4-R4-2.2 (never backfilled).
+# - pf_activity_test_cases.workspace_scope: per-test-case `WorkspaceScope` value (`in_tree` |
+#   `foreign_tree` | `snapshot_isolated` | `unknown`); NULL on rows recorded before TB4-R4-2.2.
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -612,6 +616,25 @@ class WorkspaceScope(StrEnum):
     IN_TREE = "in_tree"
     FOREIGN_TREE = "foreign_tree"
     SNAPSHOT_ISOLATED = "snapshot_isolated"
+    UNKNOWN = "unknown"
+
+
+class DefinitionResolution(StrEnum):
+    """How a test case's definition `file_path` was established (`pf_activity_test_cases.definition_resolution`).
+
+    - `FRAMEWORK_DIRECT`: Test framework natively emitted the definition file path
+      (e.g. `pytest`, `vitest`, `jest`, `cargo test` crate/integration/doctest target,
+      explicit `standalone_script`, or explicit `.py` target to `unittest`).
+    - `UNIQUE_BUILD_RESOLVED`: Test parser plugin uniquely resolved the definition file
+      from the actual observed read/build file set of that execution (e.g. `go_test`
+      uniquely matching a test function across observed `*_test.go` files in the package).
+    - `UNKNOWN`: Definition file could not be uniquely resolved (multi-match ambiguity,
+      same-name package ambiguity, dynamic/generated test name, uncertain build condition,
+      external copy outside workspace, suite-level aggregate, or legacy NULL `file_path`).
+    """
+
+    FRAMEWORK_DIRECT = "framework_direct"
+    UNIQUE_BUILD_RESOLVED = "unique_build_resolved"
     UNKNOWN = "unknown"
 
 

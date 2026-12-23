@@ -297,6 +297,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     scope TEXT NOT NULL DEFAULT 'case',
     suite_key TEXT,
     input_completeness TEXT,
+    definition_resolution TEXT,
+    workspace_scope TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -505,6 +507,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     scope TEXT NOT NULL DEFAULT 'case',
     suite_key TEXT,
     input_completeness TEXT,
+    definition_resolution TEXT,
+    workspace_scope TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -1127,6 +1131,8 @@ class Store:
             ("pf_activity_test_cases", "scope", "TEXT NOT NULL DEFAULT 'case'"),
             ("pf_activity_test_cases", "suite_key", "TEXT"),
             ("pf_activity_test_cases", "input_completeness", "TEXT"),
+            ("pf_activity_test_cases", "definition_resolution", "TEXT"),
+            ("pf_activity_test_cases", "workspace_scope", "TEXT"),
         ):
             cols = {
                 str(row["name"])
@@ -2040,15 +2046,18 @@ class Store:
                 case.scope,
                 case.suite_key,
                 case.input_completeness,
+                case.definition_resolution,
+                case.workspace_scope,
             )
             for case in result.cases
         ]
         sql = """
             INSERT INTO pf_activity_test_cases(
                 act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                test_group, test_ended_ns, file_complete, scope, suite_key, input_completeness
+                test_group, test_ended_ns, file_complete, scope, suite_key, input_completeness,
+                definition_resolution, workspace_scope
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(act_id, nodeid) DO UPDATE SET
                 framework=excluded.framework,
                 status=excluded.status,
@@ -2060,7 +2069,9 @@ class Store:
                 file_complete=excluded.file_complete,
                 scope=excluded.scope,
                 suite_key=excluded.suite_key,
-                input_completeness=excluded.input_completeness
+                input_completeness=excluded.input_completeness,
+                definition_resolution=excluded.definition_resolution,
+                workspace_scope=excluded.workspace_scope
         """
         if self.db.in_transaction:
             self.db.executemany(sql, rows)
@@ -2083,10 +2094,17 @@ class Store:
             sc_select = "scope" if "scope" in cols else "'case' AS scope"
             sk_select = "suite_key" if "suite_key" in cols else "NULL AS suite_key"
             ic_select = "input_completeness" if "input_completeness" in cols else "NULL AS input_completeness"
+            dr_select = (
+                "definition_resolution"
+                if "definition_resolution" in cols
+                else "NULL AS definition_resolution"
+            )
+            ws_select = "workspace_scope" if "workspace_scope" in cols else "NULL AS workspace_scope"
             rows = self.db.execute(
                 f"""
                 SELECT framework, nodeid, status, duration_ms, message_head, file_path,
-                       {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}, {ic_select}
+                       {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}, {ic_select},
+                       {dr_select}, {ws_select}
                 FROM pf_activity_test_cases
                 WHERE act_id = ?
                 ORDER BY rowid ASC
@@ -2113,6 +2131,12 @@ class Store:
                 suite_key=str(r["suite_key"]) if r["suite_key"] is not None else None,
                 input_completeness=(
                     str(r["input_completeness"]) if r["input_completeness"] is not None else None
+                ),
+                definition_resolution=(
+                    str(r["definition_resolution"]) if r["definition_resolution"] is not None else None
+                ),
+                workspace_scope=(
+                    str(r["workspace_scope"]) if r["workspace_scope"] is not None else None
                 ),
             )
             for r in rows

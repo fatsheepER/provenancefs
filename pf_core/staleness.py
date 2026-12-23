@@ -32,8 +32,10 @@ from .activity import (
     resolve_persisted_workspace_scope,
 )
 from .contracts import (
+    DEFAULT_MAX_TEXT_BYTES,
     PARTIAL_READ_OBSERVATION_KINDS,
     AccessMode,
+    DefinitionResolution,
     InputCompleteness,
     ReadEvidence,
     StaleArtifactRecord,
@@ -249,6 +251,7 @@ class StaleArtifactDetail:
     root_drifts: tuple[InputDrift, ...] = ()
     in_trunk: bool = False
     in_trunk_dir: bool = True
+    definition_resolution: str | None = None
     is_explicit_derived: bool = False
     is_draft: bool = False
     # Producer's read-edge evidence (`ReadEvidence`); `legacy_open` for pre-TB4-R3-7.7 rows.
@@ -410,6 +413,7 @@ class StaleTestRecord:
     root_drifts: tuple[InputDrift, ...] = ()
     in_trunk: bool = False
     in_trunk_dir: bool = True
+    definition_resolution: str | None = None
 
     @property
     def is_transitive(self) -> bool:
@@ -450,7 +454,7 @@ class StaleTestRecord:
         return f"{self.nodeid} {badge} (via {via_str})"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "act_id": self.act_id,
             "framework": self.framework,
             "nodeid": self.nodeid,
@@ -467,6 +471,9 @@ class StaleTestRecord:
             "tier": self.tier,
             "compact": self.format_compact(),
         }
+        if self.definition_resolution is not None:
+            payload["definition_resolution"] = self.definition_resolution
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,13 +487,14 @@ class DependentTest:
     message_head: str | None = None
     file_path: str | None = None
     via_paths: tuple[str, ...] = ()
+    definition_resolution: str | None = None
 
     def format_compact(self) -> str:
         tail = f" - {self.message_head}" if self.message_head and self.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR) else ""
         return f"{self.nodeid} [{self.status}, {self.act_id}]{tail}"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "act_id": self.act_id,
             "framework": self.framework,
             "nodeid": self.nodeid,
@@ -496,28 +504,32 @@ class DependentTest:
             "via_paths": list(self.via_paths),
             "compact": self.format_compact(),
         }
+        if self.definition_resolution is not None:
+            payload["definition_resolution"] = self.definition_resolution
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
 class UnknownCoverageRecord:
-    """Explicit evidence-gap record for a live target whose causal inputs are unobserved or partial."""
+    """Explicit evidence-gap record for a live target whose causal inputs or definition are unknown/partial."""
 
     act_id: str
     target_kind: str  # "test" | "artifact"
     target_id: str
-    reason: str  # "unobserved_inputs" | "legacy_missing_evidence" | "unseparated_compound" | "partial_inputs"
+    reason: str  # "unobserved_inputs" | "legacy_missing_evidence" | "unseparated_compound" | "partial_inputs" | "unknown_definition"
     input_completeness: str
     framework: str | None = None
     file_path: str | None = None
     last_status: TestCaseStatus | None = None
     workspace_scope: str = str(WorkspaceScope.UNKNOWN)
+    definition_resolution: str | None = None
 
     def format_compact(self) -> str:
         status_part = f"{self.last_status}, " if self.last_status is not None else ""
         return f"{self.target_id} [{status_part}{self.act_id}] ({self.input_completeness}: {self.reason})"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "act_id": self.act_id,
             "target_kind": self.target_kind,
             "target_id": self.target_id,
@@ -529,6 +541,9 @@ class UnknownCoverageRecord:
             "workspace_scope": self.workspace_scope,
             "compact": self.format_compact(),
         }
+        if self.definition_resolution is not None:
+            payload["definition_resolution"] = self.definition_resolution
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -1644,6 +1659,43 @@ class StalenessEngine:
                 *(target for targets in resolved_read_map.values() for target in targets),
             }
         )
+        pre_overlay_scope = classify_workspace_scope(
+            cmd=active_trace.cmd,
+            cwd=active_trace.cwd,
+            workspace_root=active_trace.workspace_root,
+            exec_units=exited_units,
+            has_workspace_io=bool(expanded_all_reads or in_flight_writes),
+        )
+        overlay_text_vids: dict[str, int] = {}
+        for rel in (*expanded_all_reads, *in_flight_writes):
+            norm_rel = _safe_relpath(rel)
+            if not norm_rel or norm_rel in overlay_text_vids:
+                continue
+            pre_v = pre_versions.get(norm_rel)
+            if pre_v is not None and pre_v[2] == Tier.SOURCE:
+                overlay_text_vids[norm_rel] = pre_v[0]
+            else:
+                live_n = live.get(norm_rel)
+                if live_n is not None and live_n.tier == Tier.SOURCE and live_n.version_id > 0:
+                    overlay_text_vids[norm_rel] = live_n.version_id
+        overlay_text_cache: dict[str, str | None] = {}
+
+        def _read_overlay_file(raw_path: str) -> str | None:
+            rel = _safe_relpath(raw_path)
+            if rel is None or rel not in overlay_text_vids:
+                return None
+            if rel in overlay_text_cache:
+                return overlay_text_cache[rel]
+            text: str | None = None
+            try:
+                raw_bytes = self.store.read_version_bytes(overlay_text_vids[rel])
+                if len(raw_bytes) <= DEFAULT_MAX_TEXT_BYTES and b"\x00" not in raw_bytes:
+                    text = raw_bytes.decode("utf-8")
+            except Exception:
+                text = None
+            overlay_text_cache[rel] = text
+            return text
+
         parse_ctx = TestParseContext(
             act_id=active_trace.act_id,
             cmd=active_trace.cmd,
@@ -1661,7 +1713,9 @@ class StalenessEngine:
                 "explicit_check": bool(active_trace.explicit_check),
                 "explicit_check_unit_ids": explicit_check_unit_ids,
                 "workspace_root": active_trace.workspace_root,
+                "workspace_scope": str(pre_overlay_scope),
                 "resolved_read_map": resolved_read_map,
+                "read_observed_file": _read_overlay_file,
             },
             exec_units=exited_units,
             has_stdio_capture=obs.has_stdio_capture,
@@ -1801,9 +1855,18 @@ class StalenessEngine:
             str(normalized.read_evidence) if normalized.read_evidence is not None else None
         )
         overlay_compound = is_unseparated_compound_command(active_trace.cmd)
+        overlay_scope = classify_workspace_scope(
+            cmd=active_trace.cmd,
+            cwd=active_trace.cwd,
+            workspace_root=active_trace.workspace_root,
+            exec_units=exited_units,
+            has_workspace_io=bool(combined_reads or in_flight_writes),
+        )
         tagged_overlay_cases: list[TestCaseOutcome] = []
         for case in parsed_test.cases:
             if case.test_group is not None and case.test_group in unit_by_group:
+                unit = unit_by_group[case.test_group]
+                unit_has_io = bool(test_inputs.get(case.test_group) or unit.causal_read_paths or unit.written_paths)
                 if has_partial_overlay:
                     c_comp = InputCompleteness.PARTIAL
                 elif test_inputs.get(case.test_group):
@@ -1812,6 +1875,19 @@ class StalenessEngine:
                     c_comp = InputCompleteness.CONFIRMED_EMPTY
                 else:
                     c_comp = InputCompleteness.UNOBSERVED
+                c_scope = (
+                    case.workspace_scope
+                    if case.workspace_scope is not None
+                    else str(
+                        classify_workspace_scope(
+                            cmd=active_trace.cmd,
+                            cwd=active_trace.cwd,
+                            workspace_root=active_trace.workspace_root,
+                            exec_units=(unit,),
+                            has_workspace_io=unit_has_io,
+                        )
+                    )
+                )
             else:
                 if has_partial_overlay or overlay_compound:
                     c_comp = InputCompleteness.PARTIAL
@@ -1821,13 +1897,27 @@ class StalenessEngine:
                     c_comp = InputCompleteness.CONFIRMED_EMPTY
                 else:
                     c_comp = InputCompleteness.UNOBSERVED
+                c_scope = case.workspace_scope or str(overlay_scope)
+
+            if c_scope == str(WorkspaceScope.FOREIGN_TREE):
+                eff_file_path: str | None = None
+                eff_def_res = str(DefinitionResolution.UNKNOWN)
+            else:
+                eff_file_path = case.file_path
+                if eff_file_path is None:
+                    eff_def_res = str(DefinitionResolution.UNKNOWN)
+                elif case.definition_resolution is not None:
+                    eff_def_res = str(case.definition_resolution)
+                else:
+                    eff_def_res = str(DefinitionResolution.FRAMEWORK_DIRECT)
+
             tagged_overlay_cases.append(
                 TestCaseOutcome(
                     nodeid=case.nodeid,
                     status=case.status,
                     duration_ms=case.duration_ms,
                     message_head=case.message_head,
-                    file_path=case.file_path,
+                    file_path=eff_file_path,
                     test_group=case.test_group,
                     test_ended_ns=case.test_ended_ns,
                     framework=case.framework,
@@ -1835,6 +1925,8 @@ class StalenessEngine:
                     scope=case.scope,
                     suite_key=case.suite_key,
                     input_completeness=str(c_comp),
+                    definition_resolution=eff_def_res,
+                    workspace_scope=c_scope,
                 )
             )
 
@@ -1850,13 +1942,6 @@ class StalenessEngine:
             has_proven_reads=bool(combined_reads or any(test_inputs.values())),
             has_partial_trace=has_partial_overlay,
             unseparated_compound=overlay_unseparated,
-        )
-        overlay_scope = classify_workspace_scope(
-            cmd=active_trace.cmd,
-            cwd=active_trace.cwd,
-            workspace_root=active_trace.workspace_root,
-            exec_units=exited_units,
-            has_workspace_io=bool(combined_reads or in_flight_writes),
         )
 
         activities[active_trace.act_id] = _ActivityInfo(
@@ -2281,12 +2366,19 @@ class StalenessEngine:
                     sc_select = "scope" if "scope" in tc_cols else "'case' AS scope"
                     sk_select = "suite_key" if "suite_key" in tc_cols else "NULL AS suite_key"
                     ic_select = "input_completeness" if "input_completeness" in tc_cols else "NULL AS input_completeness"
+                    dr_select = (
+                        "definition_resolution"
+                        if "definition_resolution" in tc_cols
+                        else "NULL AS definition_resolution"
+                    )
+                    ws_select = "workspace_scope" if "workspace_scope" in tc_cols else "NULL AS workspace_scope"
                     for chunk in _iter_chunks(act_ids):
                         placeholders = ",".join("?" for _ in chunk)
                         case_rows = self.store.db.execute(
                             f"""
                             SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path,
-                                   {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}, {ic_select}
+                                   {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}, {ic_select},
+                                   {dr_select}, {ws_select}
                             FROM pf_activity_test_cases
                             WHERE act_id IN ({placeholders})
                             ORDER BY rowid ASC
@@ -2317,6 +2409,16 @@ class StalenessEngine:
                                         input_completeness=(
                                             str(cr["input_completeness"])
                                             if cr["input_completeness"] is not None
+                                            else None
+                                        ),
+                                        definition_resolution=(
+                                            str(cr["definition_resolution"])
+                                            if cr["definition_resolution"] is not None
+                                            else None
+                                        ),
+                                        workspace_scope=(
+                                            str(cr["workspace_scope"])
+                                            if cr["workspace_scope"] is not None
                                             else None
                                         ),
                                     )
@@ -2899,9 +3001,11 @@ class StalenessEngine:
     def _case_fp(cls, case: TestCaseOutcome) -> str | None:
         if case.file_path:
             return _safe_relpath(case.file_path) or case.file_path
+        if case.definition_resolution == str(DefinitionResolution.UNKNOWN):
+            return None
         if cls._effective_case_scope(case) != "suite" and "::" in case.nodeid and case.suite_key is None:
             head = case.nodeid.split("::", 1)[0]
-            if "/" in head or head.endswith(
+            if head.endswith(
                 (".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".go")
             ):
                 return _safe_relpath(head) or head
@@ -3402,6 +3506,16 @@ class StalenessEngine:
         ] = {}
         for (framework, _nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
             active_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
+            eff_scope = case.workspace_scope or act.workspace_scope
+            has_unknown_def = (
+                case.file_path is None
+                or case.definition_resolution == str(DefinitionResolution.UNKNOWN)
+            )
+            eff_def_res = (
+                case.definition_resolution
+                if case.definition_resolution is not None
+                else (str(DefinitionResolution.UNKNOWN) if case.file_path is None else None)
+            )
             if is_unknown and unknown_reason is not None:
                 unknown_coverage.append(
                     UnknownCoverageRecord(
@@ -3413,7 +3527,26 @@ class StalenessEngine:
                         framework=framework,
                         file_path=case.file_path,
                         last_status=case.status,
-                        workspace_scope=act.workspace_scope,
+                        workspace_scope=eff_scope,
+                        definition_resolution=eff_def_res,
+                    )
+                )
+            elif has_unknown_def and eff_scope not in (
+                str(WorkspaceScope.FOREIGN_TREE),
+                str(WorkspaceScope.SNAPSHOT_ISOLATED),
+            ):
+                unknown_coverage.append(
+                    UnknownCoverageRecord(
+                        act_id=act.act_id,
+                        target_kind="test",
+                        target_id=case.nodeid,
+                        reason="unknown_definition",
+                        input_completeness=eff_comp,
+                        framework=framework,
+                        file_path=None,
+                        last_status=case.status,
+                        workspace_scope=eff_scope,
+                        definition_resolution=str(DefinitionResolution.UNKNOWN),
                     )
                 )
             norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
@@ -3484,6 +3617,7 @@ class StalenessEngine:
                     root_drifts=case_roots,
                     in_trunk=in_trunk,
                     in_trunk_dir=in_trunk_dir,
+                    definition_resolution=eff_def_res,
                 )
             )
         stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
@@ -3687,6 +3821,16 @@ class StalenessEngine:
 
         for (framework, nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
             case_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
+            eff_scope = case.workspace_scope or act.workspace_scope
+            has_unknown_def = (
+                case.file_path is None
+                or case.definition_resolution == str(DefinitionResolution.UNKNOWN)
+            )
+            eff_def_res = (
+                case.definition_resolution
+                if case.definition_resolution is not None
+                else (str(DefinitionResolution.UNKNOWN) if case.file_path is None else None)
+            )
             if is_unknown and unknown_reason is not None:
                 norm_fp = _safe_relpath(case.file_path) if case.file_path else None
                 touches_target = (
@@ -3705,7 +3849,30 @@ class StalenessEngine:
                             framework=framework,
                             file_path=case.file_path,
                             last_status=case.status,
-                            workspace_scope=act.workspace_scope,
+                            workspace_scope=eff_scope,
+                            definition_resolution=eff_def_res,
+                        )
+                    )
+            elif has_unknown_def and eff_scope not in (
+                str(WorkspaceScope.FOREIGN_TREE),
+                str(WorkspaceScope.SNAPSHOT_ISOLATED),
+            ):
+                touches_target = any(p in closure_paths for p in case_inputs) or any(
+                    p in closure_paths for p in act.reads
+                )
+                if touches_target:
+                    impacted_unknown.append(
+                        UnknownCoverageRecord(
+                            act_id=act.act_id,
+                            target_kind="test",
+                            target_id=case.nodeid,
+                            reason="unknown_definition",
+                            input_completeness=eff_comp,
+                            framework=framework,
+                            file_path=None,
+                            last_status=case.status,
+                            workspace_scope=eff_scope,
+                            definition_resolution=str(DefinitionResolution.UNKNOWN),
                         )
                     )
             matched_reads = sorted(p for p in case_inputs if p in closure_paths)
@@ -3731,6 +3898,7 @@ class StalenessEngine:
                         message_head=case.message_head,
                         file_path=case.file_path,
                         via_paths=tuple(matched_reads),
+                        definition_resolution=eff_def_res,
                     )
                 )
 

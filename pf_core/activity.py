@@ -33,8 +33,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
 from .contracts import (
+    DEFAULT_MAX_TEXT_BYTES,
     PARTIAL_READ_OBSERVATION_KINDS,
     AccessMode,
+    DefinitionResolution,
     InputCompleteness,
     ReadEvidence,
     ReadObservationKind,
@@ -2242,6 +2244,39 @@ class ActivityRecorder:
 
         # Optional TestParserPlugin refinement & test_input_rows preparation (pure Python, outside write lock).
         parse_extra: dict[str, Any] = dict(extra) if extra else {}
+        act_workspace_scope = classify_workspace_scope(
+            cmd=scope.cmd,
+            cwd=scope.cwd,
+            workspace_root=workspace_root,
+            exec_units=exec_units,
+            has_workspace_io=bool(read_rows or write_rows),
+            explicit_scope=str(parse_extra["workspace_scope"]) if parse_extra.get("workspace_scope") else None,
+        )
+        observed_text_vids: dict[str, int] = {}
+        for ref in read_refs:
+            if ref.tier == Tier.SOURCE:
+                observed_text_vids[ref.path] = ref.version_id
+        for ref in write_refs:
+            if ref.tier == Tier.SOURCE and ref.path not in observed_text_vids:
+                observed_text_vids[ref.path] = ref.version_id
+        observed_text_cache: dict[str, str | None] = {}
+
+        def _read_observed_file(raw_path: str) -> str | None:
+            rel = _safe_relpath(raw_path)
+            if rel is None or rel not in observed_text_vids:
+                return None
+            if rel in observed_text_cache:
+                return observed_text_cache[rel]
+            text: str | None = None
+            try:
+                raw_bytes = self.store.read_version_bytes(observed_text_vids[rel])
+                if len(raw_bytes) <= DEFAULT_MAX_TEXT_BYTES and b"\x00" not in raw_bytes:
+                    text = raw_bytes.decode("utf-8")
+            except Exception:
+                text = None
+            observed_text_cache[rel] = text
+            return text
+
         parse_extra.setdefault("policy", policy)
         parse_extra.setdefault("is_derived_path", policy.is_derived)
         parse_extra.setdefault("is_policy_test_path", policy.is_test_script)
@@ -2251,7 +2286,9 @@ class ActivityRecorder:
             extract_explicit_check_unit_ids(exec_units),
         )
         parse_extra.setdefault("workspace_root", workspace_root)
+        parse_extra.setdefault("workspace_scope", str(act_workspace_scope))
         parse_extra.setdefault("resolved_read_map", resolved_read_map)
+        parse_extra.setdefault("read_observed_file", _read_observed_file)
         parse_ctx = TestParseContext(
             act_id=scope.act_id,
             cmd=scope.cmd,
@@ -2369,14 +2406,6 @@ class ActivityRecorder:
             has_partial_trace=has_partial_trace,
             unseparated_compound=unseparated_compound,
         )
-        act_workspace_scope = classify_workspace_scope(
-            cmd=scope.cmd,
-            cwd=scope.cwd,
-            workspace_root=workspace_root,
-            exec_units=exec_units,
-            has_workspace_io=bool(read_rows or write_rows),
-            explicit_scope=str(parse_extra["workspace_scope"]) if parse_extra.get("workspace_scope") else None,
-        )
 
         if parsed_test is not None and parsed_test.cases:
             clean_v3_lifecycle = bool(
@@ -2389,6 +2418,12 @@ class ActivityRecorder:
             tagged_cases: list[TestCaseOutcome] = []
             for case in parsed_test.cases:
                 if case.test_group is not None and case.test_group in unit_by_group:
+                    unit = unit_by_group[case.test_group]
+                    unit_has_io = bool(
+                        test_input_counts_by_group.get(case.test_group, 0) > 0
+                        or unit.causal_read_paths
+                        or unit.written_paths
+                    )
                     if has_partial_trace:
                         c_comp = InputCompleteness.PARTIAL
                     elif test_input_counts_by_group.get(case.test_group, 0) > 0:
@@ -2397,6 +2432,24 @@ class ActivityRecorder:
                         c_comp = InputCompleteness.CONFIRMED_EMPTY
                     else:
                         c_comp = InputCompleteness.UNOBSERVED
+                    c_scope = (
+                        case.workspace_scope
+                        if case.workspace_scope is not None
+                        else str(
+                            classify_workspace_scope(
+                                cmd=scope.cmd,
+                                cwd=scope.cwd,
+                                workspace_root=workspace_root,
+                                exec_units=(unit,),
+                                has_workspace_io=unit_has_io,
+                                explicit_scope=(
+                                    str(parse_extra["workspace_scope"])
+                                    if extra and extra.get("workspace_scope")
+                                    else None
+                                ),
+                            )
+                        )
+                    )
                 else:
                     if has_partial_trace or compound_cmd:
                         c_comp = InputCompleteness.PARTIAL
@@ -2406,13 +2459,27 @@ class ActivityRecorder:
                         c_comp = InputCompleteness.CONFIRMED_EMPTY
                     else:
                         c_comp = InputCompleteness.UNOBSERVED
+                    c_scope = case.workspace_scope or str(act_workspace_scope)
+
+                if c_scope == str(WorkspaceScope.FOREIGN_TREE):
+                    eff_file_path: str | None = None
+                    eff_def_res = str(DefinitionResolution.UNKNOWN)
+                else:
+                    eff_file_path = case.file_path
+                    if eff_file_path is None:
+                        eff_def_res = str(DefinitionResolution.UNKNOWN)
+                    elif case.definition_resolution is not None:
+                        eff_def_res = str(case.definition_resolution)
+                    else:
+                        eff_def_res = str(DefinitionResolution.FRAMEWORK_DIRECT)
+
                 tagged_cases.append(
                     TestCaseOutcome(
                         nodeid=case.nodeid,
                         status=case.status,
                         duration_ms=case.duration_ms,
                         message_head=case.message_head,
-                        file_path=case.file_path,
+                        file_path=eff_file_path,
                         test_group=case.test_group,
                         test_ended_ns=case.test_ended_ns,
                         framework=case.framework,
@@ -2420,6 +2487,8 @@ class ActivityRecorder:
                         scope=case.scope,
                         suite_key=case.suite_key,
                         input_completeness=str(c_comp),
+                        definition_resolution=eff_def_res,
+                        workspace_scope=c_scope,
                     )
                 )
             parsed_test = TestParseResult(
