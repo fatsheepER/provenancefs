@@ -1406,6 +1406,199 @@ class ActivityRecorder:
                         found[key] = str(ev_row["command_id"])
         return found
 
+    def _find_renamed_artifact_inputs_in_tx(
+        self,
+        renames: Sequence[tuple[str, str, int]],
+        current_act_id: str,
+        *,
+        policy: Any,
+    ) -> dict[str, dict[str, int]]:
+        """Carry forward visible prior producer causal inputs across cross-command artifact renames.
+
+        For each `(dst_rel, orig_src_rel, pre_src_vid)`, finds visible prior producer activities
+        whose written version is in `pre_src_vid`'s consecutive content+exec-equivalent lineage,
+        and returns `dst_rel -> {input_path: input_version_id}` preserving exact built-from versions.
+        Never leaks foreign unpublished private draft inputs.
+        """
+        if not renames:
+            return {}
+
+        sess_row = self.store.session(self.session)
+        max_pub = max(int(sess_row["basis"]), int(sess_row["dispatch"]))
+        pub_min_cache: dict[int, int | None] = {}
+
+        def _min_pub(vid: int) -> int | None:
+            if vid in pub_min_cache:
+                return pub_min_cache[vid]
+            row = self.store.db.execute(
+                "SELECT MIN(publication) AS mp FROM history WHERE version = ?",
+                (int(vid),),
+            ).fetchone()
+            val = int(row["mp"]) if (row is not None and row["mp"] is not None) else None
+            pub_min_cache[vid] = val
+            return val
+
+        def _same_content_lineage(root_vid: int) -> set[int]:
+            row = self.store.db.execute(
+                "SELECT sha256, mode, previous FROM versions WHERE id = ?",
+                (int(root_vid),),
+            ).fetchone()
+            if row is None or not row["sha256"]:
+                return {int(root_vid)}
+            root_sha = str(row["sha256"])
+            root_mode = int(row["mode"])
+            root_ifmt = stat.S_IFMT(root_mode)
+            root_exec = root_mode & 0o111
+
+            lineage: set[int] = {int(root_vid)}
+            stack: list[int] = [int(root_vid)]
+            while stack:
+                cur = stack.pop()
+                cand_parents: list[int] = []
+                v_row = self.store.db.execute(
+                    "SELECT previous FROM versions WHERE id = ?",
+                    (cur,),
+                ).fetchone()
+                if v_row is not None and v_row["previous"] is not None:
+                    cand_parents.append(int(v_row["previous"]))
+                try:
+                    for mp in self.store.db.execute(
+                        "SELECT parent FROM pf_merge_parents WHERE version = ?",
+                        (cur,),
+                    ).fetchall():
+                        cand_parents.append(int(mp["parent"]))
+                except sqlite3.OperationalError:
+                    pass
+                for pvid in cand_parents:
+                    if pvid in lineage:
+                        continue
+                    prow = self.store.db.execute(
+                        "SELECT sha256, mode FROM versions WHERE id = ?",
+                        (pvid,),
+                    ).fetchone()
+                    if prow is None or not prow["sha256"]:
+                        continue
+                    pmode = int(prow["mode"])
+                    if (
+                        str(prow["sha256"]) == root_sha
+                        and stat.S_IFMT(pmode) == root_ifmt
+                        and (pmode & 0o111) == root_exec
+                    ):
+                        lineage.add(pvid)
+                        stack.append(pvid)
+            return lineage
+
+        write_cols = {
+            str(r["name"])
+            for r in self.store.db.execute("PRAGMA table_info(pf_activity_writes)").fetchall()
+        }
+        w_ts_sel = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
+        w_ex_sel = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
+        w_grp_sel = "w.input_group" if "input_group" in write_cols else "NULL AS input_group"
+        read_cols = {
+            str(r["name"])
+            for r in self.store.db.execute("PRAGMA table_info(pf_activity_reads)").fetchall()
+        }
+        r_ts_sel = "r.first_read_ns" if "first_read_ns" in read_cols else "NULL AS first_read_ns"
+
+        inherited_by_dst: dict[str, dict[str, int]] = {}
+        for dst_rel, orig_src, pre_src_vid in renames:
+            lineage_vids = sorted(_same_content_lineage(pre_src_vid))
+            placeholders = ",".join("?" for _ in lineage_vids)
+            w_rows = self.store.db.execute(
+                f"""
+                SELECT w.act_id, w.version, {w_ts_sel}, {w_ex_sel}, {w_grp_sel}, a.session_id
+                FROM pf_activity_writes w
+                JOIN activities a ON a.act_id = w.act_id
+                WHERE w.path = ? AND w.version IN ({placeholders}) AND w.act_id != ?
+                  AND a.ended_ns IS NOT NULL
+                ORDER BY CASE WHEN a.session_id = ? THEN 0 ELSE 1 END ASC,
+                         COALESCE(a.ended_ns, a.started_ns) DESC, a.rowid DESC
+                """,
+                (orig_src, *lineage_vids, current_act_id, self.session),
+            ).fetchall()
+            if not w_rows:
+                continue
+
+            merged_inputs: dict[str, int] = {}
+            for wr in w_rows:
+                aid = str(wr["act_id"])
+                wvid = int(wr["version"])
+                act_sess = str(wr["session_id"])
+                raw_grp = wr["input_group"]
+                exact_causal = bool(wr["exact_causal"]) if wr["exact_causal"] is not None else False
+                w_done_ns = int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
+
+                cand_inputs: list[tuple[str, int]] = []
+                used_exact = False
+                if raw_grp is not None:
+                    used_exact = True
+                    if raw_grp:
+                        try:
+                            for gr in self.store.db.execute(
+                                """
+                                SELECT input_path, input_version
+                                FROM pf_artifact_input_groups
+                                WHERE act_id = ? AND input_group = ?
+                                """,
+                                (aid, str(raw_grp)),
+                            ).fetchall():
+                                cand_inputs.append((str(gr["input_path"]), int(gr["input_version"])))
+                        except sqlite3.OperationalError:
+                            pass
+                if not used_exact:
+                    try:
+                        ai_rows = self.store.db.execute(
+                            """
+                            SELECT input_path, input_version
+                            FROM pf_artifact_inputs
+                            WHERE act_id = ? AND artifact_path = ? AND artifact_version = ?
+                            """,
+                            (aid, orig_src, wvid),
+                        ).fetchall()
+                        if ai_rows or exact_causal:
+                            used_exact = True
+                            for air in ai_rows:
+                                cand_inputs.append((str(air["input_path"]), int(air["input_version"])))
+                    except sqlite3.OperationalError:
+                        pass
+                if not used_exact:
+                    for rr in self.store.db.execute(
+                        f"""
+                        SELECT r.path, r.version, {r_ts_sel}
+                        FROM pf_activity_reads r
+                        WHERE r.act_id = ?
+                        """,
+                        (aid,),
+                    ).fetchall():
+                        r_ns = int(rr["first_read_ns"]) if rr["first_read_ns"] is not None else None
+                        if r_ns is not None and w_done_ns is not None and r_ns > w_done_ns:
+                            continue
+                        cand_inputs.append((str(rr["path"]), int(rr["version"])))
+
+                filtered: list[tuple[str, int]] = []
+                foreign_private = False
+                for in_p, in_vid in cand_inputs:
+                    if in_p in (orig_src, dst_rel):
+                        continue
+                    if policy.is_untracked(in_p) or policy.is_shared(in_p):
+                        continue
+                    if act_sess != self.session:
+                        mp = _min_pub(in_vid)
+                        if mp is None or mp > max_pub:
+                            foreign_private = True
+                            break
+                    filtered.append((in_p, in_vid))
+                if foreign_private:
+                    continue
+                for in_p, in_vid in filtered:
+                    merged_inputs.setdefault(in_p, in_vid)
+
+            if merged_inputs:
+                inherited_by_dst[dst_rel] = merged_inputs
+
+        return inherited_by_dst
+
     def finish_activity(
         self,
         scope: ActivityScope,
@@ -1473,6 +1666,7 @@ class ActivityRecorder:
         obs_unlinks: set[str] = set()
         obs_rename_srcs: set[str] = set()
         obs_rename_dsts: set[str] = set()
+        rename_pairs: list[tuple[str, str]] = []
         read_first_ns_by_path: dict[str, int] = {}
         write_done_ns_by_path: dict[str, int] = {}
 
@@ -1514,6 +1708,8 @@ class ActivityRecorder:
                     obs_rename_srcs.add(src_rel)
                 if dst_rel:
                     obs_rename_dsts.add(dst_rel)
+                if src_rel and dst_rel:
+                    rename_pairs.append((src_rel, dst_rel))
             _merge_obs_timestamps(observation)
 
         if events and not derived_observation:
@@ -1831,10 +2027,72 @@ class ActivityRecorder:
                 )
             )
 
+        if not rename_pairs and events:
+            ws_root_p = (
+                PurePosixPath(posixpath.normpath(os.fspath(workspace_root)))
+                if workspace_root is not None and os.fspath(workspace_root)
+                else None
+            )
+            for ev in events:
+                if ev.kind != TraceEventKind.RENAME or not ev.path or not ev.dst_path:
+                    continue
+                raw_s = posixpath.normpath(ev.path)
+                raw_d = posixpath.normpath(ev.dst_path)
+                if ws_root_p is not None:
+                    sp = PurePosixPath(raw_s)
+                    dp = PurePosixPath(raw_d)
+                    s_rel = (
+                        _safe_relpath(sp.relative_to(ws_root_p).as_posix())
+                        if raw_s.startswith("/") and sp != ws_root_p and sp.is_relative_to(ws_root_p)
+                        else None
+                    )
+                    d_rel = (
+                        _safe_relpath(dp.relative_to(ws_root_p).as_posix())
+                        if raw_d.startswith("/") and dp != ws_root_p and dp.is_relative_to(ws_root_p)
+                        else None
+                    )
+                else:
+                    s_rel = _safe_relpath(raw_s)
+                    d_rel = _safe_relpath(raw_d)
+                if s_rel and d_rel:
+                    rename_pairs.append((s_rel, d_rel))
+                    obs_rename_srcs.add(s_rel)
+                    obs_rename_dsts.add(d_rel)
+
+        # Follow same-command rename chains (`A -> B -> C`) to detect cross-command renames of
+        # pre-existing managed files whose prior producer inputs should be carried forward.
+        rename_origin_by_dst: dict[str, str] = {}
+        for s_rel, d_rel in rename_pairs:
+            if s_rel == d_rel:
+                continue
+            origin = rename_origin_by_dst.get(s_rel, s_rel)
+            rename_origin_by_dst[d_rel] = origin
+        cross_cmd_renames: list[tuple[str, str, int]] = []
+        rename_moved_srcs: dict[str, str] = {}
+        for d_rel in sorted(write_candidates):
+            orig_src = rename_origin_by_dst.get(d_rel)
+            if not orig_src or orig_src == d_rel:
+                continue
+            if orig_src in cpr_modified or orig_src in obs_writes or orig_src in explicit_event_writes:
+                continue
+            pre_src = scope.pre_snapshot.get(orig_src)
+            if pre_src is None or not _is_file_mode(int(pre_src["mode"])):
+                continue
+            if policy.is_untracked(orig_src, mode=int(pre_src["mode"])):
+                continue
+            cross_cmd_renames.append((d_rel, orig_src, int(pre_src["version_id"])))
+            if orig_src not in post_snapshot:
+                rename_moved_srcs[d_rel] = orig_src
+
         with self.store.read_transaction():
             prior_producers = self._find_prior_producer_acts_batch(
                 [(rel, vid) for rel, vid, _, _, _, _, _ in sorted_read_items],
                 scope.act_id,
+            )
+            rename_inherited_inputs = self._find_renamed_artifact_inputs_in_tx(
+                cross_cmd_renames,
+                scope.act_id,
+                policy=policy,
             )
             promoted_trunk_by_vid: dict[int, int] = {}
             if self.store.is_split_handle_mode:
@@ -2047,15 +2305,17 @@ class ActivityRecorder:
 
         for art_rel, art_vid, _, _, _, _, art_w_ns in write_rows:
             raw_gid = art_to_raw_gid.get(art_rel)
-            if raw_gid is None:
+            inherited_for_art = rename_inherited_inputs.get(art_rel)
+            moved_src_for_art = rename_moved_srcs.get(art_rel)
+            if raw_gid is None and not inherited_for_art and moved_src_for_art is None:
                 write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 0, None))
                 continue
 
             raw_info = prepared_raw_groups.get(raw_gid) if raw_gid else None
             ev_tuple = art_internal_ev_by_path.get(art_rel)
 
-            # Fast path when no cross-exec internal evidence applies to this artifact (0% overhead).
-            if ev_tuple is None:
+            # Fast path when no cross-exec internal evidence or cross-command rename applies (0% overhead).
+            if ev_tuple is None and not inherited_for_art and moved_src_for_art is None:
                 if (
                     raw_info is None
                     or not raw_info.base_pairs
@@ -2099,10 +2359,14 @@ class ActivityRecorder:
                 write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, 1, assigned_group))
                 continue
 
-            art_key = art_rel if _ev_needs_art_key(art_rel, ev_tuple) else ""
-            internal_vids, drop_paths, is_incomplete = _resolve_internal_evidence(
-                art_rel, ev_tuple, art_key=art_key
-            )
+            if ev_tuple is not None:
+                art_key = art_rel if _ev_needs_art_key(art_rel, ev_tuple) else ""
+                internal_vids, drop_paths, is_incomplete = _resolve_internal_evidence(
+                    art_rel, ev_tuple, art_key=art_key
+                )
+            else:
+                art_key = ""
+                internal_vids, drop_paths, is_incomplete = {}, frozenset(), False
 
             overrides_list = []
             if raw_info is not None and art_w_ns is not None and raw_info.dynamic_inputs:
@@ -2119,17 +2383,20 @@ class ActivityRecorder:
 
             # Avoid O(W * R log R) when W outputs share the same (raw_gid, ev_tuple, overrides).
             # Specialize key if `art_rel` itself is the sole entry in base_set/internal_vids.
-            ivkey = (
-                raw_gid,
-                id(ev_tuple),
-                art_key or (art_rel if (raw_info is not None and art_rel in raw_info.base_set and len(raw_info.base_set) <= 1) else ""),
-                overrides_t,
-            )
-            cached_iv = internal_variant_cache.get(ivkey)
-            if cached_iv is not None:
-                exact_flag, assigned_group = cached_iv
-                write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group))
-                continue
+            if ev_tuple is not None and not inherited_for_art and moved_src_for_art is None:
+                ivkey = (
+                    raw_gid or "",
+                    id(ev_tuple),
+                    art_key or (art_rel if (raw_info is not None and art_rel in raw_info.base_set and len(raw_info.base_set) <= 1) else ""),
+                    overrides_t,
+                )
+                cached_iv = internal_variant_cache.get(ivkey)
+                if cached_iv is not None:
+                    exact_flag, assigned_group = cached_iv
+                    write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group))
+                    continue
+            else:
+                ivkey = None
 
             merged_map: dict[str, int] = {}
             if raw_info is not None:
@@ -2140,13 +2407,20 @@ class ActivityRecorder:
                 merged_map[p] = v
             for p, v in internal_vids.items():
                 merged_map[p] = v
+            if moved_src_for_art is not None:
+                merged_map.pop(moved_src_for_art, None)
+            if inherited_for_art:
+                for p, v in inherited_for_art.items():
+                    if p != art_rel and p not in drop_paths:
+                        merged_map.setdefault(p, v)
 
             exact_flag = 0 if is_incomplete else 1
             if not merged_map or (len(merged_map) == 1 and art_rel in merged_map):
                 # Empty known set: when incomplete, store input_group="" (non-NULL) so staleness
                 # and reconcile do not fall back to unrelated `pf_activity_reads` and report unknown.
                 assigned_group_out: str | None = "" if is_incomplete else None
-                internal_variant_cache[ivkey] = (exact_flag, assigned_group_out)
+                if ivkey is not None:
+                    internal_variant_cache[ivkey] = (exact_flag, assigned_group_out)
                 write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group_out))
                 continue
 
@@ -2156,7 +2430,8 @@ class ActivityRecorder:
                 assigned_group = f"g{len(group_key_to_id) + 1}"
                 group_key_to_id[resolved_pairs] = assigned_group
                 group_id_to_pairs[assigned_group] = resolved_pairs
-            internal_variant_cache[ivkey] = (exact_flag, assigned_group)
+            if ivkey is not None:
+                internal_variant_cache[ivkey] = (exact_flag, assigned_group)
 
             write_db_rows.append((scope.act_id, art_rel, art_vid, art_w_ns, exact_flag, assigned_group))
 

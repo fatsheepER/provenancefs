@@ -346,14 +346,6 @@ def test_ctl_02a_upstream_input_deleted_while_test_stays_live_reports_deleted_dr
         assert drifts[0].deleted is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-2.3): identical artifact bytes "
-        "produced from different inputs collapse to a single _select_best_producer winner, "
-        "silently hiding ambiguity and returning 0 impacted artifacts for the earlier input."
-    ),
-)
 def test_ce_02a_identical_artifact_bytes_from_distinct_inputs_preserves_producer_ambiguity(
     tmp_path: Path,
 ) -> None:

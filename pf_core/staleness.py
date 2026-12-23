@@ -532,6 +532,139 @@ class UnknownCoverageRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ProducerCandidate:
+    """One visible candidate producer activity matching a live artifact's content+exec lineage."""
+
+    act_id: str
+    session_id: str
+    cmd: str
+    exit_code: int | None
+    input_paths: tuple[str, ...] = ()
+    input_completeness: str = str(InputCompleteness.UNOBSERVED)
+    is_primary: bool = False
+    direct_drifts: tuple[InputDrift, ...] = ()
+    transitive_via: tuple[str, ...] = ()
+    root_drifts: tuple[InputDrift, ...] = ()
+
+    @property
+    def is_stale(self) -> bool:
+        return bool(self.direct_drifts or self.transitive_via)
+
+    def format_compact(self, *, max_cmd_chars: int = 80) -> str:
+        tags: list[str] = []
+        if self.is_primary:
+            tags.append("primary")
+        tags.append("stale" if self.is_stale else "fresh")
+        tag_str = ", ".join(tags)
+        inputs_str = ", ".join(self.input_paths[:4]) if self.input_paths else "(0 inputs)"
+        if len(self.input_paths) > 4:
+            inputs_str += f" (+{len(self.input_paths) - 4})"
+        cmd_preview = compact_cmd(self.cmd, max_chars=max_cmd_chars)
+        if self.direct_drifts:
+            reasons = "; ".join(d.format_short() for d in self.direct_drifts[:3])
+            if len(self.direct_drifts) > 3:
+                reasons += f" (+{len(self.direct_drifts) - 3})"
+            return f"{self.act_id} [{tag_str}]: {cmd_preview} (inputs: {inputs_str}; {reasons})"
+        if self.transitive_via:
+            via_str = ", ".join(self.transitive_via[:3])
+            return f"{self.act_id} [{tag_str}]: {cmd_preview} (inputs: {inputs_str}; via {via_str})"
+        return f"{self.act_id} [{tag_str}]: {cmd_preview} (inputs: {inputs_str})"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "act_id": self.act_id,
+            "session_id": self.session_id,
+            "cmd": self.cmd,
+            "exit_code": self.exit_code,
+            "input_paths": list(self.input_paths),
+            "input_completeness": self.input_completeness,
+            "is_primary": self.is_primary,
+            "is_stale": self.is_stale,
+            "direct_drifts": [d.to_dict() for d in self.direct_drifts],
+            "transitive_via": list(self.transitive_via),
+            "root_drifts": [d.to_dict() for d in self.root_drifts],
+            "compact": self.format_compact(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AmbiguousArtifactDetail:
+    """Live tracked artifact matched by multiple visible producers with distinct causal input sets."""
+
+    artifact_path: str
+    artifact_version_id: int
+    artifact_version: int
+    artifact_tier: Tier
+    primary_act_id: str
+    candidates: tuple[ProducerCandidate, ...]
+    in_trunk: bool = False
+    in_trunk_dir: bool = True
+    is_explicit_derived: bool = False
+    is_draft: bool = False
+
+    @property
+    def handle(self) -> str:
+        if self.artifact_version <= 0:
+            return self.artifact_path
+        return format_version_handle(self.artifact_path, self.artifact_version, is_draft=self.is_draft)
+
+    @property
+    def scope_rank(self) -> int:
+        return compute_scope_rank(
+            self.artifact_path,
+            in_trunk=self.in_trunk,
+            in_trunk_dir=self.in_trunk_dir,
+            is_explicit_derived=self.is_explicit_derived,
+        )
+
+    @property
+    def tier(self) -> str:
+        return "A" if self.scope_rank < 3 else "B"
+
+    @property
+    def has_stale_candidate(self) -> bool:
+        return any(c.is_stale for c in self.candidates)
+
+    def format_compact(self) -> str:
+        parts: list[str] = []
+        for c in self.candidates:
+            state = "stale" if c.is_stale else "fresh"
+            if c.is_primary:
+                state = f"primary, {state}"
+            if c.direct_drifts:
+                drift_summary = "; ".join(d.format_short() for d in c.direct_drifts[:2])
+                if len(c.direct_drifts) > 2:
+                    drift_summary += f" (+{len(c.direct_drifts) - 2})"
+                parts.append(f"{c.act_id} [{state}: {drift_summary}]")
+            else:
+                in_preview = ", ".join(c.input_paths[:2]) if c.input_paths else "0 inputs"
+                if len(c.input_paths) > 2:
+                    in_preview += f" (+{len(c.input_paths) - 2})"
+                parts.append(f"{c.act_id} [{state}: {in_preview}]")
+        return f"{self.handle} ({len(self.candidates)} candidate producers: {'; '.join(parts)})"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "artifact_path": self.artifact_path,
+            "artifact_version_id": self.artifact_version_id if self.artifact_version_id > 0 else None,
+            "artifact_version": self.artifact_version or None,
+            "pending": self.artifact_version <= 0,
+            "is_draft": self.is_draft,
+            "handle": self.handle,
+            "artifact_tier": int(self.artifact_tier),
+            "primary_act_id": self.primary_act_id,
+            "has_stale_candidate": self.has_stale_candidate,
+            "producer_candidates": [c.to_dict() for c in self.candidates],
+            "in_trunk": self.in_trunk,
+            "in_trunk_dir": self.in_trunk_dir,
+            "is_explicit_derived": self.is_explicit_derived,
+            "scope_rank": self.scope_rank,
+            "tier": self.tier,
+            "compact": self.format_compact(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StalenessReport:
     """Complete non-blocking staleness snapshot for a session."""
 
@@ -540,10 +673,15 @@ class StalenessReport:
     stale_tests: tuple[StaleTestRecord, ...] = ()
     enclosing_in_flight_act_id: str | None = None
     unknown_coverage: tuple[UnknownCoverageRecord, ...] = ()
+    ambiguous_artifacts: tuple[AmbiguousArtifactDetail, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
-        return not self.stale_artifacts and not self.stale_tests
+        return (
+            not self.stale_artifacts
+            and not self.stale_tests
+            and not any(a.has_stale_candidate for a in self.ambiguous_artifacts)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -554,6 +692,9 @@ class StalenessReport:
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
             "stale_tests": [t.to_dict() for t in self.stale_tests],
         }
+        if self.ambiguous_artifacts:
+            payload["ambiguous_artifact_count"] = len(self.ambiguous_artifacts)
+            payload["ambiguous_artifacts"] = [a.to_dict() for a in self.ambiguous_artifacts]
         if self.unknown_coverage:
             payload["unknown_coverage_count"] = len(self.unknown_coverage)
             payload["unknown_coverage"] = [u.to_dict() for u in self.unknown_coverage]
@@ -574,10 +715,15 @@ class ImpactReport:
     fresh_tests: tuple[DependentTest, ...] = ()
     enclosing_in_flight_act_id: str | None = None
     unknown_coverage: tuple[UnknownCoverageRecord, ...] = ()
+    ambiguous_artifacts: tuple[AmbiguousArtifactDetail, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
-        return not self.stale_artifacts and not self.stale_tests
+        return (
+            not self.stale_artifacts
+            and not self.stale_tests
+            and not any(a.has_stale_candidate for a in self.ambiguous_artifacts)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -591,6 +737,9 @@ class ImpactReport:
             "fresh_artifacts": [a.to_dict() for a in self.fresh_artifacts],
             "fresh_tests": [t.to_dict() for t in self.fresh_tests],
         }
+        if self.ambiguous_artifacts:
+            payload["ambiguous_artifact_count"] = len(self.ambiguous_artifacts)
+            payload["ambiguous_artifacts"] = [a.to_dict() for a in self.ambiguous_artifacts]
         if self.unknown_coverage:
             payload["unknown_coverage_count"] = len(self.unknown_coverage)
             payload["unknown_coverage"] = [u.to_dict() for u in self.unknown_coverage]
@@ -662,6 +811,28 @@ class _ActivityInfo:
     input_completeness: str = str(InputCompleteness.UNOBSERVED)
     workspace_scope: str = str(WorkspaceScope.UNKNOWN)
     raw_input_completeness: str | None = None
+    write_exact_causal: dict[str, bool] = field(default_factory=dict)
+    write_has_input_group: dict[str, bool] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _GraphState:
+    """Loaded session workspace & activity graph for staleness, impact, and producer queries."""
+
+    live: dict[str, LiveFileNode]
+    activities: dict[str, _ActivityInfo]
+    producers: dict[str, _ActivityInfo]
+    producer_candidates: dict[str, list[tuple[_ActivityInfo, int]]]
+    known_paths: set[str]
+    trunk_paths: set[str]
+    trunk_dirs: set[str]
+    enclosing_in_flight_act_id: str | None
+    policy: PolicyEngine
+    version_meta: dict[int, tuple[str | None, int]]
+    published_min_pub: dict[int, int]
+    max_pub: int
+    merge_parents: dict[int, list[int]]
+    version_previous: dict[int, int | None]
 
 
 def _producer_read_evidence(act: _ActivityInfo) -> str | None:
@@ -1881,29 +2052,20 @@ class StalenessEngine:
         )
         return True
 
-    def _load_graph_state(
+    def _load_graph_context(
         self,
         *,
         active_trace: ActiveTraceEntry | None = None,
         attempt_id: str | None = None,
-    ) -> tuple[
-        dict[str, LiveFileNode],
-        dict[str, _ActivityInfo],
-        dict[str, _ActivityInfo],
-        set[str],
-        set[str],
-        set[str],
-        str | None,
-        PolicyEngine,
-        dict[int, tuple[str | None, int]],
-    ]:
-        """Load live files, activities, derived producers, known/trunk paths, trunk dirs, enclosing note, policy & version meta."""
+    ) -> _GraphState:
+        """Load complete session graph state including candidate producers and publication metadata."""
         with self.store.read_transaction():
             sess_row = self.store.session(self.session)
             session_basis = int(sess_row["basis"])
             session_dispatch = int(sess_row["dispatch"])
             max_pub = max(session_basis, session_dispatch)
             version_meta: dict[int, tuple[str | None, int]] = {}
+            version_previous: dict[int, int | None] = {}
 
             # 1. Live non-directory files in this session.
             live: dict[str, LiveFileNode] = {}
@@ -2113,10 +2275,13 @@ class StalenessEngine:
                             info.write_done_ns[wpath] = (
                                 int(wr["write_done_ns"]) if wr["write_done_ns"] is not None else None
                             )
+                            if wr["exact_causal"] is not None:
+                                info.write_exact_causal[wpath] = bool(wr["exact_causal"])
                             if wr["exact_causal"]:
                                 info.exact_artifact_inputs.setdefault(wpath, {})
                             raw_group = wr["input_group"]
                             if raw_group is not None:
+                                info.write_has_input_group[wpath] = True
                                 if raw_group:
                                     info.artifact_input_group_by_path[wpath] = str(raw_group)
                                 else:
@@ -2402,7 +2567,7 @@ class StalenessEngine:
                         lineage_vids = lineage_vids_cache.get(wpath)
                         if lineage_vids is None:
                             lineage_vids = self._same_content_merge_lineage_vids(
-                                node, merge_parents, version_meta
+                                node, merge_parents, version_meta, version_previous=version_previous
                             )
                             lineage_vids_cache[wpath] = lineage_vids
                         if wvid in lineage_vids:
@@ -2468,16 +2633,51 @@ class StalenessEngine:
                     if open_act is not None:
                         enclosing_in_flight_act_id = str(open_act["act_id"])
 
+        return _GraphState(
+            live=live,
+            activities=activities,
+            producers=producers,
+            producer_candidates=producer_candidates,
+            known_paths=known_paths,
+            trunk_paths=trunk_paths,
+            trunk_dirs=trunk_dirs,
+            enclosing_in_flight_act_id=enclosing_in_flight_act_id,
+            policy=policy,
+            version_meta=version_meta,
+            published_min_pub=published_min_pub,
+            max_pub=max_pub,
+            merge_parents=merge_parents,
+            version_previous=version_previous,
+        )
+
+    def _load_graph_state(
+        self,
+        *,
+        active_trace: ActiveTraceEntry | None = None,
+        attempt_id: str | None = None,
+    ) -> tuple[
+        dict[str, LiveFileNode],
+        dict[str, _ActivityInfo],
+        dict[str, _ActivityInfo],
+        set[str],
+        set[str],
+        set[str],
+        str | None,
+        PolicyEngine,
+        dict[int, tuple[str | None, int]],
+    ]:
+        """Load live files, activities, derived producers, known/trunk paths, trunk dirs, enclosing note, policy & version meta."""
+        ctx = self._load_graph_context(active_trace=active_trace, attempt_id=attempt_id)
         return (
-            live,
-            activities,
-            producers,
-            known_paths,
-            trunk_paths,
-            trunk_dirs,
-            enclosing_in_flight_act_id,
-            policy,
-            version_meta,
+            ctx.live,
+            ctx.activities,
+            ctx.producers,
+            ctx.known_paths,
+            ctx.trunk_paths,
+            ctx.trunk_dirs,
+            ctx.enclosing_in_flight_act_id,
+            ctx.policy,
+            ctx.version_meta,
         )
 
     def live_artifact_upstream_details(
@@ -2487,7 +2687,13 @@ class StalenessEngine:
         tier_a_only: bool = False,
     ) -> dict[str, LiveArtifactUpstreamInfo]:
         """Map live tracked derived path -> `LiveArtifactUpstreamInfo` ordered by `(scope_rank, path)`."""
-        live, _, producers, _, trunk_paths, trunk_dirs, _, policy, _ = self._load_graph_state()
+        ctx = self._load_graph_context()
+        live = ctx.live
+        producers = ctx.producers
+        trunk_paths = ctx.trunk_paths
+        trunk_dirs = ctx.trunk_dirs
+        policy = ctx.policy
+        ambig_acts_by_path = self._visible_distinct_producer_acts_by_path(ctx)
         targets = (
             list(dict.fromkeys(p for p in artifact_paths if p in producers))
             if artifact_paths is not None
@@ -2525,6 +2731,16 @@ class StalenessEngine:
                     if in_path not in visited and in_path in producers:
                         visited.add(in_path)
                         stack.append(in_path)
+                for cand_act in ambig_acts_by_path.get(cur, ()):
+                    if cand_act.act_id == prod.act_id:
+                        continue
+                    for in_path in _causal_reads_for_artifact(cand_act, cur):
+                        if policy.is_shared(in_path):
+                            continue
+                        upstream.add(in_path)
+                        if in_path not in visited and in_path in producers:
+                            visited.add(in_path)
+                            stack.append(in_path)
             if upstream:
                 items.append(
                     LiveArtifactUpstreamInfo(
@@ -2585,6 +2801,21 @@ class StalenessEngine:
             and (live_node.mode & 0o111) == (target_mode & 0o111)
         )
 
+    def _version_previous_for_id(
+        self,
+        vid: int,
+        version_previous: dict[int, int | None],
+    ) -> int | None:
+        if vid in version_previous:
+            return version_previous[vid]
+        row = self.store.db.execute(
+            "SELECT previous FROM versions WHERE id = ?",
+            (int(vid),),
+        ).fetchone()
+        prev_id = int(row["previous"]) if (row is not None and row["previous"] is not None) else None
+        version_previous[vid] = prev_id
+        return prev_id
+
     def _producer_input_visibility_level(
         self,
         act: _ActivityInfo,
@@ -2600,12 +2831,11 @@ class StalenessEngine:
         """Rank how visible a candidate producer's causal inputs are to `self.session`.
 
         Returns:
-          2: own-session activity, or foreign activity whose causal inputs on paths known to
-             this session were all published at or before `max_pub`.
-          1: foreign activity whose causal inputs on known paths are all published to trunk,
+          2: own-session activity, or foreign activity whose causal inputs were all
+             published at or before `max_pub`.
+          1: foreign activity whose causal inputs are all published to trunk,
              but at least one was first published strictly after `max_pub`.
-          0: foreign activity referencing at least one unpublished private draft version on a
-             path known to this session.
+          0: foreign activity referencing at least one unpublished private draft version.
         """
         if act.session_id == self.session:
             return 2
@@ -2630,8 +2860,6 @@ class StalenessEngine:
                 in_write_ns = act.write_done_ns.get(in_path)
                 if max_read_ns is None or in_write_ns is None or in_write_ns <= max_read_ns:
                     continue
-            if live_node is None and in_path not in known_paths:
-                continue
             min_pub = published_min_pub.get(read_vid)
             if min_pub is None:
                 return 0
@@ -2644,21 +2872,414 @@ class StalenessEngine:
         node: LiveFileNode,
         merge_parents: Mapping[int, Sequence[int]],
         version_meta: dict[int, tuple[str | None, int]],
+        *,
+        version_previous: dict[int, int | None] | None = None,
     ) -> set[int]:
-        """Return `{node.version_id}` plus content+exec-equivalent merge ancestors from `pf_merge_parents`."""
+        """Return `{node.version_id}` plus consecutive content+exec-equivalent merge/previous ancestors.
+
+        Stops immediately at any deletion tombstone (`mode == 0`) or different-content/exec version so
+        deleted-then-recreated or modified-then-rebuilt artifacts never inherit retired producers.
+        """
         lineage: set[int] = {node.version_id}
-        if node.version_id not in merge_parents:
-            return lineage
         stack: list[int] = [node.version_id]
+        prev_cache = version_previous if version_previous is not None else {}
         while stack:
             cur = stack.pop()
-            for pvid in merge_parents.get(cur, ()):
+            next_vids: list[int] = list(merge_parents.get(cur, ()))
+            if cur > 0:
+                p_prev = self._version_previous_for_id(cur, prev_cache)
+                if p_prev is not None:
+                    next_vids.append(p_prev)
+            for pvid in next_vids:
                 if pvid in lineage:
                     continue
                 if self._is_content_and_exec_equivalent(node, pvid, version_meta):
                     lineage.add(pvid)
                     stack.append(pvid)
         return lineage
+
+    def _visible_candidate_input_paths(
+        self,
+        act: _ActivityInfo,
+        artifact_path: str,
+        *,
+        policy: PolicyEngine,
+    ) -> tuple[str, ...]:
+        """Return sorted non-shared causal input paths of `act` for `artifact_path`."""
+        return tuple(
+            in_path
+            for in_path in _causal_reads_for_artifact(act, artifact_path)
+            if not policy.is_shared(in_path)
+        )
+
+    def _dedupe_visible_producer_candidates(
+        self,
+        artifact_path: str,
+        raw_candidates: Sequence[tuple[_ActivityInfo, int]],
+        *,
+        primary_act: _ActivityInfo | None,
+        live: dict[str, LiveFileNode],
+        known_paths: set[str],
+        version_meta: dict[int, tuple[str | None, int]],
+        policy: PolicyEngine,
+        published_min_pub: Mapping[int, int],
+        max_pub: int,
+    ) -> list[_ActivityInfo]:
+        """Filter to visible candidates and keep one representative per distinct causal input path set.
+
+        Two activities with identical causal input path sets (e.g. a deterministic rebuild after
+        editing the same source file) collapse to their best representative rather than raising
+        false ambiguity. Activities with distinct causal input path sets (e.g. `src/a.c` vs
+        `src/b.c` producing byte-identical output) are ALL retained.
+        """
+        visible: list[tuple[_ActivityInfo, int, frozenset[str]]] = []
+        seen_act_ids: set[str] = set()
+        for act, wvid in raw_candidates:
+            if act.act_id in seen_act_ids:
+                continue
+            vis = self._producer_input_visibility_level(
+                act,
+                artifact_path,
+                live=live,
+                known_paths=known_paths,
+                version_meta=version_meta,
+                policy=policy,
+                published_min_pub=published_min_pub,
+                max_pub=max_pub,
+            )
+            if act.session_id != self.session and vis < 2:
+                continue
+            seen_act_ids.add(act.act_id)
+            in_set = frozenset(self._visible_candidate_input_paths(act, artifact_path, policy=policy))
+            visible.append((act, wvid, in_set))
+
+        if primary_act is not None and primary_act.act_id not in seen_act_ids:
+            p_vis = self._producer_input_visibility_level(
+                primary_act,
+                artifact_path,
+                live=live,
+                known_paths=known_paths,
+                version_meta=version_meta,
+                policy=policy,
+                published_min_pub=published_min_pub,
+                max_pub=max_pub,
+            )
+            if primary_act.session_id == self.session or p_vis >= 2:
+                w_entry = primary_act.writes.get(artifact_path)
+                p_wvid = w_entry[0] if w_entry is not None else -1
+                in_set = frozenset(
+                    self._visible_candidate_input_paths(primary_act, artifact_path, policy=policy)
+                )
+                visible.append((primary_act, p_wvid, in_set))
+
+        if len(visible) <= 1:
+            return [item[0] for item in visible]
+
+        by_input_set: dict[frozenset[str], list[tuple[_ActivityInfo, int]]] = {}
+        for act, wvid, in_set in visible:
+            by_input_set.setdefault(in_set, []).append((act, wvid))
+
+        primary_id = primary_act.act_id if primary_act is not None else None
+        reps: list[_ActivityInfo] = []
+        for group_cands in by_input_set.values():
+            if primary_id is not None and any(a.act_id == primary_id for a, _ in group_cands):
+                assert primary_act is not None
+                reps.append(primary_act)
+            elif len(group_cands) == 1:
+                reps.append(group_cands[0][0])
+            elif artifact_path in live:
+                reps.append(
+                    self._select_best_producer(
+                        artifact_path,
+                        group_cands,
+                        live=live,
+                        known_paths=known_paths,
+                        version_meta=version_meta,
+                        policy=policy,
+                        published_min_pub=published_min_pub,
+                        max_pub=max_pub,
+                    )
+                )
+            else:
+                reps.append(
+                    max(
+                        group_cands,
+                        key=lambda item: (
+                            1 if item[0].session_id == self.session else 0,
+                            item[0].ended_ns or item[0].started_ns,
+                            item[0].rowid,
+                        ),
+                    )[0]
+                )
+
+        reps.sort(
+            key=lambda a: (
+                0 if (primary_id is not None and a.act_id == primary_id) else 1,
+                -(a.ended_ns or a.started_ns),
+                -a.rowid,
+                a.act_id,
+            )
+        )
+        return reps
+
+    def _visible_distinct_producer_acts_by_path(
+        self,
+        ctx: _GraphState,
+    ) -> dict[str, list[_ActivityInfo]]:
+        """Map live artifact path -> distinct-input-set visible producer activities (only when >= 2)."""
+        result: dict[str, list[_ActivityInfo]] = {}
+        for art_path, raw_cands in ctx.producer_candidates.items():
+            if len(raw_cands) < 2 or art_path not in ctx.live:
+                continue
+            reps = self._dedupe_visible_producer_candidates(
+                art_path,
+                raw_cands,
+                primary_act=ctx.producers.get(art_path),
+                live=ctx.live,
+                known_paths=ctx.known_paths,
+                version_meta=ctx.version_meta,
+                policy=ctx.policy,
+                published_min_pub=ctx.published_min_pub,
+                max_pub=ctx.max_pub,
+            )
+            if len(reps) >= 2:
+                result[art_path] = reps
+        return result
+
+    def _build_producer_candidate_record(
+        self,
+        art_path: str,
+        act: _ActivityInfo,
+        *,
+        is_primary: bool,
+        live: dict[str, LiveFileNode],
+        stale_artifacts: Mapping[str, StaleArtifactDetail],
+        known_paths: set[str],
+        policy: PolicyEngine,
+        version_meta: dict[int, tuple[str | None, int]],
+    ) -> ProducerCandidate:
+        input_paths = self._visible_candidate_input_paths(act, art_path, policy=policy)
+        direct = _dedupe_drifts(
+            self._direct_drifts_for_activity(
+                act,
+                live,
+                exclude_self_path=art_path,
+                known_paths=known_paths,
+                max_read_ns=act.write_done_ns.get(art_path),
+                version_meta=version_meta,
+                policy=policy,
+            )
+        )
+        via: list[str] = []
+        roots: list[InputDrift] = list(direct)
+        for in_path in input_paths:
+            upstream_stale = stale_artifacts.get(in_path)
+            if upstream_stale is not None:
+                via.append(in_path)
+                roots.extend(upstream_stale.root_drifts)
+        return ProducerCandidate(
+            act_id=act.act_id,
+            session_id=act.session_id,
+            cmd=act.cmd,
+            exit_code=act.exit_code,
+            input_paths=input_paths,
+            input_completeness=act.input_completeness,
+            is_primary=is_primary,
+            direct_drifts=direct,
+            transitive_via=tuple(sorted(set(via))),
+            root_drifts=_dedupe_drifts(roots),
+        )
+
+    def _compute_ambiguous_artifacts(
+        self,
+        ctx: _GraphState,
+        stale_artifacts_map: Mapping[str, StaleArtifactDetail],
+        distinct_acts_by_path: Mapping[str, Sequence[_ActivityInfo]] | None = None,
+    ) -> dict[str, AmbiguousArtifactDetail]:
+        """Build `AmbiguousArtifactDetail` for live tracked artifacts with >= 2 distinct-input producers."""
+        ambig_acts = (
+            distinct_acts_by_path
+            if distinct_acts_by_path is not None
+            else self._visible_distinct_producer_acts_by_path(ctx)
+        )
+        out: dict[str, AmbiguousArtifactDetail] = {}
+        for art_path, reps in sorted(ambig_acts.items()):
+            node = ctx.live.get(art_path)
+            if node is None or len(reps) < 2:
+                continue
+            primary_act = ctx.producers.get(art_path)
+            primary_id = primary_act.act_id if primary_act is not None else reps[0].act_id
+            cand_records = tuple(
+                self._build_producer_candidate_record(
+                    art_path,
+                    act,
+                    is_primary=(act.act_id == primary_id),
+                    live=ctx.live,
+                    stale_artifacts=stale_artifacts_map,
+                    known_paths=ctx.known_paths,
+                    policy=ctx.policy,
+                    version_meta=ctx.version_meta,
+                )
+                for act in reps
+            )
+            in_trunk = art_path in ctx.trunk_paths
+            in_trunk_dir = in_trunk or (parent_path(art_path) in ctx.trunk_dirs)
+            is_explicit = ctx.policy.is_explicit_derived(art_path, mode=node.mode)
+            out[art_path] = AmbiguousArtifactDetail(
+                artifact_path=art_path,
+                artifact_version_id=node.version_id,
+                artifact_version=node.version,
+                artifact_tier=node.tier,
+                primary_act_id=primary_id,
+                candidates=cand_records,
+                in_trunk=in_trunk,
+                in_trunk_dir=in_trunk_dir,
+                is_explicit_derived=is_explicit,
+                is_draft=node.is_draft,
+            )
+        return out
+
+    def _compute_artifact_unknown_coverage(
+        self,
+        ctx: _GraphState,
+    ) -> list[UnknownCoverageRecord]:
+        """Surface live artifacts whose producer recorded explicitly partial/incomplete causal inputs."""
+        gaps: list[UnknownCoverageRecord] = []
+        for art_path, prod in sorted(ctx.producers.items()):
+            if art_path not in ctx.live:
+                continue
+            explicit_incomplete = (
+                prod.write_exact_causal.get(art_path) is False
+                and prod.write_has_input_group.get(art_path, False)
+            )
+            if prod.input_completeness == str(InputCompleteness.PARTIAL) or explicit_incomplete:
+                reason = (
+                    "unseparated_compound"
+                    if (
+                        is_unseparated_compound_command(prod.cmd)
+                        and not prod.write_has_input_group.get(art_path, False)
+                        and prod.write_exact_causal.get(art_path) is not True
+                    )
+                    else "partial_inputs"
+                )
+                gaps.append(
+                    UnknownCoverageRecord(
+                        act_id=prod.act_id,
+                        target_kind="artifact",
+                        target_id=art_path,
+                        reason=reason,
+                        input_completeness=(
+                            str(InputCompleteness.PARTIAL)
+                            if explicit_incomplete
+                            else prod.input_completeness
+                        ),
+                        file_path=art_path,
+                        workspace_scope=prod.workspace_scope,
+                    )
+                )
+        return gaps
+
+    def producer_candidates_for_version(
+        self,
+        path: str,
+        version_id: int,
+    ) -> tuple[tuple[ProducerCandidate, ...], bool]:
+        """Return `(visible_candidates, is_ambiguous)` for `(path, version_id)` (used by `pf show`)."""
+        norm = _safe_relpath(path)
+        if not norm:
+            return (), False
+        with self.store.read_transaction():
+            has_write = self.store.db.execute(
+                "SELECT 1 FROM pf_activity_writes WHERE path = ? LIMIT 1",
+                (norm,),
+            ).fetchone()
+            if has_write is None:
+                return (), False
+            v_cols = self.store.version_handle_cols("v")
+            v_row = self.store.db.execute(
+                f"SELECT v.id, v.version, {v_cols}, v.tier, v.mode, v.sha256 FROM versions v WHERE v.id = ?",
+                (int(version_id),),
+            ).fetchone()
+            if v_row is None or not _is_file_mode(int(v_row["mode"])):
+                return (), False
+            disp_ver, is_draft = self.store.resolve_row_display_version(v_row)
+            target_node = LiveFileNode(
+                path=norm,
+                version_id=int(v_row["id"]),
+                version=disp_ver,
+                tier=Tier(int(v_row["tier"])),
+                mode=int(v_row["mode"]),
+                sha256=v_row["sha256"],
+                is_draft=is_draft,
+            )
+
+        ctx = self._load_graph_context()
+        with self.store.read_transaction():
+            lineage_vids = self._same_content_merge_lineage_vids(
+                target_node,
+                ctx.merge_parents,
+                ctx.version_meta,
+                version_previous=ctx.version_previous,
+            )
+        raw_cands: list[tuple[_ActivityInfo, int]] = []
+        for act in sorted(
+            ctx.activities.values(),
+            key=lambda a: (
+                1 if a.session_id == self.session else 0,
+                a.ended_ns or a.started_ns,
+                a.rowid,
+            ),
+        ):
+            w_entry = act.writes.get(norm)
+            if w_entry is not None and w_entry[0] in lineage_vids:
+                raw_cands.append((act, w_entry[0]))
+        if not raw_cands:
+            return (), False
+
+        live_node = ctx.live.get(norm)
+        is_live_target = live_node is not None and live_node.version_id == target_node.version_id
+        primary_act = ctx.producers.get(norm) if is_live_target else None
+        reps = self._dedupe_visible_producer_candidates(
+            norm,
+            raw_cands,
+            primary_act=primary_act,
+            live=ctx.live,
+            known_paths=ctx.known_paths,
+            version_meta=ctx.version_meta,
+            policy=ctx.policy,
+            published_min_pub=ctx.published_min_pub,
+            max_pub=ctx.max_pub,
+        )
+        if not reps:
+            return (), False
+        stale_artifacts_map = (
+            self._compute_stale_artifacts(
+                ctx.live,
+                ctx.producers,
+                known_paths=ctx.known_paths,
+                trunk_paths=ctx.trunk_paths,
+                trunk_dirs=ctx.trunk_dirs,
+                policy=ctx.policy,
+                version_meta=ctx.version_meta,
+            )
+            if is_live_target
+            else {}
+        )
+        primary_id = primary_act.act_id if primary_act is not None else reps[0].act_id
+        candidates = tuple(
+            self._build_producer_candidate_record(
+                norm,
+                act,
+                is_primary=(act.act_id == primary_id),
+                live=ctx.live,
+                stale_artifacts=stale_artifacts_map,
+                known_paths=ctx.known_paths,
+                policy=ctx.policy,
+                version_meta=ctx.version_meta,
+            )
+            for act in reps
+        )
+        return candidates, len(candidates) >= 2
 
     def _select_best_producer(
         self,
@@ -3497,46 +4118,46 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> StalenessReport:
         """Return full non-blocking `STALE ARTIFACTS` and `STALE TESTS` for the session."""
-        (
-            live,
-            activities,
-            producers,
-            known_paths,
-            trunk_paths,
-            trunk_dirs,
-            enclosing_act_id,
-            policy,
-            version_meta,
-        ) = self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
+        ctx = self._load_graph_context(active_trace=active_trace, attempt_id=attempt_id)
         stale_artifacts_map = self._compute_stale_artifacts(
-            live,
-            producers,
-            known_paths=known_paths,
-            trunk_paths=trunk_paths,
-            trunk_dirs=trunk_dirs,
-            policy=policy,
-            version_meta=version_meta,
+            ctx.live,
+            ctx.producers,
+            known_paths=ctx.known_paths,
+            trunk_paths=ctx.trunk_paths,
+            trunk_dirs=ctx.trunk_dirs,
+            policy=ctx.policy,
+            version_meta=ctx.version_meta,
         )
-        stale_tests, unknown_coverage = self._compute_stale_tests(
-            live,
-            activities,
-            producers,
+        ambiguous_artifacts_map = self._compute_ambiguous_artifacts(ctx, stale_artifacts_map)
+        artifact_unknown = self._compute_artifact_unknown_coverage(ctx)
+        stale_tests, test_unknown = self._compute_stale_tests(
+            ctx.live,
+            ctx.activities,
+            ctx.producers,
             stale_artifacts_map,
-            known_paths=known_paths,
-            trunk_paths=trunk_paths,
-            trunk_dirs=trunk_dirs,
-            policy=policy,
-            version_meta=version_meta,
+            known_paths=ctx.known_paths,
+            trunk_paths=ctx.trunk_paths,
+            trunk_dirs=ctx.trunk_dirs,
+            policy=ctx.policy,
+            version_meta=ctx.version_meta,
         )
         ordered_artifacts = tuple(
             sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
+        )
+        ordered_ambiguous = tuple(
+            sorted(ambiguous_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
+        )
+        all_unknown = sorted(
+            [*artifact_unknown, *test_unknown],
+            key=lambda u: (u.target_kind, u.target_id, u.act_id),
         )
         return StalenessReport(
             session_id=self.session,
             stale_artifacts=ordered_artifacts,
             stale_tests=tuple(stale_tests),
-            enclosing_in_flight_act_id=enclosing_act_id,
-            unknown_coverage=tuple(unknown_coverage),
+            enclosing_in_flight_act_id=ctx.enclosing_in_flight_act_id,
+            unknown_coverage=tuple(all_unknown),
+            ambiguous_artifacts=ordered_ambiguous,
         )
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
@@ -3574,6 +4195,39 @@ class StalenessEngine:
                 resolved.append(candidate)
         return tuple(resolved)
 
+    def _deleted_intermediate_reaches_closure(
+        self,
+        start_path: str,
+        start_vid: int,
+        closure_paths: set[str],
+        hist_producers: Mapping[tuple[str, int], Sequence[_ActivityInfo]],
+        *,
+        policy: PolicyEngine,
+        cache: dict[tuple[str, int], bool],
+    ) -> bool:
+        """Return True iff deleted intermediate `(start_path, start_vid)` was built from `closure_paths`."""
+        key = (start_path, start_vid)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        visited: set[tuple[str, int]] = {key}
+        stack: list[tuple[str, int]] = [key]
+        while stack:
+            cur_path, cur_vid = stack.pop()
+            for h_act in hist_producers.get((cur_path, cur_vid), ()):
+                for in_path, (in_vid, _, _, _) in _causal_read_items_for_artifact(h_act, cur_path):
+                    if policy.is_shared(in_path):
+                        continue
+                    if in_path in closure_paths:
+                        cache[key] = True
+                        return True
+                    nxt = (in_path, in_vid)
+                    if nxt not in visited and nxt in hist_producers:
+                        visited.add(nxt)
+                        stack.append(nxt)
+        cache[key] = False
+        return False
+
     def impact(
         self,
         paths: Sequence[str] = (),
@@ -3583,17 +4237,17 @@ class StalenessEngine:
         attempt_id: str | None = None,
     ) -> ImpactReport:
         """Compute impacted stale & fresh artifacts and test cases for `paths` (or current drafts)."""
-        (
-            live,
-            activities,
-            producers,
-            known_paths,
-            trunk_paths,
-            trunk_dirs,
-            enclosing_act_id,
-            policy,
-            version_meta,
-        ) = self._load_graph_state(active_trace=active_trace, attempt_id=attempt_id)
+        ctx = self._load_graph_context(active_trace=active_trace, attempt_id=attempt_id)
+        live = ctx.live
+        activities = ctx.activities
+        producers = ctx.producers
+        known_paths = ctx.known_paths
+        trunk_paths = ctx.trunk_paths
+        trunk_dirs = ctx.trunk_dirs
+        enclosing_act_id = ctx.enclosing_in_flight_act_id
+        policy = ctx.policy
+        version_meta = ctx.version_meta
+
         stale_artifacts_map = self._compute_stale_artifacts(
             live,
             producers,
@@ -3603,7 +4257,14 @@ class StalenessEngine:
             policy=policy,
             version_meta=version_meta,
         )
-        all_stale_tests, all_unknown_coverage = self._compute_stale_tests(
+        ambig_acts_by_path = self._visible_distinct_producer_acts_by_path(ctx)
+        ambiguous_artifacts_map = self._compute_ambiguous_artifacts(
+            ctx,
+            stale_artifacts_map,
+            distinct_acts_by_path=ambig_acts_by_path,
+        )
+        all_artifact_unknown = self._compute_artifact_unknown_coverage(ctx)
+        all_stale_tests, all_test_unknown = self._compute_stale_tests(
             live,
             activities,
             producers,
@@ -3613,6 +4274,10 @@ class StalenessEngine:
             trunk_dirs=trunk_dirs,
             policy=policy,
             version_meta=version_meta,
+        )
+        all_unknown_coverage = sorted(
+            [*all_artifact_unknown, *all_test_unknown],
+            key=lambda u: (u.target_kind, u.target_id, u.act_id),
         )
         targets = self._resolve_target_paths(paths, cwd=cwd)
 
@@ -3629,21 +4294,92 @@ class StalenessEngine:
                 fresh_tests=(),
                 enclosing_in_flight_act_id=enclosing_act_id,
                 unknown_coverage=tuple(all_unknown_coverage),
+                ambiguous_artifacts=tuple(
+                    sorted(ambiguous_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
+                ),
             )
 
         target_set = set(targets)
 
-        # Build forward dependency closure from `target_set` across live artifact producers.
-        # artifact_via[artifact_path] = set of direct upstream paths in closure that led to it.
+        # Lazily index historical producers by exact `(path, version_id)` ONLY if any live artifact
+        # directly depends on a currently-deleted input (retains downstream risk across deleted
+        # intermediates without ever re-surfacing the deleted intermediate itself).
+        has_deleted_ref = any(
+            in_path not in live
+            for art_path, prod_act in producers.items()
+            for in_path, _ in _causal_read_items_for_artifact(prod_act, art_path)
+        )
+        hist_producers: dict[tuple[str, int], list[_ActivityInfo]] = {}
+        if has_deleted_ref:
+            for h_act in activities.values():
+                for wpath, (wvid, _, _, _) in h_act.writes.items():
+                    if h_act.session_id != self.session:
+                        vis = self._producer_input_visibility_level(
+                            h_act,
+                            wpath,
+                            live=live,
+                            known_paths=known_paths,
+                            version_meta=version_meta,
+                            policy=policy,
+                            published_min_pub=ctx.published_min_pub,
+                            max_pub=ctx.max_pub,
+                        )
+                        if vis < 2:
+                            continue
+                    hist_producers.setdefault((wpath, wvid), []).append(h_act)
+
+        # Build forward dependency closure from `target_set` across live artifact producers
+        # (including all visible distinct-input producer candidates and version-exact deleted intermediates).
         closure_paths: set[str] = set(target_set)
         artifact_via: dict[str, set[str]] = {}
+        primary_matched_artifacts: set[str] = set()
         changed = True
         while changed:
             changed = False
+            del_cache: dict[tuple[str, int], bool] = {}
             for art_path, prod_act in sorted(producers.items()):
-                matching_inputs = {
-                    p for p in _causal_reads_for_artifact(prod_act, art_path) if p in closure_paths
-                }
+                matching_inputs: set[str] = set()
+                primary_hit = False
+                for in_path, (in_vid, _, _, _) in _causal_read_items_for_artifact(prod_act, art_path):
+                    if policy.is_shared(in_path):
+                        continue
+                    if in_path in closure_paths or (
+                        in_path not in live
+                        and hist_producers
+                        and self._deleted_intermediate_reaches_closure(
+                            in_path,
+                            in_vid,
+                            closure_paths,
+                            hist_producers,
+                            policy=policy,
+                            cache=del_cache,
+                        )
+                    ):
+                        matching_inputs.add(in_path)
+                        primary_hit = True
+
+                for cand_act in ambig_acts_by_path.get(art_path, ()):
+                    if cand_act.act_id == prod_act.act_id:
+                        continue
+                    for in_path, (in_vid, _, _, _) in _causal_read_items_for_artifact(cand_act, art_path):
+                        if policy.is_shared(in_path):
+                            continue
+                        if in_path in closure_paths or (
+                            in_path not in live
+                            and hist_producers
+                            and self._deleted_intermediate_reaches_closure(
+                                in_path,
+                                in_vid,
+                                closure_paths,
+                                hist_producers,
+                                policy=policy,
+                                cache=del_cache,
+                            )
+                        ):
+                            matching_inputs.add(in_path)
+
+                if primary_hit:
+                    primary_matched_artifacts.add(art_path)
                 if matching_inputs:
                     prev_via = artifact_via.setdefault(art_path, set())
                     if not matching_inputs.issubset(prev_via):
@@ -3653,17 +4389,29 @@ class StalenessEngine:
                         closure_paths.add(art_path)
                         changed = True
 
-        # Select impacted stale vs fresh artifacts.
+        # Select impacted stale, ambiguous, and fresh artifacts.
         impacted_stale_artifacts: list[StaleArtifactDetail] = []
         impacted_fresh_artifacts: list[DependentArtifact] = []
+        impacted_ambiguous_artifacts: list[AmbiguousArtifactDetail] = []
 
-        # Include any queried path itself if it is a stale artifact, plus all downstream closure artifacts.
-        candidate_artifact_paths = sorted(set(artifact_via) | (target_set & set(stale_artifacts_map)))
+        # Include any queried path itself if it is a stale/ambiguous artifact, plus all downstream closure artifacts.
+        candidate_artifact_paths = sorted(
+            set(artifact_via)
+            | (target_set & set(stale_artifacts_map))
+            | (target_set & set(ambiguous_artifacts_map))
+        )
         for art_path in candidate_artifact_paths:
             stale_detail = stale_artifacts_map.get(art_path)
+            ambig_detail = ambiguous_artifacts_map.get(art_path)
+            if ambig_detail is not None:
+                impacted_ambiguous_artifacts.append(ambig_detail)
             if stale_detail is not None:
                 impacted_stale_artifacts.append(stale_detail)
             elif art_path in producers and art_path in live:
+                # Never falsely classify an ambiguous artifact as fresh when matched solely via an
+                # alternate candidate producer (or when the matched alternate candidate is stale).
+                if ambig_detail is not None and art_path not in primary_matched_artifacts:
+                    continue
                 node = live[art_path]
                 prod = producers[art_path]
                 impacted_fresh_artifacts.append(
@@ -3683,7 +4431,11 @@ class StalenessEngine:
         latest_cases = self._latest_test_cases(activities, producers, live=live)
         impacted_stale_tests: list[StaleTestRecord] = []
         impacted_fresh_tests: list[DependentTest] = []
-        impacted_unknown: list[UnknownCoverageRecord] = []
+        impacted_unknown: list[UnknownCoverageRecord] = [
+            u
+            for u in all_artifact_unknown
+            if u.target_id in closure_paths or u.target_id in target_set
+        ]
 
         for (framework, nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
             case_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
@@ -3735,6 +4487,7 @@ class StalenessEngine:
                 )
 
         impacted_stale_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
+        impacted_ambiguous_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
         impacted_stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
         impacted_unknown.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
 
@@ -3747,4 +4500,5 @@ class StalenessEngine:
             fresh_tests=tuple(impacted_fresh_tests),
             enclosing_in_flight_act_id=enclosing_act_id,
             unknown_coverage=tuple(impacted_unknown),
+            ambiguous_artifacts=tuple(impacted_ambiguous_artifacts),
         )
