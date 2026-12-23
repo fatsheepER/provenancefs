@@ -16,6 +16,11 @@ from .activity import (
 from .cas import CasGcResult, CasPutResult, CasStats, CasStore, try_ficlone
 from .cli import PFCliDispatcher
 from .cli_format import (
+    AUTO_REMINDER_MAX_CHARS,
+    EXPLICIT_RISK_SUMMARY_MAX_CHARS,
+    dedupe_multi_command_receipt_output,
+    enforce_receipt_auto_reminder_budget,
+    extract_mutation_auto_stale_blocks,
     format_check_text,
     format_cli_error,
     format_diff_drafts_text,
@@ -32,6 +37,7 @@ from .cli_format import (
     format_sync_text,
     format_trunk_log_text,
     format_usage_error,
+    render_mutation_stale_blocks,
     to_toon,
 )
 from .contracts import (
@@ -242,12 +248,18 @@ __all__ = [
     "format_note_text",
     "format_publish_text",
     "format_show_activity_text",
+    "AUTO_REMINDER_MAX_CHARS",
+    "EXPLICIT_RISK_SUMMARY_MAX_CHARS",
+    "dedupe_multi_command_receipt_output",
+    "enforce_receipt_auto_reminder_budget",
+    "extract_mutation_auto_stale_blocks",
     "format_show_dead_end_text",
     "format_show_version_text",
     "format_status_text",
     "format_sync_text",
     "format_trunk_log_text",
     "format_usage_error",
+    "render_mutation_stale_blocks",
     "get_activity",
     "get_dead_end",
     "get_default_registry",

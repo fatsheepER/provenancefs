@@ -26,8 +26,6 @@ import os
 import stat
 from pathlib import Path
 
-import pytest
-
 from pf_core.activity import ActivityRecorder, get_activity
 from pf_core.cli import PFCliDispatcher
 from pf_core.contracts import PF_TRACE_SCHEMA_VERSION, TraceEventFrame, TraceEventKind
@@ -777,14 +775,6 @@ def test_ce_05a_unrelated_publish_and_sync_do_not_reemit_unchanged_stale_tests(
         assert "STALE TESTS" not in resp_sync.stdout
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-4.3): StaleTestRecord.format_compact "
-        "concatenates unbounded drift lists into single 1000+ char lines, breaking the "
-        "provisional AXI budgets (600 chars auto-notice / 1200 chars explicit status risk summary)."
-    ),
-)
 def test_ce_05b_many_drifts_bound_receipt_size_within_axi_budget(tmp_path: Path) -> None:
     """CE-05b (Case B `rec #839` minimal): Large drift fan-out must respect AXI budgets and keep handle expansion.
 

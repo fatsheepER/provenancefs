@@ -45,7 +45,12 @@ from typing import Any
 from pf_core.cas import try_ficlone
 from pf_core.checkpoints import Features, Tree
 from pf_core.cli import PFCliDispatcher
-from pf_core.cli_format import dedupe_multi_command_receipt_output, format_cli_error, format_status_text
+from pf_core.cli_format import (
+    dedupe_multi_command_receipt_output,
+    enforce_receipt_auto_reminder_budget,
+    format_cli_error,
+    format_status_text,
+)
 from pf_core.contracts import (
     BOARD_RPC_DIR,
     BOARD_RPC_SOCK,
@@ -1207,6 +1212,16 @@ class PFAnnotatedToolWorkspace:
             except Exception:
                 logger.debug("PF after_tool hook failed for %s", name, exc_info=True)
             if name == "bash":
+                if isinstance(receipt.get("output"), str) and (
+                    "STALE TESTS" in receipt["output"] or "STALE ARTIFACTS" in receipt["output"]
+                ):
+                    deduped_out = dedupe_multi_command_receipt_output(receipt["output"])
+                    bounded_out = enforce_receipt_auto_reminder_budget(
+                        deduped_out,
+                        pf_context=str(receipt.get("pf_context") or ""),
+                    )
+                    if bounded_out != receipt["output"]:
+                        receipt = {**receipt, "output": bounded_out}
                 act_id = receipt.get("act_id")
                 if isinstance(act_id, str) and act_id.strip():
                     try:
@@ -1215,34 +1230,24 @@ class PFAnnotatedToolWorkspace:
                         )
                     except Exception:
                         stale_events = []
-                    if stale_events:
-                        channels = {ev.get("channel") for ev in stale_events}
-                        if (
-                            "auto_mutation" in channels
-                            and "explicit_query" in channels
-                            and isinstance(receipt.get("output"), str)
-                        ):
-                            deduped_out = dedupe_multi_command_receipt_output(receipt["output"])
-                            if deduped_out != receipt["output"]:
-                                receipt = {**receipt, "output": deduped_out}
-                        if self._queries.pending_notices is not None:
-                            eids = [str(ev["event_id"]) for ev in stale_events if ev.get("event_id")]
-                            if eids:
-                                self._queries.pending_notices.append(
-                                    {
-                                        "channel": "stale_notice",
-                                        "session": self._session_id,
-                                        "logical_id": lid,
-                                        "call_id": cid,
-                                        "attempt_id": act_id.strip(),
-                                        "event_ids": eids,
-                                        "targets": [
-                                            t for ev in stale_events for t in (ev.get("targets") or ())
-                                        ],
-                                        "text": "",
-                                        "keys": [],
-                                    }
-                                )
+                    if stale_events and self._queries.pending_notices is not None:
+                        eids = [str(ev["event_id"]) for ev in stale_events if ev.get("event_id")]
+                        if eids:
+                            self._queries.pending_notices.append(
+                                {
+                                    "channel": "stale_notice",
+                                    "session": self._session_id,
+                                    "logical_id": lid,
+                                    "call_id": cid,
+                                    "attempt_id": act_id.strip(),
+                                    "event_ids": eids,
+                                    "targets": [
+                                        t for ev in stale_events for t in (ev.get("targets") or ())
+                                    ],
+                                    "text": "",
+                                    "keys": [],
+                                }
+                            )
         return receipt
 
 

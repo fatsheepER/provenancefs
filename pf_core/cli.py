@@ -35,8 +35,6 @@ from .checkpoint_queries import DEFAULT_FIELDS, FIELDS, CheckpointQueries, rende
 from .checkpoints import Access, Features, parse_ref
 from .checkpoints import error as checkpoint_error
 from .cli_format import (
-    DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT,
-    DEFAULT_MUTATION_STALE_TESTS_LIMIT,
     DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
     DEFAULT_STATUS_STALE_TESTS_LIMIT,
     PF_CLI_VERSION,
@@ -77,7 +75,7 @@ _BOARD_MISUSE_HINT = (
 )
 
 _BASE_TOP_HELP = """\
-usage: pf [--json] [--cwd DIR] <command> [args...]
+usage: pf [--json | --toon] [--cwd DIR] <command> [args...]
 
 commands:
   status                  Recovery panel: drafts, peer updates, staleness, dead-ends (default)
@@ -110,76 +108,76 @@ config:
 
 _BASE_SUB_HELP: dict[str, str] = {
     "status": (
-        "usage: pf status [--all] [--json]\n"
+        "usage: pf status [--all] [--json | --toon]\n"
         "Show compact recovery panel: drafts, peer updates, in-flight peers, staleness, and recent dead-ends.\n"
-        "Default view hides silent cleanup discards and collapses out-of-trunk tiers; "
-        "`--all` expands all drafts, peer updates, in-flight/stale tiers, and silent discards.\n"
-        "flags: --all, --json, --help\n"
+        "Default view bounds risk summaries (<=1200 chars), hides silent discards, and collapses out-of-trunk tiers; "
+        "`--all` expands all drafts, peer updates, drifts, in-flight/stale tiers, and silent discards.\n"
+        "flags: --all, --json, --toon, --help\n"
     ),
     "publish": (
-        "usage: pf publish [paths...] -m <note> [--note PATH TEXT]... [--ours] [--resolve PATH]... [--json]\n"
+        "usage: pf publish [paths...] -m <note> [--note PATH TEXT]... [--ours] [--resolve PATH]... [--json | --toon]\n"
         "Atomically publish all session drafts (or specified file group) to trunk with 3-way merge.\n"
-        "flags: -m/--message, --note PATH TEXT, --ours, --resolve PATH, --json, --help\n"
+        "flags: -m/--message, --note PATH TEXT, --ours, --resolve PATH, --json, --toon, --help\n"
     ),
     "sync": (
-        "usage: pf sync [--ours | --theirs] [--resolve PATH]... [--json] [--] [paths...]\n"
+        "usage: pf sync [--ours | --theirs] [--resolve PATH]... [--json | --toon] [--] [paths...]\n"
         "Pull trunk publications into this session and 3-way merge non-overlapping drafts.\n"
         "With `--theirs [paths...]`, adopt trunk on conflicts; with `--ours [paths...]`, keep local output on binary/artifact conflicts.\n"
-        "flags: --ours, --theirs, --resolve PATH, --json, --help\n"
+        "flags: --ours, --theirs, --resolve PATH, --json, --toon, --help\n"
     ),
     "discard": (
-        "usage: pf discard [paths...] [-m <lesson>] [--json]\n"
+        "usage: pf discard [paths...] [-m <lesson>] [--json | --toon]\n"
         "Revert specified draft paths (or all drafts) to baseline and persist in pf_dead_ends (dN).\n"
         "Only explicit -m lessons enter passive reminders; silent discards stay query-only.\n"
         "For throwaway unpublished scratch files/dirs, prefer plain `rm -rf` instead of `pf discard`.\n"
-        "flags: -m/--message, --json, --help\n"
+        "flags: -m/--message, --json, --toon, --help\n"
     ),
     "note": (
-        "usage: pf note <path>[@vN] <note> [--json]\n"
-        "       pf note <path>[@vN] -m <note> [--json]\n"
+        "usage: pf note <path>[@vN] <note> [--json | --toon]\n"
+        "       pf note <path>[@vN] -m <note> [--json | --toon]\n"
         "Attach an explicit per-file note delivered once to peer sessions touching this file.\n"
-        "flags: -m/--message, --json, --help\n"
+        "flags: -m/--message, --json, --toon, --help\n"
     ),
     "log": (
-        "usage: pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]\n"
+        "usage: pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json | --toon]\n"
         "Without <path> (or with `.`), show recent trunk publications (default limit 10).\n"
         "With <path>[@vN], show single-file version history with symbol deltas, merge parents, and discarded attempts.\n"
-        "flags: --dead-ends, --all, --limit N, --json, --help\n"
+        "flags: --dead-ends, --all, --limit N, --json, --toon, --help\n"
     ),
     "show": (
-        "usage: pf show <dN | aN | path@vN> [--json]\n"
+        "usage: pf show <dN | aN | path@vN> [--json | --toon]\n"
         "Inspect a dead-end record (author note and own diff), activity, or file version.\n"
         "Use 'pf cat <path>[@vN]' for raw file contents without metadata headers.\n"
-        "flags: --json, --help\n"
+        "flags: --json, --toon, --help\n"
     ),
     "diff": (
         "PUB = N or pub:N. Paths are literal.\n"
-        "usage: pf diff [paths... | vA vB] [--stat] [--json]\n"
+        "usage: pf diff [paths... | vA vB] [--stat] [--json | --toon]\n"
         "Show unified diff of current drafts or compare two file versions.\n"
         "       pf diff --from PUB --to PUB [paths...] [--name-only]\n"
         "Use literal:PATH for a literal version suffix, including in publication paths.\n"
-        "flags: --stat, --from, --to, --name-only, --json, --help\n"
+        "flags: --stat, --from, --to, --name-only, --json, --toon, --help\n"
     ),
     "cat": (
         "PUB = N or pub:N. Paths are literal.\n"
-        "usage: pf cat <path>[@vN] [--json]\n"
-        "       pf cat --at PUB <path> [--json]\n"
+        "usage: pf cat <path>[@vN] [--json | --toon]\n"
+        "       pf cat --at PUB <path> [--json | --toon]\n"
         "Raw file bytes only. Check exit status (errors on stderr). Use literal:PATH for literal suffixes.\n"
-        "flags: --at, --json, --help\n"
+        "flags: --at, --json, --toon, --help\n"
     ),
     "impact": (
-        "usage: pf impact [--json] [paths...]\n"
+        "usage: pf impact [--all] [--json | --toon] [paths...]\n"
         "Show stale and fresh artifacts and tests impacted by paths (defaults to session drafts).\n"
-        "flags: --json, --help\n"
+        "flags: --all, --json, --toon, --help\n"
     ),
     "check": (
-        "usage: pf check [--json] [paths...]\n"
+        "usage: pf check [--all] [--json | --toon] [paths...]\n"
         "Non-blocking freshness and recent command activity check (always exits 0).\n"
-        "flags: --json, --help\n"
+        "flags: --all, --json, --toon, --help\n"
     ),
     "run": (
         "PUB = N or pub:N. Paths are literal.\n"
-        "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
+        "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json | --toon] [--] <cmd...>\n"
         "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
         "Use `--check` to track a custom verification command as an explicit test run.\n"
         "Use `--at-base` or `--at PUB` for read-only baseline/publication inspection; "
@@ -188,7 +186,7 @@ _BASE_SUB_HELP: dict[str, str] = {
         "  pf run --check -- python3 verify.py\n"
         "  pf run --at-base -- pytest tests/\n"
         "  pf run --at 2 -- pytest tests/\n"
-        "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
+        "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --toon, --help\n"
     ),
 }
 
@@ -201,14 +199,14 @@ def _command_help(features: Features) -> tuple[str, dict[str, str]]:
     if features.manual:
         summary += "  pf checkpoint [-m TEXT] Save tracked files and drafts privately without publishing.\n"
         commands["checkpoint"] = (
-            "usage: pf checkpoint [-m TEXT] [--json]\n"
+            "usage: pf checkpoint [-m TEXT] [--json | --toon]\n"
             "Save tracked files and drafts privately without publishing.\n"
-            "flags: -m, --json, --help\n"
+            "flags: -m, --json, --toon, --help\n"
         )
     commands["checkpoints"] = (
-        "usage: pf checkpoints [--event manual|delivery] [--limit N] [--cursor N] [--fields LIST] [--json]\n"
+        "usage: pf checkpoints [--event manual|delivery] [--limit N] [--cursor N] [--fields LIST] [--json | --toon]\n"
         "Newest first, default 10. Fields: " + ",".join(FIELDS) + ".\n"
-        "flags: --event, --limit, --cursor, --fields, --json, --help\n"
+        "flags: --event, --limit, --cursor, --fields, --json, --toon, --help\n"
     )
     refs = (
         "pf cat --at REF PATH | pf diff --from REF --to REF|current [PATH...] [--name-only]\n"
@@ -230,7 +228,7 @@ def _command_help(features: Features) -> tuple[str, dict[str, str]]:
 
 def _command_hints(commands: dict[str, str]) -> tuple[str, str]:
     listing = f"commands: {', '.join(commands)} (run 'pf --help' for details)"
-    return f"valid global flags: --json, --cwd DIR, --version, --help; {listing}", f"valid {listing}"
+    return f"valid global flags: --json, --toon, --cwd DIR, --version, --help; {listing}", f"valid {listing}"
 
 
 _TOP_HELP, _SUB_HELP = _command_help(Features())
@@ -346,6 +344,23 @@ def _has_json_flag_before_dd(tokens: Sequence[str]) -> bool:
     return False
 
 
+def _has_toon_flag_before_dd(tokens: Sequence[str]) -> bool:
+    for tok in tokens:
+        if tok == "--":
+            return False
+        if tok == "--toon":
+            return True
+    return False
+
+
+def _format_structured(payload: Any, *, json_mode: bool, toon_mode: bool) -> str:
+    if json_mode:
+        return json.dumps(payload, ensure_ascii=False) + "\n"
+    if toon_mode:
+        return to_toon(payload)
+    raise ValueError("structured output requested without json_mode or toon_mode")
+
+
 def _compact_subcmd_usage(subcmd: str) -> str:
     """Return concise usage + flags lines (<= 3 lines) for subcommand errors."""
     full = _SUB_HELP.get(subcmd)
@@ -366,29 +381,50 @@ def _compact_subcmd_usage(subcmd: str) -> str:
     return "\n".join(kept) + "\n" if kept else full
 
 
-def _usage(msg: str, help_text: str, *, json_mode: bool) -> RpcResponseFrame:
-    return RpcResponseFrame(exit_code=2, stdout=format_usage_error(msg, help_text, json_mode=json_mode))
+def _usage(msg: str, help_text: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
+    return RpcResponseFrame(
+        exit_code=2,
+        stdout=format_usage_error(msg, help_text, json_mode=json_mode, toon_mode=(toon_mode and not json_mode)),
+    )
 
 
-def _usage_hint(msg: str, hint: str, *, json_mode: bool) -> RpcResponseFrame:
-    help_text = hint if json_mode else f"hint: {hint}"
-    return _usage(msg, help_text, json_mode=json_mode)
+def _usage_hint(msg: str, hint: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
+    help_text = hint if (json_mode or toon_mode) else f"hint: {hint}"
+    return _usage(msg, help_text, json_mode=json_mode, toon_mode=toon_mode)
 
 
-def _subcmd_usage(subcmd: str, msg: str, *, json_mode: bool) -> RpcResponseFrame:
-    result = _usage(msg, _compact_subcmd_usage(subcmd), json_mode=json_mode)
-    if json_mode and subcmd in {"cat", "diff", "log", "show"}:
-        error = dict(json.loads(result.stdout), error_code="usage", complete=False)
-        return RpcResponseFrame(exit_code=2, stdout=json.dumps(error) + "\n")
+def _subcmd_usage(subcmd: str, msg: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
+    eff_toon = toon_mode and not json_mode
+    result = _usage(msg, _compact_subcmd_usage(subcmd), json_mode=json_mode, toon_mode=eff_toon)
+    if (json_mode or eff_toon) and subcmd in {"cat", "diff", "log", "show"}:
+        error = {
+            "error": msg,
+            "kind": "usage",
+            "help": _compact_subcmd_usage(subcmd).strip(),
+            "error_code": "usage",
+            "complete": False,
+        }
+        return RpcResponseFrame(
+            exit_code=2,
+            stdout=json.dumps(error, ensure_ascii=False) + "\n" if json_mode else to_toon(error),
+        )
     return result
 
 
-def _consume_value(tokens: list[str], idx: int, flag: str, subcmd: str, *, json_mode: bool) -> tuple[str | None, int, RpcResponseFrame | None]:
+def _consume_value(
+    tokens: list[str],
+    idx: int,
+    flag: str,
+    subcmd: str,
+    *,
+    json_mode: bool,
+    toon_mode: bool = False,
+) -> tuple[str | None, int, RpcResponseFrame | None]:
     tok = tokens[idx]
     if "=" in tok:
         return tok.split("=", 1)[1], idx + 1, None
     if idx + 1 >= len(tokens):
-        return None, idx + 1, _subcmd_usage(subcmd, f"{flag} requires a value", json_mode=json_mode)
+        return None, idx + 1, _subcmd_usage(subcmd, f"{flag} requires a value", json_mode=json_mode, toon_mode=toon_mode)
     return tokens[idx + 1], idx + 2, None
 
 
@@ -568,10 +604,10 @@ class PFCliDispatcher:
     def _help(self, target: str = "") -> str:
         return self._sub_help[target] if target else self._top_help
 
-    def _unknown_command_error(self, subcmd: str, *, json_mode: bool) -> RpcResponseFrame:
+    def _unknown_command_error(self, subcmd: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
         if subcmd == "board":
-            return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode)
-        return _usage_hint(f"unknown command {subcmd!r}", self._unknown_hint, json_mode=json_mode)
+            return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode, toon_mode=toon_mode)
+        return _usage_hint(f"unknown command {subcmd!r}", self._unknown_hint, json_mode=json_mode, toon_mode=toon_mode)
 
     def _queries(self) -> FileQueries:
         return FileQueries(self.store, self.session, self.boundary)
@@ -749,6 +785,7 @@ class PFCliDispatcher:
             return RpcResponseFrame(exit_code=0, stdout=f"{PF_CLI_VERSION}\n")
 
         json_mode = False
+        toon_mode = False
         cwd_override: str | None = None
 
         i = 0
@@ -764,12 +801,16 @@ class PFCliDispatcher:
             if tok == "--json":
                 json_mode = True
                 i += 1
+            elif tok == "--toon":
+                toon_mode = True
+                i += 1
             elif tok == "--cwd":
                 if i + 1 >= len(tokens):
                     return _usage_hint(
                         "--cwd requires a value",
                         self._global_hint,
                         json_mode=json_mode,
+                        toon_mode=toon_mode,
                     )
                 cwd_override = tokens[i + 1]
                 i += 2
@@ -778,11 +819,20 @@ class PFCliDispatcher:
                 i += 1
             else:
                 eff_json = json_mode or _has_json_flag_before_dd(tokens[i + 1 :])
+                eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(tokens[i + 1 :]))
                 return _usage_hint(
                     f"unknown flag {tok!r}",
                     self._global_hint,
                     json_mode=eff_json,
+                    toon_mode=eff_toon,
                 )
+
+        if json_mode and toon_mode:
+            return _usage_hint(
+                "cannot combine --json and --toon",
+                self._global_hint,
+                json_mode=True,
+            )
 
         # AXI §8 Content-first: bare `pf` runs live `status`.
         if i >= len(tokens):
@@ -792,10 +842,27 @@ class PFCliDispatcher:
             subcmd = tokens[i]
             rest = tokens[i + 1 :]
 
-        if subcmd in {"cat", "diff", "show", "log", "checkpoint", "checkpoints"}:
+        if subcmd in {
+            "status",
+            "publish",
+            "sync",
+            "discard",
+            "note",
+            "log",
+            "show",
+            "diff",
+            "cat",
+            "impact",
+            "check",
+            "checkpoint",
+            "checkpoints",
+        }:
             json_mode |= _has_json_flag_before_dd(rest)
+            toon_mode |= _has_toon_flag_before_dd(rest)
+            if json_mode and toon_mode:
+                return _subcmd_usage(subcmd, "cannot combine --json and --toon", json_mode=True)
         if subcmd == "help":
-            return self._handle_help(rest, json_mode=json_mode)
+            return self._handle_help(rest, json_mode=json_mode, toon_mode=toon_mode)
 
         try:
             rel_cwd = (
@@ -819,42 +886,54 @@ class PFCliDispatcher:
                 if outside:
                     rel_cwd = None
             if subcmd in ("checkpoint", "checkpoints"):
-                return self._handle_checkpoint(subcmd, rest, json_mode, request_id)
+                return self._handle_checkpoint(subcmd, rest, json_mode, request_id, toon_mode=toon_mode)
             if subcmd == "status":
-                return self._handle_status(rest, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_status(rest, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id)
             if subcmd == "publish":
-                return self._handle_publish(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_publish(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "sync":
-                return self._handle_sync(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_sync(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "discard":
-                return self._handle_discard(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_discard(rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "note":
-                return self._handle_note(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_note(rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "log":
-                return self._handle_log(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_log(rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "show":
-                return self._handle_show(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_show(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "diff":
-                return self._handle_history("diff", rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_history("diff", rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "cat":
-                frame = self._handle_history("cat", rest, rel_cwd=rel_cwd, json_mode=json_mode)
-                if frame.exit_code and not json_mode:
+                frame = self._handle_history("cat", rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
+                if frame.exit_code and not (json_mode or toon_mode):
                     return RpcResponseFrame(exit_code=frame.exit_code, stderr=frame.stdout)
                 return frame
             if subcmd == "impact":
-                return self._handle_impact(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_impact(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "check":
-                return self._handle_check(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_check(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "run":
                 return self._handle_run(
                     rest,
                     rel_cwd=rel_cwd,
                     json_mode=json_mode,
+                    toon_mode=toon_mode,
                     stdin_bytes=stdin_bytes,
                     cancel_event=cancel_event,
                 )
             eff_json = json_mode or _has_json_flag_before_dd(rest)
-            return self._unknown_command_error(subcmd, json_mode=eff_json)
+            eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(rest))
+            return self._unknown_command_error(subcmd, json_mode=eff_json, toon_mode=eff_toon)
         except (ValueError, FileNotFoundError, OSError, sqlite3.Error) as exc:
             if isinstance(exc, sqlite3.Error) and subcmd not in ("checkpoint", "checkpoints", "cat", "diff", "run"):
                 raise
@@ -864,10 +943,14 @@ class PFCliDispatcher:
                 exc = checkpoint_error()
             code = exc.code if isinstance(exc, HistoryError) else "invalid_path"
             hint = exc.hint if isinstance(exc, HistoryError) else None
-            error = format_cli_error(str(exc), hint=hint, json_mode=json_mode)
+            eff_toon = toon_mode and not json_mode
+            error = format_cli_error(str(exc), hint=hint, json_mode=json_mode, toon_mode=eff_toon)
             if subcmd in {"cat", "diff", "log", "show", "checkpoint", "checkpoints"}:
-                if json_mode:
-                    error = json.dumps({**json.loads(error), "error_code": code, "complete": False}) + "\n"
+                if json_mode or eff_toon:
+                    err_obj: dict[str, Any] = {"error": str(exc), "kind": "error", "error_code": code, "complete": False}
+                    if hint:
+                        err_obj["help"] = hint
+                    error = _format_structured(err_obj, json_mode=json_mode, toon_mode=eff_toon)
                 else:
                     error = f"code: {code}\n" + error
                     if subcmd == "cat":
@@ -893,7 +976,7 @@ class PFCliDispatcher:
     # Subcommand handlers
     # ------------------------------------------------------------------
 
-    def _handle_help(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
+    def _handle_help(self, rest: list[str], *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
         pos: list[str] = []
         end_opts = False
         for idx, tok in enumerate(rest):
@@ -906,11 +989,16 @@ class PFCliDispatcher:
                 if tok == "--json":
                     json_mode = True
                     continue
+                if tok == "--toon":
+                    toon_mode = True
+                    continue
                 eff_json = json_mode or _has_json_flag_before_dd(rest[idx + 1 :])
+                eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(rest[idx + 1 :]))
                 return _usage_hint(
                     f"unknown flag {tok!r} for `help`",
                     "usage: pf help [<command>] (run 'pf --help' for all commands)",
                     json_mode=eff_json,
+                    toon_mode=eff_toon,
                 )
             pos.append(tok)
 
@@ -921,19 +1009,21 @@ class PFCliDispatcher:
                 "help accepts at most one <command> argument",
                 f"usage: pf help [<command>]; {self._unknown_hint}",
                 json_mode=json_mode,
+                toon_mode=toon_mode,
             )
         target = pos[0]
         if target == "help":
             return RpcResponseFrame(exit_code=0, stdout=self._help())
         if target in self._sub_help:
             return RpcResponseFrame(exit_code=0, stdout=self._help(target))
-        return self._unknown_command_error(target, json_mode=json_mode)
+        return self._unknown_command_error(target, json_mode=json_mode, toon_mode=toon_mode)
 
     def _handle_status(
         self,
         rest: list[str],
         *,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         show_all = False
@@ -942,10 +1032,16 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=self._sub_help["status"])
             if tok == "--json":
                 json_mode = True
+            elif tok == "--toon":
+                toon_mode = True
             elif tok == "--all":
                 show_all = True
             else:
-                return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
+                return _subcmd_usage(
+                    "status", f"unknown argument {tok!r} for `status`", json_mode=json_mode, toon_mode=toon_mode
+                )
+        if json_mode and toon_mode:
+            return _subcmd_usage("status", "cannot combine --json and --toon", json_mode=True)
 
         report = self.runner.status(
             attempt_id=attempt_id,
@@ -967,14 +1063,15 @@ class PFCliDispatcher:
                 report = dataclasses.replace(report, drafts=filtered_drafts)
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
         tier_a_tests, _ = _split_stale_tests_by_tier(report.staleness.stale_tests)
+        structured = json_mode or toon_mode
         rendered_art = (
             tier_a_stale
-            if (show_all or json_mode)
+            if (show_all or structured)
             else tier_a_stale[:DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT]
         )
         rendered_tests = (
             tier_a_tests
-            if (show_all or json_mode)
+            if (show_all or structured)
             else tier_a_tests[:DEFAULT_STATUS_STALE_TESTS_LIMIT]
         )
         status_target_specs = [
@@ -990,13 +1087,16 @@ class PFCliDispatcher:
             channel="explicit_query",
         )
         policy_warning = self._policy_warning()
-        if json_mode:
+        if structured:
             payload = report.to_dict()
             payload["shared_patterns"] = list(shared_patterns)
             payload["pending_shared_change"] = bool(pending_shared_change)
             if policy_warning is not None:
                 payload["policy_warning"] = policy_warning
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=0,
+                stdout=_format_structured(payload, json_mode=json_mode, toon_mode=toon_mode),
+            )
         out = format_status_text(
             report,
             show_all=show_all,
@@ -1013,6 +1113,7 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         reason: str | None = None
@@ -1036,33 +1137,48 @@ class PFCliDispatcher:
                 if flag == "--json":
                     json_mode = True
                     i += 1
+                elif flag == "--toon":
+                    toon_mode = True
+                    i += 1
                 elif flag == "--ours":
                     ours = True
                     i += 1
                 elif flag in ("-m", "--message"):
-                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     reason = val
                 elif flag == "--resolve":
-                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
                     resolved.append(val)
                 elif flag == "--note":
                     if "=" in tok or i + 2 >= len(rest):
-                        return _subcmd_usage("publish", "--note requires two arguments: PATH TEXT", json_mode=json_mode)
+                        return _subcmd_usage(
+                            "publish",
+                            "--note requires two arguments: PATH TEXT",
+                            json_mode=json_mode,
+                            toon_mode=toon_mode,
+                        )
                     notes[rest[i + 1]] = rest[i + 2]
                     i += 3
                 else:
-                    return _subcmd_usage("publish", f"unknown flag {flag!r} for `publish`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "publish", f"unknown flag {flag!r} for `publish`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 paths.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("publish", "cannot combine --json and --toon", json_mode=True)
+
         if reason is None or not reason.strip():
-            return _subcmd_usage("publish", "-m/--message is required for `publish`", json_mode=json_mode)
+            return _subcmd_usage(
+                "publish", "-m/--message is required for `publish`", json_mode=json_mode, toon_mode=toon_mode
+            )
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -1116,23 +1232,13 @@ class PFCliDispatcher:
                 total_suppressed = suppressed_art_count + suppressed_test_count
                 total_ignored = len(tier_b_stale) + len(tier_b_tests)
                 if new_stale_artifacts or new_stale_tests:
-                    rendered_art_specs = (
-                        new_art_specs
-                        if json_mode
-                        else new_art_specs[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]
-                    )
-                    rendered_test_specs = (
-                        new_test_specs
-                        if json_mode
-                        else new_test_specs[:DEFAULT_MUTATION_STALE_TESTS_LIMIT]
-                    )
                     notice_delivery_state = str(NoticeDeliveryState.GENERATED)
                     notice_event_id = self._record_stale_notice(
                         "publish",
                         attempt_id=attempt_id,
                         stale_artifacts_count=len(new_stale_artifacts),
                         stale_tests_count=len(new_stale_tests),
-                        target_specs=[*rendered_art_specs, *rendered_test_specs],
+                        target_specs=[*new_art_specs, *new_test_specs],
                         channel="auto_mutation",
                         delivery_state=notice_delivery_state,
                         suppressed_count=total_suppressed or None,
@@ -1169,7 +1275,7 @@ class PFCliDispatcher:
                         ignored_count=total_ignored,
                     )
         exit_code = 1 if res.state == "conflict" else 0
-        if json_mode:
+        if json_mode or toon_mode:
             payload = res.to_dict()
             payload["local"] = self._mutation_state()
             if res.state == "published":
@@ -1181,7 +1287,10 @@ class PFCliDispatcher:
                 payload["suppressed_stale_test_count"] = suppressed_test_count
                 payload["notice_event_id"] = notice_event_id
                 payload["notice_delivery_state"] = notice_delivery_state
-            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=exit_code,
+                stdout=_format_structured(payload, json_mode=json_mode, toon_mode=toon_mode),
+            )
         return RpcResponseFrame(
             exit_code=exit_code,
             stdout=self._mutation_text(
@@ -1195,6 +1304,7 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         resolved: list[str] = []
@@ -1216,6 +1326,9 @@ class PFCliDispatcher:
                 if flag == "--json":
                     json_mode = True
                     i += 1
+                elif flag == "--toon":
+                    toon_mode = True
+                    i += 1
                 elif flag == "--ours":
                     ours = True
                     i += 1
@@ -1223,24 +1336,31 @@ class PFCliDispatcher:
                     theirs = True
                     i += 1
                 elif flag == "--resolve":
-                    val, i, err = _consume_value(rest, i, flag, "sync", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "sync", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
                     resolved.append(val)
                 else:
-                    return _subcmd_usage("sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 paths.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("sync", "cannot combine --json and --toon", json_mode=True)
         if ours and theirs:
-            return _subcmd_usage("sync", "cannot combine --ours and --theirs for `sync`", json_mode=json_mode)
+            return _subcmd_usage(
+                "sync", "cannot combine --ours and --theirs for `sync`", json_mode=json_mode, toon_mode=toon_mode
+            )
         if paths and not (ours or theirs):
             return _subcmd_usage(
                 "sync",
                 f"positional path argument(s) for `sync` require --ours or --theirs (got {paths[0]!r})",
                 json_mode=json_mode,
+                toon_mode=toon_mode,
             )
 
         scope_paths = _normalize_workspace_scope_paths(
@@ -1290,23 +1410,13 @@ class PFCliDispatcher:
                 total_suppressed = suppressed_art_count + suppressed_test_count
                 total_ignored = len(tier_b_stale) + len(tier_b_tests)
                 if new_stale_artifacts or new_stale_tests:
-                    rendered_art_specs = (
-                        new_art_specs
-                        if json_mode
-                        else new_art_specs[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]
-                    )
-                    rendered_test_specs = (
-                        new_test_specs
-                        if json_mode
-                        else new_test_specs[:DEFAULT_MUTATION_STALE_TESTS_LIMIT]
-                    )
                     notice_delivery_state = str(NoticeDeliveryState.GENERATED)
                     notice_event_id = self._record_stale_notice(
                         "sync",
                         attempt_id=attempt_id,
                         stale_artifacts_count=len(new_stale_artifacts),
                         stale_tests_count=len(new_stale_tests),
-                        target_specs=[*rendered_art_specs, *rendered_test_specs],
+                        target_specs=[*new_art_specs, *new_test_specs],
                         channel="auto_mutation",
                         delivery_state=notice_delivery_state,
                         suppressed_count=total_suppressed or None,
@@ -1343,7 +1453,7 @@ class PFCliDispatcher:
                         ignored_count=total_ignored,
                     )
         exit_code = 1 if res.state == "conflict" else 0
-        if json_mode:
+        if json_mode or toon_mode:
             payload = res.to_dict()
             payload["local"] = self._mutation_state()
             if res.state == "synced":
@@ -1355,7 +1465,10 @@ class PFCliDispatcher:
                 payload["suppressed_stale_test_count"] = suppressed_test_count
                 payload["notice_event_id"] = notice_event_id
                 payload["notice_delivery_state"] = notice_delivery_state
-            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=exit_code,
+                stdout=_format_structured(payload, json_mode=json_mode, toon_mode=toon_mode),
+            )
         return RpcResponseFrame(
             exit_code=exit_code,
             stdout=self._mutation_text(
@@ -1363,7 +1476,9 @@ class PFCliDispatcher:
             ),
         )
 
-    def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_discard(
+        self, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         note = ""
         paths: list[str] = []
         end_opts = False
@@ -1381,17 +1496,25 @@ class PFCliDispatcher:
                 if flag == "--json":
                     json_mode = True
                     i += 1
+                elif flag == "--toon":
+                    toon_mode = True
+                    i += 1
                 elif flag in ("-m", "--message"):
-                    val, i, err = _consume_value(rest, i, flag, "discard", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "discard", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
                     note = val
                 else:
-                    return _subcmd_usage("discard", f"unknown flag {flag!r} for `discard`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "discard", f"unknown flag {flag!r} for `discard`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 paths.append(tok)
                 i += 1
+
+        if json_mode and toon_mode:
+            return _subcmd_usage("discard", "cannot combine --json and --toon", json_mode=True)
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -1404,12 +1527,16 @@ class PFCliDispatcher:
             cwd=rel_cwd,
             boundary=self.boundary,
         )
-        if json_mode:
+        if json_mode or toon_mode:
             payload = {**res.to_dict(), "local": self._mutation_state()}
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(payload, json_mode=json_mode, toon_mode=toon_mode)
+            )
         return RpcResponseFrame(exit_code=0, stdout=self._mutation_text(format_discard_text(res)))
 
-    def _handle_note(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_note(
+        self, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         msg_flag: str | None = None
         pos: list[str] = []
         end_opts = False
@@ -1427,32 +1554,54 @@ class PFCliDispatcher:
                 if flag == "--json":
                     json_mode = True
                     i += 1
+                elif flag == "--toon":
+                    toon_mode = True
+                    i += 1
                 elif flag in ("-m", "--message"):
-                    val, i, err = _consume_value(rest, i, flag, "note", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "note", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     msg_flag = val
                 else:
-                    return _subcmd_usage("note", f"unknown flag {flag!r} for `note`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "note", f"unknown flag {flag!r} for `note`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 pos.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("note", "cannot combine --json and --toon", json_mode=True)
+
         if msg_flag is not None:
             if len(pos) != 1:
-                return _subcmd_usage("note", "note with -m requires exactly one <path> argument", json_mode=json_mode)
+                return _subcmd_usage(
+                    "note",
+                    "note with -m requires exactly one <path> argument",
+                    json_mode=json_mode,
+                    toon_mode=toon_mode,
+                )
             ref, message = pos[0], msg_flag
         else:
             if len(pos) != 2:
-                return _subcmd_usage("note", 'note requires <path> "<note>" (or <path> -m "<note>")', json_mode=json_mode)
+                return _subcmd_usage(
+                    "note",
+                    'note requires <path> "<note>" (or <path> -m "<note>")',
+                    json_mode=json_mode,
+                    toon_mode=toon_mode,
+                )
             ref, message = pos[0], pos[1]
 
         res = self._queries().note(ref, message, cwd=rel_cwd)
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
+        if json_mode or toon_mode:
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(res, json_mode=json_mode, toon_mode=toon_mode)
+            )
         return RpcResponseFrame(exit_code=0, stdout=format_note_text(res))
 
-    def _handle_log(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_log(
+        self, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         dead_ends = False
         show_all = False
         limit: int | None = None
@@ -1472,6 +1621,9 @@ class PFCliDispatcher:
                 if flag == "--json":
                     json_mode = True
                     i += 1
+                elif flag == "--toon":
+                    toon_mode = True
+                    i += 1
                 elif flag == "--dead-ends":
                     dead_ends = True
                     i += 1
@@ -1479,7 +1631,7 @@ class PFCliDispatcher:
                     show_all = True
                     i += 1
                 elif flag == "--limit":
-                    val, i, err = _consume_value(rest, i, flag, "log", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "log", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
@@ -1488,15 +1640,27 @@ class PFCliDispatcher:
                         if limit <= 0:
                             raise ValueError
                     except ValueError:
-                        return _subcmd_usage("log", f"--limit must be a positive integer (got {val!r})", json_mode=json_mode)
+                        return _subcmd_usage(
+                            "log",
+                            f"--limit must be a positive integer (got {val!r})",
+                            json_mode=json_mode,
+                            toon_mode=toon_mode,
+                        )
                 else:
-                    return _subcmd_usage("log", f"unknown flag {flag!r} for `log`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "log", f"unknown flag {flag!r} for `log`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 pos.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("log", "cannot combine --json and --toon", json_mode=True)
+
         if len(pos) > 1:
-            return _subcmd_usage("log", "log accepts at most one <path>[@vN] argument", json_mode=json_mode)
+            return _subcmd_usage(
+                "log", "log accepts at most one <path>[@vN] argument", json_mode=json_mode, toon_mode=toon_mode
+            )
 
         if not pos or _resolves_to_workspace_root(
             pos[0], rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -1506,8 +1670,11 @@ class PFCliDispatcher:
                 show_all=show_all,
                 limit=TRUNK_LOG_DEFAULT_LIMIT if limit is None else limit,
             )
-            if json_mode:
-                return RpcResponseFrame(exit_code=0, stdout=json.dumps(trunk_res.to_dict(), ensure_ascii=False) + "\n")
+            if json_mode or toon_mode:
+                return RpcResponseFrame(
+                    exit_code=0,
+                    stdout=_format_structured(trunk_res.to_dict(), json_mode=json_mode, toon_mode=toon_mode),
+                )
             return RpcResponseFrame(exit_code=0, stdout=format_trunk_log_text(trunk_res))
 
         res = self._queries().log(
@@ -1517,8 +1684,10 @@ class PFCliDispatcher:
             limit=LOG_DEFAULT_LIMIT if limit is None else limit,
             cwd=rel_cwd,
         )
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
+        if json_mode or toon_mode:
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(res.to_dict(), json_mode=json_mode, toon_mode=toon_mode)
+            )
         return RpcResponseFrame(exit_code=0, stdout=format_log_text(res))
 
     def _handle_show(
@@ -1527,6 +1696,7 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         pos: list[str] = []
@@ -1541,11 +1711,24 @@ class PFCliDispatcher:
                 if tok == "--json":
                     json_mode = True
                     continue
-                return _subcmd_usage("show", f"unknown flag {tok!r} for `show`", json_mode=json_mode)
+                if tok == "--toon":
+                    toon_mode = True
+                    continue
+                return _subcmd_usage(
+                    "show", f"unknown flag {tok!r} for `show`", json_mode=json_mode, toon_mode=toon_mode
+                )
             pos.append(tok)
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("show", "cannot combine --json and --toon", json_mode=True)
+
         if len(pos) != 1:
-            return _subcmd_usage("show", "show requires exactly one handle (<dN>, <aN>, or <path>[@vN])", json_mode=json_mode)
+            return _subcmd_usage(
+                "show",
+                "show requires exactly one handle (<dN>, <aN>, or <path>[@vN])",
+                json_mode=json_mode,
+                toon_mode=toon_mode,
+            )
 
         active_trace = (
             self.runner.resolve_active_trace(attempt_id)
@@ -1558,9 +1741,12 @@ class PFCliDispatcher:
             active_trace=active_trace,
             attempt_id=attempt_id,
         )
-        if json_mode:
+        if json_mode or toon_mode:
             data = payload.to_dict() if hasattr(payload, "to_dict") else payload
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps({"kind": kind, **data}, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=0,
+                stdout=_format_structured({"kind": kind, **data}, json_mode=json_mode, toon_mode=toon_mode),
+            )
         if kind == "pending":
             return RpcResponseFrame(exit_code=0, stdout=to_toon(payload))
         if kind == "dead_end":
@@ -1570,23 +1756,31 @@ class PFCliDispatcher:
         return RpcResponseFrame(exit_code=0, stdout=format_show_version_text(payload))
 
     def _handle_checkpoint(
-        self, cmd: str, rest: list[str], json_mode: bool, request_id: str | None
+        self,
+        cmd: str,
+        rest: list[str],
+        json_mode: bool,
+        request_id: str | None,
+        *,
+        toon_mode: bool = False,
     ) -> RpcResponseFrame:
         manual = cmd == "checkpoint"
         if not (self.features.manual or (not manual and self.features.read)):
-            return self._unknown_command_error(cmd, json_mode=json_mode)
+            return self._unknown_command_error(cmd, json_mode=json_mode, toon_mode=toon_mode)
         options = {}
         args = iter(rest)
         allowed = {"-m"} if manual else {"--event", "--limit", "--cursor", "--fields"}
         for token in args:
             if token == "--json":
                 continue
+            if token == "--toon":
+                continue
             if token in ("-h", "--help"):
                 return RpcResponseFrame(exit_code=0, stdout=self._help(cmd))
             key, sep, value = token.partition("=")
             value = value if sep else next(args, "")
             if key not in allowed or key in options or not value or len(value.encode()) > 1024:
-                return _subcmd_usage(cmd, f"invalid option {key!r}", json_mode=json_mode)
+                return _subcmd_usage(cmd, f"invalid option {key!r}", json_mode=json_mode, toon_mode=toon_mode)
             options[key] = value
         q = self._trees()
         if manual:
@@ -1601,17 +1795,22 @@ class PFCliDispatcher:
                 or not all(v.isascii() and v.isdigit() and len(v) <= 18 for v in (limit, cursor))
                 or not 1 <= int(limit) <= 100
             ):
-                return _usage_hint("invalid list options", "pf checkpoints --help", json_mode=json_mode)
+                return _usage_hint(
+                    "invalid list options", "pf checkpoints --help", json_mode=json_mode, toon_mode=toon_mode
+                )
             data = q.listing(event, int(limit), int(cursor), fields)
         return RpcResponseFrame(
             exit_code=0, stdout=json.dumps(data, ensure_ascii=False) + "\n" if json_mode else to_toon(data)
         )
 
-    def _handle_history(self, cmd: str, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_history(
+        self, cmd: str, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         pos: list[str] = []
         flags: set[str] = set()
         pubs: dict[str, int | str] = {}
         seen_json = False
+        seen_toon = False
         args = iter(rest)
         for tok in args:
             if tok == "--":
@@ -1621,8 +1820,13 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=self._help(cmd))
             if tok == "--json":
                 if seen_json:
-                    return _subcmd_usage(cmd, "duplicate --json", json_mode=json_mode)
+                    return _subcmd_usage(cmd, "duplicate --json", json_mode=json_mode, toon_mode=toon_mode)
                 seen_json = True
+                continue
+            if tok == "--toon":
+                if seen_toon:
+                    return _subcmd_usage(cmd, "duplicate --toon", json_mode=json_mode, toon_mode=toon_mode)
+                seen_toon = True
                 continue
             key, sep, value = tok.partition("=")
             if key in ({"--at"} if cmd == "cat" else {"--from", "--to"}):
@@ -1635,25 +1839,39 @@ class PFCliDispatcher:
                     expected = "one positive publication number"
                     if self.features.read or self.features.manual:
                         expected += " or checkpoint reference"
-                    return _subcmd_usage(cmd, f"{key} requires {expected}", json_mode=json_mode)
+                    return _subcmd_usage(
+                        cmd, f"{key} requires {expected}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 pubs[key] = ref
             elif cmd == "diff" and tok in ("--stat", "--name-only"):
                 if flags:
-                    return _subcmd_usage(cmd, "choose one of --stat or --name-only", json_mode=json_mode)
+                    return _subcmd_usage(
+                        cmd, "choose one of --stat or --name-only", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 flags.add(tok)
             elif tok.startswith("-"):
-                return _subcmd_usage(cmd, f"unknown flag {tok!r} for `{cmd}`", json_mode=json_mode)
+                return _subcmd_usage(
+                    cmd, f"unknown flag {tok!r} for `{cmd}`", json_mode=json_mode, toon_mode=toon_mode
+                )
             else:
                 pos.append(tok)
 
+        structured = json_mode or toon_mode
         q = self._queries()
         if cmd == "cat":
             if len(pos) != 1:
-                return _subcmd_usage("cat", "cat requires exactly one <path>[@vN] argument", json_mode=json_mode)
+                return _subcmd_usage(
+                    "cat",
+                    "cat requires exactly one <path>[@vN] argument",
+                    json_mode=json_mode,
+                    toon_mode=toon_mode,
+                )
             at = pubs.get("--at")
             if isinstance(at, str):
                 if "@" in pos[0] and parse_file_ref(pos[0], cwd=rel_cwd)[1] is not None:
-                    return _subcmd_usage(cmd, "Cannot combine file version and tree", json_mode=json_mode)
+                    return _subcmd_usage(
+                        cmd, "Cannot combine file version and tree", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 handle, data = self._trees().cat(at, pos[0], rel_cwd)
                 state = "readable" if data else "empty"
             else:
@@ -1661,7 +1879,7 @@ class PFCliDispatcher:
                 data = content.require_bytes(handle)
                 state = content.state
             raw = RpcResponseFrame.from_raw_bytes(exit_code=0, stdout=data)
-            if not json_mode:
+            if not structured:
                 return raw
             result = dict(
                 ref=pos[0],
@@ -1676,23 +1894,31 @@ class PFCliDispatcher:
                 result["content"] = raw.stdout
             else:
                 result["content_b64"] = raw.stdout_b64
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(result, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(result, json_mode=json_mode, toon_mode=toon_mode)
+            )
 
         stat_only = bool(flags)
         names = "--name-only" in flags
         if pubs:
             if len(pubs) != 2:
-                return _subcmd_usage("diff", "Use both --from PUB and --to PUB", json_mode=json_mode)
+                return _subcmd_usage(
+                    "diff", "Use both --from PUB and --to PUB", json_mode=json_mode, toon_mode=toon_mode
+                )
             if any(isinstance(ref, str) for ref in pubs.values()):
                 result = self._trees().diff(pubs["--from"], pubs["--to"], pos, rel_cwd, stat_only)
                 if names:
                     result["paths"] = [item["path"] for item in result["items"]]
-                rendered = json.dumps(result, ensure_ascii=False) + "\n" if json_mode else render_diff(result, names)
-                scope_notice = render_diff_scope(result) if names and not json_mode else ""
+                rendered = (
+                    _format_structured(result, json_mode=json_mode, toon_mode=toon_mode)
+                    if structured
+                    else render_diff(result, names)
+                )
+                scope_notice = render_diff_scope(result) if names and not structured else ""
                 return RpcResponseFrame(exit_code=0, stdout=rendered, stderr=scope_notice)
             result = q.diff_publications(pubs["--from"], pubs["--to"], pos, cwd=rel_cwd, stat_only=stat_only)
             changes = [item for item in result["items"] if item["action"] != "unchanged"]
-            if not result["complete"] and not json_mode:
+            if not result["complete"] and not structured:
                 raise HistoryError("incomplete", "Unknown comparison input", "Use --json for per-path states.")
             rendered = (
                 "\n".join(
@@ -1705,11 +1931,15 @@ class PFCliDispatcher:
         elif len(pos) == 2 and any(parse_file_ref(r, cwd=rel_cwd)[1] is not None for r in pos):
             result = q.diff_versions(*pos, stat_only=stat_only, cwd=rel_cwd)
             if names:
-                return _subcmd_usage(cmd, "--name-only requires drafts or publications", json_mode=json_mode)
+                return _subcmd_usage(
+                    cmd, "--name-only requires drafts or publications", json_mode=json_mode, toon_mode=toon_mode
+                )
             rendered = format_diff_versions_text(result, stat_only=stat_only)
         else:
             if any(parse_file_ref(r, cwd=rel_cwd)[1] is not None for r in pos if r not in (".", "/", "..", "./")):
-                return _subcmd_usage(cmd, "Compare exactly two file references", json_mode=json_mode)
+                return _subcmd_usage(
+                    cmd, "Compare exactly two file references", json_mode=json_mode, toon_mode=toon_mode
+                )
             scope_paths = _normalize_workspace_scope_paths(
                 [r.removeprefix("literal:") for r in pos], rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
             )
@@ -1720,8 +1950,8 @@ class PFCliDispatcher:
             paths = [item["path"] for item in changes]
             result["paths"] = paths
             rendered = "".join(path + "\n" for path in paths)
-        if json_mode:
-            rendered = json.dumps(result, ensure_ascii=False) + "\n"
+        if structured:
+            rendered = _format_structured(result, json_mode=json_mode, toon_mode=toon_mode)
         return RpcResponseFrame(exit_code=0 if result.get("complete", True) else 1, stdout=rendered)
 
     def _handle_impact(
@@ -1730,8 +1960,10 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
+        show_all = False
         paths: list[str] = []
         end_opts = False
         for tok in rest:
@@ -1743,9 +1975,20 @@ class PFCliDispatcher:
             if not end_opts and tok == "--json":
                 json_mode = True
                 continue
+            if not end_opts and tok == "--toon":
+                toon_mode = True
+                continue
+            if not end_opts and tok == "--all":
+                show_all = True
+                continue
             if not end_opts and tok.startswith("-"):
-                return _subcmd_usage("impact", f"unknown flag {tok!r} for `impact`", json_mode=json_mode)
+                return _subcmd_usage(
+                    "impact", f"unknown flag {tok!r} for `impact`", json_mode=json_mode, toon_mode=toon_mode
+                )
             paths.append(tok)
+
+        if json_mode and toon_mode:
+            return _subcmd_usage("impact", "cannot combine --json and --toon", json_mode=True)
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -1763,9 +2006,12 @@ class PFCliDispatcher:
             target_specs=impact_specs,
             channel="explicit_query",
         )
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_impact_text(report))
+        if json_mode or toon_mode:
+            return RpcResponseFrame(
+                exit_code=0,
+                stdout=_format_structured(report.to_dict(), json_mode=json_mode, toon_mode=toon_mode),
+            )
+        return RpcResponseFrame(exit_code=0, stdout=format_impact_text(report, show_all=show_all))
 
     def _handle_check(
         self,
@@ -1773,8 +2019,10 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
+        show_all = False
         paths: list[str] = []
         end_opts = False
         for tok in rest:
@@ -1786,9 +2034,20 @@ class PFCliDispatcher:
             if not end_opts and tok == "--json":
                 json_mode = True
                 continue
+            if not end_opts and tok == "--toon":
+                toon_mode = True
+                continue
+            if not end_opts and tok == "--all":
+                show_all = True
+                continue
             if not end_opts and tok.startswith("-"):
-                return _subcmd_usage("check", f"unknown flag {tok!r} for `check`", json_mode=json_mode)
+                return _subcmd_usage(
+                    "check", f"unknown flag {tok!r} for `check`", json_mode=json_mode, toon_mode=toon_mode
+                )
             paths.append(tok)
+
+        if json_mode and toon_mode:
+            return _subcmd_usage("check", "cannot combine --json and --toon", json_mode=True)
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -1807,12 +2066,15 @@ class PFCliDispatcher:
             channel="explicit_query",
         )
         policy_warning = self._policy_warning()
-        if json_mode:
+        if json_mode or toon_mode:
             payload = report.to_dict()
             if policy_warning is not None:
                 payload["policy_warning"] = policy_warning
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
-        out = format_check_text(report)
+            return RpcResponseFrame(
+                exit_code=0,
+                stdout=_format_structured(payload, json_mode=json_mode, toon_mode=toon_mode),
+            )
+        out = format_check_text(report, show_all=show_all)
         if policy_warning is not None:
             out = _with_policy_warning_line(out, policy_warning)
         return RpcResponseFrame(exit_code=0, stdout=out)
@@ -1823,6 +2085,7 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         stdin_bytes: bytes | None,
         cancel_event: threading.Event | None,
     ) -> RpcResponseFrame:
@@ -1845,24 +2108,27 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=self._help("run"))
             option = tok.partition("=")[0]
             if option in seen_options:
-                return _subcmd_usage("run", f"duplicate {option}", json_mode=json_mode)
+                return _subcmd_usage("run", f"duplicate {option}", json_mode=json_mode, toon_mode=toon_mode)
             seen_options.add(option)
             if tok == "--json":
                 json_mode = True
+                i += 1
+            elif tok == "--toon":
+                toon_mode = True
                 i += 1
             elif tok == "--check":
                 explicit_check = True
                 i += 1
             elif tok in ("--at-base", "--at") or tok.startswith("--at="):
                 if at_base:
-                    return _subcmd_usage("run", "choose one tree reference", json_mode=json_mode)
+                    return _subcmd_usage("run", "choose one tree reference", json_mode=json_mode, toon_mode=toon_mode)
                 i += 1
                 if tok == "--at-base":
                     at_base = True
                     continue
                 if tok == "--at":
                     if i == len(rest):
-                        return _subcmd_usage("run", "--at requires a value", json_mode=json_mode)
+                        return _subcmd_usage("run", "--at requires a value", json_mode=json_mode, toon_mode=toon_mode)
                     raw_pub = rest[i]
                     i += 1
                 else:
@@ -1872,11 +2138,13 @@ class PFCliDispatcher:
                     if isinstance(publication, str) and (at_base or not (self.features.read and self.features.execute)):
                         raise ValueError
                 except ValueError:
-                    return _subcmd_usage("run", f"invalid --at reference: {raw_pub!r}", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "run", f"invalid --at reference: {raw_pub!r}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 at_base = True
             elif tok == "--cwd":
                 if i + 1 >= len(rest):
-                    return _subcmd_usage("run", "--cwd requires a value", json_mode=json_mode)
+                    return _subcmd_usage("run", "--cwd requires a value", json_mode=json_mode, toon_mode=toon_mode)
                 run_cwd = _relative_cwd(rest[i + 1])
                 i += 2
             elif tok.startswith("--cwd="):
@@ -1884,29 +2152,41 @@ class PFCliDispatcher:
                 i += 1
             elif tok == "--timeout":
                 if i + 1 >= len(rest):
-                    return _subcmd_usage("run", "--timeout requires a value", json_mode=json_mode)
+                    return _subcmd_usage("run", "--timeout requires a value", json_mode=json_mode, toon_mode=toon_mode)
                 try:
                     timeout = float(rest[i + 1])
                 except ValueError:
-                    return _subcmd_usage("run", f"invalid --timeout value: {rest[i + 1]!r}", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "run", f"invalid --timeout value: {rest[i + 1]!r}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 i += 2
             elif tok.startswith("--timeout="):
                 raw_t = tok.split("=", 1)[1]
                 try:
                     timeout = float(raw_t)
                 except ValueError:
-                    return _subcmd_usage("run", f"invalid --timeout value: {raw_t!r}", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "run", f"invalid --timeout value: {raw_t!r}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 i += 1
             else:
-                return _subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=json_mode)
+                eff_json = json_mode or _has_json_flag_before_dd(rest[i + 1 :])
+                eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(rest[i + 1 :]))
+                return _subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=eff_json, toon_mode=eff_toon)
+
+        if json_mode and toon_mode:
+            return _subcmd_usage("run", "cannot combine --json and --toon", json_mode=True)
 
         if at_base and explicit_check:
-            return _subcmd_usage("run", "cannot combine --check with --at-base or --at", json_mode=json_mode)
+            return _subcmd_usage(
+                "run", "cannot combine --check with --at-base or --at", json_mode=json_mode, toon_mode=toon_mode
+            )
 
         cmd_argv = rest[i:]
         if not cmd_argv:
-            return _subcmd_usage("run", "missing command to execute", json_mode=json_mode)
+            return _subcmd_usage("run", "missing command to execute", json_mode=json_mode, toon_mode=toon_mode)
 
+        structured = json_mode or toon_mode
         if isinstance(publication, str):
             try:
                 ref, res = self.runner.run_at_checkpoint(
@@ -1922,7 +2202,7 @@ class PFCliDispatcher:
                 raise
             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 raise checkpoint_error("isolation_failed") from exc
-            if json_mode:
+            if structured:
                 data = dict(
                     ref=ref,
                     exit_code=res.returncode,
@@ -1933,7 +2213,9 @@ class PFCliDispatcher:
                     stderr=res.stderr.decode("utf-8", "replace"),
                 )
                 return RpcResponseFrame(
-                    exit_code=res.returncode, stdout=json.dumps(data) + "\n", cancelled=res.cancelled
+                    exit_code=res.returncode,
+                    stdout=_format_structured(data, json_mode=json_mode, toon_mode=toon_mode),
+                    cancelled=res.cancelled,
                 )
             return RpcResponseFrame.from_raw_bytes(
                 exit_code=res.returncode, stdout=res.stdout, stderr=res.stderr, cancelled=res.cancelled
@@ -1948,10 +2230,10 @@ class PFCliDispatcher:
                     stdin_bytes=stdin_bytes,
                     cancel_event=cancel_event,
                 )
-                if json_mode:
+                if structured:
                     return RpcResponseFrame(
                         exit_code=res.returncode,
-                        stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
+                        stdout=_format_structured(res.to_dict(), json_mode=json_mode, toon_mode=toon_mode),
                         cancelled=res.cancelled,
                     )
                 stdout = res.stdout
@@ -1976,10 +2258,10 @@ class PFCliDispatcher:
                 cancel_event=cancel_event,
                 explicit_check=explicit_check,
             )
-            if json_mode:
+            if structured:
                 return RpcResponseFrame(
                     exit_code=res.returncode,
-                    stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
+                    stdout=_format_structured(res.to_dict(), json_mode=json_mode, toon_mode=toon_mode),
                     cancelled=res.cancelled,
                 )
             return RpcResponseFrame(
@@ -1996,5 +2278,5 @@ class PFCliDispatcher:
             )
             return RpcResponseFrame(
                 exit_code=1,
-                stdout=format_cli_error(str(exc), hint=hint, json_mode=json_mode),
+                stdout=format_cli_error(str(exc), hint=hint, json_mode=json_mode, toon_mode=toon_mode),
             )

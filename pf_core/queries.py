@@ -99,7 +99,7 @@ LOG_DEFAULT_LIMIT = 5
 TRUNK_LOG_DEFAULT_LIMIT = 10
 FILE_NOTE_SHORT_LIMIT = 240
 DEFAULT_MAX_CONTEXT_LINES = 8
-DEFAULT_MAX_CONTEXT_CHARS = 800
+DEFAULT_MAX_CONTEXT_CHARS = 600
 DEFAULT_IN_FLIGHT_MAX_IDLE_SEC = 1800
 
 _DEAD_END_HANDLE_RE = re.compile(r"^d[1-9][0-9]*$")
@@ -240,9 +240,18 @@ def _cap_pf_context_indices(
             used = cand_chars
         else:
             if not kept:
-                clipped = ln[: max_chars - 3] + "..." if len(ln) > max_chars >= 4 else ln[:max_chars]
-                kept_indices.append(orig_idx)
-                kept.append(clipped)
+                omitted = len(cleaned) - 1
+                more_footer = f"(+{omitted} more PF notice(s); run `pf status`)" if omitted > 0 else ""
+                if more_footer and max_chars >= len(more_footer) + 25:
+                    line_cap = max_chars - 1 - len(more_footer)
+                    clipped = ln[: line_cap - 3] + "..." if len(ln) > line_cap >= 4 else ln[:line_cap]
+                    kept_indices.append(orig_idx)
+                    kept.append(clipped)
+                    kept.append(more_footer)
+                else:
+                    clipped = ln[: max_chars - 3] + "..." if len(ln) > max_chars >= 4 else ln[:max_chars]
+                    kept_indices.append(orig_idx)
+                    kept.append(clipped)
             elif remaining >= 0:
                 omitted = len(cleaned) - len(kept)
                 kept.append(f"(+{omitted} more PF notice(s); run `pf status`)")
