@@ -3426,9 +3426,12 @@ def run_fork_arm(
                     at_base_runner=at_base_runner,
                     allow_other_snapshots=effective_allow_other,
                 )
-                dispatcher = _LockedDispatcher(
-                    PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb)
+                pf_cli_docker = PFCliDispatcher(
+                    rpc_runner,
+                    on_policy_published=_reload_policy_cb,
+                    managed_delivery=True,
                 )
+                dispatcher = _LockedDispatcher(pf_cli_docker)
                 pf_rpc_server.register_session(session_id, dispatcher)
 
                 def _pf_snap() -> str:
@@ -3458,6 +3461,9 @@ def run_fork_arm(
                     allowed_bind_mounts=tuple(m.target for m in ac_mounts),
                 )
                 workspace: Any = PFAnnotatedToolWorkspace(base_ws, tool_store, session_id, effective_workdir)
+                attach_cli = getattr(workspace, "attach_cli_dispatcher", None)
+                if callable(attach_cli):
+                    attach_cli(pf_cli_docker)
                 snapshot_cb = _pf_snap
             else:
                 # Host-local PF arm with real libfuse3 mount + real PFRpcServer + C11 `pf`, `pf-fsop`, `pf-trace`.
@@ -3480,9 +3486,12 @@ def run_fork_arm(
                     trace_bin=str(bin_dir / "pf-trace"),
                     trace_dir=trace_dir,
                 )
-                dispatcher = _LockedDispatcher(
-                    PFCliDispatcher(rpc_runner, on_policy_published=_reload_policy_cb)
+                pf_cli_local = PFCliDispatcher(
+                    rpc_runner,
+                    on_policy_published=_reload_policy_cb,
+                    managed_delivery=True,
                 )
+                dispatcher = _LockedDispatcher(pf_cli_local)
                 pf_rpc_server.register_session(session_id, dispatcher)
 
                 def _pf_snap_local() -> str:
@@ -3515,6 +3524,9 @@ def run_fork_arm(
                     extra_env=local_env,
                 )
                 workspace = PFAnnotatedToolWorkspace(base_ws, tool_store, session_id, str(mountpoint))
+                attach_cli = getattr(workspace, "attach_cli_dispatcher", None)
+                if callable(attach_cli):
+                    attach_cli(pf_cli_local)
                 snapshot_cb = _pf_snap_local
 
             start_digest = compute_workspace_digest(mountpoint)

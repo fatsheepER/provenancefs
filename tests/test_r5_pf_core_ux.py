@@ -698,15 +698,23 @@ def test_pf_sync_and_publish_append_nonblocking_stale_artifacts(tmp_path: Path) 
         assert pub_data["state"] == "published"
         assert len(pub_data["stale_artifacts"]) == 4
 
-        # Also check text output of `pf publish` appends STALE ARTIFACTS at the end.
+        # Unrelated publish text MUST NOT re-emit already-notified unchanged STALE ARTIFACTS.
         _write_via_view(v2, "submission/extra.py", "E = 3\n")
-        r_pub_txt = disp_w2.dispatch(["publish", "submission/extra.py", "-m", "update extra again"])
+        r_pub_unrel = disp_w2.dispatch(["publish", "submission/extra.py", "-m", "update extra again"])
+        assert r_pub_unrel.exit_code == 0
+        assert "published: #" in r_pub_unrel.stdout
+        assert "STALE ARTIFACTS" not in r_pub_unrel.stdout
+
+        # New drift on submission/core.py published in text mode DOES append STALE ARTIFACTS at the end.
+        _write_via_view(v2, "submission/core.py", "K = 2.5\n")
+        r_pub_txt = disp_w2.dispatch(["publish", "submission/core.py", "-m", "update core"])
         assert r_pub_txt.exit_code == 0
         assert "published: #" in r_pub_txt.stdout
         assert "STALE ARTIFACTS (4):" in r_pub_txt.stdout
         assert r_pub_txt.stdout.index("CHANGES:") < r_pub_txt.stdout.index("STALE ARTIFACTS (4):")
 
         # Check `pf sync --json` includes `"stale_artifacts"` when pulling.
+        assert sync(store, "w1", boundary=v1).state == "synced"
         _write_via_view(v1, "submission/core.py", "K = 3\n")
         assert publish(store, "w1", "bump K to 3", ["submission/core.py"]).state == "published"
         r_sync_json = disp_w2.dispatch(["sync", "--json"])
@@ -714,5 +722,6 @@ def test_pf_sync_and_publish_append_nonblocking_stale_artifacts(tmp_path: Path) 
         sync_data = json.loads(r_sync_json.stdout)
         assert sync_data["state"] == "synced"
         assert len(sync_data["stale_artifacts"]) == 4
+        assert len(sync_data["new_stale_artifacts"]) == 4
     finally:
         store.close()

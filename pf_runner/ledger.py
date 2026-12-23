@@ -2070,6 +2070,15 @@ def collect_pf_side_channel_evidence(
         "passive_notice_anchors": [],
         "stale_notice_events_total": 0,
         "stale_notice_events": [],
+        "notice_accounting": {
+            "delivered": 0,
+            "generated_undelivered": 0,
+            "generated": 0,
+            "selected_for_request": 0,
+            "unknown": 0,
+            "suppressed_dedup": 0,
+            "ignored_not_eligible": 0,
+        },
         "dead_ends": {"total": 0, "with_note": 0, "records": []},
         "sync_events": {"total": 0, "synced": 0, "noop": 0, "conflict": 0},
         "conflict_events": {"total": 0, "by_op": {"sync": 0, "publish": 0}},
@@ -2126,16 +2135,37 @@ def collect_pf_side_channel_evidence(
         sel_lid = "logical_id" if "logical_id" in nd_cols else "NULL AS logical_id"
         sel_cid = "call_id" if "call_id" in nd_cols else "NULL AS call_id"
         sel_sha = "notice_sha256" if "notice_sha256" in nd_cols else "NULL AS notice_sha256"
+        sel_eid = "event_id" if "event_id" in nd_cols else "NULL AS event_id"
+        sel_ds = "delivery_state" if "delivery_state" in nd_cols else "NULL AS delivery_state"
+        sel_dns = "delivered_at_ns" if "delivered_at_ns" in nd_cols else "NULL AS delivered_at_ns"
         anchors: list[dict[str, Any]] = []
         for nr in store_conn.execute(
-            f"SELECT session, kind, target_key, delivered_at, {sel_lid}, {sel_cid}, {sel_sha} "
+            f"SELECT session, kind, target_key, delivered_at, {sel_lid}, {sel_cid}, {sel_sha}, "
+            f"{sel_eid}, {sel_ds}, {sel_dns} "
             "FROM pf_notice_deliveries ORDER BY delivered_at ASC, session ASC, kind ASC, target_key ASC"
         ).fetchall():
             sess = str(nr["session"])
             wid = session_to_worker.get(sess, sess)
             kind = str(nr["kind"])
-            if kind in out["passive_notices_by_kind"]:
+            raw_ds = str(nr["delivery_state"]) if nr["delivery_state"] else None
+            eff_ds = raw_ds if raw_ds is not None else "unknown"
+            # Legacy pre-R4 rows (delivery_state IS NULL) were only written after confirmation
+            # or standalone emission; count delivered + legacy rows in passive_notices_by_kind
+            # while tracking confirmed vs unknown separately in notice_accounting.
+            if kind in out["passive_notices_by_kind"] and (raw_ds is None or raw_ds == "delivered"):
                 out["passive_notices_by_kind"][kind] += 1
+            acct = out["notice_accounting"]
+            if raw_ds == "delivered":
+                acct["delivered"] += 1
+            elif raw_ds == "generated":
+                acct["generated_undelivered"] += 1
+                acct["generated"] += 1
+            elif raw_ds == "selected_for_request":
+                acct["generated_undelivered"] += 1
+                acct["selected_for_request"] += 1
+            else:
+                acct["generated_undelivered"] += 1
+                acct["unknown"] += 1
             lid = str(nr["logical_id"]) if nr["logical_id"] else None
             cid = str(nr["call_id"]) if nr["call_id"] else None
             sha = str(nr["notice_sha256"]) if nr["notice_sha256"] else None
@@ -2160,33 +2190,84 @@ def collect_pf_side_channel_evidence(
                     "logical_id": lid,
                     "call_id": cid,
                     "notice_sha256": sha,
+                    "event_id": str(nr["event_id"]) if nr["event_id"] else None,
+                    "delivery_state": eff_ds,
+                    "delivered_at_ns": int(nr["delivered_at_ns"]) if nr["delivered_at_ns"] is not None else None,
                     "receipt_matched": matched,
                 }
             )
         out["passive_notice_anchors"] = anchors
 
     if _has_table(store_conn, "pf_stale_notice_events"):
+        st_cols = _table_columns(store_conn, "pf_stale_notice_events")
+        sel_eid = "event_id" if "event_id" in st_cols else "NULL AS event_id"
+        sel_ds = "delivery_state" if "delivery_state" in st_cols else "NULL AS delivery_state"
+        sel_fp = "target_fingerprint" if "target_fingerprint" in st_cols else "NULL AS target_fingerprint"
+        sel_dns = "delivered_at_ns" if "delivered_at_ns" in st_cols else "NULL AS delivered_at_ns"
+        sel_ch = "channel" if "channel" in st_cols else "NULL AS channel"
+        sel_sup = "suppressed_count" if "suppressed_count" in st_cols else "NULL AS suppressed_count"
+        sel_ign = "ignored_count" if "ignored_count" in st_cols else "NULL AS ignored_count"
+        sel_lid = "logical_id" if "logical_id" in st_cols else "NULL AS logical_id"
+        sel_cid = "call_id" if "call_id" in st_cols else "NULL AS call_id"
         st_rows = store_conn.execute(
-            """
-            SELECT id, session_id, cmd, attempt_id, stale_artifacts_count, stale_tests_count, created_at
+            f"""
+            SELECT id, session_id, cmd, attempt_id, stale_artifacts_count, stale_tests_count, created_at,
+                   {sel_eid}, {sel_ds}, {sel_fp}, {sel_dns}, {sel_ch}, {sel_sup}, {sel_ign}, {sel_lid}, {sel_cid}
             FROM pf_stale_notice_events
             ORDER BY id ASC
             """
         ).fetchall()
-        out["stale_notice_events_total"] = len(st_rows)
-        out["stale_notice_events"] = [
-            {
-                "id": int(r["id"]),
-                "session_id": str(r["session_id"]),
-                "worker_id": session_to_worker.get(str(r["session_id"]), str(r["session_id"])),
-                "cmd": str(r["cmd"]),
-                "attempt_id": str(r["attempt_id"]) if r["attempt_id"] else None,
-                "stale_artifacts_count": int(r["stale_artifacts_count"]),
-                "stale_tests_count": int(r["stale_tests_count"]),
-                "created_at": float(r["created_at"]),
-            }
-            for r in st_rows
-        ]
+        acct = out["notice_accounting"]
+        emitted_events: list[dict[str, Any]] = []
+        for r in st_rows:
+            raw_ds = str(r["delivery_state"]) if r["delivery_state"] else None
+            eff_ds = raw_ds if raw_ds is not None else "unknown"
+            sup_cnt = int(r["suppressed_count"] or 0)
+            ign_cnt = int(r["ignored_count"] or 0)
+            if sup_cnt > 0:
+                acct["suppressed_dedup"] += sup_cnt
+            elif raw_ds == "suppressed_dedup":
+                acct["suppressed_dedup"] += 1
+            if ign_cnt > 0:
+                acct["ignored_not_eligible"] += ign_cnt
+            elif raw_ds == "ignored_not_eligible":
+                acct["ignored_not_eligible"] += 1
+
+            if raw_ds == "delivered":
+                acct["delivered"] += 1
+            elif raw_ds == "generated":
+                acct["generated_undelivered"] += 1
+                acct["generated"] += 1
+            elif raw_ds == "selected_for_request":
+                acct["generated_undelivered"] += 1
+                acct["selected_for_request"] += 1
+            elif raw_ds not in ("suppressed_dedup", "ignored_not_eligible"):
+                acct["generated_undelivered"] += 1
+                acct["unknown"] += 1
+
+            emitted_events.append(
+                {
+                    "id": int(r["id"]),
+                    "session_id": str(r["session_id"]),
+                    "worker_id": session_to_worker.get(str(r["session_id"]), str(r["session_id"])),
+                    "cmd": str(r["cmd"]),
+                    "attempt_id": str(r["attempt_id"]) if r["attempt_id"] else None,
+                    "stale_artifacts_count": int(r["stale_artifacts_count"]),
+                    "stale_tests_count": int(r["stale_tests_count"]),
+                    "created_at": float(r["created_at"]),
+                    "event_id": str(r["event_id"]) if r["event_id"] else None,
+                    "delivery_state": eff_ds,
+                    "target_fingerprint": str(r["target_fingerprint"]) if r["target_fingerprint"] else None,
+                    "delivered_at_ns": int(r["delivered_at_ns"]) if r["delivered_at_ns"] is not None else None,
+                    "channel": str(r["channel"]) if r["channel"] else None,
+                    "suppressed_count": sup_cnt,
+                    "ignored_count": ign_cnt,
+                    "logical_id": str(r["logical_id"]) if r["logical_id"] else None,
+                    "call_id": str(r["call_id"]) if r["call_id"] else None,
+                }
+            )
+        out["stale_notice_events_total"] = len(emitted_events)
+        out["stale_notice_events"] = emitted_events
 
     if _has_table(store_conn, "pf_dead_ends"):
         de_rows = store_conn.execute(
@@ -2194,10 +2275,13 @@ def collect_pf_side_channel_evidence(
         ).fetchall()
         records = []
         with_note = 0
+        silent_discards = 0
         for r in de_rows:
             has_note = bool(str(r["note"] or "").strip())
             if has_note:
                 with_note += 1
+            else:
+                silent_discards += 1
             records.append(
                 {
                     "dead_end_id": str(r["dead_end_id"]),
@@ -2208,6 +2292,7 @@ def collect_pf_side_channel_evidence(
                     "created_at": str(r["created_at"]),
                 }
             )
+        out["notice_accounting"]["ignored_not_eligible"] += silent_discards
         out["dead_ends"] = {"total": len(records), "with_note": with_note, "records": records}
 
     if _has_table(store_conn, "pf_sync_events"):

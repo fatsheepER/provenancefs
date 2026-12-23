@@ -200,6 +200,9 @@ def test_previous_discard_is_acknowledged_only_on_success(tmp_path, history):
                 q.pending_notices = pending
                 return q.confirm_notices
 
+            def mark_notices_selected(self, pending, *, logical_id=None, attempt_id=None):
+                q.mark_notices_selected(pending, logical_id=logical_id, attempt_id=attempt_id)
+
             def set_call_context(self, **kwargs):
                 self.context = kwargs
 
@@ -210,10 +213,13 @@ def test_previous_discard_is_acknowledged_only_on_success(tmp_path, history):
                 return {"output": "cut", "truncated": True}
 
         sent = []
+        seen_eids: list[str] = []
 
         def delivered():
             return store.db.execute(
-                "select count(*) from pf_notice_deliveries where session=? and kind='dead_end'", (worker,)
+                "select count(*) from pf_notice_deliveries "
+                "where session=? and kind='dead_end' and delivery_state='delivered'",
+                (worker,),
             ).fetchone()[0]
 
         def send(p, s, body, obs):
@@ -222,6 +228,12 @@ def test_previous_discard_is_acknowledged_only_on_success(tmp_path, history):
             answer(obs)
             if len(sent) == 1:
                 return _tool_call_msg("inspect", "ignored")
+            row = store.db.execute(
+                "select event_id, delivery_state from pf_notice_deliveries where session=? and kind='dead_end'",
+                (worker,),
+            ).fetchone()
+            assert row is not None and row["event_id"] and row["delivery_state"] == "selected_for_request"
+            seen_eids.append(str(row["event_id"]))
             assert (
                 body.count("already covered by peer") == 1
                 and "a1950" not in body
@@ -240,6 +252,7 @@ def test_previous_discard_is_acknowledged_only_on_success(tmp_path, history):
             wait=lambda _: None,
         )
         assert len(sent) == 3 and delivered() == 1 and not q.on_file_touch("doc").text
+        assert len(seen_eids) == 2 and seen_eids[0] == seen_eids[1]
         with sqlite3.connect(tmp_path / worker / "session.sqlite3") as db:
             groups = json.loads(db.execute("select detail from events where kind='pf_context_received'").fetchone()[0])
             q.confirm_notices(groups["groups"])

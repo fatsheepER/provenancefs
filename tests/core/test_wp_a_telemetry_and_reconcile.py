@@ -168,28 +168,51 @@ def test_p4_status_all_records_only_tier_a_count_matching_publish_and_sync(tmp_p
         assert r_all.exit_code == 0
         assert "STALE ARTIFACTS (14):" in r_all.stdout
 
-        # 3) `pf publish` on unrelated file: records Tier A count = 2.
+        # 3) `pf publish` on unrelated file: unchanged stale artifacts are deduped (suppressed_dedup),
+        #    while mutating `src/app.py` (new drift) emits the 2 Tier A stale artifacts once.
         _write_via_view(v1, "src/note.txt", "note v2\n")
-        r_pub = cli1.dispatch_request(
+        r_pub_unrel = cli1.dispatch_request(
             RpcRequestFrame(argv=("publish", "src/note.txt", "-m", "update note"), cwd=".", attempt_id="a3")
         )
-        assert r_pub.exit_code == 0
+        assert r_pub_unrel.exit_code == 0
+        assert "STALE ARTIFACTS" not in r_pub_unrel.stdout
 
-        # 4) Peer publishes unrelated file -> `pf sync`: records Tier A count = 2.
+        _write_via_view(v1, "src/app.py", "VAL = 3\n")
+        r_pub_drift = cli1.dispatch_request(
+            RpcRequestFrame(argv=("publish", "src/app.py", "-m", "update app"), cwd=".", attempt_id="a3b")
+        )
+        assert r_pub_drift.exit_code == 0
+        assert "STALE ARTIFACTS (2):" in r_pub_drift.stdout
+
+        # 4) Peer publishes unrelated file -> `pf sync` suppresses unchanged risks;
+        #    peer publishes new `src/app.py` -> `pf sync` emits Tier A count = 2.
         _write_via_view(v2, "src/peer.txt", "peer v2\n")
         assert publish(store, "w2", "peer update", ["src/peer.txt"], boundary=v2).state == "published"
-        r_sync = cli1.dispatch_request(RpcRequestFrame(argv=("sync",), cwd=".", attempt_id="a4"))
-        assert r_sync.exit_code == 0
+        r_sync_unrel = cli1.dispatch_request(RpcRequestFrame(argv=("sync",), cwd=".", attempt_id="a4"))
+        assert r_sync_unrel.exit_code == 0
+        assert "STALE ARTIFACTS" not in r_sync_unrel.stdout
+
+        assert sync(store, "w2", boundary=v2).state == "synced"
+        _write_via_view(v2, "src/app.py", "VAL = 4\n")
+        assert publish(store, "w2", "peer app update", ["src/app.py"], boundary=v2).state == "published"
+        r_sync_drift = cli1.dispatch_request(RpcRequestFrame(argv=("sync",), cwd=".", attempt_id="a4b"))
+        assert r_sync_drift.exit_code == 0
+        assert "STALE ARTIFACTS (2):" in r_sync_drift.stdout
 
         rows = store.db.execute(
-            "SELECT cmd, attempt_id, stale_artifacts_count, stale_tests_count "
+            "SELECT cmd, attempt_id, stale_artifacts_count, stale_tests_count, delivery_state, suppressed_count "
             "FROM pf_stale_notice_events ORDER BY id ASC"
         ).fetchall()
-        assert [(r["cmd"], r["attempt_id"], int(r["stale_artifacts_count"]), int(r["stale_tests_count"])) for r in rows] == [
-            ("status", "a1", 2, 0),
-            ("status", "a2", 2, 0),
-            ("publish", "a3", 2, 0),
-            ("sync", "a4", 2, 0),
+        assert [
+            (r["cmd"], r["attempt_id"], int(r["stale_artifacts_count"]), int(r["stale_tests_count"]), r["delivery_state"])
+            for r in rows
+        ] == [
+            ("status", "a1", 2, 0, "generated"),
+            ("status", "a2", 2, 0, "generated"),
+            ("publish", "a3", 0, 0, "suppressed_dedup"),
+            ("publish", "a3b", 2, 0, "generated"),
+            ("sync", "a4", 0, 0, "suppressed_dedup"),
+            ("sync", "a4b", 2, 0, "generated"),
         ]
     finally:
         store.close()
@@ -252,7 +275,24 @@ def test_p4_status_all_zero_tier_a_with_many_tier_b_never_inflates_telemetry(tmp
         assert publish(store, "w2", "peer note", ["src/peer.txt"], boundary=v2).state == "published"
         assert cli1.dispatch_request(RpcRequestFrame(argv=("sync",), cwd=".", attempt_id="b4")).exit_code == 0
 
-        assert store.db.execute("SELECT COUNT(*) FROM pf_stale_notice_events").fetchone()[0] == 0
+        # Zero emitted stale-notice events when Tier A == 0; automatic mutations account Tier B
+        # exclusively as `ignored_not_eligible` (with stale_artifacts_count == 0).
+        emitted_cnt = store.db.execute(
+            "SELECT COUNT(*) FROM pf_stale_notice_events "
+            "WHERE delivery_state IS NULL OR delivery_state NOT IN ('suppressed_dedup', 'ignored_not_eligible')"
+        ).fetchone()[0]
+        assert emitted_cnt == 0
+        ignored_rows = store.db.execute(
+            "SELECT cmd, attempt_id, stale_artifacts_count, stale_tests_count, delivery_state, ignored_count "
+            "FROM pf_stale_notice_events ORDER BY id ASC"
+        ).fetchall()
+        assert [
+            (r["cmd"], r["attempt_id"], int(r["stale_artifacts_count"]), int(r["stale_tests_count"]), r["delivery_state"], int(r["ignored_count"] or 0))
+            for r in ignored_rows
+        ] == [
+            ("publish", "b3", 0, 0, "ignored_not_eligible", 12),
+            ("sync", "b4", 0, 0, "ignored_not_eligible", 12),
+        ]
 
         # Now add 1 stale test while Tier A == 0 and Tier B == 12:
         # `pf status --all` records stale_tests_count=1 and stale_artifacts_count=0 (NEVER 12!).
@@ -271,7 +311,8 @@ def test_p4_status_all_zero_tier_a_with_many_tier_b_never_inflates_telemetry(tmp
         assert "STALE TESTS:" in r_all_t.stdout
 
         rows = store.db.execute(
-            "SELECT cmd, attempt_id, stale_artifacts_count, stale_tests_count FROM pf_stale_notice_events"
+            "SELECT cmd, attempt_id, stale_artifacts_count, stale_tests_count FROM pf_stale_notice_events "
+            "WHERE delivery_state NOT IN ('suppressed_dedup', 'ignored_not_eligible')"
         ).fetchall()
         assert len(rows) == 1
         assert (rows[0]["cmd"], rows[0]["attempt_id"], int(rows[0]["stale_artifacts_count"]), int(rows[0]["stale_tests_count"])) == (

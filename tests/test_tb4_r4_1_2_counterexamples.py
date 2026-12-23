@@ -724,13 +724,6 @@ def test_ctl_04a_write_then_read_in_same_command_not_falsely_stale(tmp_path: Pat
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-4.1): pf publish / pf sync re-emit "
-        "unchanged STALE TESTS on every unrelated mutation with zero recipient/delta dedupe."
-    ),
-)
 def test_ce_05a_unrelated_publish_and_sync_do_not_reemit_unchanged_stale_tests(
     tmp_path: Path,
 ) -> None:
@@ -1045,14 +1038,6 @@ def test_ctl_06b_in_flight_metadata_never_leaks_draft_bytes(tmp_path: Path) -> N
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-4.1): pf_stale_notice_events stores "
-        "only aggregate integer counts with no per-notice event_id or delivery-state tracking "
-        "(generated vs selected_for_request vs delivered), breaking resume/audit reconciliation."
-    ),
-)
 def test_ce_07a_stale_notice_events_persist_event_id_and_delivery_state_across_restart(
     tmp_path: Path,
 ) -> None:

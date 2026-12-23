@@ -165,16 +165,29 @@ def test_sync_and_publish_report_and_record_stale_tests(tmp_path: Path) -> None:
         assert sync_evt is not None
         assert int(sync_evt["stale_tests_count"]) == 1
 
-        # w2 modifies unrelated src/extra.py and publishes -> stale test still reported & recorded on publish!
+        # w2 modifies unrelated src/extra.py and publishes -> JSON keeps complete snapshot
+        # while dedupe suppresses duplicate automatic notice; editing src/lib.py triggers new notice!
         _write_file(v2, "src/extra.py", "Y = 2\n")
         pub_json_resp = disp_w2.dispatch(["publish", "src/extra.py", "-m", "update extra", "--json"])
         assert pub_json_resp.exit_code == 0
         payload = json.loads(pub_json_resp.stdout)
         assert len(payload["stale_tests"]) == 1
         assert payload["stale_tests"][0]["nodeid"] == "tests/test_lib.py::test_val"
+        assert payload["new_stale_tests"] == []
+        assert payload["suppressed_stale_test_count"] == 1
+        assert payload["notice_delivery_state"] == "suppressed_dedup"
+
+        # Now mutate src/lib.py (new drift!) and publish -> emits & records stale_tests_count = 1.
+        _write_file(v2, "src/lib.py", "def val():\n    return 3\n")
+        pub_drift_resp = disp_w2.dispatch(["publish", "src/lib.py", "-m", "update lib again", "--json"])
+        assert pub_drift_resp.exit_code == 0
+        payload2 = json.loads(pub_drift_resp.stdout)
+        assert len(payload2["new_stale_tests"]) == 1
+        assert payload2["notice_delivery_state"] == "generated"
 
         pub_evt = store.db.execute(
-            "SELECT cmd, stale_tests_count FROM pf_stale_notice_events WHERE session_id='w2' AND cmd='publish'"
+            "SELECT cmd, stale_tests_count, delivery_state FROM pf_stale_notice_events "
+            "WHERE session_id='w2' AND cmd='publish' AND delivery_state='generated'"
         ).fetchone()
         assert pub_evt is not None
         assert int(pub_evt["stale_tests_count"]) == 1

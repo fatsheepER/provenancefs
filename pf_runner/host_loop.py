@@ -1275,13 +1275,20 @@ def _with_turn_updates(messages: list[dict], block: str) -> tuple[list[dict], st
 
 
 def _ensure_notice_inputs(payload: dict, pending: list[dict], clean: Callable) -> list[dict]:
-    """Retain a notice in its tool result or supply it after compaction, never both."""
+    """Retain a notice in its tool result or supply it after compaction, never both.
+
+    For `channel == "stale_notice"` groups (CLI receipts already inside `bash` output),
+    records `group["in_request"]` based on whether the carrying tool call survived into
+    `payload` without synthesizing a duplicate `pf_context` user message.
+    """
     field = "messages" if "messages" in payload else "input"
     represented = set()
+    present_call_ids: set[str] = set()
     for item in payload[field]:
         cid = item.get("tool_call_id") or item.get("call_id")
         if not cid or not (item.get("role") == "tool" or item.get("type") == "function_call_output"):
             continue
+        present_call_ids.add(str(cid))
         try:
             result = json.loads(item.get("output", item.get("content")))
         except (ValueError, TypeError):
@@ -1290,10 +1297,16 @@ def _ensure_notice_inputs(payload: dict, pending: list[dict], clean: Callable) -
             represented.add((cid, result["pf_context"]))
     extra = []
     for group in pending:
+        if str(group.get("channel") or "pf_context") == "stale_notice":
+            cid = group.get("call_id")
+            group["in_request"] = (str(cid) in present_call_ids) if cid else True
+            continue
+        group["in_request"] = True
         text = clean(group["text"])
         if (group["call_id"], text) not in represented:
             extra.append({"role": "user", "content": encode({"pf_context": text})})
-    payload[field] = [*payload[field], *extra]
+    if extra:
+        payload[field] = [*payload[field], *extra]
     return extra
 
 
@@ -1352,7 +1365,8 @@ def _execute_next_tool(
             result = {"error": f"Unknown tool: {name!r}"} if name not in TOOL_SCHEMAS else workspace.call(name, args)
         mark("receipt")
         for group in state.get("pf_pending", ()):
-            group["text"] = clean(group["text"])
+            if group.get("text"):
+                group["text"] = clean(group["text"])
         result = clean(result)
         if isinstance(result, dict):
             orig_result = result
@@ -2062,6 +2076,7 @@ def run_session(
         bind_notices = getattr(workspace, "bind_notice_delivery", None)
         pending_notices = state.get("pf_pending", [])
         confirm_notices = bind_notices(pending_notices) if bind_notices else None
+        mark_notices_selected = getattr(workspace, "mark_notices_selected", None)
         if confirm_notices:
             state["pf_pending"] = pending_notices
             if state.get("pf_received"):
@@ -2621,6 +2636,15 @@ def run_session(
                         event(db, "delivery_prepared", refs, step_index=refs["step_index"])
                 state["pause"] = None
                 save(db, state)
+            if callable(mark_notices_selected) and pending_notices:
+                selected_groups = [g for g in pending_notices if g.get("in_request", True)]
+                if selected_groups:
+                    with contextlib.suppress(Exception):
+                        mark_notices_selected(
+                            selected_groups,
+                            logical_id=state.get("logical_id"),
+                            attempt_id=number,
+                        )
 
             try:
                 message = clean(
@@ -2927,12 +2951,27 @@ def run_session(
                 usage_summary = summarize_session_usage(db)
                 state["total_tokens"] = usage_summary.total_tokens
                 if pending_notices and confirm_notices and not _should_stop():
-                    state["pf_received"] = pending_notices.copy()
+                    delivered_groups = [g for g in pending_notices if g.get("in_request", True)]
                     pending_notices.clear()
-                    event(db, "pf_context_received", dict(
-                        attempt_id=number, body_hash=refs.get("body_hash") or hashlib.sha256(body.encode()).hexdigest(),
-                        groups=state["pf_received"],
-                    ), step_index=_state_step_index(state))
+                    if delivered_groups:
+                        state["pf_received"] = delivered_groups
+                        delivered_eids = [
+                            str(eid)
+                            for g in delivered_groups
+                            for eid in (g.get("event_ids") or ())
+                            if eid
+                        ]
+                        event(
+                            db,
+                            "pf_context_received",
+                            dict(
+                                attempt_id=number,
+                                body_hash=refs.get("body_hash") or hashlib.sha256(body.encode()).hexdigest(),
+                                groups=state["pf_received"],
+                                event_ids=delivered_eids,
+                            ),
+                            step_index=_state_step_index(state),
+                        )
                 if turn_delivery:
                     state.pop("turn_request")
                     if refs["truncated"]:

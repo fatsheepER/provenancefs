@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import posixpath
@@ -26,7 +27,7 @@ import sqlite3
 import stat
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -34,6 +35,10 @@ from .checkpoint_queries import DEFAULT_FIELDS, FIELDS, CheckpointQueries, rende
 from .checkpoints import Access, Features, parse_ref
 from .checkpoints import error as checkpoint_error
 from .cli_format import (
+    DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT,
+    DEFAULT_MUTATION_STALE_TESTS_LIMIT,
+    DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
+    DEFAULT_STATUS_STALE_TESTS_LIMIT,
     PF_CLI_VERSION,
     _split_stale_artifacts_by_tier,
     _split_stale_tests_by_tier,
@@ -55,7 +60,7 @@ from .cli_format import (
     format_usage_error,
     to_toon,
 )
-from .contracts import RpcRequestFrame, RpcResponseFrame
+from .contracts import NoticeDeliveryState, RpcRequestFrame, RpcResponseFrame
 from .dead_ends import discard
 from .history import HistoryError
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC
@@ -398,6 +403,123 @@ def _with_policy_warning_line(rendered: str, warning: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# Stale-notice recipient/delta deduplication & stable event_id helpers (TB4-R4-4.1)
+# ---------------------------------------------------------------------------
+
+
+def _drift_token(prefix: str, drift: Any) -> str:
+    in_path = str(getattr(drift, "input_path", "") or "")
+    built_vid = getattr(drift, "built_from_version_id", None)
+    cur_vid = getattr(drift, "current_version_id", None)
+    deleted = 1 if bool(getattr(drift, "deleted", False)) else 0
+    return f"{prefix}:{in_path}:{built_vid}->{cur_vid}:del={deleted}"
+
+
+def _drift_fingerprint(tokens: Sequence[str]) -> str:
+    canonical = "\n".join(sorted({str(t) for t in tokens if t}))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _stale_item_drift_entries(item: Any) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]], list[str]]:
+    direct = [(_drift_token("d", d), d) for d in (getattr(item, "direct_drifts", ()) or ())]
+    roots = [(_drift_token("r", d), d) for d in (getattr(item, "root_drifts", ()) or ())]
+    via_tokens: list[str] = []
+    if not direct and not roots:
+        via_tokens = [f"v:{p}" for p in (getattr(item, "transitive_via", ()) or ()) if p]
+    return direct, roots, via_tokens
+
+
+def stale_artifact_target_spec(art: Any) -> tuple[str, str, str, tuple[str, ...]]:
+    """Return `(target_key, basis_act_id, drift_fingerprint, drift_tokens)` for a stale artifact."""
+    target_key = f"artifact:{getattr(art, 'artifact_path', '')}"
+    basis_act_id = str(getattr(art, "producer_act_id", "") or "")
+    direct, roots, via = _stale_item_drift_entries(art)
+    tokens = tuple(sorted({*(t for t, _ in direct), *(t for t, _ in roots), *via}))
+    return target_key, basis_act_id, _drift_fingerprint(tokens), tokens
+
+
+def stale_test_target_spec(test: Any) -> tuple[str, str, str, tuple[str, ...]]:
+    """Return `(target_key, basis_act_id, drift_fingerprint, drift_tokens)` for a stale test."""
+    target_key = f"test:{getattr(test, 'framework', '')}:{getattr(test, 'nodeid', '')}"
+    basis_act_id = str(getattr(test, "act_id", "") or "")
+    direct, roots, via = _stale_item_drift_entries(test)
+    tokens = tuple(sorted({*(t for t, _ in direct), *(t for t, _ in roots), *via}))
+    return target_key, basis_act_id, _drift_fingerprint(tokens), tokens
+
+
+def _filter_new_stale_items(
+    items: Sequence[Any],
+    prior_drifts: Mapping[tuple[str, str], set[str]],
+    *,
+    is_test: bool,
+) -> tuple[list[Any], list[tuple[str, str, str, tuple[str, ...]]], int]:
+    """Filter stale items against already-notified drifts, emitting only new delta causes.
+
+    Returns `(delta_items, target_specs_for_delta_items, suppressed_item_count)`.
+    Each spec in `target_specs_for_delta_items` records the FULL current drift tokens so
+    subsequent calls know every notified cause for `(target_key, basis_act_id)`.
+    """
+    delta_items: list[Any] = []
+    target_specs: list[tuple[str, str, str, tuple[str, ...]]] = []
+    suppressed = 0
+    for item in items:
+        target_key, basis_act_id, drift_fp, all_tokens = (
+            stale_test_target_spec(item) if is_test else stale_artifact_target_spec(item)
+        )
+        seen = prior_drifts.get((target_key, basis_act_id)) or set()
+        if all_tokens and set(all_tokens).issubset(seen):
+            suppressed += 1
+            continue
+        if not all_tokens and seen:
+            suppressed += 1
+            continue
+        if seen and dataclasses.is_dataclass(item):
+            direct, roots, _ = _stale_item_drift_entries(item)
+            new_direct = tuple(d for tok, d in direct if tok not in seen)
+            new_roots = tuple(d for tok, d in roots if tok not in seen)
+            if direct or roots:
+                if not new_direct and not new_roots:
+                    suppressed += 1
+                    continue
+                delta_item = dataclasses.replace(
+                    item,
+                    direct_drifts=new_direct if new_direct else (),
+                    root_drifts=new_roots if new_roots else (),
+                )
+            else:
+                delta_item = item
+        else:
+            delta_item = item
+        delta_items.append(delta_item)
+        target_specs.append((target_key, basis_act_id, drift_fp, all_tokens))
+    return delta_items, target_specs, suppressed
+
+
+def compute_stale_target_fingerprint(
+    target_specs: Sequence[tuple[str, str, str, Sequence[str]]],
+) -> str:
+    canonical = "\n".join(sorted(f"{tk}@{basis}#{fp}" for tk, basis, fp, _ in target_specs))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def stable_stale_notice_event_id(
+    session_id: str,
+    channel: str,
+    target_fingerprint: str,
+    *,
+    cmd: str | None = None,
+    attempt_id: str | None = None,
+) -> str:
+    """Return a stable, crash-retry-reusable `event_id` for a stale notice event."""
+    if channel == "auto_mutation":
+        raw = f"sne\0{session_id}\0{channel}\0{target_fingerprint}".encode()
+        return f"sne_{hashlib.sha256(raw).hexdigest()[:16]}"
+    nonce = attempt_id if attempt_id else uuid.uuid4().hex[:12]
+    raw = f"sne\0{session_id}\0{channel}\0{cmd or ''}\0{nonce}\0{target_fingerprint}".encode()
+    return f"sne_{hashlib.sha256(raw).hexdigest()[:16]}"
+
+
 class PFCliDispatcher:
     """Full ProvenanceFS v2 AXI command dispatcher wired to `ValidationRunner`, `publication`, `dead_ends`, and `queries`."""
 
@@ -409,6 +531,7 @@ class PFCliDispatcher:
         client_workspace_root: str | None = None,
         checkpoints: Features | None = None,
         checkpoint_context: Callable[[], Access] = Access,
+        managed_delivery: bool = False,
     ) -> None:
         self.runner = runner
         self.features = checkpoints or Features.from_env()
@@ -418,6 +541,14 @@ class PFCliDispatcher:
         # A host-executed validator and a container client may name the same mount differently.
         self.client_workspace_root = client_workspace_root or getattr(runner, "workspace_root", "/")
         self._on_policy_published = on_policy_published
+        self.managed_delivery = bool(managed_delivery)
+        self._pending_notices: list[dict[str, Any]] | None = None
+
+    def bind_pending_notices(self, pending: list[dict[str, Any]] | None) -> None:
+        """Bind host-runner `pending_notices` so in-turn stale notices dedupe without premature `delivered`."""
+        self._pending_notices = pending
+        if pending is not None:
+            self.managed_delivery = True
 
     @property
     def store(self) -> Any:
@@ -503,6 +634,29 @@ class PFCliDispatcher:
             f"(behind trunk head #{trunk_head}; use --at {trunk_head} or pf sync first)"
         )
 
+    def _load_prior_notified_drifts(self, attempt_id: str | None) -> dict[tuple[str, str], set[str]]:
+        loader = getattr(self.store, "load_notified_stale_drifts", None)
+        prior: dict[tuple[str, str], set[str]] = {}
+        if callable(loader):
+            with contextlib.suppress(Exception):
+                prior = loader(
+                    self.session,
+                    managed_delivery=self.managed_delivery,
+                    attempt_id=attempt_id,
+                )
+        if self._pending_notices:
+            for group in list(self._pending_notices):
+                if group.get("session") != self.session or group.get("channel") != "stale_notice":
+                    continue
+                for tgt in group.get("targets") or ():
+                    tk = str(tgt.get("target_key") or "")
+                    basis = str(tgt.get("basis_act_id") or "")
+                    if tk and basis:
+                        prior.setdefault((tk, basis), set()).update(
+                            str(d) for d in (tgt.get("drifts") or ()) if d
+                        )
+        return prior
+
     def _record_stale_notice(
         self,
         cmd: str,
@@ -510,20 +664,75 @@ class PFCliDispatcher:
         attempt_id: str | None,
         stale_artifacts_count: int,
         stale_tests_count: int,
-    ) -> None:
-        if stale_artifacts_count <= 0 and stale_tests_count <= 0:
-            return
+        target_specs: Sequence[tuple[str, str, str, Sequence[str]]] = (),
+        channel: str = "explicit_query",
+        delivery_state: str = str(NoticeDeliveryState.GENERATED),
+        suppressed_count: int | None = None,
+        ignored_count: int | None = None,
+        event_id: str | None = None,
+    ) -> str | None:
+        if (
+            stale_artifacts_count <= 0
+            and stale_tests_count <= 0
+            and delivery_state not in (
+                str(NoticeDeliveryState.SUPPRESSED_DEDUP),
+                str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE),
+            )
+        ):
+            return None
         recorder = getattr(self.store, "record_stale_notice_event", None)
         if not callable(recorder):
-            return
+            return None
+        target_fp = compute_stale_target_fingerprint(target_specs) if target_specs else None
+        eff_event_id = event_id
+        if not eff_event_id and target_fp:
+            if delivery_state in (
+                str(NoticeDeliveryState.SUPPRESSED_DEDUP),
+                str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE),
+            ):
+                eff_event_id = f"sne_{delivery_state[:4]}_{uuid.uuid4().hex[:12]}"
+            else:
+                eff_event_id = stable_stale_notice_event_id(
+                    self.session,
+                    channel,
+                    target_fp,
+                    cmd=cmd,
+                    attempt_id=attempt_id,
+                )
+        persisted_eid: str | None = None
         with contextlib.suppress(Exception):
-            recorder(
+            persisted_eid = recorder(
                 self.session,
                 cmd,
                 attempt_id,
                 int(stale_artifacts_count),
                 int(stale_tests_count),
+                event_id=eff_event_id,
+                delivery_state=delivery_state,
+                target_fingerprint=target_fp,
+                channel=channel,
+                suppressed_count=suppressed_count,
+                ignored_count=ignored_count,
             )
+        if (
+            persisted_eid
+            and target_specs
+            and delivery_state not in (
+                str(NoticeDeliveryState.SUPPRESSED_DEDUP),
+                str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE),
+            )
+        ):
+            rec_targets = getattr(self.store, "record_stale_notice_targets", None)
+            if callable(rec_targets):
+                with contextlib.suppress(Exception):
+                    rec_targets(
+                        self.session,
+                        persisted_eid,
+                        target_specs,
+                        delivery_state=delivery_state,
+                        attempt_id=attempt_id,
+                    )
+        return persisted_eid
 
     def dispatch(
         self,
@@ -758,11 +967,27 @@ class PFCliDispatcher:
                 report = dataclasses.replace(report, drafts=filtered_drafts)
         tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
         tier_a_tests, _ = _split_stale_tests_by_tier(report.staleness.stale_tests)
+        rendered_art = (
+            tier_a_stale
+            if (show_all or json_mode)
+            else tier_a_stale[:DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT]
+        )
+        rendered_tests = (
+            tier_a_tests
+            if (show_all or json_mode)
+            else tier_a_tests[:DEFAULT_STATUS_STALE_TESTS_LIMIT]
+        )
+        status_target_specs = [
+            *(stale_artifact_target_spec(a) for a in rendered_art),
+            *(stale_test_target_spec(t) for t in rendered_tests),
+        ]
         self._record_stale_notice(
             "status",
             attempt_id=attempt_id,
             stale_artifacts_count=len(tier_a_stale),
             stale_tests_count=len(tier_a_tests),
+            target_specs=status_target_specs,
+            channel="explicit_query",
         )
         policy_warning = self._policy_warning()
         if json_mode:
@@ -859,6 +1084,14 @@ class PFCliDispatcher:
         )
         stale_artifacts: tuple[Any, ...] = ()
         stale_tests: tuple[Any, ...] = ()
+        new_stale_artifacts: list[Any] = []
+        new_stale_tests: list[Any] = []
+        suppressed_art_count = 0
+        suppressed_test_count = 0
+        notice_event_id: str | None = None
+        notice_delivery_state = "none"
+        text_stale_artifacts: Sequence[Any] = ()
+        text_stale_tests: Sequence[Any] = ()
         if res.state == "published":
             try:
                 staleness_report = StalenessEngine(self.store, self.session).analyze(
@@ -871,14 +1104,70 @@ class PFCliDispatcher:
                 stale_artifacts = ()
                 stale_tests = ()
             if stale_artifacts or stale_tests:
-                tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
-                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
-                self._record_stale_notice(
-                    "publish",
-                    attempt_id=attempt_id,
-                    stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=len(tier_a_tests),
+                tier_a_stale, tier_b_stale = _split_stale_artifacts_by_tier(stale_artifacts)
+                tier_a_tests, tier_b_tests = _split_stale_tests_by_tier(stale_tests)
+                prior_drifts = self._load_prior_notified_drifts(attempt_id)
+                new_stale_artifacts, new_art_specs, suppressed_art_count = _filter_new_stale_items(
+                    tier_a_stale, prior_drifts, is_test=False
                 )
+                new_stale_tests, new_test_specs, suppressed_test_count = _filter_new_stale_items(
+                    tier_a_tests, prior_drifts, is_test=True
+                )
+                total_suppressed = suppressed_art_count + suppressed_test_count
+                total_ignored = len(tier_b_stale) + len(tier_b_tests)
+                if new_stale_artifacts or new_stale_tests:
+                    rendered_art_specs = (
+                        new_art_specs
+                        if json_mode
+                        else new_art_specs[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]
+                    )
+                    rendered_test_specs = (
+                        new_test_specs
+                        if json_mode
+                        else new_test_specs[:DEFAULT_MUTATION_STALE_TESTS_LIMIT]
+                    )
+                    notice_delivery_state = str(NoticeDeliveryState.GENERATED)
+                    notice_event_id = self._record_stale_notice(
+                        "publish",
+                        attempt_id=attempt_id,
+                        stale_artifacts_count=len(new_stale_artifacts),
+                        stale_tests_count=len(new_stale_tests),
+                        target_specs=[*rendered_art_specs, *rendered_test_specs],
+                        channel="auto_mutation",
+                        delivery_state=notice_delivery_state,
+                        suppressed_count=total_suppressed or None,
+                        ignored_count=total_ignored or None,
+                    )
+                    text_stale_artifacts = [*new_stale_artifacts, *tier_b_stale] if new_stale_artifacts else ()
+                    text_stale_tests = [*new_stale_tests, *tier_b_tests] if new_stale_tests else ()
+                elif total_suppressed > 0:
+                    notice_delivery_state = str(NoticeDeliveryState.SUPPRESSED_DEDUP)
+                    all_specs = [
+                        *(stale_artifact_target_spec(a) for a in tier_a_stale),
+                        *(stale_test_target_spec(t) for t in tier_a_tests),
+                    ]
+                    notice_event_id = self._record_stale_notice(
+                        "publish",
+                        attempt_id=attempt_id,
+                        stale_artifacts_count=0,
+                        stale_tests_count=0,
+                        target_specs=all_specs,
+                        channel="auto_mutation",
+                        delivery_state=notice_delivery_state,
+                        suppressed_count=total_suppressed,
+                        ignored_count=total_ignored or None,
+                    )
+                elif total_ignored > 0:
+                    notice_delivery_state = str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE)
+                    notice_event_id = self._record_stale_notice(
+                        "publish",
+                        attempt_id=attempt_id,
+                        stale_artifacts_count=0,
+                        stale_tests_count=0,
+                        channel="auto_mutation",
+                        delivery_state=notice_delivery_state,
+                        ignored_count=total_ignored,
+                    )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
@@ -886,10 +1175,18 @@ class PFCliDispatcher:
             if res.state == "published":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
                 payload["stale_tests"] = [t.to_dict() for t in stale_tests]
+                payload["new_stale_artifacts"] = [a.to_dict() for a in new_stale_artifacts]
+                payload["new_stale_tests"] = [t.to_dict() for t in new_stale_tests]
+                payload["suppressed_stale_artifact_count"] = suppressed_art_count
+                payload["suppressed_stale_test_count"] = suppressed_test_count
+                payload["notice_event_id"] = notice_event_id
+                payload["notice_delivery_state"] = notice_delivery_state
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=self._mutation_text(format_publish_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests)),
+            stdout=self._mutation_text(
+                format_publish_text(res, stale_artifacts=text_stale_artifacts, stale_tests=text_stale_tests)
+            ),
         )
 
     def _handle_sync(
@@ -961,6 +1258,14 @@ class PFCliDispatcher:
         )
         stale_artifacts: tuple[Any, ...] = ()
         stale_tests: tuple[Any, ...] = ()
+        new_stale_artifacts: list[Any] = []
+        new_stale_tests: list[Any] = []
+        suppressed_art_count = 0
+        suppressed_test_count = 0
+        notice_event_id: str | None = None
+        notice_delivery_state = "none"
+        text_stale_artifacts: Sequence[Any] = ()
+        text_stale_tests: Sequence[Any] = ()
         if res.state == "synced" and (res.pulled or res.merged):
             try:
                 staleness_report = StalenessEngine(self.store, self.session).analyze(
@@ -973,14 +1278,70 @@ class PFCliDispatcher:
                 stale_artifacts = ()
                 stale_tests = ()
             if stale_artifacts or stale_tests:
-                tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
-                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
-                self._record_stale_notice(
-                    "sync",
-                    attempt_id=attempt_id,
-                    stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=len(tier_a_tests),
+                tier_a_stale, tier_b_stale = _split_stale_artifacts_by_tier(stale_artifacts)
+                tier_a_tests, tier_b_tests = _split_stale_tests_by_tier(stale_tests)
+                prior_drifts = self._load_prior_notified_drifts(attempt_id)
+                new_stale_artifacts, new_art_specs, suppressed_art_count = _filter_new_stale_items(
+                    tier_a_stale, prior_drifts, is_test=False
                 )
+                new_stale_tests, new_test_specs, suppressed_test_count = _filter_new_stale_items(
+                    tier_a_tests, prior_drifts, is_test=True
+                )
+                total_suppressed = suppressed_art_count + suppressed_test_count
+                total_ignored = len(tier_b_stale) + len(tier_b_tests)
+                if new_stale_artifacts or new_stale_tests:
+                    rendered_art_specs = (
+                        new_art_specs
+                        if json_mode
+                        else new_art_specs[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]
+                    )
+                    rendered_test_specs = (
+                        new_test_specs
+                        if json_mode
+                        else new_test_specs[:DEFAULT_MUTATION_STALE_TESTS_LIMIT]
+                    )
+                    notice_delivery_state = str(NoticeDeliveryState.GENERATED)
+                    notice_event_id = self._record_stale_notice(
+                        "sync",
+                        attempt_id=attempt_id,
+                        stale_artifacts_count=len(new_stale_artifacts),
+                        stale_tests_count=len(new_stale_tests),
+                        target_specs=[*rendered_art_specs, *rendered_test_specs],
+                        channel="auto_mutation",
+                        delivery_state=notice_delivery_state,
+                        suppressed_count=total_suppressed or None,
+                        ignored_count=total_ignored or None,
+                    )
+                    text_stale_artifacts = [*new_stale_artifacts, *tier_b_stale] if new_stale_artifacts else ()
+                    text_stale_tests = [*new_stale_tests, *tier_b_tests] if new_stale_tests else ()
+                elif total_suppressed > 0:
+                    notice_delivery_state = str(NoticeDeliveryState.SUPPRESSED_DEDUP)
+                    all_specs = [
+                        *(stale_artifact_target_spec(a) for a in tier_a_stale),
+                        *(stale_test_target_spec(t) for t in tier_a_tests),
+                    ]
+                    notice_event_id = self._record_stale_notice(
+                        "sync",
+                        attempt_id=attempt_id,
+                        stale_artifacts_count=0,
+                        stale_tests_count=0,
+                        target_specs=all_specs,
+                        channel="auto_mutation",
+                        delivery_state=notice_delivery_state,
+                        suppressed_count=total_suppressed,
+                        ignored_count=total_ignored or None,
+                    )
+                elif total_ignored > 0:
+                    notice_delivery_state = str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE)
+                    notice_event_id = self._record_stale_notice(
+                        "sync",
+                        attempt_id=attempt_id,
+                        stale_artifacts_count=0,
+                        stale_tests_count=0,
+                        channel="auto_mutation",
+                        delivery_state=notice_delivery_state,
+                        ignored_count=total_ignored,
+                    )
         exit_code = 1 if res.state == "conflict" else 0
         if json_mode:
             payload = res.to_dict()
@@ -988,10 +1349,18 @@ class PFCliDispatcher:
             if res.state == "synced":
                 payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
                 payload["stale_tests"] = [t.to_dict() for t in stale_tests]
+                payload["new_stale_artifacts"] = [a.to_dict() for a in new_stale_artifacts]
+                payload["new_stale_tests"] = [t.to_dict() for t in new_stale_tests]
+                payload["suppressed_stale_artifact_count"] = suppressed_art_count
+                payload["suppressed_stale_test_count"] = suppressed_test_count
+                payload["notice_event_id"] = notice_event_id
+                payload["notice_delivery_state"] = notice_delivery_state
             return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
         return RpcResponseFrame(
             exit_code=exit_code,
-            stdout=self._mutation_text(format_sync_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests)),
+            stdout=self._mutation_text(
+                format_sync_text(res, stale_artifacts=text_stale_artifacts, stale_tests=text_stale_tests)
+            ),
         )
 
     def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
@@ -1382,11 +1751,17 @@ class PFCliDispatcher:
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         report = self.runner.impact(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
+        impact_specs = [
+            *(stale_artifact_target_spec(a) for a in report.stale_artifacts),
+            *(stale_test_target_spec(t) for t in report.stale_tests),
+        ]
         self._record_stale_notice(
             "impact",
             attempt_id=attempt_id,
             stale_artifacts_count=len(report.stale_artifacts),
             stale_tests_count=len(report.stale_tests),
+            target_specs=impact_specs,
+            channel="explicit_query",
         )
         if json_mode:
             return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
@@ -1419,11 +1794,17 @@ class PFCliDispatcher:
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         report = self.runner.check(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
+        check_specs = [
+            *(stale_artifact_target_spec(a) for a in report.staleness.stale_artifacts),
+            *(stale_test_target_spec(t) for t in report.staleness.stale_tests),
+        ]
         self._record_stale_notice(
             "check",
             attempt_id=attempt_id,
             stale_artifacts_count=len(report.staleness.stale_artifacts),
             stale_tests_count=len(report.staleness.stale_tests),
+            target_specs=check_specs,
+            channel="explicit_query",
         )
         policy_warning = self._policy_warning()
         if json_mode:

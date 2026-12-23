@@ -2148,13 +2148,15 @@ class _SingleAgentRunner:
                         trace_dir=trace_dir,
                         trace_skip_prefixes=trace_skip_prefixes,
                     )
+                    pf_cli_local = PFCliDispatcher(
+                        rpc_runner,
+                        on_policy_published=_reload_policy_cb,
+                        checkpoints=delivery.features,
+                        checkpoint_context=delivery.context,
+                        managed_delivery=True,
+                    )
                     dispatcher = _LockedDispatcher(
-                        PFCliDispatcher(
-                            rpc_runner,
-                            on_policy_published=_reload_policy_cb,
-                            checkpoints=delivery.features,
-                            checkpoint_context=delivery.context,
-                        ),
+                        pf_cli_local,
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                         worker_id=self.worker_id,
@@ -2214,6 +2216,7 @@ class _SingleAgentRunner:
                             worker_id=self.worker_id,
                             cli_recorder=self._cli_recorder,
                             call_ctx=call_ctx_local,
+                            cli_dispatcher=pf_cli_local,
                         )
                 else:
                     assert agent_image is not None
@@ -2377,13 +2380,15 @@ class _SingleAgentRunner:
                         allow_other_snapshots=self.effective_allow_other,
                     )
 
+                    pf_cli_docker = PFCliDispatcher(
+                        rpc_runner,
+                        on_policy_published=_reload_policy_cb,
+                        checkpoints=delivery.features,
+                        checkpoint_context=delivery.context,
+                        managed_delivery=True,
+                    )
                     dispatcher = _LockedDispatcher(
-                        PFCliDispatcher(
-                            rpc_runner,
-                            on_policy_published=_reload_policy_cb,
-                            checkpoints=delivery.features,
-                            checkpoint_context=delivery.context,
-                        ),
+                        pf_cli_docker,
                         frozen_event=pf_trunk_frozen,
                         freeze_reason_fn=lambda: pf_freeze_reason,
                         worker_id=self.worker_id,
@@ -2441,6 +2446,7 @@ class _SingleAgentRunner:
                             worker_id=self.worker_id,
                             cli_recorder=self._cli_recorder,
                             call_ctx=call_ctx_docker,
+                            cli_dispatcher=pf_cli_docker,
                         )
 
                 active_export_root = mountpoint

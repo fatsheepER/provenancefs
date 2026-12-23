@@ -350,8 +350,13 @@ CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
     logical_id TEXT,
     call_id TEXT,
     notice_sha256 TEXT,
+    event_id TEXT,
+    delivery_state TEXT,
+    delivered_at_ns INTEGER,
     PRIMARY KEY(session, kind, target_key)
 );
+CREATE INDEX IF NOT EXISTS pf_notice_deliveries_event_id
+    ON pf_notice_deliveries(event_id);
 
 CREATE TABLE IF NOT EXISTS pf_sync_events(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -386,10 +391,41 @@ CREATE TABLE IF NOT EXISTS pf_stale_notice_events (
     attempt_id TEXT,
     stale_artifacts_count INTEGER NOT NULL,
     stale_tests_count INTEGER NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    event_id TEXT,
+    delivery_state TEXT,
+    target_fingerprint TEXT,
+    delivered_at_ns INTEGER,
+    channel TEXT,
+    suppressed_count INTEGER,
+    ignored_count INTEGER,
+    logical_id TEXT,
+    call_id TEXT
 );
 CREATE INDEX IF NOT EXISTS pf_stale_notice_events_session_attempt
     ON pf_stale_notice_events(session_id, attempt_id);
+CREATE INDEX IF NOT EXISTS pf_stale_notice_events_event_id
+    ON pf_stale_notice_events(event_id);
+
+CREATE TABLE IF NOT EXISTS pf_stale_notice_targets (
+    session_id TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    basis_act_id TEXT NOT NULL,
+    drift_fingerprint TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    delivery_state TEXT NOT NULL,
+    drifts_json TEXT NOT NULL DEFAULT '[]',
+    attempt_id TEXT,
+    logical_id TEXT,
+    call_id TEXT,
+    created_at_ns INTEGER NOT NULL,
+    delivered_at_ns INTEGER,
+    PRIMARY KEY(session_id, target_key, basis_act_id, drift_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS pf_stale_notice_targets_event_id
+    ON pf_stale_notice_targets(event_id);
+CREATE INDEX IF NOT EXISTS pf_stale_notice_targets_session_target
+    ON pf_stale_notice_targets(session_id, target_key, basis_act_id);
 
 PRAGMA user_version = 2;
 """
@@ -441,6 +477,9 @@ CREATE TABLE IF NOT EXISTS pf_notice_deliveries(
     logical_id TEXT,
     call_id TEXT,
     notice_sha256 TEXT,
+    event_id TEXT,
+    delivery_state TEXT,
+    delivered_at_ns INTEGER,
     PRIMARY KEY(session, kind, target_key)
 );
 
@@ -477,10 +516,39 @@ CREATE TABLE IF NOT EXISTS pf_stale_notice_events (
     attempt_id TEXT,
     stale_artifacts_count INTEGER NOT NULL,
     stale_tests_count INTEGER NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    event_id TEXT,
+    delivery_state TEXT,
+    target_fingerprint TEXT,
+    delivered_at_ns INTEGER,
+    channel TEXT,
+    suppressed_count INTEGER,
+    ignored_count INTEGER,
+    logical_id TEXT,
+    call_id TEXT
 );
 CREATE INDEX IF NOT EXISTS pf_stale_notice_events_session_attempt
     ON pf_stale_notice_events(session_id, attempt_id);
+
+CREATE TABLE IF NOT EXISTS pf_stale_notice_targets (
+    session_id TEXT NOT NULL,
+    target_key TEXT NOT NULL,
+    basis_act_id TEXT NOT NULL,
+    drift_fingerprint TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    delivery_state TEXT NOT NULL,
+    drifts_json TEXT NOT NULL DEFAULT '[]',
+    attempt_id TEXT,
+    logical_id TEXT,
+    call_id TEXT,
+    created_at_ns INTEGER NOT NULL,
+    delivered_at_ns INTEGER,
+    PRIMARY KEY(session_id, target_key, basis_act_id, drift_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS pf_stale_notice_targets_event_id
+    ON pf_stale_notice_targets(event_id);
+CREATE INDEX IF NOT EXISTS pf_stale_notice_targets_session_target
+    ON pf_stale_notice_targets(session_id, target_key, basis_act_id);
 """
 
 PLUGIN_SATELLITE_SCHEMA = """
@@ -879,6 +947,8 @@ class Store:
         self._closed = False
         self._handle_numbering_mode: str | None = None
         self._has_changes_draft_cycle_id: bool | None = None
+        self._has_notice_delivery_state: bool | None = None
+        self._has_stale_notice_targets: bool | None = None
         self._active_tx_exit_stack: ExitStack | None = None
         self._active_tx_has_cas_guard = False
         self._host_task_layer = _resolve_host_task_layer(host_task_policy)
@@ -931,17 +1001,39 @@ class Store:
         if self._read_only:
             return
         self.db.executescript(COLLAB_SATELLITE_SCHEMA)
-        for column, col_type in (
-            ("logical_id", "TEXT"),
-            ("call_id", "TEXT"),
-            ("notice_sha256", "TEXT"),
+        for table, column, col_type in (
+            ("pf_notice_deliveries", "logical_id", "TEXT"),
+            ("pf_notice_deliveries", "call_id", "TEXT"),
+            ("pf_notice_deliveries", "notice_sha256", "TEXT"),
+            ("pf_notice_deliveries", "event_id", "TEXT"),
+            ("pf_notice_deliveries", "delivery_state", "TEXT"),
+            ("pf_notice_deliveries", "delivered_at_ns", "INTEGER"),
+            ("pf_stale_notice_events", "event_id", "TEXT"),
+            ("pf_stale_notice_events", "delivery_state", "TEXT"),
+            ("pf_stale_notice_events", "target_fingerprint", "TEXT"),
+            ("pf_stale_notice_events", "delivered_at_ns", "INTEGER"),
+            ("pf_stale_notice_events", "channel", "TEXT"),
+            ("pf_stale_notice_events", "suppressed_count", "INTEGER"),
+            ("pf_stale_notice_events", "ignored_count", "INTEGER"),
+            ("pf_stale_notice_events", "logical_id", "TEXT"),
+            ("pf_stale_notice_events", "call_id", "TEXT"),
         ):
             cols = {
                 str(row["name"])
-                for row in self.db.execute("PRAGMA table_info(pf_notice_deliveries)").fetchall()
+                for row in self.db.execute(f"PRAGMA table_info({table})").fetchall()
             }
             if cols and column not in cols:
-                self.db.execute(f"ALTER TABLE pf_notice_deliveries ADD COLUMN {column} {col_type}")
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS pf_notice_deliveries_event_id "
+            "ON pf_notice_deliveries(event_id)"
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS pf_stale_notice_events_event_id "
+            "ON pf_stale_notice_events(event_id)"
+        )
+        self._has_notice_delivery_state = None
+        self._has_stale_notice_targets = None
         if self.db.execute("SELECT 1 FROM pf_conflict_events LIMIT 1").fetchone() is None:
             sync_conflicts = self.db.execute(
                 """
@@ -1122,6 +1214,27 @@ class Store:
         }
         self._has_changes_draft_cycle_id = "draft_cycle_id" in cols
         return self._has_changes_draft_cycle_id
+
+    def has_notice_delivery_state_columns(self) -> bool:
+        """Return True iff `pf_notice_deliveries` has `delivery_state` & `event_id` (zero DDL)."""
+        if self._has_notice_delivery_state is not None:
+            return self._has_notice_delivery_state
+        cols = {
+            str(row["name"])
+            for row in self.db.execute("PRAGMA table_info(pf_notice_deliveries)").fetchall()
+        }
+        self._has_notice_delivery_state = "delivery_state" in cols and "event_id" in cols
+        return self._has_notice_delivery_state
+
+    def has_stale_notice_targets_table(self) -> bool:
+        """Return True iff `pf_stale_notice_targets` exists (zero DDL, safe on legacy read-only stores)."""
+        if self._has_stale_notice_targets is not None:
+            return self._has_stale_notice_targets
+        row = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pf_stale_notice_targets'"
+        ).fetchone()
+        self._has_stale_notice_targets = row is not None
+        return self._has_stale_notice_targets
 
     def ensure_lineage_columns(self) -> None:
         """Idempotently add nullable lineage columns and satellite tables on writable v2 stores."""
@@ -3211,27 +3324,376 @@ class Store:
         attempt_id: str | None,
         stale_artifacts_count: int,
         stale_tests_count: int,
-    ) -> None:
-        """Persist a deterministic stale-notice display event for metrics ledger aggregation."""
+        *,
+        event_id: str | None = None,
+        delivery_state: str = "generated",
+        target_fingerprint: str | None = None,
+        delivered_at_ns: int | None = None,
+        channel: str | None = None,
+        suppressed_count: int | None = None,
+        ignored_count: int | None = None,
+        logical_id: str | None = None,
+        call_id: str | None = None,
+    ) -> str | None:
+        """Persist a deterministic stale-notice event with stable `event_id` and delivery state.
+
+        If an undelivered row with the same `event_id` already exists (e.g. after a crash/retry
+        before an accepted LLM turn), update that row in place so the exact `event_id` is reused
+        without inflating event counts.
+        """
         if self._read_only:
-            return
+            return None
         clean_attempt = str(attempt_id).strip() if attempt_id is not None else None
         if not clean_attempt:
             clean_attempt = None
+        eff_event_id = str(event_id).strip() if event_id else ""
+        if not eff_event_id:
+            basis_str = (
+                f"sne\0{session_id}\0{cmd}\0{clean_attempt or ''}\0"
+                f"{target_fingerprint or ''}\0{time.time_ns()}"
+            )
+            eff_event_id = f"sne_{hashlib.sha256(basis_str.encode('utf-8')).hexdigest()[:16]}"
+        eff_state = str(delivery_state or "generated")
+        with self.transaction(invalidate_meta=False):
+            existing = None
+            if event_id and eff_state in ("generated", "selected_for_request"):
+                existing = self.db.execute(
+                    """
+                    SELECT id, delivery_state
+                    FROM pf_stale_notice_events
+                    WHERE event_id = ? AND session_id = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (eff_event_id, str(session_id)),
+                ).fetchone()
+            if existing is not None and str(existing["delivery_state"] or "") != "delivered":
+                self.db.execute(
+                    """
+                    UPDATE pf_stale_notice_events
+                    SET cmd = ?,
+                        attempt_id = COALESCE(?, attempt_id),
+                        stale_artifacts_count = ?,
+                        stale_tests_count = ?,
+                        created_at = ?,
+                        delivery_state = ?,
+                        target_fingerprint = COALESCE(?, target_fingerprint),
+                        channel = COALESCE(?, channel),
+                        suppressed_count = COALESCE(?, suppressed_count),
+                        ignored_count = COALESCE(?, ignored_count),
+                        logical_id = COALESCE(?, logical_id),
+                        call_id = COALESCE(?, call_id)
+                    WHERE id = ?
+                    """,
+                    (
+                        str(cmd),
+                        clean_attempt,
+                        int(stale_artifacts_count),
+                        int(stale_tests_count),
+                        time.time(),
+                        eff_state,
+                        target_fingerprint,
+                        channel,
+                        suppressed_count,
+                        ignored_count,
+                        logical_id or None,
+                        call_id or None,
+                        int(existing["id"]),
+                    ),
+                )
+            else:
+                self.db.execute(
+                    """
+                    INSERT INTO pf_stale_notice_events(
+                        session_id, cmd, attempt_id,
+                        stale_artifacts_count, stale_tests_count, created_at,
+                        event_id, delivery_state, target_fingerprint, delivered_at_ns,
+                        channel, suppressed_count, ignored_count, logical_id, call_id
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(session_id),
+                        str(cmd),
+                        clean_attempt,
+                        int(stale_artifacts_count),
+                        int(stale_tests_count),
+                        time.time(),
+                        eff_event_id,
+                        eff_state,
+                        target_fingerprint,
+                        delivered_at_ns,
+                        channel,
+                        suppressed_count,
+                        ignored_count,
+                        logical_id or None,
+                        call_id or None,
+                    ),
+                )
+        return eff_event_id
+
+    def load_notified_stale_drifts(
+        self,
+        session_id: str,
+        *,
+        managed_delivery: bool = False,
+        attempt_id: str | None = None,
+    ) -> dict[tuple[str, str], set[str]]:
+        """Return already-notified drift tokens keyed by `(target_key, basis_act_id)`.
+
+        In managed host-runner mode, only `delivery_state = 'delivered'` rows (plus rows
+        emitted within the exact same `attempt_id`) suppress re-emission; unconfirmed
+        `generated` / `selected_for_request` rows from a crashed prior turn do NOT suppress.
+        In standalone CLI mode (`managed_delivery=False`), any prior emitted state suppresses.
+        """
+        if not self.has_stale_notice_targets_table():
+            return {}
+        clean_attempt = str(attempt_id).strip() if attempt_id else None
+        if managed_delivery:
+            if clean_attempt:
+                rows = self.db.execute(
+                    """
+                    SELECT target_key, basis_act_id, drifts_json
+                    FROM pf_stale_notice_targets
+                    WHERE session_id = ?
+                      AND (delivery_state = 'delivered' OR attempt_id = ?)
+                    """,
+                    (str(session_id), clean_attempt),
+                ).fetchall()
+            else:
+                rows = self.db.execute(
+                    """
+                    SELECT target_key, basis_act_id, drifts_json
+                    FROM pf_stale_notice_targets
+                    WHERE session_id = ? AND delivery_state = 'delivered'
+                    """,
+                    (str(session_id),),
+                ).fetchall()
+        else:
+            rows = self.db.execute(
+                """
+                SELECT target_key, basis_act_id, drifts_json
+                FROM pf_stale_notice_targets
+                WHERE session_id = ?
+                  AND delivery_state IN ('generated', 'selected_for_request', 'delivered')
+                """,
+                (str(session_id),),
+            ).fetchall()
+        out: dict[tuple[str, str], set[str]] = {}
+        for row in rows:
+            key = (str(row["target_key"]), str(row["basis_act_id"]))
+            try:
+                tokens = json.loads(str(row["drifts_json"] or "[]"))
+            except (ValueError, TypeError):
+                tokens = []
+            if isinstance(tokens, list):
+                out.setdefault(key, set()).update(str(t) for t in tokens if t)
+        return out
+
+    def record_stale_notice_targets(
+        self,
+        session_id: str,
+        event_id: str,
+        targets: Sequence[tuple[str, str, str, Sequence[str]]],
+        *,
+        delivery_state: str = "generated",
+        attempt_id: str | None = None,
+        logical_id: str | None = None,
+        call_id: str | None = None,
+        delivered_at_ns: int | None = None,
+    ) -> None:
+        """Upsert per-target stale notice state rows bound to `event_id` without downgrading `delivered`."""
+        if self._read_only or not targets or not self.has_stale_notice_targets_table():
+            return
+        clean_attempt = str(attempt_id).strip() if attempt_id else None
+        now_ns = time.time_ns()
+        with self.transaction(invalidate_meta=False):
+            for target_key, basis_act_id, drift_fp, drift_tokens in targets:
+                drifts_json = json.dumps(sorted({str(t) for t in drift_tokens if t}), ensure_ascii=False)
+                self.db.execute(
+                    """
+                    INSERT INTO pf_stale_notice_targets(
+                        session_id, target_key, basis_act_id, drift_fingerprint,
+                        event_id, delivery_state, drifts_json,
+                        attempt_id, logical_id, call_id, created_at_ns, delivered_at_ns
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id, target_key, basis_act_id, drift_fingerprint) DO UPDATE SET
+                        event_id = CASE
+                            WHEN pf_stale_notice_targets.delivery_state = 'delivered'
+                            THEN pf_stale_notice_targets.event_id
+                            ELSE excluded.event_id
+                        END,
+                        delivery_state = CASE
+                            WHEN pf_stale_notice_targets.delivery_state = 'delivered'
+                            THEN 'delivered'
+                            ELSE excluded.delivery_state
+                        END,
+                        drifts_json = excluded.drifts_json,
+                        attempt_id = COALESCE(excluded.attempt_id, pf_stale_notice_targets.attempt_id),
+                        logical_id = COALESCE(excluded.logical_id, pf_stale_notice_targets.logical_id),
+                        call_id = COALESCE(excluded.call_id, pf_stale_notice_targets.call_id),
+                        delivered_at_ns = COALESCE(pf_stale_notice_targets.delivered_at_ns, excluded.delivered_at_ns)
+                    """,
+                    (
+                        str(session_id),
+                        str(target_key),
+                        str(basis_act_id),
+                        str(drift_fp),
+                        str(event_id),
+                        str(delivery_state),
+                        drifts_json,
+                        clean_attempt,
+                        logical_id or None,
+                        call_id or None,
+                        now_ns,
+                        delivered_at_ns,
+                    ),
+                )
+
+    def mark_stale_notices_selected(
+        self,
+        event_ids: Sequence[str],
+        *,
+        logical_id: str | None = None,
+        call_id: str | None = None,
+    ) -> None:
+        """Transition `generated` stale notice events/targets to `selected_for_request`."""
+        if self._read_only:
+            return
+        clean_ids = sorted({str(eid).strip() for eid in event_ids if eid and str(eid).strip()})
+        if not clean_ids:
+            return
+        placeholders = ",".join("?" for _ in clean_ids)
         with self.transaction(invalidate_meta=False):
             self.db.execute(
-                """
-                INSERT INTO pf_stale_notice_events(
-                    session_id, cmd, attempt_id,
-                    stale_artifacts_count, stale_tests_count, created_at
-                ) VALUES(?, ?, ?, ?, ?, ?)
+                f"""
+                UPDATE pf_stale_notice_events
+                SET delivery_state = 'selected_for_request',
+                    logical_id = COALESCE(?, logical_id),
+                    call_id = COALESCE(?, call_id)
+                WHERE event_id IN ({placeholders})
+                  AND COALESCE(delivery_state, 'generated') = 'generated'
                 """,
-                (
-                    str(session_id),
-                    str(cmd),
-                    clean_attempt,
-                    int(stale_artifacts_count),
-                    int(stale_tests_count),
-                    time.time(),
-                ),
+                (logical_id or None, call_id or None, *clean_ids),
             )
+            if self.has_stale_notice_targets_table():
+                self.db.execute(
+                    f"""
+                    UPDATE pf_stale_notice_targets
+                    SET delivery_state = 'selected_for_request',
+                        logical_id = COALESCE(?, logical_id),
+                        call_id = COALESCE(?, call_id)
+                    WHERE event_id IN ({placeholders})
+                      AND delivery_state = 'generated'
+                    """,
+                    (logical_id or None, call_id or None, *clean_ids),
+                )
+
+    def confirm_stale_notices_delivered(
+        self,
+        event_ids: Sequence[str],
+        *,
+        logical_id: str | None = None,
+        call_id: str | None = None,
+        delivered_at_ns: int | None = None,
+    ) -> None:
+        """Atomically mark stale notice events & targets `delivered` after an `ok` LLM turn."""
+        if self._read_only:
+            return
+        clean_ids = sorted({str(eid).strip() for eid in event_ids if eid and str(eid).strip()})
+        if not clean_ids:
+            return
+        ts_ns = int(delivered_at_ns) if delivered_at_ns is not None else time.time_ns()
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self.transaction(invalidate_meta=False):
+            self.db.execute(
+                f"""
+                UPDATE pf_stale_notice_events
+                SET delivery_state = 'delivered',
+                    delivered_at_ns = COALESCE(delivered_at_ns, ?),
+                    logical_id = COALESCE(?, logical_id),
+                    call_id = COALESCE(?, call_id)
+                WHERE event_id IN ({placeholders})
+                  AND COALESCE(delivery_state, 'generated') NOT IN ('suppressed_dedup', 'ignored_not_eligible')
+                """,
+                (ts_ns, logical_id or None, call_id or None, *clean_ids),
+            )
+            if self.has_stale_notice_targets_table():
+                self.db.execute(
+                    f"""
+                    UPDATE pf_stale_notice_targets
+                    SET delivery_state = 'delivered',
+                        delivered_at_ns = COALESCE(delivered_at_ns, ?),
+                        logical_id = COALESCE(?, logical_id),
+                        call_id = COALESCE(?, call_id)
+                    WHERE event_id IN ({placeholders})
+                    """,
+                    (ts_ns, logical_id or None, call_id or None, *clean_ids),
+                )
+
+    def stale_notice_events_for_attempt(
+        self,
+        session_id: str,
+        attempt_id: str,
+    ) -> list[dict[str, Any]]:
+        """Return emitted stale notice events (with targets) recorded during `attempt_id`."""
+        clean_attempt = str(attempt_id or "").strip()
+        if not clean_attempt:
+            return []
+        cols = {
+            str(r["name"])
+            for r in self.db.execute("PRAGMA table_info(pf_stale_notice_events)").fetchall()
+        }
+        if not cols or "event_id" not in cols:
+            return []
+        rows = self.db.execute(
+            """
+            SELECT id, cmd, event_id, delivery_state, target_fingerprint, channel,
+                   stale_artifacts_count, stale_tests_count
+            FROM pf_stale_notice_events
+            WHERE session_id = ? AND attempt_id = ?
+              AND COALESCE(delivery_state, 'generated') IN ('generated', 'selected_for_request')
+              AND (stale_artifacts_count > 0 OR stale_tests_count > 0)
+            ORDER BY id ASC
+            """,
+            (str(session_id), clean_attempt),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        has_targets = self.has_stale_notice_targets_table()
+        for r in rows:
+            eid = str(r["event_id"] or "")
+            targets: list[dict[str, Any]] = []
+            if eid and has_targets:
+                for tr in self.db.execute(
+                    """
+                    SELECT target_key, basis_act_id, drift_fingerprint, drifts_json
+                    FROM pf_stale_notice_targets
+                    WHERE session_id = ? AND event_id = ?
+                    """,
+                    (str(session_id), eid),
+                ).fetchall():
+                    try:
+                        drifts = json.loads(str(tr["drifts_json"] or "[]"))
+                    except (ValueError, TypeError):
+                        drifts = []
+                    targets.append(
+                        {
+                            "target_key": str(tr["target_key"]),
+                            "basis_act_id": str(tr["basis_act_id"]),
+                            "drift_fingerprint": str(tr["drift_fingerprint"]),
+                            "drifts": [str(d) for d in drifts] if isinstance(drifts, list) else [],
+                        }
+                    )
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "cmd": str(r["cmd"]),
+                    "event_id": eid,
+                    "delivery_state": str(r["delivery_state"] or "generated"),
+                    "target_fingerprint": str(r["target_fingerprint"] or ""),
+                    "channel": str(r["channel"] or ""),
+                    "stale_artifacts_count": int(r["stale_artifacts_count"]),
+                    "stale_tests_count": int(r["stale_tests_count"]),
+                    "targets": targets,
+                }
+            )
+        return out

@@ -102,6 +102,14 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 #   `unique_build_resolved` | `unknown`); NULL on rows recorded before TB4-R4-2.2 (never backfilled).
 # - pf_activity_test_cases.workspace_scope: per-test-case `WorkspaceScope` value (`in_tree` |
 #   `foreign_tree` | `snapshot_isolated` | `unknown`); NULL on rows recorded before TB4-R4-2.2.
+# - pf_stale_notice_events.(event_id, delivery_state, target_fingerprint, delivered_at_ns,
+#   channel, suppressed_count, ignored_count, logical_id, call_id): additive 3-stage notice
+#   delivery and suppression accounting columns (TB4-R4-4.1); NULL on pre-R4 rows.
+# - pf_notice_deliveries.(event_id, delivery_state, delivered_at_ns): additive 3-stage passive
+#   notice delivery tracking (TB4-R4-4.1); NULL on pre-R4 rows.
+# - pf_stale_notice_targets(session_id, target_key, basis_act_id, drift_fingerprint, event_id,
+#   delivery_state, drifts_json, attempt_id, logical_id, call_id, created_at_ns, delivered_at_ns):
+#   per-recipient stale-risk deduplication ledger (TB4-R4-4.1).
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -189,6 +197,30 @@ class PassiveNoticeKind(StrEnum):
     FILE_NOTE = "file_note"
     DEAD_END = "dead_end"
     IN_FLIGHT = "in_flight"
+
+
+class NoticeDeliveryState(StrEnum):
+    """Three-stage delivery lifecycle and suppression accounting for notices (TB4-R4-1.3 / 4.1).
+
+    - `GENERATED`: CLI or `FileQueries` created the notice and persisted a stable `event_id`.
+    - `SELECTED_FOR_REQUEST`: Host runner attached the receipt / `pf_context` carrying `event_id`
+      into an outbound LLM request payload.
+    - `DELIVERED`: Outbound LLM request returned `status='ok'` and host atomically confirmed
+      receipt (reusing the same `event_id` across crash/retry).
+    - `SUPPRESSED_DEDUP`: Candidate automatic reminder was suppressed because the exact
+      `(recipient, target, basis, drift_fingerprint)` was already surfaced in the active cycle.
+    - `IGNORED_NOT_ELIGIBLE`: Candidate was ineligible for proactive delivery (e.g., silent
+      discard without `-m`, or Tier B local-only outside trunk dirs on automatic mutation).
+    - `UNKNOWN`: Delivery into an accepted LLM turn could not be verified (e.g., legacy row
+      without `event_id`/`delivery_state`). Never counted as delivered.
+    """
+
+    GENERATED = "generated"
+    SELECTED_FOR_REQUEST = "selected_for_request"
+    DELIVERED = "delivered"
+    SUPPRESSED_DEDUP = "suppressed_dedup"
+    IGNORED_NOT_ELIGIBLE = "ignored_not_eligible"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True, slots=True)

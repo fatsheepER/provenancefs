@@ -144,6 +144,10 @@ def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    return {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+
+
 def _normalize_cmd(cmd: str) -> str:
     return " ".join(cmd.strip().split())
 
@@ -2011,8 +2015,14 @@ def collect_summary_metrics(
         try:
             if store_conn is not None:
                 if _has_table(store_conn, "pf_stale_notice_events"):
+                    st_cols = _table_columns(store_conn, "pf_stale_notice_events")
+                    st_where = (
+                        "WHERE delivery_state IS NULL OR delivery_state NOT IN ('suppressed_dedup', 'ignored_not_eligible')"
+                        if "delivery_state" in st_cols
+                        else ""
+                    )
                     row = store_conn.execute(
-                        """
+                        f"""
                         SELECT
                             SUM(CASE WHEN max_art > 0 THEN 1 ELSE 0 END) AS art_cnt,
                             SUM(CASE WHEN max_test > 0 THEN 1 ELSE 0 END) AS test_cnt
@@ -2021,6 +2031,7 @@ def collect_summary_metrics(
                                 MAX(stale_artifacts_count) AS max_art,
                                 MAX(stale_tests_count) AS max_test
                             FROM pf_stale_notice_events
+                            {st_where}
                             GROUP BY session_id, COALESCE(NULLIF(attempt_id, ''), 'id:' || id)
                         )
                         """
@@ -2058,7 +2069,15 @@ def collect_summary_metrics(
                         ).fetchone()[0]
                     )
                 if _has_table(store_conn, "pf_notice_deliveries"):
-                    for row in store_conn.execute("SELECT kind, COUNT(*) AS cnt FROM pf_notice_deliveries GROUP BY kind"):
+                    nd_cols = _table_columns(store_conn, "pf_notice_deliveries")
+                    nd_where = (
+                        "WHERE delivery_state IS NULL OR delivery_state = 'delivered'"
+                        if "delivery_state" in nd_cols
+                        else ""
+                    )
+                    for row in store_conn.execute(
+                        f"SELECT kind, COUNT(*) AS cnt FROM pf_notice_deliveries {nd_where} GROUP BY kind"
+                    ):
                         k = str(row["kind"])
                         if k in passive_notices_by_kind:
                             passive_notices_by_kind[k] = int(row["cnt"])

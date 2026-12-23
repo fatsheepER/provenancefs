@@ -45,7 +45,7 @@ from typing import Any
 from pf_core.cas import try_ficlone
 from pf_core.checkpoints import Features, Tree
 from pf_core.cli import PFCliDispatcher
-from pf_core.cli_format import format_cli_error, format_status_text
+from pf_core.cli_format import dedupe_multi_command_receipt_output, format_cli_error, format_status_text
 from pf_core.contracts import (
     BOARD_RPC_DIR,
     BOARD_RPC_SOCK,
@@ -1129,6 +1129,7 @@ class PFAnnotatedToolWorkspace:
         worker_id: str | None = None,
         cli_recorder: CliExecRecorderHub | None = None,
         call_ctx: threading.local | None = None,
+        cli_dispatcher: PFCliDispatcher | None = None,
     ) -> None:
         self._inner = inner
         self._store = store
@@ -1136,13 +1137,30 @@ class PFAnnotatedToolWorkspace:
         self._workdir = workdir
         self._worker_id = str(worker_id or session_id)
         self._cli_recorder = cli_recorder
+        self._cli_dispatcher = cli_dispatcher
         self._queries = FileQueries(store, session_id)
         self._call_ctx = call_ctx if call_ctx is not None else threading.local()
         self.identity = {**inner.identity, "arm": "pf", "pf_session_id": session_id}
 
+    def attach_cli_dispatcher(self, cli_dispatcher: PFCliDispatcher | None) -> None:
+        self._cli_dispatcher = cli_dispatcher
+        if cli_dispatcher is not None and self._queries.pending_notices is not None:
+            cli_dispatcher.bind_pending_notices(self._queries.pending_notices)
+
     def bind_notice_delivery(self, pending: list[dict[str, Any]]) -> Callable:
         self._queries.pending_notices = pending
+        if self._cli_dispatcher is not None:
+            self._cli_dispatcher.bind_pending_notices(pending)
         return self._queries.confirm_notices
+
+    def mark_notices_selected(
+        self,
+        pending: list[dict[str, Any]],
+        *,
+        logical_id: str | None = None,
+        attempt_id: int | None = None,
+    ) -> None:
+        self._queries.mark_notices_selected(pending, logical_id=logical_id, attempt_id=attempt_id)
 
     def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
         """Bind deterministic `(logical_id, call_id)` for anchoring `pf_notice_deliveries` and RPC evidence."""
@@ -1182,12 +1200,49 @@ class PFAnnotatedToolWorkspace:
                 for act_id in active_attempt_ids:
                     self._cli_recorder.unbind_call_context(self._worker_id, act_id)
         if isinstance(receipt, dict):
+            lid = getattr(self._call_ctx, "logical_id", None)
+            cid = getattr(self._call_ctx, "call_id", None)
             try:
-                lid = getattr(self._call_ctx, "logical_id", None)
-                cid = getattr(self._call_ctx, "call_id", None)
                 receipt = self._queries.after_tool(touch, receipt, logical_id=lid, call_id=cid)
             except Exception:
                 logger.debug("PF after_tool hook failed for %s", name, exc_info=True)
+            if name == "bash":
+                act_id = receipt.get("act_id")
+                if isinstance(act_id, str) and act_id.strip():
+                    try:
+                        stale_events = self._store.stale_notice_events_for_attempt(
+                            self._session_id, act_id.strip()
+                        )
+                    except Exception:
+                        stale_events = []
+                    if stale_events:
+                        channels = {ev.get("channel") for ev in stale_events}
+                        if (
+                            "auto_mutation" in channels
+                            and "explicit_query" in channels
+                            and isinstance(receipt.get("output"), str)
+                        ):
+                            deduped_out = dedupe_multi_command_receipt_output(receipt["output"])
+                            if deduped_out != receipt["output"]:
+                                receipt = {**receipt, "output": deduped_out}
+                        if self._queries.pending_notices is not None:
+                            eids = [str(ev["event_id"]) for ev in stale_events if ev.get("event_id")]
+                            if eids:
+                                self._queries.pending_notices.append(
+                                    {
+                                        "channel": "stale_notice",
+                                        "session": self._session_id,
+                                        "logical_id": lid,
+                                        "call_id": cid,
+                                        "attempt_id": act_id.strip(),
+                                        "event_ids": eids,
+                                        "targets": [
+                                            t for ev in stale_events for t in (ev.get("targets") or ())
+                                        ],
+                                        "text": "",
+                                        "keys": [],
+                                    }
+                                )
         return receipt
 
 
@@ -3010,13 +3065,15 @@ class PFRuntime:
                     allow_other_snapshots=self.effective_allow_other,
                 )
 
+                pf_cli = PFCliDispatcher(
+                    rpc_runner,
+                    on_policy_published=self._broadcast_reload_policy,
+                    checkpoints=self.delivery.features,
+                    checkpoint_context=self.delivery.context,
+                    managed_delivery=True,
+                )
                 dispatcher = _LockedDispatcher(
-                    PFCliDispatcher(
-                        rpc_runner,
-                        on_policy_published=self._broadcast_reload_policy,
-                        checkpoints=self.delivery.features,
-                        checkpoint_context=self.delivery.context,
-                    ),
+                    pf_cli,
                     frozen_event=self._trunk_frozen,
                     freeze_reason_fn=lambda: self.freeze_reason,
                     worker_id=worker_id,
@@ -3071,6 +3128,7 @@ class PFRuntime:
                     worker_id=worker_id,
                     cli_recorder=self._cli_recorder,
                     call_ctx=call_ctx,
+                    cli_dispatcher=pf_cli,
                 )
 
                 handle = PFWorkerHandle(

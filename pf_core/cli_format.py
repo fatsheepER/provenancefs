@@ -1502,3 +1502,107 @@ def format_diff_versions_text(data: dict[str, Any], *, stat_only: bool = False) 
     if stat_only or not data.get("diff"):
         return header + "\n"
     return f"{header}\n{data['diff'].rstrip()}\n"
+
+
+# ---------------------------------------------------------------------------
+# Multi-command bash receipt automatic-reminder deduplication (TB4-R4-4.1)
+# ---------------------------------------------------------------------------
+
+_MUTATION_HEADER_RE = re.compile(r"^(?:synced: |published: #)")
+_EXPLICIT_HEADER_RE = re.compile(r"^(?:session: |check: |impact: )")
+_STALE_SECTION_RE = re.compile(r"^(STALE ARTIFACTS|STALE TESTS)(?: \(\d+\))?:(.*)$")
+
+
+def _extract_stale_section_items(lines: Sequence[str], start_idx: int) -> tuple[str, list[str], int]:
+    """Return `(section_kind, item_lines, end_idx)` for a `STALE ARTIFACTS`/`STALE TESTS` block."""
+    match = _STALE_SECTION_RE.match(lines[start_idx])
+    assert match is not None
+    kind = match.group(1)
+    inline = match.group(2).strip()
+    items: list[str] = []
+    if inline and inline != "none" and not inline.startswith("+"):
+        items.append(inline)
+    end_idx = start_idx + 1
+    while end_idx < len(lines) and lines[end_idx].startswith("  "):
+        stripped = lines[end_idx].strip()
+        if stripped and not stripped.startswith("... (+") and not stripped.startswith("+"):
+            items.append(stripped)
+        end_idx += 1
+    return kind, items, end_idx
+
+
+def dedupe_multi_command_receipt_output(output: str) -> str:
+    """Remove duplicate automatic stale blocks from earlier `pf sync`/`pf publish` outputs in one receipt.
+
+    Preserves every command's own result (`synced:`, `published:`, `PULLED:`, `CHANGES:`, `local:`),
+    all stderr/error lines, and every explicit `pf status` / `pf check` / `pf impact` snapshot verbatim.
+    Only strips an earlier mutation's `STALE ARTIFACTS` / `STALE TESTS` auto-reminder block when a later
+    explicit snapshot in the same receipt already covers all of its listed stale items.
+    """
+    if not output or ("STALE TESTS" not in output and "STALE ARTIFACTS" not in output):
+        return output
+    trailing_nl = output.endswith("\n")
+    lines = output.splitlines()
+
+    # Collect items shown by explicit snapshot sections (`session:` / `check:` / `impact:`).
+    explicit_items_by_kind: dict[str, set[str]] = {"STALE ARTIFACTS": set(), "STALE TESTS": set()}
+    explicit_sections_after: dict[str, int] = {}
+    in_explicit = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _EXPLICIT_HEADER_RE.match(line):
+            in_explicit = True
+            i += 1
+            continue
+        if _MUTATION_HEADER_RE.match(line) or line.startswith("local: basis #"):
+            in_explicit = False
+            i += 1
+            continue
+        if in_explicit and _STALE_SECTION_RE.match(line):
+            kind, items, end_idx = _extract_stale_section_items(lines, i)
+            if items:
+                explicit_items_by_kind[kind].update(items)
+                explicit_sections_after[kind] = max(explicit_sections_after.get(kind, -1), i)
+            i = end_idx
+            continue
+        i += 1
+
+    if not explicit_sections_after:
+        return output
+
+    # Strip duplicate auto-reminder blocks inside earlier `synced:` / `published:` outputs.
+    out_lines: list[str] = []
+    in_mutation = False
+    changed = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _MUTATION_HEADER_RE.match(line):
+            in_mutation = True
+            out_lines.append(line)
+            i += 1
+            continue
+        if line.startswith("local: basis #"):
+            in_mutation = False
+            out_lines.append(line)
+            i += 1
+            continue
+        if _EXPLICIT_HEADER_RE.match(line):
+            in_mutation = False
+            out_lines.append(line)
+            i += 1
+            continue
+        if in_mutation and _STALE_SECTION_RE.match(line):
+            kind, items, end_idx = _extract_stale_section_items(lines, i)
+            later_pos = explicit_sections_after.get(kind, -1)
+            if later_pos > i and items and set(items).issubset(explicit_items_by_kind[kind]):
+                changed = True
+                i = end_idx
+                continue
+        out_lines.append(line)
+        i += 1
+
+    if not changed:
+        return output
+    return "\n".join(out_lines) + ("\n" if trailing_nl else "")

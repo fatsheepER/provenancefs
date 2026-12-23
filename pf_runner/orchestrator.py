@@ -1090,6 +1090,17 @@ class _LivenessGuardedWorkspace:
         bind = getattr(self._inner, "bind_notice_delivery", None)
         return bind(pending) if bind else None
 
+    def mark_notices_selected(
+        self,
+        pending: list[dict[str, Any]],
+        *,
+        logical_id: str | None = None,
+        attempt_id: int | None = None,
+    ) -> None:
+        marker = getattr(self._inner, "mark_notices_selected", None)
+        if callable(marker):
+            marker(pending, logical_id=logical_id, attempt_id=attempt_id)
+
     def set_call_context(self, *, logical_id: str | None = None, call_id: str | None = None) -> None:
         setter = getattr(self._inner, "set_call_context", None)
         if callable(setter):

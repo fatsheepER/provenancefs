@@ -37,6 +37,7 @@ from .activity import get_activity
 from .contracts import (
     DefinitionResolution,
     InputCompleteness,
+    NoticeDeliveryState,
     PassiveNoticeKind,
     Tier,
     WorkspaceScope,
@@ -247,6 +248,16 @@ def _cap_pf_context_indices(
                 kept.append(f"(+{omitted} more PF notice(s); run `pf status`)")
             break
     return kept_indices, "\n".join(kept)
+
+
+def stable_passive_notice_event_id(
+    session: str,
+    kind: str | PassiveNoticeKind,
+    target_key: str,
+) -> str:
+    """Return a deterministic, crash-retry-stable `event_id` for a `(session, kind, target_key)` notice."""
+    raw = f"pfn\0{session}\0{kind}\0{target_key}".encode()
+    return f"pfn_{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
 def _cap_pf_context(
@@ -1849,29 +1860,135 @@ class FileQueries:
     # High-SNR Passive Reminder Gatekeeper (`pf_context`)
     # ------------------------------------------------------------------
 
-    def confirm_notices(self, pending: list[dict[str, Any]]) -> None:
-        """Idempotent across a crash after the host receipt but before the store commit."""
-        with self.store.transaction(invalidate_meta=False):
-            for group in pending:
-                if group["session"] != self.session:
-                    continue
-                for kind, key in group["keys"]:
-                    self._claim_notice_delivery_in_tx(
-                        PassiveNoticeKind(kind), key, logical_id=group["logical_id"], call_id=group["call_id"],
-                        notice_sha256=hashlib.sha256(group["text"].encode()).hexdigest(),
+    def mark_notices_selected(
+        self,
+        pending: list[dict[str, Any]],
+        *,
+        logical_id: str | None = None,
+        attempt_id: int | None = None,
+    ) -> None:
+        """Transition generated notices selected into an outbound LLM payload to `selected_for_request`."""
+        _ = attempt_id
+        if self.store._read_only or not pending:
+            return
+        stale_event_ids: list[str] = []
+        passive_keys: list[tuple[str, str, str, str | None, str | None]] = []
+        for group in pending:
+            if group.get("session") != self.session:
+                continue
+            channel = str(group.get("channel") or "pf_context")
+            if channel == "stale_notice":
+                for eid in group.get("event_ids") or ():
+                    if eid:
+                        stale_event_ids.append(str(eid))
+            else:
+                grp_lid = group.get("logical_id") or logical_id
+                grp_cid = group.get("call_id")
+                for kind, key in group.get("keys") or ():
+                    eid = stable_passive_notice_event_id(self.session, str(kind), str(key))
+                    passive_keys.append((str(kind), str(key), eid, grp_lid, grp_cid))
+        if stale_event_ids:
+            self.store.mark_stale_notices_selected(stale_event_ids, logical_id=logical_id)
+        if passive_keys and self.store.has_notice_delivery_state_columns():
+            with self.store.transaction(invalidate_meta=False):
+                for kind, key, eid, grp_lid, grp_cid in passive_keys:
+                    self.db.execute(
+                        """
+                        UPDATE pf_notice_deliveries
+                        SET delivery_state = ?,
+                            event_id = COALESCE(event_id, ?),
+                            logical_id = COALESCE(?, logical_id),
+                            call_id = COALESCE(?, call_id)
+                        WHERE session = ? AND kind = ? AND target_key = ?
+                          AND COALESCE(delivery_state, 'generated') = 'generated'
+                        """,
+                        (
+                            str(NoticeDeliveryState.SELECTED_FOR_REQUEST),
+                            eid,
+                            grp_lid or None,
+                            grp_cid or None,
+                            self.session,
+                            kind,
+                            key,
+                        ),
                     )
 
+    def confirm_notices(self, pending: list[dict[str, Any]]) -> None:
+        """Atomically confirm notices `delivered` after an `ok` LLM turn (idempotent across crash/retry)."""
+        if self.store._read_only or not pending:
+            return
+        now_ns = time.time_ns()
+        stale_groups: list[tuple[list[str], str | None, str | None]] = []
+        passive_groups: list[dict[str, Any]] = []
+        for group in pending:
+            if group.get("session") != self.session:
+                continue
+            channel = str(group.get("channel") or "pf_context")
+            if channel == "stale_notice":
+                eids = [str(e) for e in (group.get("event_ids") or ()) if e]
+                if eids:
+                    stale_groups.append((eids, group.get("logical_id"), group.get("call_id")))
+            else:
+                passive_groups.append(group)
+        for eids, grp_lid, grp_cid in stale_groups:
+            self.store.confirm_stale_notices_delivered(
+                eids,
+                logical_id=grp_lid,
+                call_id=grp_cid,
+                delivered_at_ns=now_ns,
+            )
+        if passive_groups:
+            with self.store.transaction(invalidate_meta=False):
+                for group in passive_groups:
+                    sha = hashlib.sha256(str(group.get("text") or "").encode("utf-8")).hexdigest()
+                    for kind, key in group.get("keys") or ():
+                        self._claim_notice_delivery_in_tx(
+                            PassiveNoticeKind(kind),
+                            str(key),
+                            logical_id=group.get("logical_id"),
+                            call_id=group.get("call_id"),
+                            notice_sha256=sha,
+                            delivery_state=NoticeDeliveryState.DELIVERED,
+                            delivered_at_ns=now_ns,
+                        )
+
     def _is_notice_delivered_in_tx(self, kind: PassiveNoticeKind, target_key: str) -> bool:
-        if self.pending_notices and any([str(kind), target_key] in n["keys"] for n in self.pending_notices):
+        if self.pending_notices is not None and any(
+            str(n.get("channel") or "pf_context") == "pf_context"
+            and [str(kind), target_key] in (n.get("keys") or ())
+            for n in self.pending_notices
+        ):
             return True
-        row = self.db.execute(
-            """
-            SELECT 1 FROM pf_notice_deliveries
-            WHERE session = ? AND kind = ? AND target_key = ?
-            LIMIT 1
-            """,
-            (self.session, str(kind), target_key),
-        ).fetchone()
+        if self.store.has_notice_delivery_state_columns():
+            if self.pending_notices is not None:
+                row = self.db.execute(
+                    """
+                    SELECT 1 FROM pf_notice_deliveries
+                    WHERE session = ? AND kind = ? AND target_key = ?
+                      AND (delivery_state IS NULL OR delivery_state = 'delivered')
+                    LIMIT 1
+                    """,
+                    (self.session, str(kind), target_key),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    """
+                    SELECT 1 FROM pf_notice_deliveries
+                    WHERE session = ? AND kind = ? AND target_key = ?
+                      AND (delivery_state IS NULL OR delivery_state IN ('generated', 'selected_for_request', 'delivered'))
+                    LIMIT 1
+                    """,
+                    (self.session, str(kind), target_key),
+                ).fetchone()
+        else:
+            row = self.db.execute(
+                """
+                SELECT 1 FROM pf_notice_deliveries
+                WHERE session = ? AND kind = ? AND target_key = ?
+                LIMIT 1
+                """,
+                (self.session, str(kind), target_key),
+            ).fetchone()
         return row is not None
 
     def _claim_notice_delivery_in_tx(
@@ -1882,7 +1999,96 @@ class FileQueries:
         logical_id: str | None = None,
         call_id: str | None = None,
         notice_sha256: str | None = None,
-    ) -> bool:
+        delivery_state: str | NoticeDeliveryState = NoticeDeliveryState.GENERATED,
+        event_id: str | None = None,
+        delivered_at_ns: int | None = None,
+    ) -> str | None:
+        if self.store._read_only:
+            return None
+        eff_event_id = event_id or stable_passive_notice_event_id(self.session, kind, target_key)
+        eff_state = str(delivery_state)
+        if self.store.has_notice_delivery_state_columns():
+            existing = self.db.execute(
+                """
+                SELECT event_id, delivery_state
+                FROM pf_notice_deliveries
+                WHERE session = ? AND kind = ? AND target_key = ?
+                LIMIT 1
+                """,
+                (self.session, str(kind), target_key),
+            ).fetchone()
+            if existing is not None:
+                prev_state = existing["delivery_state"]
+                prev_eid = str(existing["event_id"] or "") or eff_event_id
+                if prev_state is None or str(prev_state) == str(NoticeDeliveryState.DELIVERED):
+                    if eff_state == str(NoticeDeliveryState.DELIVERED) and prev_state is None:
+                        self.db.execute(
+                            """
+                            UPDATE pf_notice_deliveries
+                            SET event_id = COALESCE(event_id, ?),
+                                delivery_state = ?,
+                                delivered_at_ns = COALESCE(delivered_at_ns, ?)
+                            WHERE session = ? AND kind = ? AND target_key = ?
+                            """,
+                            (
+                                prev_eid,
+                                eff_state,
+                                delivered_at_ns or time.time_ns(),
+                                self.session,
+                                str(kind),
+                                target_key,
+                            ),
+                        )
+                    return prev_eid if eff_state == str(NoticeDeliveryState.DELIVERED) else None
+                self.db.execute(
+                    """
+                    UPDATE pf_notice_deliveries
+                    SET delivered_at = ?,
+                        logical_id = COALESCE(?, logical_id),
+                        call_id = COALESCE(?, call_id),
+                        notice_sha256 = COALESCE(?, notice_sha256),
+                        event_id = ?,
+                        delivery_state = ?,
+                        delivered_at_ns = COALESCE(delivered_at_ns, ?)
+                    WHERE session = ? AND kind = ? AND target_key = ?
+                    """,
+                    (
+                        _utc_now_iso(),
+                        logical_id or None,
+                        call_id or None,
+                        notice_sha256 or None,
+                        prev_eid,
+                        eff_state,
+                        delivered_at_ns,
+                        self.session,
+                        str(kind),
+                        target_key,
+                    ),
+                )
+                return prev_eid
+            self.db.execute(
+                """
+                INSERT INTO pf_notice_deliveries(
+                    session, kind, target_key, delivered_at, logical_id, call_id, notice_sha256,
+                    event_id, delivery_state, delivered_at_ns
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.session,
+                    str(kind),
+                    target_key,
+                    _utc_now_iso(),
+                    logical_id or None,
+                    call_id or None,
+                    notice_sha256 or None,
+                    eff_event_id,
+                    eff_state,
+                    delivered_at_ns,
+                ),
+            )
+            return eff_event_id
+
         cur = self.db.execute(
             """
             INSERT OR IGNORE INTO pf_notice_deliveries(
@@ -1900,7 +2106,7 @@ class FileQueries:
                 notice_sha256 or None,
             ),
         )
-        return bool(cur.rowcount)
+        return eff_event_id if cur.rowcount else None
 
     def _query_latest_trunk_pub_in_tx(self, path: str) -> sqlite3.Row | None:
         """Query the global latest trunk publication for `path` (regardless of author session)."""
@@ -2587,33 +2793,50 @@ class FileQueries:
             max_lines=max_lines,
             max_chars=max_chars,
         )
-        if self.pending_notices is not None and text:
-            selected = [deduped[i] for i in kept_indices]
-            self.pending_notices.append(dict(
-                session=self.session, logical_id=logical_id, call_id=call_id, text=text,
-                keys=[[str(kind), key] for c in selected for kind, key in (c.delivery_key, *c.extra_claim_keys)],
-            ))
-            return PassiveContextResult(notices=tuple(c.notice for c in selected), text=text)
         notice_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest() if text else None
         rendered: list[PassiveNotice] = []
+        claimed_keys: list[list[str]] = []
+        claimed_event_ids: list[str] = []
         for idx in kept_indices:
             cand = deduped[idx]
-            if self._claim_notice_delivery_in_tx(
+            eid = self._claim_notice_delivery_in_tx(
                 cand.delivery_key[0],
                 cand.delivery_key[1],
                 logical_id=logical_id,
                 call_id=call_id,
                 notice_sha256=notice_sha256,
-            ):
+                delivery_state=NoticeDeliveryState.GENERATED,
+            )
+            if eid is not None or self.store._read_only:
+                claimed_keys.append([str(cand.delivery_key[0]), cand.delivery_key[1]])
+                if eid is not None:
+                    claimed_event_ids.append(eid)
                 for extra_kind, extra_key in cand.extra_claim_keys:
-                    self._claim_notice_delivery_in_tx(
+                    extra_eid = self._claim_notice_delivery_in_tx(
                         extra_kind,
                         extra_key,
                         logical_id=logical_id,
                         call_id=call_id,
                         notice_sha256=notice_sha256,
+                        delivery_state=NoticeDeliveryState.GENERATED,
                     )
+                    claimed_keys.append([str(extra_kind), extra_key])
+                    if extra_eid is not None:
+                        claimed_event_ids.append(extra_eid)
                 rendered.append(cand.notice)
+
+        if self.pending_notices is not None and text and rendered:
+            self.pending_notices.append(
+                dict(
+                    channel="pf_context",
+                    session=self.session,
+                    logical_id=logical_id,
+                    call_id=call_id,
+                    text=text,
+                    keys=claimed_keys,
+                    event_ids=claimed_event_ids,
+                )
+            )
 
         return PassiveContextResult(notices=tuple(rendered), text=text)
 

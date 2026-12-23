@@ -159,6 +159,15 @@ def test_stale_notice_events_satellite_schema_lazy_migration_and_watch_contract(
             "stale_artifacts_count",
             "stale_tests_count",
             "created_at",
+            "event_id",
+            "delivery_state",
+            "target_fingerprint",
+            "delivered_at_ns",
+            "channel",
+            "suppressed_count",
+            "ignored_count",
+            "logical_id",
+            "call_id",
         }
         idxs = {
             r["name"]
