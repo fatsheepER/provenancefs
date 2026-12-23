@@ -419,6 +419,17 @@ def format_status_text(
         emit_when_empty=True,
     )
 
+    # 2b. AMBIGUOUS ARTIFACTS (multiple visible producers with distinct causal inputs).
+    ambig_artifacts = tuple(getattr(report.staleness, "ambiguous_artifacts", ()) or ())
+    if ambig_artifacts:
+        ordered_ambig = sorted(ambig_artifacts, key=_stale_artifact_sort_key)
+        _append_section_lines(
+            lines,
+            "AMBIGUOUS ARTIFACTS",
+            [a.format_compact() for a in ordered_ambig],
+            limit=None if show_all else DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
+        )
+
     # 3. PEER UPDATES (default max 5; collapse non-overlapping unsynced peer files).
     peer_updates = tuple(getattr(report, "peer_updates", ()) or ())
     other_peers = int(getattr(report, "other_peer_updates_count", 0) or 0)
@@ -593,6 +604,14 @@ def format_impact_text(report: ImpactReport) -> str:
         "STALE ARTIFACTS",
         [a.format_compact() for a in ordered_stale],
     )
+    ambig_artifacts = tuple(getattr(report, "ambiguous_artifacts", ()) or ())
+    if ambig_artifacts:
+        ordered_ambig = sorted(ambig_artifacts, key=_stale_artifact_sort_key)
+        _append_section_lines(
+            lines,
+            "AMBIGUOUS ARTIFACTS",
+            [a.format_compact() for a in ordered_ambig],
+        )
     if report.stale_tests:
         ordered_stale_tests = sorted(report.stale_tests, key=_stale_test_sort_key)
         _append_section_lines(
@@ -628,6 +647,14 @@ def format_check_text(report: Any) -> str:
         "STALE ARTIFACTS",
         [a.format_compact() for a in ordered_stale],
     )
+    ambig_artifacts = tuple(getattr(report.staleness, "ambiguous_artifacts", ()) or ())
+    if ambig_artifacts:
+        ordered_ambig = sorted(ambig_artifacts, key=_stale_artifact_sort_key)
+        _append_section_lines(
+            lines,
+            "AMBIGUOUS ARTIFACTS",
+            [a.format_compact() for a in ordered_ambig],
+        )
     if report.staleness.stale_tests:
         ordered_stale_tests = sorted(report.staleness.stale_tests, key=_stale_test_sort_key)
         _append_section_lines(
@@ -1205,6 +1232,11 @@ def format_show_version_text(data: dict[str, Any]) -> str:
     if data.get("merge_parents"):
         mp = ", ".join(f"{p['role']}:{p['handle']}({p['author_label']})" for p in data["merge_parents"])
         lines.append(f"merge_parents: {mp}")
+    prod_cands = data.get("producer_candidates") or ()
+    if prod_cands and data.get("producer_ambiguous"):
+        lines.append(f"PRODUCER CANDIDATES (ambiguous, {len(prod_cands)}):")
+        for cand in prod_cands:
+            lines.append(f"  {cand.get('compact') or cand.get('act_id')}")
     for n in data.get("notes") or ():
         lines.append(f'note [{n["session"]}]: "{n["note"]}"')
     if data.get("content"):

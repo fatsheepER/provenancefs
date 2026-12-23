@@ -102,11 +102,13 @@ from .reconcile import VersionSnapshot, conflict_markers_present, lineage, preco
 from .rpc import PFRpcServer, PfRpcServer, RpcRequestDispatcher, send_rpc_request
 from .snapshot_view import EphemeralSnapshotView, MountedSnapshot
 from .staleness import (
+    AmbiguousArtifactDetail,
     DependentArtifact,
     DependentTest,
     ImpactReport,
     InputDrift,
     LiveFileNode,
+    ProducerCandidate,
     StaleArtifactDetail,
     StalenessEngine,
     StalenessReport,
@@ -130,6 +132,7 @@ __all__ = [
     "ActivityRecord",
     "ActivityRecorder",
     "ActivityScope",
+    "AmbiguousArtifactDetail",
     "AtBaseResult",
     "BOARD_RPC_DIR",
     "BOARD_RPC_SOCK",
@@ -184,6 +187,7 @@ __all__ = [
     "PolicyDecision",
     "PolicyEngine",
     "PolicyLayer",
+    "ProducerCandidate",
     "PublishResult",
     "PublishedChangeEntry",
     "RPC_SCHEMA_VERSION",

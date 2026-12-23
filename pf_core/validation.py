@@ -217,6 +217,12 @@ class StatusReport:
                 for a in self.recent_activities
             ],
         }
+        if self.staleness.ambiguous_artifacts:
+            payload["ambiguous_artifact_count"] = len(self.staleness.ambiguous_artifacts)
+            payload["ambiguous_artifacts"] = [a.to_dict() for a in self.staleness.ambiguous_artifacts]
+        if self.staleness.unknown_coverage:
+            payload["unknown_coverage_count"] = len(self.staleness.unknown_coverage)
+            payload["unknown_coverage"] = [u.to_dict() for u in self.staleness.unknown_coverage]
         eff_enclosing = self.enclosing_in_flight_act_id or self.staleness.enclosing_in_flight_act_id
         if eff_enclosing is not None:
             payload["enclosing_in_flight_act_id"] = eff_enclosing
@@ -255,6 +261,12 @@ class CheckReport:
             "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [a.to_dict() for a in self.recent_activities],
         }
+        if self.staleness.ambiguous_artifacts:
+            payload["ambiguous_artifact_count"] = len(self.staleness.ambiguous_artifacts)
+            payload["ambiguous_artifacts"] = [a.to_dict() for a in self.staleness.ambiguous_artifacts]
+        if self.staleness.unknown_coverage:
+            payload["unknown_coverage_count"] = len(self.staleness.unknown_coverage)
+            payload["unknown_coverage"] = [u.to_dict() for u in self.staleness.unknown_coverage]
         eff_enclosing = self.enclosing_in_flight_act_id or self.staleness.enclosing_in_flight_act_id
         if eff_enclosing is not None:
             payload["enclosing_in_flight_act_id"] = eff_enclosing
@@ -945,6 +957,7 @@ class ValidationRunner:
                 stale_tests=imp.stale_tests,
                 enclosing_in_flight_act_id=imp.enclosing_in_flight_act_id,
                 unknown_coverage=imp.unknown_coverage,
+                ambiguous_artifacts=imp.ambiguous_artifacts,
             )
             target_paths = imp.target_paths
         else:

@@ -1134,32 +1134,43 @@ class FileQueries:
             if value.data and not content:
                 content = f"[{len(value.data)} bytes, use pf cat for raw content]"
         disp_ver, is_draft = self.store.resolve_row_display_version(row)
-        return (
-            "version",
-            {
-                "handle": format_version_handle(resolved_path, disp_ver, is_draft=is_draft),
-                "version_id": vid,
-                "path": resolved_path,
-                "version": disp_ver,
-                "is_draft": is_draft,
-                "tier": int(row["tier"]),
-                "size": int(row["size"]),
-                "sha256_short": str(row["sha256"])[:7] if row["sha256"] else "none",
-                "explicit_version": explicit_version,
-                "is_local_draft": is_local_draft,
-                "basis_pub": basis_pub,
-                "trunk_head_handle": trunk_head_handle,
-                "trunk_head_pub": trunk_head_pub,
-                "trunk_head_author": trunk_head_author,
-                "trunk_head_deleted": trunk_head_deleted,
-                "behind_trunk": behind_trunk,
-                "symbols": list(format_symbol_tokens(sem)),
-                "merge_parents": merge_parents,
-                "notes": notes,
-                "state": value.state,
-                "content": content,
-            },
-        )
+        producer_candidates: list[dict[str, Any]] = []
+        producer_ambiguous = False
+        if int(row["mode"]) and (stat.S_ISREG(int(row["mode"])) or stat.S_ISLNK(int(row["mode"]))):
+            from .staleness import StalenessEngine
+
+            cand_objs, producer_ambiguous = StalenessEngine(
+                self.store, self.session
+            ).producer_candidates_for_version(resolved_path, vid)
+            if cand_objs:
+                producer_candidates = [c.to_dict() for c in cand_objs]
+        payload_out: dict[str, Any] = {
+            "handle": format_version_handle(resolved_path, disp_ver, is_draft=is_draft),
+            "version_id": vid,
+            "path": resolved_path,
+            "version": disp_ver,
+            "is_draft": is_draft,
+            "tier": int(row["tier"]),
+            "size": int(row["size"]),
+            "sha256_short": str(row["sha256"])[:7] if row["sha256"] else "none",
+            "explicit_version": explicit_version,
+            "is_local_draft": is_local_draft,
+            "basis_pub": basis_pub,
+            "trunk_head_handle": trunk_head_handle,
+            "trunk_head_pub": trunk_head_pub,
+            "trunk_head_author": trunk_head_author,
+            "trunk_head_deleted": trunk_head_deleted,
+            "behind_trunk": behind_trunk,
+            "symbols": list(format_symbol_tokens(sem)),
+            "merge_parents": merge_parents,
+            "notes": notes,
+            "state": value.state,
+            "content": content,
+        }
+        if producer_candidates:
+            payload_out["producer_candidates"] = producer_candidates
+            payload_out["producer_ambiguous"] = producer_ambiguous
+        return ("version", payload_out)
 
     # ------------------------------------------------------------------
     # Read-only In-Flight Awareness ("施工牌") & Peer Overlapping Updates
