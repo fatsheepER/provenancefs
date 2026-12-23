@@ -203,6 +203,8 @@ class StatusReport:
             "recent_dead_ends": list(self.recent_dead_ends),
             "fresh": self.is_fresh,
             "coverage_status": self.staleness.effective_coverage_status,
+            "verified_artifact_count": self.staleness.verified_artifact_count,
+            "verified_test_count": self.staleness.verified_test_count,
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_test_count": len(self.staleness.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.staleness.stale_artifacts],
@@ -218,6 +220,9 @@ class StatusReport:
                 for a in self.recent_activities
             ],
         }
+        eff_empty = self.staleness.effective_empty_reason
+        if eff_empty is not None:
+            payload["empty_reason"] = eff_empty
         if self.staleness.failed_tests:
             payload["failed_test_count"] = len(self.staleness.failed_tests)
             payload["failed_tests"] = [t.to_dict() for t in self.staleness.failed_tests]
@@ -259,6 +264,8 @@ class CheckReport:
             "target_paths": list(self.target_paths),
             "fresh": self.is_fresh,
             "coverage_status": self.staleness.effective_coverage_status,
+            "verified_artifact_count": self.staleness.verified_artifact_count,
+            "verified_test_count": self.staleness.verified_test_count,
             "draft_count": len(self.drafts),
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_test_count": len(self.staleness.stale_tests),
@@ -266,6 +273,9 @@ class CheckReport:
             "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [a.to_dict() for a in self.recent_activities],
         }
+        eff_empty = self.staleness.effective_empty_reason
+        if eff_empty is not None:
+            payload["empty_reason"] = eff_empty
         if self.staleness.failed_tests:
             payload["failed_test_count"] = len(self.staleness.failed_tests)
             payload["failed_tests"] = [t.to_dict() for t in self.staleness.failed_tests]
@@ -967,7 +977,10 @@ class ValidationRunner:
                 unknown_coverage=imp.unknown_coverage,
                 ambiguous_artifacts=imp.ambiguous_artifacts,
                 failed_tests=imp.failed_tests,
-                coverage_status=imp.coverage_status,
+                coverage_status=imp.effective_coverage_status,
+                verified_artifact_count=imp.verified_artifact_count,
+                verified_test_count=imp.verified_test_count,
+                empty_reason=imp.effective_empty_reason,
             )
             target_paths = imp.target_paths
         else:
