@@ -160,6 +160,7 @@ CREATE TABLE changes(
     path TEXT NOT NULL,
     version INTEGER NOT NULL REFERENCES versions(id),
     base INTEGER REFERENCES versions(id),
+    draft_cycle_id TEXT,
     PRIMARY KEY(session, path)
 );
 
@@ -877,6 +878,7 @@ class Store:
         self._write_epoch = 0
         self._closed = False
         self._handle_numbering_mode: str | None = None
+        self._has_changes_draft_cycle_id: bool | None = None
         self._active_tx_exit_stack: ExitStack | None = None
         self._active_tx_has_cas_guard = False
         self._host_task_layer = _resolve_host_task_layer(host_task_policy)
@@ -1110,12 +1112,24 @@ class Store:
             raise ValueError(f"unknown version id: {version_id}")
         return self.format_row_handle(row)
 
+    def has_changes_draft_cycle_id(self) -> bool:
+        """Return True iff `changes.draft_cycle_id` exists (zero DDL, safe on legacy read-only stores)."""
+        if self._has_changes_draft_cycle_id is not None:
+            return self._has_changes_draft_cycle_id
+        cols = {
+            str(row["name"])
+            for row in self.db.execute("PRAGMA table_info(changes)").fetchall()
+        }
+        self._has_changes_draft_cycle_id = "draft_cycle_id" in cols
+        return self._has_changes_draft_cycle_id
+
     def ensure_lineage_columns(self) -> None:
         """Idempotently add nullable lineage columns and satellite tables on writable v2 stores."""
         if self._read_only:
             return
         self.db.executescript(LINEAGE_SATELLITE_SCHEMA)
         for table, column, col_type in (
+            ("changes", "draft_cycle_id", "TEXT"),
             ("pf_dead_ends", "discarded_versions", "TEXT"),
             ("activities", "trace_overhead_ms", "INTEGER"),
             ("activities", "read_evidence", "TEXT"),
@@ -1140,6 +1154,7 @@ class Store:
             }
             if cols and column not in cols:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+        self._has_changes_draft_cycle_id = None
 
     def close(self) -> None:
         if not self._closed:

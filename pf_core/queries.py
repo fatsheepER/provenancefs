@@ -11,8 +11,10 @@ Implements the four bounded, high-SNR passive reminder channels (`PassiveNoticeK
    successful `pf publish`.
 3. `in_flight` ("施工牌"): read-only pure metadata awareness when reading/writing the
    same file as an active peer's recent unpublished draft — NEVER leaks uncommitted
-   draft bytes, diffs, or draft notes; delivered at most once per `(peer, file)` per
-   session.
+   draft bytes, diffs, or draft notes; distinguishes `read_then_peer_write` vs
+   `both_writing`; deduplicates within a peer's `draft_cycle_id` and automatically
+   re-arms on a new edit cycle after publish/discard/unlink; aggregates multi-path
+   overlaps per `(peer, collision_kind)` without dropping underlying read evidence.
 """
 
 from __future__ import annotations
@@ -191,6 +193,17 @@ def _compact_note(text: str, limit: int = FILE_NOTE_SHORT_LIMIT) -> str:
     return cleaned[: max(0, limit - 3)] + "..."
 
 
+def _elide_display_path(path: str, *, max_len: int = 48) -> str:
+    cleaned = str(path or "").replace("\r", "\\r").replace("\n", "\\n")
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 5:
+        return cleaned[:max_len]
+    tail_len = min(24, max(8, (max_len - 3) // 2))
+    head_len = max(1, max_len - 3 - tail_len)
+    return f"{cleaned[:head_len]}...{cleaned[-tail_len:]}"
+
+
 def _cap_pf_context_indices(
     lines: Sequence[str],
     *,
@@ -303,10 +316,20 @@ class InFlightPeer:
     changed_lines: str | None = None
     mtime_ns: int = 0
     tier: str = "A"  # "A" (overlap / existing trunk / trunk dir) | "B" (new unpublished private dir)
+    draft_cycle_id: str | None = None
+    collision_kind: str | None = None  # "both_writing" | "read_then_peer_write" | None
+
+    def delivery_key(self) -> str:
+        """Stable per-cycle deduplication key (preserves legacy key when `draft_cycle_id` is NULL)."""
+        if self.draft_cycle_id:
+            return f"{self.session_id}:{self.path}:cycle:{self.draft_cycle_id}"
+        return f"{self.session_id}:{self.path}"
 
     def format_one_line(self) -> str:
         sym_part = f" ({', '.join(self.symbols[:4])})" if self.symbols else ""
-        return f"! in-flight: {self.author_label} {self.action} {self.path}{sym_part} [unpublished draft]"
+        disp_path = _elide_display_path(self.path, max_len=96)
+        tag = f"[{self.collision_kind}; unpublished draft]" if self.collision_kind else "[unpublished draft]"
+        return f"! in-flight: {self.author_label} {self.action} {disp_path}{sym_part} {tag}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -319,6 +342,8 @@ class InFlightPeer:
             "changed_lines": self.changed_lines,
             "mtime_ns": self.mtime_ns,
             "tier": self.tier,
+            "draft_cycle_id": self.draft_cycle_id,
+            "collision_kind": self.collision_kind,
         }
 
 
@@ -1328,35 +1353,73 @@ class FileQueries:
                 matched.append(sym)
         return tuple(matched)
 
-    def in_flight_peers(
+    def _self_touch_state_for_paths_in_tx(
+        self,
+        candidate_paths: Sequence[str],
+    ) -> tuple[set[str], set[str]]:
+        """Return `(self_draft_paths, self_read_paths)` for `candidate_paths` using indexed O(k) lookups."""
+        unique_paths = list(dict.fromkeys(p for p in candidate_paths if p and p != "/"))
+        if not unique_paths:
+            return set(), set()
+
+        self_drafts: set[str] = set()
+        self_reads: set[str] = set()
+        for i in range(0, len(unique_paths), 400):
+            chunk = unique_paths[i : i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for (p,) in self.db.execute(
+                f"SELECT path FROM changes WHERE session = ? AND path IN ({placeholders})",
+                (self.session, *chunk),
+            ).fetchall():
+                self_drafts.add(str(p))
+
+            try:
+                for (p,) in self.db.execute(
+                    f"SELECT DISTINCT path FROM named_touches WHERE session = ? AND path IN ({placeholders})",
+                    (self.session, *chunk),
+                ).fetchall():
+                    self_reads.add(str(p))
+            except sqlite3.OperationalError:
+                pass
+
+            unresolved = [p for p in chunk if p not in self_drafts and p not in self_reads]
+            if unresolved:
+                u_ph = ",".join("?" for _ in unresolved)
+                for (p,) in self.db.execute(
+                    f"""
+                    SELECT DISTINCT r.path
+                    FROM pf_activity_reads r
+                    JOIN activities a ON a.act_id = r.act_id
+                    WHERE r.path IN ({u_ph}) AND a.session_id = ?
+                    """,
+                    (*unresolved, self.session),
+                ).fetchall():
+                    self_reads.add(str(p))
+        return self_drafts, self_reads
+
+    def _in_flight_peers_in_tx(
         self,
         paths: Iterable[str] | None = None,
         *,
         include_artifacts: bool = False,
         max_idle_sec: float | None = DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
         now_ns: int | None = None,
+        current_op: str | None = None,
+        current_write_paths: set[str] | None = None,
+        current_read_paths: set[str] | None = None,
     ) -> list[InFlightPeer]:
-        """Return read-only metadata for active peers with recent unpublished drafts (ZERO draft content leak).
-
-        Filters to Tier 1 (`Tier.SOURCE`) drafts by default and enforces a 30-minute active window
-        (`max_idle_sec = 1800`). Classifies peers symmetrically with `DEAD_END` trunk-scope gating
-        (zero directory hardcoding) into:
-        - Tier A: (a) editing/deleting an existing trunk file (`base IS NOT NULL`), or
-          (b) creating a file whose parent directory exists in trunk `history` (including workspace root).
-        - Tier B: creating a file in a new unpublished private directory outside trunk dirs.
-        Sorted by `(tier, -mtime_ns)`.
-        """
         path_filter = set(paths) if paths is not None else None
         cutoff_ns: int | None = None
         if max_idle_sec is not None:
             ref_ns = int(now_ns) if now_ns is not None else time.time_ns()
             cutoff_ns = ref_ns - int(float(max_idle_sec) * 1_000_000_000)
 
+        cycle_col = "c.draft_cycle_id" if self.store.has_changes_draft_cycle_id() else "NULL AS draft_cycle_id"
         if include_artifacts:
             rows = self.db.execute(
-                """
+                f"""
                 SELECT c.session, s.worker_id, c.path, c.version AS version_id, c.base,
-                       v.mode, v.tier, v.mtime_ns
+                       {cycle_col}, v.mode, v.tier, v.mtime_ns
                 FROM changes c
                 JOIN sessions s ON s.id = c.session
                 JOIN versions v ON v.id = c.version
@@ -1367,9 +1430,9 @@ class FileQueries:
             ).fetchall()
         else:
             rows = self.db.execute(
-                """
+                f"""
                 SELECT c.session, s.worker_id, c.path, c.version AS version_id, c.base,
-                       v.mode, v.tier, v.mtime_ns
+                       {cycle_col}, v.mode, v.tier, v.mtime_ns
                 FROM changes c
                 JOIN sessions s ON s.id = c.session
                 JOIN versions v ON v.id = c.version
@@ -1405,6 +1468,8 @@ class FileQueries:
             return []
 
         trunk_dirs = self._trunk_dirs_in_tx()
+        matched_paths = [str(r["path"]) for r in filtered_rows]
+        self_drafts, self_reads = self._self_touch_state_for_paths_in_tx(matched_paths)
 
         vids = [int(r["version_id"]) for r in filtered_rows]
         sem_map = self.store.get_version_semantics(vids)
@@ -1418,6 +1483,26 @@ class FileQueries:
             action = "deleting" if mode == 0 else ("creating" if r["base"] is None else "editing")
             is_tier_a = (r["base"] is not None) or (parent_path(rel) in trunk_dirs)
             peer_tier = "A" if is_tier_a else "B"
+            raw_cycle = r["draft_cycle_id"]
+            cycle_id = str(raw_cycle) if raw_cycle is not None and str(raw_cycle).strip() else None
+
+            is_self_writing = (
+                rel in self_drafts
+                or (current_write_paths is not None and rel in current_write_paths)
+                or current_op == "write"
+            )
+            is_self_reading = (
+                rel in self_reads
+                or (current_read_paths is not None and rel in current_read_paths)
+                or current_op == "read"
+            )
+            if is_self_writing:
+                collision_kind: str | None = "both_writing"
+            elif is_self_reading:
+                collision_kind = "read_then_peer_write"
+            else:
+                collision_kind = None
+
             peers.append(
                 InFlightPeer(
                     session_id=str(r["session"]),
@@ -1429,10 +1514,54 @@ class FileQueries:
                     changed_lines=sem.changed_lines if sem is not None else None,
                     mtime_ns=int(r["mtime_ns"]),
                     tier=peer_tier,
+                    draft_cycle_id=cycle_id,
+                    collision_kind=collision_kind,
                 )
             )
-        peers.sort(key=lambda p: (0 if p.tier == "A" else 1, -p.mtime_ns, p.path, p.session_id))
+
+        def _collision_rank(ck: str | None) -> int:
+            if ck == "both_writing":
+                return 0
+            if ck == "read_then_peer_write":
+                return 1
+            return 2
+
+        peers.sort(
+            key=lambda p: (
+                0 if p.tier == "A" else 1,
+                _collision_rank(p.collision_kind),
+                -p.mtime_ns,
+                p.path,
+                p.session_id,
+            )
+        )
         return peers
+
+    def in_flight_peers(
+        self,
+        paths: Iterable[str] | None = None,
+        *,
+        include_artifacts: bool = False,
+        max_idle_sec: float | None = DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+        now_ns: int | None = None,
+    ) -> list[InFlightPeer]:
+        """Return read-only metadata for active peers with recent unpublished drafts (ZERO draft content leak).
+
+        Filters to Tier 1 (`Tier.SOURCE`) drafts by default and enforces a 30-minute active window
+        (`max_idle_sec = 1800`). Classifies peers symmetrically with `DEAD_END` trunk-scope gating
+        (zero directory hardcoding) into:
+        - Tier A: (a) editing/deleting an existing trunk file (`base IS NOT NULL`), or
+          (b) creating a file whose parent directory exists in trunk `history` (including workspace root).
+        - Tier B: creating a file in a new unpublished private directory outside trunk dirs.
+        Distinguishes `both_writing` vs `read_then_peer_write` (or `None` when untouched locally)
+        and exposes `draft_cycle_id` for per-cycle deduplication.
+        """
+        return self._in_flight_peers_in_tx(
+            paths=paths,
+            include_artifacts=include_artifacts,
+            max_idle_sec=max_idle_sec,
+            now_ns=now_ns,
+        )
 
     def _session_touched_paths(self, extra_paths: Iterable[str] = ()) -> set[str]:
         touched = {p for p in extra_paths if p and p != "/"}
@@ -1775,12 +1904,125 @@ class FileQueries:
                 )
         return candidates
 
+    def _collect_batch_in_flight_candidates_in_tx(
+        self,
+        paths: Sequence[str],
+        *,
+        order_counter: list[int],
+        current_op: str | None = None,
+        current_write_paths: set[str] | None = None,
+        current_read_paths: set[str] | None = None,
+    ) -> list[_PendingNotice]:
+        """Collect Priority 2 `in_flight` notices across `paths`, aggregating per `(peer, collision_kind)`.
+
+        Aggregation affects display only; all underlying read/touch edges are preserved untouched,
+        and every path in an aggregated group binds its cycle-keyed delivery key so re-running a
+        bulk read within the same draft cycles emits zero repeats while any newly started cycle re-arms.
+        """
+        if not paths:
+            return []
+
+        def _next_order() -> int:
+            val = order_counter[0]
+            order_counter[0] += 1
+            return val
+
+        active_peers = self._in_flight_peers_in_tx(
+            paths=paths,
+            max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+            current_op=current_op,
+            current_write_paths=current_write_paths,
+            current_read_paths=current_read_paths,
+        )
+        undelivered: list[InFlightPeer] = []
+        for peer in active_peers:
+            if peer.tier != "A":
+                continue
+            if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, peer.delivery_key()):
+                continue
+            undelivered.append(peer)
+
+        if not undelivered:
+            return []
+
+        grouped: dict[tuple[str, str], list[InFlightPeer]] = {}
+        for peer in undelivered:
+            ck = peer.collision_kind or "read_then_peer_write"
+            grouped.setdefault((peer.session_id, ck), []).append(peer)
+
+        def _group_sort_key(item: tuple[tuple[str, str], list[InFlightPeer]]) -> tuple[int, int, str]:
+            (_sid, ck), group = item
+            c_rank = 0 if ck == "both_writing" else 1
+            max_mtime = max(p.mtime_ns for p in group)
+            return (c_rank, -max_mtime, group[0].author_label)
+
+        candidates: list[_PendingNotice] = []
+        for (_sid, ck), group in sorted(grouped.items(), key=_group_sort_key):
+            if len(group) == 1:
+                peer = group[0]
+                candidates.append(
+                    _PendingNotice(
+                        priority=2,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.IN_FLIGHT,
+                            path=peer.path,
+                            line=peer.format_one_line(),
+                            metadata=peer.to_dict(),
+                        ),
+                        delivery_key=(PassiveNoticeKind.IN_FLIGHT, peer.delivery_key()),
+                    )
+                )
+                continue
+
+            first = group[0]
+            actions = {p.action for p in group}
+            agg_action = next(iter(actions)) if len(actions) == 1 else "modifying"
+            shown_paths = [_elide_display_path(p.path, max_len=48) for p in group[:2]]
+            if len(group) > 2:
+                shown_paths.append(f"+{len(group) - 2} more; pf status")
+            sample_str = ", ".join(shown_paths)
+            line = (
+                f"! in-flight: {first.author_label} {agg_action} {len(group)} files "
+                f"({sample_str}) [{ck}; unpublished drafts]"
+            )
+            keys = [p.delivery_key() for p in group]
+            candidates.append(
+                _PendingNotice(
+                    priority=2,
+                    order=_next_order(),
+                    notice=PassiveNotice(
+                        kind=PassiveNoticeKind.IN_FLIGHT,
+                        path=first.path,
+                        line=line,
+                        metadata={
+                            "session_id": first.session_id,
+                            "worker_id": first.worker_id,
+                            "author_label": first.author_label,
+                            "action": agg_action,
+                            "path": first.path,
+                            "paths": [p.path for p in group],
+                            "count": len(group),
+                            "collision_kind": ck,
+                            "draft_cycle_ids": [p.draft_cycle_id for p in group],
+                            "tier": "A",
+                            "aggregated": True,
+                        },
+                    ),
+                    delivery_key=(PassiveNoticeKind.IN_FLIGHT, keys[0]),
+                    extra_claim_keys=tuple((PassiveNoticeKind.IN_FLIGHT, k) for k in keys[1:]),
+                )
+            )
+        return candidates
+
     def _collect_touch_candidates_in_tx(
         self,
         path: str,
         *,
+        op: str = "read",
         record_touch: bool = True,
         order_counter: list[int],
+        include_in_flight: bool = True,
         include_artifact_upstream: bool = True,
         pending_touches: list[tuple[str, int]] | None = None,
     ) -> list[_PendingNotice]:
@@ -1875,29 +2117,31 @@ class FileQueries:
         # ------------------------------------------------------------------
         # Priority 2 — Channel 3: Same-path `in_flight` (30m active window, ZERO draft leak)
         # ------------------------------------------------------------------
-        active_peers = self.in_flight_peers(
-            paths=[path],
-            max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
-        )
-        for peer in active_peers:
-            if peer.tier != "A":
-                continue
-            inf_key = f"{peer.session_id}:{peer.path}"
-            if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, inf_key):
-                continue
-            candidates.append(
-                _PendingNotice(
-                    priority=2,
-                    order=_next_order(),
-                    notice=PassiveNotice(
-                        kind=PassiveNoticeKind.IN_FLIGHT,
-                        path=peer.path,
-                        line=peer.format_one_line(),
-                        metadata=peer.to_dict(),
-                    ),
-                    delivery_key=(PassiveNoticeKind.IN_FLIGHT, inf_key),
-                )
+        if include_in_flight:
+            active_peers = self._in_flight_peers_in_tx(
+                paths=[path],
+                max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+                current_op=op,
             )
+            for peer in active_peers:
+                if peer.tier != "A":
+                    continue
+                inf_key = peer.delivery_key()
+                if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, inf_key):
+                    continue
+                candidates.append(
+                    _PendingNotice(
+                        priority=2,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.IN_FLIGHT,
+                            path=peer.path,
+                            line=peer.format_one_line(),
+                            metadata=peer.to_dict(),
+                        ),
+                        delivery_key=(PassiveNoticeKind.IN_FLIGHT, inf_key),
+                    )
+                )
 
         # ------------------------------------------------------------------
         # Priority 3 & 4 — Channel 1 Branch B: Same-path unsynced `peer_update` + explicit `file_note`
@@ -2279,12 +2523,14 @@ class FileQueries:
         call_id: str | None = None,
     ) -> PassiveContextResult:
         """Evaluate all high-SNR passive reminder channels when `session` reads or writes `path`."""
-        _ = (op, touched_symbols)
+        _ = touched_symbols
+        norm_op = "write" if str(op or "").strip().lower() == "write" else "read"
         rel = normalize_workspace_path(path, cwd=cwd)
         pending_touches: list[tuple[str, int]] = []
         with self.store.read_transaction():
             candidates = self._collect_touch_candidates_in_tx(
                 rel,
+                op=norm_op,
                 record_touch=record_touch,
                 order_counter=[0],
                 pending_touches=pending_touches,
@@ -2308,6 +2554,7 @@ class FileQueries:
         paths: Sequence[str],
         *,
         op: str = "read",
+        write_paths: Iterable[str] | None = None,
         touched_symbols_by_path: Mapping[str, Sequence[str]] | None = None,
         cwd: str = ".",
         record_touch: bool = True,
@@ -2317,7 +2564,8 @@ class FileQueries:
         call_id: str | None = None,
     ) -> PassiveContextResult:
         """Batch-evaluate gated passive notices across multiple touched paths (capture-after-cap)."""
-        _ = (op, touched_symbols_by_path)
+        _ = touched_symbols_by_path
+        norm_op = "write" if str(op or "").strip().lower() == "write" else "read"
         norm_paths: list[str] = []
         seen: set[str] = set()
         for p in paths:
@@ -2332,6 +2580,17 @@ class FileQueries:
         if not norm_paths:
             return PassiveContextResult(notices=(), text="")
 
+        norm_write_set: set[str] = set()
+        if write_paths is not None:
+            for wp in write_paths:
+                try:
+                    norm_write_set.add(normalize_workspace_path(wp, cwd=cwd))
+                except ValueError:
+                    continue
+        elif norm_op == "write":
+            norm_write_set.update(norm_paths)
+        norm_read_set = set(norm_paths) - norm_write_set
+
         pending_touches: list[tuple[str, int]] = []
         all_candidates: list[_PendingNotice] = []
         with self.store.read_transaction():
@@ -2340,12 +2599,24 @@ class FileQueries:
                 all_candidates.extend(
                     self._collect_touch_candidates_in_tx(
                         rel,
+                        op="write" if rel in norm_write_set else "read",
                         record_touch=record_touch,
                         order_counter=order_counter,
+                        include_in_flight=False,
                         include_artifact_upstream=False,
                         pending_touches=pending_touches,
                     )
                 )
+
+            all_candidates.extend(
+                self._collect_batch_in_flight_candidates_in_tx(
+                    norm_paths,
+                    order_counter=order_counter,
+                    current_op=None,
+                    current_write_paths=norm_write_set,
+                    current_read_paths=norm_read_set,
+                )
+            )
 
             # Query Tier A derived upstream details once for the batch (covers Tier 1 [derived] and Tier 2).
             candidate_paths: list[str] = []
@@ -2451,10 +2722,17 @@ class FileQueries:
             (clean_id, int(Tier.SCRATCH)),
         ).fetchall()
 
+        written_paths: set[str] = set()
         paths: list[str] = []
         seen: set[str] = set()
         policy = self.store.resolve_policy(self.session)
-        for row in (*write_rows, *read_rows):
+        for row in write_rows:
+            rel = str(row["path"])
+            if rel and rel != "/" and rel not in seen and not policy.is_shared(rel):
+                seen.add(rel)
+                written_paths.add(rel)
+                paths.append(rel)
+        for row in read_rows:
             rel = str(row["path"])
             if rel and rel != "/" and rel not in seen and not policy.is_shared(rel):
                 seen.add(rel)
@@ -2464,6 +2742,7 @@ class FileQueries:
             return PassiveContextResult(notices=(), text="")
         return self.passive_context_for_paths(
             paths,
+            write_paths=written_paths,
             record_touch=record_touch,
             max_lines=max_lines,
             max_chars=max_chars,

@@ -1077,15 +1077,15 @@ class View:
             return
         self.db.execute(
             """
-            INSERT INTO changes(session, path, version, base)
+            INSERT INTO changes(session, path, version, base, draft_cycle_id)
             VALUES(?, ?, ?, (
                 SELECT version FROM history
                 WHERE path = ? AND publication <= (SELECT basis FROM sessions WHERE id = ?)
                 ORDER BY publication DESC LIMIT 1
-            ))
+            ), ?)
             ON CONFLICT(session, path) DO UPDATE SET version = excluded.version
             """,
-            (self.session, path, vid, path, self.session),
+            (self.session, path, vid, path, self.session, str(vid)),
         )
 
     def _touch_parent_db(self, key: str) -> None:

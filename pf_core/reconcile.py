@@ -1131,10 +1131,10 @@ class Reconciliation:
         else:
             self.db.execute(
                 """
-                INSERT INTO changes(session, path, version, base) VALUES(?, ?, ?, ?)
+                INSERT INTO changes(session, path, version, base, draft_cycle_id) VALUES(?, ?, ?, ?, ?)
                 ON CONFLICT(session, path) DO UPDATE SET version=excluded.version, base=excluded.base
                 """,
-                (self.session, path, desired.id, peer.id),
+                (self.session, path, desired.id, peer.id, f"{desired.id}:sync{self.head}"),
             )
 
     def _conflict_advice(self, path: str, kind: str) -> str:
