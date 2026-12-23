@@ -11,8 +11,10 @@ Implements the four bounded, high-SNR passive reminder channels (`PassiveNoticeK
    successful `pf publish`.
 3. `in_flight` ("施工牌"): read-only pure metadata awareness when reading/writing the
    same file as an active peer's recent unpublished draft — NEVER leaks uncommitted
-   draft bytes, diffs, or draft notes; delivered at most once per `(peer, file)` per
-   session.
+   draft bytes, diffs, or draft notes; distinguishes `read_then_peer_write` vs
+   `both_writing`; deduplicates within a peer's `draft_cycle_id` and automatically
+   re-arms on a new edit cycle after publish/discard/unlink; aggregates multi-path
+   overlaps per `(peer, collision_kind)` without dropping underlying read evidence.
 """
 
 from __future__ import annotations
@@ -22,7 +24,6 @@ import difflib
 import hashlib
 import json
 import re
-import shlex
 import sqlite3
 import stat
 import time
@@ -34,8 +35,12 @@ from typing import Any
 
 from .activity import get_activity
 from .contracts import (
+    DefinitionResolution,
+    InputCompleteness,
+    NoticeDeliveryState,
     PassiveNoticeKind,
     Tier,
+    WorkspaceScope,
     format_version_handle,
     validate_identifier,
 )
@@ -47,406 +52,60 @@ from .dead_ends import (
     list_dead_ends,
 )
 from .history import HistoricalContent, HistoryError, published_row, read_content, require_publication
+from .plugin_api import TestCaseStatus
 from .policy import REPO_POLICY_RELPATH, PolicyEngine
 from .publication import normalize_workspace_path
 from .reconcile import lineage, short_session_label
+from .shell_syntax import (
+    _CONTROL_PLANE_PF_SUBCMDS,
+    _SHELL_OUTPUT_REDIRECT_OPS,
+    _SHELL_PIPE_OPS,
+    _SHELL_REDIRECT_OPS,
+    _SHELL_SEGMENT_OPS,
+    ParsedShellCommand,
+    ShellSegment,
+    _extract_segment_command,
+    _preprocess_shell_for_shlex,
+    extract_cd_target,
+    is_pf_control_plane_subcommand,
+    is_pure_control_plane_command,
+    is_snapshot_isolated_pf_command,
+    is_unseparated_compound_command,
+    parse_shell_command,
+    split_shell_pipelines,
+)
 from .store import Store, _utc_now_iso, parent_path
+
+__all_shell_reexports__ = (
+    _CONTROL_PLANE_PF_SUBCMDS,
+    _SHELL_OUTPUT_REDIRECT_OPS,
+    _SHELL_PIPE_OPS,
+    _SHELL_REDIRECT_OPS,
+    _SHELL_SEGMENT_OPS,
+    ParsedShellCommand,
+    ShellSegment,
+    _extract_segment_command,
+    _preprocess_shell_for_shlex,
+    extract_cd_target,
+    is_pf_control_plane_subcommand,
+    is_pure_control_plane_command,
+    is_snapshot_isolated_pf_command,
+    is_unseparated_compound_command,
+    parse_shell_command,
+    split_shell_pipelines,
+)
 
 LOG_DEFAULT_LIMIT = 5
 TRUNK_LOG_DEFAULT_LIMIT = 10
 FILE_NOTE_SHORT_LIMIT = 240
 DEFAULT_MAX_CONTEXT_LINES = 8
-DEFAULT_MAX_CONTEXT_CHARS = 800
+DEFAULT_MAX_CONTEXT_CHARS = 600
 DEFAULT_IN_FLIGHT_MAX_IDLE_SEC = 1800
 
 _DEAD_END_HANDLE_RE = re.compile(r"^d[1-9][0-9]*$")
 _ACT_HANDLE_RE = re.compile(r"^a[1-9][0-9]*$")
 _VER_NUM_RE = re.compile(r"^[1-9][0-9]*$")
 _FILE_REF_SUFFIX_RE = re.compile(r"^(?P<path>.+)@(?P<kind>[v~])(?P<num>[1-9][0-9]*)$")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_CONTROL_PLANE_PF_SUBCMDS = frozenset(
-    {
-        "status",
-        "sync",
-        "publish",
-        "discard",
-        "note",
-        "log",
-        "show",
-        "diff",
-        "cat",
-        "impact",
-        "check",
-        "help",
-        "-h",
-        "--help",
-        "--version",
-        "-V",
-    }
-)
-_SHELL_REDIRECT_OPS = frozenset({"<", "<<", "<<<", "<>", ">", ">>", ">|", "&>", "&>>", ">&", "<&"})
-_SHELL_OUTPUT_REDIRECT_OPS = frozenset({">", ">>", ">|", "&>", "&>>"})
-_SHELL_SEGMENT_OPS = frozenset({";", "&&", "||", "&", "|", "|&"})
-_SHELL_PIPE_OPS = frozenset({"|", "|&"})
-
-
-@dataclass(frozen=True, slots=True)
-class ShellSegment:
-    """A single simple-command segment extracted from a POSIX shell command."""
-
-    tokens: tuple[str, ...]
-    cmd_name: str | None
-    args: tuple[str, ...]
-    has_file_output_redirect: bool = False
-    has_non_devnull_redirect: bool = False
-    has_heredoc: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class ParsedShellCommand:
-    """POSIX `shlex`-segmented representation of a shell command string."""
-
-    segments: tuple[ShellSegment, ...]
-    has_pipe: bool = False
-    has_cmd_subst: bool = False
-    has_heredoc: bool = False
-    parse_error: bool = False
-
-
-def _preprocess_shell_for_shlex(text: str) -> tuple[str, bool, bool]:
-    """Strip heredoc bodies & comments while tracking quotes; return `(cleaned, has_heredoc, has_cmd_subst)`."""
-    out: list[str] = []
-    pending_heredocs: list[tuple[str, bool]] = []
-    has_heredoc = False
-    has_cmd_subst = False
-    in_single = False
-    in_double = False
-    escaped = False
-    n = len(text)
-    i = 0
-
-    while i < n:
-        ch = text[i]
-        if escaped:
-            out.append(ch)
-            escaped = False
-            i += 1
-            continue
-        if in_single:
-            out.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\":
-                escaped = True
-                out.append(ch)
-                i += 1
-                continue
-            if ch == '"':
-                in_double = False
-                out.append(ch)
-                i += 1
-                continue
-            if ch == "`" or (ch == "$" and i + 1 < n and text[i + 1] == "("):
-                has_cmd_subst = True
-            out.append(ch)
-            i += 1
-            continue
-
-        # Unquoted context
-        if ch == "\\":
-            escaped = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "`" or (ch == "$" and i + 1 < n and text[i + 1] == "("):
-            has_cmd_subst = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "#" and (i == 0 or text[i - 1] in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")")):
-            # Shell comment: skip until newline (keep the newline itself).
-            nl = text.find("\n", i)
-            if nl == -1:
-                break
-            i = nl
-            continue
-        if text[i : i + 3] == "<<<":
-            has_heredoc = True
-            out.append(" <<< ")
-            i += 3
-            continue
-        if text[i : i + 2] == "<<":
-            has_heredoc = True
-            strip_tabs = False
-            j = i + 2
-            if j < n and text[j] == "-":
-                strip_tabs = True
-                j += 1
-            while j < n and text[j] in (" ", "\t"):
-                j += 1
-            delim_chars: list[str] = []
-            q: str | None = None
-            while j < n:
-                c = text[j]
-                if q is None:
-                    if c in (" ", "\t", "\r", "\n", ";", "&", "|", "<", ">", "(", ")"):
-                        break
-                    if c in ("'", '"'):
-                        q = c
-                        j += 1
-                    elif c == "\\" and j + 1 < n:
-                        delim_chars.append(text[j + 1])
-                        j += 2
-                    else:
-                        delim_chars.append(c)
-                        j += 1
-                else:
-                    if c == q:
-                        q = None
-                        j += 1
-                    elif q == '"' and c == "\\" and j + 1 < n:
-                        delim_chars.append(text[j + 1])
-                        j += 2
-                    else:
-                        delim_chars.append(c)
-                        j += 1
-            delim = "".join(delim_chars)
-            if delim:
-                pending_heredocs.append((delim, strip_tabs))
-            out.append(f" << {delim or 'EOF'} ")
-            i = j
-            continue
-        if ch == "\n":
-            out.append("\n")
-            i += 1
-            while pending_heredocs and i < n:
-                delim, strip_tabs = pending_heredocs.pop(0)
-                while i < n:
-                    nl = text.find("\n", i)
-                    if nl == -1:
-                        line = text[i:]
-                        i = n
-                    else:
-                        line = text[i:nl]
-                        i = nl + 1
-                    candidate = line.rstrip("\r")
-                    if strip_tabs:
-                        candidate = candidate.lstrip("\t")
-                    if candidate == delim:
-                        break
-            continue
-
-        out.append(ch)
-        i += 1
-
-    return "".join(out), has_heredoc, has_cmd_subst
-
-
-def _extract_segment_command(
-    raw_tokens: Sequence[str],
-    *,
-    command_has_heredoc: bool,
-) -> ShellSegment:
-    cleaned: list[str] = []
-    has_file_output_redirect = False
-    has_non_devnull_redirect = False
-    seg_has_heredoc = False
-    i = 0
-    while i < len(raw_tokens):
-        tok = raw_tokens[i]
-        if tok in (">&", "<&"):
-            if cleaned and cleaned[-1].isdigit():
-                cleaned.pop()
-            if i + 1 >= len(raw_tokens):
-                has_non_devnull_redirect = True
-                break
-            target = raw_tokens[i + 1]
-            if not (target.isdigit() or target == "-"):
-                has_non_devnull_redirect = True
-            i += 2
-            continue
-        if tok in _SHELL_OUTPUT_REDIRECT_OPS:
-            if cleaned and cleaned[-1].isdigit():
-                cleaned.pop()
-            if i + 1 >= len(raw_tokens):
-                has_file_output_redirect = True
-                has_non_devnull_redirect = True
-                break
-            target = raw_tokens[i + 1]
-            if target != "/dev/null":
-                has_file_output_redirect = True
-                has_non_devnull_redirect = True
-            i += 2
-            continue
-        if tok in ("<<", "<<<") and command_has_heredoc:
-            if cleaned and cleaned[-1].isdigit():
-                cleaned.pop()
-            seg_has_heredoc = True
-            has_non_devnull_redirect = True
-            i += 2 if i + 1 < len(raw_tokens) else 1
-            continue
-        if tok in ("<", "<>"):
-            if cleaned and cleaned[-1].isdigit():
-                cleaned.pop()
-            has_non_devnull_redirect = True
-            i += 2 if i + 1 < len(raw_tokens) else 1
-            continue
-        cleaned.append(tok)
-        i += 1
-
-    idx = 0
-    while idx < len(cleaned) and _ENV_ASSIGN_RE.match(cleaned[idx]):
-        idx += 1
-    if idx < len(cleaned) and PurePosixPath(cleaned[idx]).name == "env":
-        env_idx = idx
-        scan = idx + 1
-        while scan < len(cleaned):
-            t = cleaned[scan]
-            if _ENV_ASSIGN_RE.match(t):
-                scan += 1
-            elif t in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string") and scan + 1 < len(cleaned):
-                scan += 2
-            elif t.startswith("-"):
-                scan += 1
-            else:
-                break
-        idx = scan if scan < len(cleaned) else env_idx
-
-    if idx >= len(cleaned):
-        return ShellSegment(
-            tokens=tuple(raw_tokens),
-            cmd_name=None,
-            args=(),
-            has_file_output_redirect=has_file_output_redirect,
-            has_non_devnull_redirect=has_non_devnull_redirect,
-            has_heredoc=seg_has_heredoc,
-        )
-
-    return ShellSegment(
-        tokens=tuple(raw_tokens),
-        cmd_name=PurePosixPath(cleaned[idx]).name,
-        args=tuple(cleaned[idx + 1 :]),
-        has_file_output_redirect=has_file_output_redirect,
-        has_non_devnull_redirect=has_non_devnull_redirect,
-        has_heredoc=seg_has_heredoc,
-    )
-
-
-def parse_shell_command(command: str) -> ParsedShellCommand:
-    """Segment a POSIX shell command line using `shlex`, preserving heredoc/pipe/redirect metadata."""
-    text = (command or "").strip()
-    if not text:
-        return ParsedShellCommand(segments=())
-
-    stripped, has_heredoc, has_cmd_subst = _preprocess_shell_for_shlex(text)
-    try:
-        lexer = shlex.shlex(stripped, posix=True, punctuation_chars=";&|<>\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return ParsedShellCommand(
-            segments=(),
-            has_pipe=False,
-            has_cmd_subst=has_cmd_subst,
-            has_heredoc=has_heredoc,
-            parse_error=True,
-        )
-
-    if not tokens:
-        return ParsedShellCommand(
-            segments=(),
-            has_pipe=False,
-            has_cmd_subst=has_cmd_subst,
-            has_heredoc=has_heredoc,
-        )
-
-    has_pipe = any(t in _SHELL_PIPE_OPS for t in tokens)
-    raw_segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in _SHELL_SEGMENT_OPS or (tok and set(tok) <= {"\n"}):
-            if cur:
-                raw_segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        raw_segments.append(cur)
-
-    segments = tuple(
-        _extract_segment_command(seg, command_has_heredoc=has_heredoc)
-        for seg in raw_segments
-    )
-    return ParsedShellCommand(
-        segments=segments,
-        has_pipe=has_pipe,
-        has_cmd_subst=has_cmd_subst,
-        has_heredoc=has_heredoc,
-    )
-
-
-def is_pf_control_plane_subcommand(args: Sequence[str]) -> bool:
-    """Return True if `pf <args...>` invokes a control-plane (non-`run`) subcommand."""
-    subcmd: str | None = None
-    for arg in args:
-        if arg in ("-h", "--help", "--version", "-V"):
-            subcmd = arg
-            break
-        if arg.startswith("-"):
-            continue
-        subcmd = arg
-        break
-    return subcmd is None or subcmd in _CONTROL_PLANE_PF_SUBCMDS
-
-
-def is_pure_control_plane_command(command: str) -> bool:
-    """Return True if `command` consists solely of `pf` (non-`run`) / `board` control-plane calls.
-
-    Avoids noisy self-triggering of passive `pf_context` notices on pure `pf status` /
-    `pf sync` / `pf publish` / `board ...` shell calls while still delivering notices on
-    any command that reads, writes, or executes workspace files (including compound
-    commands like `pf sync && cat src/module.py`).
-    """
-    text = (command or "").strip()
-    if not text:
-        return True
-    parsed = parse_shell_command(text)
-    if parsed.parse_error or parsed.has_pipe or parsed.has_cmd_subst or parsed.has_heredoc:
-        return False
-    if not parsed.segments:
-        return True
-
-    saw_control_plane = False
-    for seg in parsed.segments:
-        if seg.has_non_devnull_redirect or seg.cmd_name is None:
-            return False
-        if seg.cmd_name == "cd":
-            continue
-        if seg.cmd_name == "board":
-            saw_control_plane = True
-            continue
-        if seg.cmd_name == "pf":
-            if is_pf_control_plane_subcommand(seg.args):
-                saw_control_plane = True
-                continue
-            return False
-        return False
-
-    return saw_control_plane
 
 
 def parse_file_ref(ref: str, *, cwd: str = ".", allow_root: bool = False) -> tuple[str, int | None, bool]:
@@ -539,6 +198,17 @@ def _compact_note(text: str, limit: int = FILE_NOTE_SHORT_LIMIT) -> str:
     return cleaned[: max(0, limit - 3)] + "..."
 
 
+def _elide_display_path(path: str, *, max_len: int = 48) -> str:
+    cleaned = str(path or "").replace("\r", "\\r").replace("\n", "\\n")
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 5:
+        return cleaned[:max_len]
+    tail_len = min(24, max(8, (max_len - 3) // 2))
+    head_len = max(1, max_len - 3 - tail_len)
+    return f"{cleaned[:head_len]}...{cleaned[-tail_len:]}"
+
+
 def _cap_pf_context_indices(
     lines: Sequence[str],
     *,
@@ -570,14 +240,33 @@ def _cap_pf_context_indices(
             used = cand_chars
         else:
             if not kept:
-                clipped = ln[: max_chars - 3] + "..." if len(ln) > max_chars >= 4 else ln[:max_chars]
-                kept_indices.append(orig_idx)
-                kept.append(clipped)
+                omitted = len(cleaned) - 1
+                more_footer = f"(+{omitted} more PF notice(s); run `pf status`)" if omitted > 0 else ""
+                if more_footer and max_chars >= len(more_footer) + 25:
+                    line_cap = max_chars - 1 - len(more_footer)
+                    clipped = ln[: line_cap - 3] + "..." if len(ln) > line_cap >= 4 else ln[:line_cap]
+                    kept_indices.append(orig_idx)
+                    kept.append(clipped)
+                    kept.append(more_footer)
+                else:
+                    clipped = ln[: max_chars - 3] + "..." if len(ln) > max_chars >= 4 else ln[:max_chars]
+                    kept_indices.append(orig_idx)
+                    kept.append(clipped)
             elif remaining >= 0:
                 omitted = len(cleaned) - len(kept)
                 kept.append(f"(+{omitted} more PF notice(s); run `pf status`)")
             break
     return kept_indices, "\n".join(kept)
+
+
+def stable_passive_notice_event_id(
+    session: str,
+    kind: str | PassiveNoticeKind,
+    target_key: str,
+) -> str:
+    """Return a deterministic, crash-retry-stable `event_id` for a `(session, kind, target_key)` notice."""
+    raw = f"pfn\0{session}\0{kind}\0{target_key}".encode()
+    return f"pfn_{hashlib.sha256(raw).hexdigest()[:16]}"
 
 
 def _cap_pf_context(
@@ -651,10 +340,20 @@ class InFlightPeer:
     changed_lines: str | None = None
     mtime_ns: int = 0
     tier: str = "A"  # "A" (overlap / existing trunk / trunk dir) | "B" (new unpublished private dir)
+    draft_cycle_id: str | None = None
+    collision_kind: str | None = None  # "both_writing" | "read_then_peer_write" | None
+
+    def delivery_key(self) -> str:
+        """Stable per-cycle deduplication key (preserves legacy key when `draft_cycle_id` is NULL)."""
+        if self.draft_cycle_id:
+            return f"{self.session_id}:{self.path}:cycle:{self.draft_cycle_id}"
+        return f"{self.session_id}:{self.path}"
 
     def format_one_line(self) -> str:
         sym_part = f" ({', '.join(self.symbols[:4])})" if self.symbols else ""
-        return f"! in-flight: {self.author_label} {self.action} {self.path}{sym_part} [unpublished draft]"
+        disp_path = _elide_display_path(self.path, max_len=96)
+        tag = f"[{self.collision_kind}; unpublished draft]" if self.collision_kind else "[unpublished draft]"
+        return f"! in-flight: {self.author_label} {self.action} {disp_path}{sym_part} {tag}"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -667,6 +366,8 @@ class InFlightPeer:
             "changed_lines": self.changed_lines,
             "mtime_ns": self.mtime_ns,
             "tier": self.tier,
+            "draft_cycle_id": self.draft_cycle_id,
+            "collision_kind": self.collision_kind,
         }
 
 
@@ -1387,8 +1088,102 @@ class FileQueries:
             include_dead_ends=dead_ends,
         )
 
+    def _is_shareable_peer_test_activity_in_tx(self, act: Any) -> bool:
+        """Return True iff peer activity `act` is a trunk-only, observed, in-tree passing test
+        whose reads, writes, and observations contain zero unpublished private state relative to `self.session`."""
+        if act.ended_ns is None:
+            return False
+        if act.workspace_scope != str(WorkspaceScope.IN_TREE):
+            return False
+        if act.input_completeness != str(InputCompleteness.OBSERVED):
+            return False
+        test_res = getattr(act, "test_result", None)
+        if test_res is None or not test_res.cases:
+            return False
+
+        has_shareable_pass = False
+        for case in test_res.cases:
+            if case.status != TestCaseStatus.PASS:
+                continue
+            c_scope = case.workspace_scope or act.workspace_scope
+            c_comp = case.input_completeness or act.input_completeness
+            if c_scope != str(WorkspaceScope.IN_TREE) or c_comp != str(InputCompleteness.OBSERVED):
+                continue
+            if case.scope == "suite":
+                if case.suite_key and case.file_complete:
+                    has_shareable_pass = True
+                    break
+            elif case.file_path is not None and case.definition_resolution != str(DefinitionResolution.UNKNOWN):
+                has_shareable_pass = True
+                break
+        if not has_shareable_pass:
+            return False
+
+        sess = self.store.session(self.session)
+        viewer_max_pub = max(int(sess["basis"]), int(sess["dispatch"]))
+        policy = self.store.resolve_policy(self.session)
+
+        def _is_published_in_view(version_id: int) -> bool:
+            if version_id <= 0:
+                return False
+            hit = self.db.execute(
+                "SELECT 1 FROM history WHERE version = ? AND publication <= ? LIMIT 1",
+                (int(version_id), viewer_max_pub),
+            ).fetchone()
+            return hit is not None
+
+        non_shared_read_count = 0
+        for ref in act.reads:
+            if policy.is_shared(ref.path):
+                continue
+            non_shared_read_count += 1
+            if not _is_published_in_view(int(ref.version_id)):
+                return False
+
+        try:
+            ti_rows = self.db.execute(
+                "SELECT input_path, input_version FROM pf_test_inputs WHERE act_id = ?",
+                (act.act_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            ti_rows = ()
+        for tir in ti_rows:
+            in_path = str(tir["input_path"])
+            if policy.is_shared(in_path):
+                continue
+            non_shared_read_count += 1
+            if not _is_published_in_view(int(tir["input_version"])):
+                return False
+
+        if non_shared_read_count == 0:
+            return False
+
+        for ref in act.writes:
+            if policy.is_shared(ref.path):
+                continue
+            if not _is_published_in_view(int(ref.version_id)):
+                return False
+
+        for obs in getattr(act, "read_observations", ()) or ():
+            if policy.is_shared(obs.path):
+                continue
+            pub_path_hit = self.db.execute(
+                """
+                SELECT 1
+                FROM history h
+                JOIN versions v ON v.id = h.version
+                WHERE h.path = ? AND h.publication <= ? AND v.mode != 0
+                LIMIT 1
+                """,
+                (obs.path, viewer_max_pub),
+            ).fetchone()
+            if pub_path_hit is None:
+                return False
+
+        return True
+
     def _is_activity_visible_in_tx(self, act: Any) -> bool:
-        """Enforce cross-session isolation for `pf show aN` (own or trunk-published write)."""
+        """Enforce cross-session isolation for `pf show aN` (own, trunk-published write, or shareable trunk test)."""
         if act.session_id == self.session:
             return True
         row = self.db.execute(
@@ -1403,9 +1198,18 @@ class FileQueries:
             """,
             (act.act_id,),
         ).fetchone()
-        return row is not None
+        if row is not None:
+            return True
+        return self._is_shareable_peer_test_activity_in_tx(act)
 
-    def show(self, handle: str, *, cwd: str = ".") -> tuple[str, Any]:
+    def show(
+        self,
+        handle: str,
+        *,
+        cwd: str = ".",
+        active_trace: Any = None,
+        attempt_id: str | None = None,
+    ) -> tuple[str, Any]:
         """Inspect `dN` (dead-end author note and private diff), `aN` (activity), or `path@vN` / `path@~N`."""
         clean = handle.strip()
         if _DEAD_END_HANDLE_RE.match(clean):
@@ -1416,7 +1220,19 @@ class FileQueries:
                 if act is None or not self._is_activity_visible_in_tx(act):
                     raise ValueError(f"unknown activity handle: {clean!r}")
                 out = self.store.get_activity_output(clean) or {"stdout": "", "stderr": ""}
-            return "activity", {"activity": act.to_dict(), "stdout": out["stdout"], "stderr": out["stderr"]}
+            from .staleness import StalenessEngine
+
+            evidence = StalenessEngine(self.store, self.session).inspect_activity(
+                clean,
+                active_trace=active_trace,
+                attempt_id=attempt_id,
+            )
+            return "activity", {
+                "activity": act.to_dict(),
+                "stdout": out["stdout"],
+                "stderr": out["stderr"],
+                "evidence": evidence,
+            }
         from .current import current
 
         path, explicit_ver, _ = parse_file_ref(clean, cwd=cwd)
@@ -1482,32 +1298,53 @@ class FileQueries:
             if value.data and not content:
                 content = f"[{len(value.data)} bytes, use pf cat for raw content]"
         disp_ver, is_draft = self.store.resolve_row_display_version(row)
-        return (
-            "version",
-            {
-                "handle": format_version_handle(resolved_path, disp_ver, is_draft=is_draft),
-                "version_id": vid,
-                "path": resolved_path,
-                "version": disp_ver,
-                "is_draft": is_draft,
-                "tier": int(row["tier"]),
-                "size": int(row["size"]),
-                "sha256_short": str(row["sha256"])[:7] if row["sha256"] else "none",
-                "explicit_version": explicit_version,
-                "is_local_draft": is_local_draft,
-                "basis_pub": basis_pub,
-                "trunk_head_handle": trunk_head_handle,
-                "trunk_head_pub": trunk_head_pub,
-                "trunk_head_author": trunk_head_author,
-                "trunk_head_deleted": trunk_head_deleted,
-                "behind_trunk": behind_trunk,
-                "symbols": list(format_symbol_tokens(sem)),
-                "merge_parents": merge_parents,
-                "notes": notes,
-                "state": value.state,
-                "content": content,
-            },
-        )
+        path_inspection: dict[str, Any] = {}
+        if int(row["mode"]) and (stat.S_ISREG(int(row["mode"])) or stat.S_ISLNK(int(row["mode"]))):
+            from .staleness import StalenessEngine
+
+            path_inspection = StalenessEngine(self.store, self.session).inspect_path(
+                resolved_path,
+                vid,
+                active_trace=active_trace,
+                attempt_id=attempt_id,
+            )
+        payload_out: dict[str, Any] = {
+            "handle": format_version_handle(resolved_path, disp_ver, is_draft=is_draft),
+            "version_id": vid,
+            "path": resolved_path,
+            "version": disp_ver,
+            "is_draft": is_draft,
+            "tier": int(row["tier"]),
+            "size": int(row["size"]),
+            "sha256_short": str(row["sha256"])[:7] if row["sha256"] else "none",
+            "explicit_version": explicit_version,
+            "is_local_draft": is_local_draft,
+            "basis_pub": basis_pub,
+            "trunk_head_handle": trunk_head_handle,
+            "trunk_head_pub": trunk_head_pub,
+            "trunk_head_author": trunk_head_author,
+            "trunk_head_deleted": trunk_head_deleted,
+            "behind_trunk": behind_trunk,
+            "symbols": list(format_symbol_tokens(sem)),
+            "merge_parents": merge_parents,
+            "notes": notes,
+            "state": value.state,
+            "content": content,
+        }
+        if path_inspection.get("producer_candidates"):
+            payload_out["producer_candidates"] = path_inspection["producer_candidates"]
+            payload_out["producer_ambiguous"] = bool(path_inspection.get("producer_ambiguous", False))
+        if path_inspection.get("artifact_evidence") is not None:
+            payload_out["artifact_evidence"] = path_inspection["artifact_evidence"]
+        if path_inspection.get("defined_tests"):
+            payload_out["defined_tests"] = path_inspection["defined_tests"]
+        if path_inspection.get("coverage_status") is not None:
+            payload_out["coverage_status"] = path_inspection["coverage_status"]
+        if path_inspection.get("empty_reason") is not None:
+            payload_out["empty_reason"] = path_inspection["empty_reason"]
+        if path_inspection.get("impact_summary") is not None:
+            payload_out["impact_summary"] = path_inspection["impact_summary"]
+        return ("version", payload_out)
 
     # ------------------------------------------------------------------
     # Read-only In-Flight Awareness ("施工牌") & Peer Overlapping Updates
@@ -1665,35 +1502,73 @@ class FileQueries:
                 matched.append(sym)
         return tuple(matched)
 
-    def in_flight_peers(
+    def _self_touch_state_for_paths_in_tx(
+        self,
+        candidate_paths: Sequence[str],
+    ) -> tuple[set[str], set[str]]:
+        """Return `(self_draft_paths, self_read_paths)` for `candidate_paths` using indexed O(k) lookups."""
+        unique_paths = list(dict.fromkeys(p for p in candidate_paths if p and p != "/"))
+        if not unique_paths:
+            return set(), set()
+
+        self_drafts: set[str] = set()
+        self_reads: set[str] = set()
+        for i in range(0, len(unique_paths), 400):
+            chunk = unique_paths[i : i + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for (p,) in self.db.execute(
+                f"SELECT path FROM changes WHERE session = ? AND path IN ({placeholders})",
+                (self.session, *chunk),
+            ).fetchall():
+                self_drafts.add(str(p))
+
+            try:
+                for (p,) in self.db.execute(
+                    f"SELECT DISTINCT path FROM named_touches WHERE session = ? AND path IN ({placeholders})",
+                    (self.session, *chunk),
+                ).fetchall():
+                    self_reads.add(str(p))
+            except sqlite3.OperationalError:
+                pass
+
+            unresolved = [p for p in chunk if p not in self_drafts and p not in self_reads]
+            if unresolved:
+                u_ph = ",".join("?" for _ in unresolved)
+                for (p,) in self.db.execute(
+                    f"""
+                    SELECT DISTINCT r.path
+                    FROM pf_activity_reads r
+                    JOIN activities a ON a.act_id = r.act_id
+                    WHERE r.path IN ({u_ph}) AND a.session_id = ?
+                    """,
+                    (*unresolved, self.session),
+                ).fetchall():
+                    self_reads.add(str(p))
+        return self_drafts, self_reads
+
+    def _in_flight_peers_in_tx(
         self,
         paths: Iterable[str] | None = None,
         *,
         include_artifacts: bool = False,
         max_idle_sec: float | None = DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
         now_ns: int | None = None,
+        current_op: str | None = None,
+        current_write_paths: set[str] | None = None,
+        current_read_paths: set[str] | None = None,
     ) -> list[InFlightPeer]:
-        """Return read-only metadata for active peers with recent unpublished drafts (ZERO draft content leak).
-
-        Filters to Tier 1 (`Tier.SOURCE`) drafts by default and enforces a 30-minute active window
-        (`max_idle_sec = 1800`). Classifies peers symmetrically with `DEAD_END` trunk-scope gating
-        (zero directory hardcoding) into:
-        - Tier A: (a) editing/deleting an existing trunk file (`base IS NOT NULL`), or
-          (b) creating a file whose parent directory exists in trunk `history` (including workspace root).
-        - Tier B: creating a file in a new unpublished private directory outside trunk dirs.
-        Sorted by `(tier, -mtime_ns)`.
-        """
         path_filter = set(paths) if paths is not None else None
         cutoff_ns: int | None = None
         if max_idle_sec is not None:
             ref_ns = int(now_ns) if now_ns is not None else time.time_ns()
             cutoff_ns = ref_ns - int(float(max_idle_sec) * 1_000_000_000)
 
+        cycle_col = "c.draft_cycle_id" if self.store.has_changes_draft_cycle_id() else "NULL AS draft_cycle_id"
         if include_artifacts:
             rows = self.db.execute(
-                """
+                f"""
                 SELECT c.session, s.worker_id, c.path, c.version AS version_id, c.base,
-                       v.mode, v.tier, v.mtime_ns
+                       {cycle_col}, v.mode, v.tier, v.mtime_ns
                 FROM changes c
                 JOIN sessions s ON s.id = c.session
                 JOIN versions v ON v.id = c.version
@@ -1704,9 +1579,9 @@ class FileQueries:
             ).fetchall()
         else:
             rows = self.db.execute(
-                """
+                f"""
                 SELECT c.session, s.worker_id, c.path, c.version AS version_id, c.base,
-                       v.mode, v.tier, v.mtime_ns
+                       {cycle_col}, v.mode, v.tier, v.mtime_ns
                 FROM changes c
                 JOIN sessions s ON s.id = c.session
                 JOIN versions v ON v.id = c.version
@@ -1742,6 +1617,8 @@ class FileQueries:
             return []
 
         trunk_dirs = self._trunk_dirs_in_tx()
+        matched_paths = [str(r["path"]) for r in filtered_rows]
+        self_drafts, self_reads = self._self_touch_state_for_paths_in_tx(matched_paths)
 
         vids = [int(r["version_id"]) for r in filtered_rows]
         sem_map = self.store.get_version_semantics(vids)
@@ -1755,6 +1632,26 @@ class FileQueries:
             action = "deleting" if mode == 0 else ("creating" if r["base"] is None else "editing")
             is_tier_a = (r["base"] is not None) or (parent_path(rel) in trunk_dirs)
             peer_tier = "A" if is_tier_a else "B"
+            raw_cycle = r["draft_cycle_id"]
+            cycle_id = str(raw_cycle) if raw_cycle is not None and str(raw_cycle).strip() else None
+
+            is_self_writing = (
+                rel in self_drafts
+                or (current_write_paths is not None and rel in current_write_paths)
+                or current_op == "write"
+            )
+            is_self_reading = (
+                rel in self_reads
+                or (current_read_paths is not None and rel in current_read_paths)
+                or current_op == "read"
+            )
+            if is_self_writing:
+                collision_kind: str | None = "both_writing"
+            elif is_self_reading:
+                collision_kind = "read_then_peer_write"
+            else:
+                collision_kind = None
+
             peers.append(
                 InFlightPeer(
                     session_id=str(r["session"]),
@@ -1766,10 +1663,54 @@ class FileQueries:
                     changed_lines=sem.changed_lines if sem is not None else None,
                     mtime_ns=int(r["mtime_ns"]),
                     tier=peer_tier,
+                    draft_cycle_id=cycle_id,
+                    collision_kind=collision_kind,
                 )
             )
-        peers.sort(key=lambda p: (0 if p.tier == "A" else 1, -p.mtime_ns, p.path, p.session_id))
+
+        def _collision_rank(ck: str | None) -> int:
+            if ck == "both_writing":
+                return 0
+            if ck == "read_then_peer_write":
+                return 1
+            return 2
+
+        peers.sort(
+            key=lambda p: (
+                0 if p.tier == "A" else 1,
+                _collision_rank(p.collision_kind),
+                -p.mtime_ns,
+                p.path,
+                p.session_id,
+            )
+        )
         return peers
+
+    def in_flight_peers(
+        self,
+        paths: Iterable[str] | None = None,
+        *,
+        include_artifacts: bool = False,
+        max_idle_sec: float | None = DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+        now_ns: int | None = None,
+    ) -> list[InFlightPeer]:
+        """Return read-only metadata for active peers with recent unpublished drafts (ZERO draft content leak).
+
+        Filters to Tier 1 (`Tier.SOURCE`) drafts by default and enforces a 30-minute active window
+        (`max_idle_sec = 1800`). Classifies peers symmetrically with `DEAD_END` trunk-scope gating
+        (zero directory hardcoding) into:
+        - Tier A: (a) editing/deleting an existing trunk file (`base IS NOT NULL`), or
+          (b) creating a file whose parent directory exists in trunk `history` (including workspace root).
+        - Tier B: creating a file in a new unpublished private directory outside trunk dirs.
+        Distinguishes `both_writing` vs `read_then_peer_write` (or `None` when untouched locally)
+        and exposes `draft_cycle_id` for per-cycle deduplication.
+        """
+        return self._in_flight_peers_in_tx(
+            paths=paths,
+            include_artifacts=include_artifacts,
+            max_idle_sec=max_idle_sec,
+            now_ns=now_ns,
+        )
 
     def _session_touched_paths(self, extra_paths: Iterable[str] = ()) -> set[str]:
         touched = {p for p in extra_paths if p and p != "/"}
@@ -1928,29 +1869,147 @@ class FileQueries:
     # High-SNR Passive Reminder Gatekeeper (`pf_context`)
     # ------------------------------------------------------------------
 
-    def confirm_notices(self, pending: list[dict[str, Any]]) -> None:
-        """Idempotent across a crash after the host receipt but before the store commit."""
-        with self.store.transaction(invalidate_meta=False):
-            for group in pending:
-                if group["session"] != self.session:
+    def mark_notices_selected(
+        self,
+        pending: list[dict[str, Any]],
+        *,
+        logical_id: str | None = None,
+        attempt_id: int | None = None,
+    ) -> None:
+        """Transition generated notices selected into an outbound LLM payload to `selected_for_request`."""
+        _ = attempt_id
+        if self.store._read_only or not pending:
+            return
+        passive_keys: list[tuple[str, str, str, str | None, str | None]] = []
+        for group in pending:
+            if group.get("session") != self.session:
+                continue
+            channel = str(group.get("channel") or "pf_context")
+            if channel == "stale_notice":
+                if not group.get("sha256") or not group.get("in_request"):
                     continue
-                for kind, key in group["keys"]:
-                    self._claim_notice_delivery_in_tx(
-                        PassiveNoticeKind(kind), key, logical_id=group["logical_id"], call_id=group["call_id"],
-                        notice_sha256=hashlib.sha256(group["text"].encode()).hexdigest(),
+                # An explicit query in the same shell can have staged the same target
+                # last, even if its stdout was redirected. Rebind to the surviving RPC.
+                (eid,) = group["event_ids"]
+                targets = [
+                    (t["target_key"], t["basis_act_id"], t["drift_fingerprint"], t["drifts"]) for t in group["targets"]
+                ]
+                self.store.record_stale_notice_targets(
+                    self.session,
+                    eid,
+                    targets,
+                    attempt_id=group["attempt_id"],
+                    logical_id=logical_id,
+                    call_id=group.get("call_id"),
+                    delivery_state=str(NoticeDeliveryState.SELECTED_FOR_REQUEST),
+                )
+                self.store.mark_stale_notices_selected([eid], logical_id=logical_id, call_id=group.get("call_id"))
+            else:
+                grp_lid = group.get("logical_id") or logical_id
+                grp_cid = group.get("call_id")
+                for kind, key in group.get("keys") or ():
+                    eid = stable_passive_notice_event_id(self.session, str(kind), str(key))
+                    passive_keys.append((str(kind), str(key), eid, grp_lid, grp_cid))
+        if passive_keys and self.store.has_notice_delivery_state_columns():
+            with self.store.transaction(invalidate_meta=False):
+                for kind, key, eid, grp_lid, grp_cid in passive_keys:
+                    self.db.execute(
+                        """
+                        UPDATE pf_notice_deliveries
+                        SET delivery_state = ?,
+                            event_id = COALESCE(event_id, ?),
+                            logical_id = COALESCE(?, logical_id),
+                            call_id = COALESCE(?, call_id)
+                        WHERE session = ? AND kind = ? AND target_key = ?
+                          AND COALESCE(delivery_state, 'generated') = 'generated'
+                        """,
+                        (
+                            str(NoticeDeliveryState.SELECTED_FOR_REQUEST),
+                            eid,
+                            grp_lid or None,
+                            grp_cid or None,
+                            self.session,
+                            kind,
+                            key,
+                        ),
                     )
 
+    def confirm_notices(self, pending: list[dict[str, Any]]) -> None:
+        """Atomically confirm notices `delivered` after an `ok` LLM turn (idempotent across crash/retry)."""
+        if self.store._read_only or not pending:
+            return
+        now_ns = time.time_ns()
+        stale_groups: list[tuple[list[str], str | None, str | None]] = []
+        passive_groups: list[dict[str, Any]] = []
+        for group in pending:
+            if group.get("session") != self.session:
+                continue
+            channel = str(group.get("channel") or "pf_context")
+            if channel == "stale_notice":
+                eids = [str(e) for e in (group.get("event_ids") or ()) if e]
+                if eids and group.get("sha256") and group.get("in_request"):
+                    stale_groups.append((eids, group.get("logical_id"), group.get("call_id")))
+            else:
+                passive_groups.append(group)
+        for eids, grp_lid, grp_cid in stale_groups:
+            self.store.confirm_stale_notices_delivered(
+                eids,
+                logical_id=grp_lid,
+                call_id=grp_cid,
+                delivered_at_ns=now_ns,
+            )
+        if passive_groups:
+            with self.store.transaction(invalidate_meta=False):
+                for group in passive_groups:
+                    sha = hashlib.sha256(str(group.get("text") or "").encode("utf-8")).hexdigest()
+                    for kind, key in group.get("keys") or ():
+                        self._claim_notice_delivery_in_tx(
+                            PassiveNoticeKind(kind),
+                            str(key),
+                            logical_id=group.get("logical_id"),
+                            call_id=group.get("call_id"),
+                            notice_sha256=sha,
+                            delivery_state=NoticeDeliveryState.DELIVERED,
+                            delivered_at_ns=now_ns,
+                        )
+
     def _is_notice_delivered_in_tx(self, kind: PassiveNoticeKind, target_key: str) -> bool:
-        if self.pending_notices and any([str(kind), target_key] in n["keys"] for n in self.pending_notices):
+        if self.pending_notices is not None and any(
+            str(n.get("channel") or "pf_context") == "pf_context"
+            and [str(kind), target_key] in (n.get("keys") or ())
+            for n in self.pending_notices
+        ):
             return True
-        row = self.db.execute(
-            """
-            SELECT 1 FROM pf_notice_deliveries
-            WHERE session = ? AND kind = ? AND target_key = ?
-            LIMIT 1
-            """,
-            (self.session, str(kind), target_key),
-        ).fetchone()
+        if self.store.has_notice_delivery_state_columns():
+            if self.pending_notices is not None:
+                row = self.db.execute(
+                    """
+                    SELECT 1 FROM pf_notice_deliveries
+                    WHERE session = ? AND kind = ? AND target_key = ?
+                      AND (delivery_state IS NULL OR delivery_state = 'delivered')
+                    LIMIT 1
+                    """,
+                    (self.session, str(kind), target_key),
+                ).fetchone()
+            else:
+                row = self.db.execute(
+                    """
+                    SELECT 1 FROM pf_notice_deliveries
+                    WHERE session = ? AND kind = ? AND target_key = ?
+                      AND (delivery_state IS NULL OR delivery_state IN ('generated', 'selected_for_request', 'delivered'))
+                    LIMIT 1
+                    """,
+                    (self.session, str(kind), target_key),
+                ).fetchone()
+        else:
+            row = self.db.execute(
+                """
+                SELECT 1 FROM pf_notice_deliveries
+                WHERE session = ? AND kind = ? AND target_key = ?
+                LIMIT 1
+                """,
+                (self.session, str(kind), target_key),
+            ).fetchone()
         return row is not None
 
     def _claim_notice_delivery_in_tx(
@@ -1961,7 +2020,96 @@ class FileQueries:
         logical_id: str | None = None,
         call_id: str | None = None,
         notice_sha256: str | None = None,
-    ) -> bool:
+        delivery_state: str | NoticeDeliveryState = NoticeDeliveryState.GENERATED,
+        event_id: str | None = None,
+        delivered_at_ns: int | None = None,
+    ) -> str | None:
+        if self.store._read_only:
+            return None
+        eff_event_id = event_id or stable_passive_notice_event_id(self.session, kind, target_key)
+        eff_state = str(delivery_state)
+        if self.store.has_notice_delivery_state_columns():
+            existing = self.db.execute(
+                """
+                SELECT event_id, delivery_state
+                FROM pf_notice_deliveries
+                WHERE session = ? AND kind = ? AND target_key = ?
+                LIMIT 1
+                """,
+                (self.session, str(kind), target_key),
+            ).fetchone()
+            if existing is not None:
+                prev_state = existing["delivery_state"]
+                prev_eid = str(existing["event_id"] or "") or eff_event_id
+                if prev_state is None or str(prev_state) == str(NoticeDeliveryState.DELIVERED):
+                    if eff_state == str(NoticeDeliveryState.DELIVERED) and prev_state is None:
+                        self.db.execute(
+                            """
+                            UPDATE pf_notice_deliveries
+                            SET event_id = COALESCE(event_id, ?),
+                                delivery_state = ?,
+                                delivered_at_ns = COALESCE(delivered_at_ns, ?)
+                            WHERE session = ? AND kind = ? AND target_key = ?
+                            """,
+                            (
+                                prev_eid,
+                                eff_state,
+                                delivered_at_ns or time.time_ns(),
+                                self.session,
+                                str(kind),
+                                target_key,
+                            ),
+                        )
+                    return prev_eid if eff_state == str(NoticeDeliveryState.DELIVERED) else None
+                self.db.execute(
+                    """
+                    UPDATE pf_notice_deliveries
+                    SET delivered_at = ?,
+                        logical_id = COALESCE(?, logical_id),
+                        call_id = COALESCE(?, call_id),
+                        notice_sha256 = COALESCE(?, notice_sha256),
+                        event_id = ?,
+                        delivery_state = ?,
+                        delivered_at_ns = COALESCE(delivered_at_ns, ?)
+                    WHERE session = ? AND kind = ? AND target_key = ?
+                    """,
+                    (
+                        _utc_now_iso(),
+                        logical_id or None,
+                        call_id or None,
+                        notice_sha256 or None,
+                        prev_eid,
+                        eff_state,
+                        delivered_at_ns,
+                        self.session,
+                        str(kind),
+                        target_key,
+                    ),
+                )
+                return prev_eid
+            self.db.execute(
+                """
+                INSERT INTO pf_notice_deliveries(
+                    session, kind, target_key, delivered_at, logical_id, call_id, notice_sha256,
+                    event_id, delivery_state, delivered_at_ns
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.session,
+                    str(kind),
+                    target_key,
+                    _utc_now_iso(),
+                    logical_id or None,
+                    call_id or None,
+                    notice_sha256 or None,
+                    eff_event_id,
+                    eff_state,
+                    delivered_at_ns,
+                ),
+            )
+            return eff_event_id
+
         cur = self.db.execute(
             """
             INSERT OR IGNORE INTO pf_notice_deliveries(
@@ -1979,7 +2127,7 @@ class FileQueries:
                 notice_sha256 or None,
             ),
         )
-        return bool(cur.rowcount)
+        return eff_event_id if cur.rowcount else None
 
     def _query_latest_trunk_pub_in_tx(self, path: str) -> sqlite3.Row | None:
         """Query the global latest trunk publication for `path` (regardless of author session)."""
@@ -2112,12 +2260,125 @@ class FileQueries:
                 )
         return candidates
 
+    def _collect_batch_in_flight_candidates_in_tx(
+        self,
+        paths: Sequence[str],
+        *,
+        order_counter: list[int],
+        current_op: str | None = None,
+        current_write_paths: set[str] | None = None,
+        current_read_paths: set[str] | None = None,
+    ) -> list[_PendingNotice]:
+        """Collect Priority 2 `in_flight` notices across `paths`, aggregating per `(peer, collision_kind)`.
+
+        Aggregation affects display only; all underlying read/touch edges are preserved untouched,
+        and every path in an aggregated group binds its cycle-keyed delivery key so re-running a
+        bulk read within the same draft cycles emits zero repeats while any newly started cycle re-arms.
+        """
+        if not paths:
+            return []
+
+        def _next_order() -> int:
+            val = order_counter[0]
+            order_counter[0] += 1
+            return val
+
+        active_peers = self._in_flight_peers_in_tx(
+            paths=paths,
+            max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+            current_op=current_op,
+            current_write_paths=current_write_paths,
+            current_read_paths=current_read_paths,
+        )
+        undelivered: list[InFlightPeer] = []
+        for peer in active_peers:
+            if peer.tier != "A":
+                continue
+            if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, peer.delivery_key()):
+                continue
+            undelivered.append(peer)
+
+        if not undelivered:
+            return []
+
+        grouped: dict[tuple[str, str], list[InFlightPeer]] = {}
+        for peer in undelivered:
+            ck = peer.collision_kind or "read_then_peer_write"
+            grouped.setdefault((peer.session_id, ck), []).append(peer)
+
+        def _group_sort_key(item: tuple[tuple[str, str], list[InFlightPeer]]) -> tuple[int, int, str]:
+            (_sid, ck), group = item
+            c_rank = 0 if ck == "both_writing" else 1
+            max_mtime = max(p.mtime_ns for p in group)
+            return (c_rank, -max_mtime, group[0].author_label)
+
+        candidates: list[_PendingNotice] = []
+        for (_sid, ck), group in sorted(grouped.items(), key=_group_sort_key):
+            if len(group) == 1:
+                peer = group[0]
+                candidates.append(
+                    _PendingNotice(
+                        priority=2,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.IN_FLIGHT,
+                            path=peer.path,
+                            line=peer.format_one_line(),
+                            metadata=peer.to_dict(),
+                        ),
+                        delivery_key=(PassiveNoticeKind.IN_FLIGHT, peer.delivery_key()),
+                    )
+                )
+                continue
+
+            first = group[0]
+            actions = {p.action for p in group}
+            agg_action = next(iter(actions)) if len(actions) == 1 else "modifying"
+            shown_paths = [_elide_display_path(p.path, max_len=48) for p in group[:2]]
+            if len(group) > 2:
+                shown_paths.append(f"+{len(group) - 2} more; pf status")
+            sample_str = ", ".join(shown_paths)
+            line = (
+                f"! in-flight: {first.author_label} {agg_action} {len(group)} files "
+                f"({sample_str}) [{ck}; unpublished drafts]"
+            )
+            keys = [p.delivery_key() for p in group]
+            candidates.append(
+                _PendingNotice(
+                    priority=2,
+                    order=_next_order(),
+                    notice=PassiveNotice(
+                        kind=PassiveNoticeKind.IN_FLIGHT,
+                        path=first.path,
+                        line=line,
+                        metadata={
+                            "session_id": first.session_id,
+                            "worker_id": first.worker_id,
+                            "author_label": first.author_label,
+                            "action": agg_action,
+                            "path": first.path,
+                            "paths": [p.path for p in group],
+                            "count": len(group),
+                            "collision_kind": ck,
+                            "draft_cycle_ids": [p.draft_cycle_id for p in group],
+                            "tier": "A",
+                            "aggregated": True,
+                        },
+                    ),
+                    delivery_key=(PassiveNoticeKind.IN_FLIGHT, keys[0]),
+                    extra_claim_keys=tuple((PassiveNoticeKind.IN_FLIGHT, k) for k in keys[1:]),
+                )
+            )
+        return candidates
+
     def _collect_touch_candidates_in_tx(
         self,
         path: str,
         *,
+        op: str = "read",
         record_touch: bool = True,
         order_counter: list[int],
+        include_in_flight: bool = True,
         include_artifact_upstream: bool = True,
         pending_touches: list[tuple[str, int]] | None = None,
     ) -> list[_PendingNotice]:
@@ -2212,29 +2473,31 @@ class FileQueries:
         # ------------------------------------------------------------------
         # Priority 2 — Channel 3: Same-path `in_flight` (30m active window, ZERO draft leak)
         # ------------------------------------------------------------------
-        active_peers = self.in_flight_peers(
-            paths=[path],
-            max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
-        )
-        for peer in active_peers:
-            if peer.tier != "A":
-                continue
-            inf_key = f"{peer.session_id}:{peer.path}"
-            if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, inf_key):
-                continue
-            candidates.append(
-                _PendingNotice(
-                    priority=2,
-                    order=_next_order(),
-                    notice=PassiveNotice(
-                        kind=PassiveNoticeKind.IN_FLIGHT,
-                        path=peer.path,
-                        line=peer.format_one_line(),
-                        metadata=peer.to_dict(),
-                    ),
-                    delivery_key=(PassiveNoticeKind.IN_FLIGHT, inf_key),
-                )
+        if include_in_flight:
+            active_peers = self._in_flight_peers_in_tx(
+                paths=[path],
+                max_idle_sec=DEFAULT_IN_FLIGHT_MAX_IDLE_SEC,
+                current_op=op,
             )
+            for peer in active_peers:
+                if peer.tier != "A":
+                    continue
+                inf_key = peer.delivery_key()
+                if self._is_notice_delivered_in_tx(PassiveNoticeKind.IN_FLIGHT, inf_key):
+                    continue
+                candidates.append(
+                    _PendingNotice(
+                        priority=2,
+                        order=_next_order(),
+                        notice=PassiveNotice(
+                            kind=PassiveNoticeKind.IN_FLIGHT,
+                            path=peer.path,
+                            line=peer.format_one_line(),
+                            metadata=peer.to_dict(),
+                        ),
+                        delivery_key=(PassiveNoticeKind.IN_FLIGHT, inf_key),
+                    )
+                )
 
         # ------------------------------------------------------------------
         # Priority 3 & 4 — Channel 1 Branch B: Same-path unsynced `peer_update` + explicit `file_note`
@@ -2551,33 +2814,50 @@ class FileQueries:
             max_lines=max_lines,
             max_chars=max_chars,
         )
-        if self.pending_notices is not None and text:
-            selected = [deduped[i] for i in kept_indices]
-            self.pending_notices.append(dict(
-                session=self.session, logical_id=logical_id, call_id=call_id, text=text,
-                keys=[[str(kind), key] for c in selected for kind, key in (c.delivery_key, *c.extra_claim_keys)],
-            ))
-            return PassiveContextResult(notices=tuple(c.notice for c in selected), text=text)
         notice_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest() if text else None
         rendered: list[PassiveNotice] = []
+        claimed_keys: list[list[str]] = []
+        claimed_event_ids: list[str] = []
         for idx in kept_indices:
             cand = deduped[idx]
-            if self._claim_notice_delivery_in_tx(
+            eid = self._claim_notice_delivery_in_tx(
                 cand.delivery_key[0],
                 cand.delivery_key[1],
                 logical_id=logical_id,
                 call_id=call_id,
                 notice_sha256=notice_sha256,
-            ):
+                delivery_state=NoticeDeliveryState.GENERATED,
+            )
+            if eid is not None or self.store._read_only:
+                claimed_keys.append([str(cand.delivery_key[0]), cand.delivery_key[1]])
+                if eid is not None:
+                    claimed_event_ids.append(eid)
                 for extra_kind, extra_key in cand.extra_claim_keys:
-                    self._claim_notice_delivery_in_tx(
+                    extra_eid = self._claim_notice_delivery_in_tx(
                         extra_kind,
                         extra_key,
                         logical_id=logical_id,
                         call_id=call_id,
                         notice_sha256=notice_sha256,
+                        delivery_state=NoticeDeliveryState.GENERATED,
                     )
+                    claimed_keys.append([str(extra_kind), extra_key])
+                    if extra_eid is not None:
+                        claimed_event_ids.append(extra_eid)
                 rendered.append(cand.notice)
+
+        if self.pending_notices is not None and text and rendered:
+            self.pending_notices.append(
+                dict(
+                    channel="pf_context",
+                    session=self.session,
+                    logical_id=logical_id,
+                    call_id=call_id,
+                    text=text,
+                    keys=claimed_keys,
+                    event_ids=claimed_event_ids,
+                )
+            )
 
         return PassiveContextResult(notices=tuple(rendered), text=text)
 
@@ -2616,12 +2896,14 @@ class FileQueries:
         call_id: str | None = None,
     ) -> PassiveContextResult:
         """Evaluate all high-SNR passive reminder channels when `session` reads or writes `path`."""
-        _ = (op, touched_symbols)
+        _ = touched_symbols
+        norm_op = "write" if str(op or "").strip().lower() == "write" else "read"
         rel = normalize_workspace_path(path, cwd=cwd)
         pending_touches: list[tuple[str, int]] = []
         with self.store.read_transaction():
             candidates = self._collect_touch_candidates_in_tx(
                 rel,
+                op=norm_op,
                 record_touch=record_touch,
                 order_counter=[0],
                 pending_touches=pending_touches,
@@ -2645,6 +2927,7 @@ class FileQueries:
         paths: Sequence[str],
         *,
         op: str = "read",
+        write_paths: Iterable[str] | None = None,
         touched_symbols_by_path: Mapping[str, Sequence[str]] | None = None,
         cwd: str = ".",
         record_touch: bool = True,
@@ -2654,7 +2937,8 @@ class FileQueries:
         call_id: str | None = None,
     ) -> PassiveContextResult:
         """Batch-evaluate gated passive notices across multiple touched paths (capture-after-cap)."""
-        _ = (op, touched_symbols_by_path)
+        _ = touched_symbols_by_path
+        norm_op = "write" if str(op or "").strip().lower() == "write" else "read"
         norm_paths: list[str] = []
         seen: set[str] = set()
         for p in paths:
@@ -2669,6 +2953,17 @@ class FileQueries:
         if not norm_paths:
             return PassiveContextResult(notices=(), text="")
 
+        norm_write_set: set[str] = set()
+        if write_paths is not None:
+            for wp in write_paths:
+                try:
+                    norm_write_set.add(normalize_workspace_path(wp, cwd=cwd))
+                except ValueError:
+                    continue
+        elif norm_op == "write":
+            norm_write_set.update(norm_paths)
+        norm_read_set = set(norm_paths) - norm_write_set
+
         pending_touches: list[tuple[str, int]] = []
         all_candidates: list[_PendingNotice] = []
         with self.store.read_transaction():
@@ -2677,12 +2972,24 @@ class FileQueries:
                 all_candidates.extend(
                     self._collect_touch_candidates_in_tx(
                         rel,
+                        op="write" if rel in norm_write_set else "read",
                         record_touch=record_touch,
                         order_counter=order_counter,
+                        include_in_flight=False,
                         include_artifact_upstream=False,
                         pending_touches=pending_touches,
                     )
                 )
+
+            all_candidates.extend(
+                self._collect_batch_in_flight_candidates_in_tx(
+                    norm_paths,
+                    order_counter=order_counter,
+                    current_op=None,
+                    current_write_paths=norm_write_set,
+                    current_read_paths=norm_read_set,
+                )
+            )
 
             # Query Tier A derived upstream details once for the batch (covers Tier 1 [derived] and Tier 2).
             candidate_paths: list[str] = []
@@ -2788,10 +3095,17 @@ class FileQueries:
             (clean_id, int(Tier.SCRATCH)),
         ).fetchall()
 
+        written_paths: set[str] = set()
         paths: list[str] = []
         seen: set[str] = set()
         policy = self.store.resolve_policy(self.session)
-        for row in (*write_rows, *read_rows):
+        for row in write_rows:
+            rel = str(row["path"])
+            if rel and rel != "/" and rel not in seen and not policy.is_shared(rel):
+                seen.add(rel)
+                written_paths.add(rel)
+                paths.append(rel)
+        for row in read_rows:
             rel = str(row["path"])
             if rel and rel != "/" and rel not in seen and not policy.is_shared(rel):
                 seen.add(rel)
@@ -2801,6 +3115,7 @@ class FileQueries:
             return PassiveContextResult(notices=(), text="")
         return self.passive_context_for_paths(
             paths,
+            write_paths=written_paths,
             record_touch=record_touch,
             max_lines=max_lines,
             max_chars=max_chars,

@@ -126,7 +126,7 @@ RUN_CONFIG_NETWORK_FIELDS: tuple[str, ...] = (
 
 # Runtime process / container / systemd conventions (monitored by swe-watch)
 SYSTEMD_UNIT_PREFIX = "tb4-r1-"
-SYSTEMD_UNIT_PREFIXES: tuple[str, ...] = ("tb4-r1-", "tb4-r2-", "tb4-r3-")
+SYSTEMD_UNIT_PREFIXES: tuple[str, ...] = ("tb4-r1-", "tb4-r2-", "tb4-r3-", "tb4-r4-")
 DOCKER_LABEL_RUN_ID = "org.provenancefs.run-id"
 DOCKER_LABEL_ARM = "org.provenancefs.arm"
 DOCKER_LABEL_WORKER_ID = "org.provenancefs.worker-id"

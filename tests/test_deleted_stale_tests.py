@@ -92,13 +92,32 @@ def test_unlinked_local_test_file_not_reported_stale_and_resumes_if_recreated(tm
         assert imp_src_after_edit.stale_tests == ()
         assert imp_src_after_edit.fresh_tests == ()
 
-        # Recreating the test file brings it back into `live`, so normal drift detection resumes.
+        # Recreating the test file starts a fresh incarnation (new unverified target; does not
+        # inherit pre-deletion `a1`), and running tests on it establishes fresh lineage.
         _write_via_view(view, "verify/form.test.tsx", b"// recreated form test v2\n")
         rep_recreated = eng.analyze()
-        assert [t.nodeid for t in rep_recreated.stale_tests] == ["verify/form.test.tsx"]
-        assert {d.input_path for d in rep_recreated.stale_tests[0].direct_drifts} == {
+        assert rep_recreated.stale_tests == ()
+        assert eng.impact(["verify/form.test.tsx"]).coverage_status == "unverified"
+
+        s2 = rec.begin_activity("npx vitest run verify/form.test.tsx", ".")
+        rec.finish_activity(
+            s2,
+            observation=CommandObservation(
+                read_paths=("src/submit.ts", "verify/form.test.tsx"),
+                exit_code=0,
+            ),
+            stdout=(
+                " ✓ verify/form.test.tsx  (3 tests) 42ms\n"
+                " Test Files  1 passed (1)\n"
+                "   Duration  0.80s\n"
+            ),
+        )
+        assert eng.impact(["verify/form.test.tsx"]).coverage_status == "verified_clean"
+        _write_via_view(view, "src/submit.ts", b"export const v = 3;\n")
+        rep_after_rerun = eng.analyze()
+        assert [t.nodeid for t in rep_after_rerun.stale_tests] == ["verify/form.test.tsx"]
+        assert {d.input_path for d in rep_after_rerun.stale_tests[0].direct_drifts} == {
             "src/submit.ts",
-            "verify/form.test.tsx",
         }
 
 

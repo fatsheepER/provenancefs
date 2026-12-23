@@ -142,6 +142,15 @@ def estimate_messages_tokens(messages: Sequence[dict[str, Any]]) -> int:
 # ---------------------------------------------------------------------------
 
 
+def retained_ends(max_chars: int, head_ratio: float = 0.55) -> tuple[int, int]:
+    """Lengths of the original prefix and suffix kept when truncation is required."""
+    available = max_chars - 64  # reserve space for the marker
+    if available <= 0:
+        return max_chars, 0
+    head = max(1, int(available * head_ratio))
+    return head, max(1, available - head)
+
+
 def truncate_head_tail(
     text: str,
     max_chars: int = DEFAULT_TIER1_MAX_TOOL_CHARS,
@@ -151,12 +160,9 @@ def truncate_head_tail(
     """Deterministically truncate `text` keeping bounded head and tail slices."""
     if max_chars <= 0 or len(text) <= max_chars:
         return text, False
-    marker_budget = 64
-    if max_chars <= marker_budget:
-        return text[:max_chars], True
-    avail = max_chars - marker_budget
-    head_len = max(1, int(avail * head_ratio))
-    tail_len = max(1, avail - head_len)
+    head_len, tail_len = retained_ends(max_chars, head_ratio)
+    if not tail_len:
+        return text[:head_len], True
     omitted = len(text) - head_len - tail_len
     marker = f"\n... [truncated {omitted} chars; total {len(text)} chars] ...\n"
     return f"{text[:head_len]}{marker}{text[-tail_len:]}", True

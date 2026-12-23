@@ -24,7 +24,7 @@
 ## 实验文档与实施进度拆分
 
 实验规划、进度与复盘文档统一维护在 Notion “ProvenanceFS 研究” 项目下：
-- 开工前先在 Notion “ProvenanceFS 研究” 项目中核对当前轮次的计划和实施进度。当前任务为[实施 Terminal-Bench 4.0 第三轮实验](https://app.notion.com/p/4382b646455381a8b928e32132b6b0a0)（`TB4-R3`），覆盖 Terminal-Bench 单题协作与 Multi-step-SWE 连续开发。阅读[实验计划（NOTE-527）](https://app.notion.com/p/4382b64645538188afcfc82f0ff905b8)，按[实施进度（NOTE-528）](https://app.notion.com/p/4382b646455381a1ba14ec4bb7c65323) 的阶段 1–5 派工。
+- 开工前核对当前轮次的计划和实施进度。当前任务为[实施 Terminal-Bench 4.0 第四轮实验](https://app.notion.com/p/43e2b646455381dba7f2c6890f0f1a9b)（`TB4-R4`）。阅读[实验计划（NOTE-613）](https://app.notion.com/p/43e2b64645538164bfc1d9b758de15c8)，按[实施进度（NOTE-614）](https://app.notion.com/p/43e2b6464553812d8b4cca8d58d39b66) 的直接前置派工。第三轮现场、续跑与历史复盘仍按[原计划](https://app.notion.com/p/4382b64645538188afcfc82f0ff905b8)和[原进度](https://app.notion.com/p/4382b646455381a1ba14ec4bb7c65323)定位。
 
 维护与推进实施进度时，除极短的单元测试或局部冒烟外，**长时运行实验必须与事后轨迹分析、工程演练及代码修改拆分为独立条目**：
 - **纯实验运行条目**：交由 `swe-watch` + Hermes Agent 负责启动、低 Token 监控、异常止血 / 续跑与完结汇报，不占用 coding agent 挂机盯跑；
@@ -42,6 +42,7 @@
 
 ## 开发、验收与 AXI 规范
 
+- **功能验收**。设计、新增、修改或修复 PF 功能时，必须先按 [pf-acceptance](.agents/skills/pf-acceptance/SKILL.md) 明确正反例和验收依据。每次正式提交功能改动前，必须对实际候选差异再次执行该技能，报告证据和结论。阻断问题或必需证据缺失解决后再提交。手动调用 `$pf-acceptance` 默认只审查。此规则只约束开发交付，不限制操作者启动或续跑。
 - **Python 环境与分层测试门禁**：使用 `uv` 管理虚拟环境（Python >= 3.11）。按从快到慢的顺序执行验证：先跑 `uv run ruff check . && git diff --check`，再跑本单元专项测试与 `uv run pytest -m "not real_stack" -x`（全仓纯单测，失败即停），最后合入前跑一次完整 `uv run pytest --ff` 零报错。计划跑全量 `uv run pytest` 时，直接由该次全量覆盖真实栈测试，跳过前序重复的慢速真实栈子集。
 - **真实栈测试标记与短路径 Socket**：依赖 Docker / FUSE / Btrfs / 宿主机检查或已编译 C11 二进制的测试文件在模块顶层标注 `pytestmark = pytest.mark.real_stack`；需要 `control_sock` / `rpc_sock` 等 `AF_UNIX` socket 的测试使用 [tests/conftest.py](tests/conftest.py) 提供的 `short_sock_dir` fixture。
 - **性能基准预检顺序**：运行多轮交替基准脚本（如 `scripts/bench_dynamic_scratch.py`）时按三步推进：修改脚本后先跑 `--pairs 1 --scale smoke` 校验端到端路径，修改优化代码后先跑 `--pairs 1 --scale full` 核验各子阶段无明显回退，全部过线后再跑 `--pairs 5 --scale full` 产出最终对比数据。
@@ -58,7 +59,7 @@
 
 ### 实验命名与简称约定
 
-- **任务卡编号**：统一采用 `TB4-R<轮次>-x.y`（如 `TB4-R3-1.1`、`TB4-R3-5.1`）。本轮从 1.1 重新编号。按卡号搜索时，核对卡片属于上述母任务且列在 NOTE-528 中，避免误领已归档的同号卡。
+- **任务卡编号**：统一采用 `TB4-R<轮次>-x.y`（如 `TB4-R4-1.1`、`TB4-R4-5.1`）。本轮从 1.1 重新编号。按卡号搜索时，核对轮次、所属任务以及对应进度页中的实际卡片，本轮为 NOTE-614。
 - **标准实验运行名**：沿用 `TB4-R<轮次>-<卡号>-<题目标识>-{Git,PF}-<3位序号>`，自由协作版在小写题目标识中注明人数，如 `TB4-R3-3.6-bep-n1-Git-001`、`TB4-R3-3.6-bep-n3-PF-001`。多阶段使用链标识，逐步记录阶段号。历史运行名及路径保持原样。user systemd unit 统一使用小写 `tb4-r<轮次>-*`，如 `tb4-r3-3.6-bep-n3-pf-001.service`。
 - **对话简称解析**：先定位卡号、题目或链、人数与 attempt。仅当唯一匹配时才解析 `Git-001` / `PF-001`。执行分析或运维前须对照运行目录与 `~/.local/state/swe-milestone/watch/targets.json` 复述完整实验名及路径确认。
 

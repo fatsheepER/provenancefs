@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import posixpath
@@ -26,7 +27,7 @@ import sqlite3
 import stat
 import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -34,6 +35,8 @@ from .checkpoint_queries import DEFAULT_FIELDS, FIELDS, CheckpointQueries, rende
 from .checkpoints import Access, Features, parse_ref
 from .checkpoints import error as checkpoint_error
 from .cli_format import (
+    AUTO_MAX_DRIFTS_PER_ITEM,
+    EXPLICIT_MAX_DRIFTS_PER_ITEM,
     PF_CLI_VERSION,
     _split_stale_artifacts_by_tier,
     _split_stale_tests_by_tier,
@@ -53,39 +56,19 @@ from .cli_format import (
     format_sync_text,
     format_trunk_log_text,
     format_usage_error,
+    render_mutation_stale_blocks,
     to_toon,
+    visible_stale_rows,
 )
-from .contracts import RpcRequestFrame, RpcResponseFrame
+from .contracts import NoticeDeliveryState, RpcRequestFrame, RpcResponseFrame
 from .dead_ends import discard
 from .history import HistoryError
+from .notice_receipts import Notice, NoticeFrame, Target
 from .observer import DEFAULT_COMMAND_TIMEOUT_SEC
 from .publication import normalize_workspace_path, publish, sync
 from .queries import LOG_DEFAULT_LIMIT, TRUNK_LOG_DEFAULT_LIMIT, FileQueries, parse_file_ref
 from .staleness import StalenessEngine
 
-VALID_COMMANDS = (
-    "status",
-    "publish",
-    "sync",
-    "discard",
-    "note",
-    "log",
-    "show",
-    "diff",
-    "cat",
-    "impact",
-    "check",
-    "run",
-)
-
-_VALID_COMMANDS_CSV = ", ".join(VALID_COMMANDS)
-_GLOBAL_FLAGS_HINT = (
-    f"valid global flags: --json, --cwd DIR, --version, --help; "
-    f"commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
-)
-_UNKNOWN_COMMAND_HINT = (
-    f"valid commands: {_VALID_COMMANDS_CSV} (run 'pf --help' for details)"
-)
 _BOARD_MISUSE_ERROR = (
     "unknown command 'board' (board is a standalone CLI, not a pf subcommand)"
 )
@@ -94,8 +77,8 @@ _BOARD_MISUSE_HINT = (
     "run 'pf --help' for pf commands"
 )
 
-_TOP_HELP = """\
-usage: pf [--json] [--cwd DIR] <command> [args...]
+_BASE_TOP_HELP = """\
+usage: pf [--json | --toon] [--cwd DIR] <command> [args...]
 
 commands:
   status                  Recovery panel: drafts, peer updates, staleness, dead-ends (default)
@@ -126,89 +109,167 @@ config:
   pf.toml (repo root)     Configure scratch ([scratch] ignore = ["..."]) like .gitignore, derived ([derived] include = ["..."]), and tests ([tests] include = ["..."])
 """
 
-_SUB_HELP: dict[str, str] = {
+_BASE_SUB_HELP: dict[str, str] = {
     "status": (
-        "usage: pf status [--all] [--json]\n"
+        "usage: pf status [--all] [--json | --toon]\n"
         "Show compact recovery panel: drafts, peer updates, in-flight peers, staleness, and recent dead-ends.\n"
-        "Default view hides silent cleanup discards and collapses out-of-trunk tiers; "
-        "`--all` expands all drafts, peer updates, in-flight/stale tiers, and silent discards.\n"
-        "flags: --all, --json, --help\n"
+        "Default view bounds risk summaries (<=1200 chars), hides silent discards, and collapses out-of-trunk tiers; "
+        "`--all` expands all drafts, peer updates, drifts, in-flight/stale tiers, and silent discards.\n"
+        "flags: --all, --json, --toon, --help\n"
     ),
     "publish": (
-        "usage: pf publish [paths...] -m <note> [--note PATH TEXT]... [--ours] [--resolve PATH]... [--json]\n"
+        "usage: pf publish [paths...] -m <note> [--note PATH TEXT]... [--ours] [--resolve PATH]... [--json | --toon]\n"
         "Atomically publish all session drafts (or specified file group) to trunk with 3-way merge.\n"
-        "flags: -m/--message, --note PATH TEXT, --ours, --resolve PATH, --json, --help\n"
+        "flags: -m/--message, --note PATH TEXT, --ours, --resolve PATH, --json, --toon, --help\n"
     ),
     "sync": (
-        "usage: pf sync [--ours | --theirs] [--resolve PATH]... [--json] [--] [paths...]\n"
+        "usage: pf sync [--ours | --theirs] [--resolve PATH]... [--json | --toon] [--] [paths...]\n"
         "Pull trunk publications into this session and 3-way merge non-overlapping drafts.\n"
         "With `--theirs [paths...]`, adopt trunk on conflicts; with `--ours [paths...]`, keep local output on binary/artifact conflicts.\n"
-        "flags: --ours, --theirs, --resolve PATH, --json, --help\n"
+        "flags: --ours, --theirs, --resolve PATH, --json, --toon, --help\n"
     ),
     "discard": (
-        "usage: pf discard [paths...] [-m <lesson>] [--json]\n"
+        "usage: pf discard [paths...] [-m <lesson>] [--json | --toon]\n"
         "Revert specified draft paths (or all drafts) to baseline and persist in pf_dead_ends (dN).\n"
         "Only explicit -m lessons enter passive reminders; silent discards stay query-only.\n"
         "For throwaway unpublished scratch files/dirs, prefer plain `rm -rf` instead of `pf discard`.\n"
-        "flags: -m/--message, --json, --help\n"
+        "flags: -m/--message, --json, --toon, --help\n"
     ),
     "note": (
-        "usage: pf note <path>[@vN] <note> [--json]\n"
-        "       pf note <path>[@vN] -m <note> [--json]\n"
+        "usage: pf note <path>[@vN] <note> [--json | --toon]\n"
+        "       pf note <path>[@vN] -m <note> [--json | --toon]\n"
         "Attach an explicit per-file note delivered once to peer sessions touching this file.\n"
-        "flags: -m/--message, --json, --help\n"
+        "flags: -m/--message, --json, --toon, --help\n"
     ),
     "log": (
-        "usage: pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json]\n"
+        "usage: pf log [<path>[@vN]] [--dead-ends] [--all] [--limit N] [--json | --toon]\n"
         "Without <path> (or with `.`), show recent trunk publications (default limit 10).\n"
         "With <path>[@vN], show single-file version history with symbol deltas, merge parents, and discarded attempts.\n"
-        "flags: --dead-ends, --all, --limit N, --json, --help\n"
+        "flags: --dead-ends, --all, --limit N, --json, --toon, --help\n"
     ),
     "show": (
-        "usage: pf show <dN | aN | path@vN> [--json]\n"
+        "usage: pf show <dN | aN | path@vN> [--json | --toon]\n"
         "Inspect a dead-end record (author note and own diff), activity, or file version.\n"
         "Use 'pf cat <path>[@vN]' for raw file contents without metadata headers.\n"
-        "flags: --json, --help\n"
+        "flags: --json, --toon, --help\n"
     ),
     "diff": (
         "PUB = N or pub:N. Paths are literal.\n"
-        "usage: pf diff [paths... | vA vB] [--stat] [--json]\n"
+        "usage: pf diff [paths... | vA vB] [--stat] [--json | --toon]\n"
         "Show unified diff of current drafts or compare two file versions.\n"
         "       pf diff --from PUB --to PUB [paths...] [--name-only]\n"
         "Use literal:PATH for a literal version suffix, including in publication paths.\n"
-        "flags: --stat, --from, --to, --name-only, --json, --help\n"
+        "flags: --stat, --from, --to, --name-only, --json, --toon, --help\n"
     ),
     "cat": (
         "PUB = N or pub:N. Paths are literal.\n"
-        "usage: pf cat <path>[@vN] [--json]\n"
-        "       pf cat --at PUB <path> [--json]\n"
+        "usage: pf cat <path>[@vN] [--json | --toon]\n"
+        "       pf cat --at PUB <path> [--json | --toon]\n"
         "Raw file bytes only. Check exit status (errors on stderr). Use literal:PATH for literal suffixes.\n"
-        "flags: --at, --json, --help\n"
+        "flags: --at, --json, --toon, --help\n"
     ),
     "impact": (
-        "usage: pf impact [--json] [paths...]\n"
-        "Show stale and fresh artifacts and tests impacted by paths (defaults to session drafts).\n"
-        "flags: --json, --help\n"
+        "usage: pf impact [--all] [--json | --toon] [paths...]\n"
+        "Show recorded effects and coverage (`verified_clean`, `stale`, `failed`, `unverified`, `unknown`, `partial`) for paths (defaults to session drafts).\n"
+        "A stale check means an input changed since that check ran; it may still pass and never blocks publish.\n"
+        "An empty stale list does not mean verified when coverage is `unverified` or `unknown`. Default risk summaries are bounded (<=1200 chars); add `--all` or `--json`/`--toon` for full lists.\n"
+        "flags: --all, --json, --toon, --help\n"
     ),
     "check": (
-        "usage: pf check [--json] [paths...]\n"
-        "Non-blocking freshness and recent command activity check (always exits 0).\n"
-        "flags: --json, --help\n"
+        "usage: pf check [--all] [--json | --toon] [paths...]\n"
+        "Non-blocking freshness, coverage (`verified_clean`, `stale`, `failed`, `unverified`, `unknown`, `partial`), and recent command activity check (always exits 0).\n"
+        "A stale check means an upstream input changed; it does not imply failure or block publish. Missing evidence leaves coverage `unknown`.\n"
+        "Default risk summaries are bounded (<=1200 chars); add `--all` or `--json`/`--toon` for full lists, or `pf show <aN|path@vN>` for details.\n"
+        "flags: --all, --json, --toon, --help\n"
     ),
     "run": (
         "PUB = N or pub:N. Paths are literal.\n"
-        "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n"
+        "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json | --toon] [--] <cmd...>\n"
         "Normal bash commands are already lineage-traced (nested `pf run` passes through directly).\n"
         "Use `--check` to track a custom verification command as an explicit test run.\n"
-        "Use `--at-base` or `--at PUB` for read-only baseline/publication inspection; "
-        "it does not modify drafts or refresh current session staleness.\n"
+        "Use `--at-base` or `--at PUB` for isolated read-only baseline/publication inspection on an ephemeral writable copy; "
+        "writes discard on exit and do not modify drafts or refresh current session staleness.\n"
         "examples:\n"
         "  pf run --check -- python3 verify.py\n"
         "  pf run --at-base -- pytest tests/\n"
         "  pf run --at 2 -- pytest tests/\n"
-        "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --help\n"
+        "flags: --check, --at-base, --at PUB, --cwd DIR, --timeout SEC, --json, --toon, --help\n"
     ),
 }
+
+
+def _command_help(features: Features) -> tuple[str, dict[str, str]]:
+    commands = _BASE_SUB_HELP.copy()
+    if not (features.read or features.manual):
+        return _BASE_TOP_HELP, commands
+    summary = "  pf checkpoints          List visible workspace trees, newest first (`total: 0` when none exist)\n"
+    if features.manual:
+        summary += "  pf checkpoint [-m TEXT] Save tracked files and drafts privately (`cp:N`, cat/diff only)\n"
+        commands["checkpoint"] = (
+            "usage: pf checkpoint [-m TEXT] [--json | --toon]\n"
+            "Save tracked files and drafts privately without publishing (`cp:N`, invisible to peers).\n"
+            "Excludes `pf.toml` scratch paths. Manual checkpoints support `pf cat` and `pf diff` only (not `pf run --at`).\n"
+            "flags: -m, --json, --toon, --help\n"
+        )
+    event_choices = (
+        "manual|delivery"
+        if (features.manual and features.read)
+        else ("manual" if features.manual else "delivery")
+    )
+    visibility_desc = (
+        "Manual checkpoints (`cp:N`) are private to your session; delivery checkpoints (`cp:tN`/`cp:N`, alias `cp:prev`) are confirmed host deliveries."
+        if (features.manual and features.read)
+        else (
+            "Manual checkpoints (`cp:N`) are private to your session."
+            if features.manual
+            else "Delivery checkpoints (`cp:tN`/`cp:N`, alias `cp:prev`) are confirmed host deliveries."
+        )
+    )
+    commands["checkpoints"] = (
+        f"usage: pf checkpoints [--event {event_choices}] [--limit N] [--cursor N] [--fields LIST] [--json | --toon]\n"
+        f"List visible checkpoints newest first (default limit 10; `total: 0` means none visible yet). {visibility_desc}\n"
+        "Fields: " + ",".join(FIELDS) + ".\n"
+        "flags: --event, --limit, --cursor, --fields, --json, --toon, --help\n"
+    )
+    ref_parts = ["N or pub:N for publications"]
+    if features.manual:
+        ref_parts.append("cp:N for private manual checkpoints")
+    if features.read:
+        ref_parts.append("cp:tN/cp:N for confirmed deliveries (`cp:prev` for the previous confirmed delivery; absent before a delivery: `no_previous_delivery`)")
+    refs = (
+        "pf cat --at REF PATH | pf diff --from REF --to REF|current [PATH...] [--name-only]\n"
+        "REF: " + "; ".join(ref_parts) + ". `current` includes drafts (`incomparable_scope` if scratch rules exclude a path on one side).\n"
+    )
+    commands["cat"] = commands["cat"].replace("pf cat --at PUB <path>", "pf cat --at REF <path>")
+    commands["diff"] = commands["diff"].replace("pf diff --from PUB --to PUB", "pf diff --from REF --to REF|current")
+    for name in ("checkpoint", "checkpoints", "cat", "diff"):
+        if name in commands:
+            commands[name] += refs
+    if features.read and features.execute:
+        run_line = "pf run --at cp:prev -- COMMAND runs on an isolated ephemeral writable copy of a confirmed delivery."
+        if features.manual:
+            run_line += " Manual checkpoints support cat and diff only (`exact_delivery_required`)."
+        commands["run"] = commands["run"].replace("--at PUB,", "--at PUB|cp:prev,")
+        commands["run"] += run_line + "\n"
+        summary += "  " + run_line + "\n"
+    top = _BASE_TOP_HELP.replace(
+        "diff [paths...|vA vB]   Drafts, versions or --from PUB --to PUB [--name-only]",
+        "diff [paths...|vA vB]   Drafts, versions or --from REF --to REF|current [--name-only]",
+    ).replace(
+        "cat [--at PUB] <path>   Raw bytes (path@vN for a file version), errors on stderr",
+        "cat [--at REF] <path>   Raw bytes (path@vN for a file version), errors on stderr",
+    )
+    return top.replace("\nexamples:", summary + "\nexamples:"), commands
+
+
+def _command_hints(commands: dict[str, str]) -> tuple[str, str]:
+    listing = f"commands: {', '.join(commands)} (run 'pf --help' for details)"
+    return f"valid global flags: --json, --toon, --cwd DIR, --version, --help; {listing}", f"valid {listing}"
+
+
+_TOP_HELP, _SUB_HELP = _command_help(Features())
+VALID_COMMANDS = tuple(_SUB_HELP)
+_GLOBAL_FLAGS_HINT, _UNKNOWN_COMMAND_HINT = _command_hints(_SUB_HELP)
 
 
 def _relative_cwd(value: str | None) -> str:
@@ -319,9 +380,27 @@ def _has_json_flag_before_dd(tokens: Sequence[str]) -> bool:
     return False
 
 
-def _compact_subcmd_usage(subcmd: str) -> str:
+def _has_toon_flag_before_dd(tokens: Sequence[str]) -> bool:
+    for tok in tokens:
+        if tok == "--":
+            return False
+        if tok == "--toon":
+            return True
+    return False
+
+
+def _format_structured(payload: Any, *, json_mode: bool, toon_mode: bool) -> str:
+    if json_mode:
+        return json.dumps(payload, ensure_ascii=False) + "\n"
+    if toon_mode:
+        return to_toon(payload)
+    raise ValueError("structured output requested without json_mode or toon_mode")
+
+
+def _compact_subcmd_usage(subcmd: str, sub_help: Mapping[str, str] | None = None) -> str:
     """Return concise usage + flags lines (<= 3 lines) for subcommand errors."""
-    full = _SUB_HELP.get(subcmd)
+    help_map = _SUB_HELP if sub_help is None else sub_help
+    full = help_map.get(subcmd)
     if not full:
         return f"hint: {_UNKNOWN_COMMAND_HINT}"
     kept: list[str] = []
@@ -339,35 +418,58 @@ def _compact_subcmd_usage(subcmd: str) -> str:
     return "\n".join(kept) + "\n" if kept else full
 
 
-def _usage(msg: str, help_text: str, *, json_mode: bool) -> RpcResponseFrame:
-    return RpcResponseFrame(exit_code=2, stdout=format_usage_error(msg, help_text, json_mode=json_mode))
+def _usage(msg: str, help_text: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
+    return RpcResponseFrame(
+        exit_code=2,
+        stdout=format_usage_error(msg, help_text, json_mode=json_mode, toon_mode=(toon_mode and not json_mode)),
+    )
 
 
-def _usage_hint(msg: str, hint: str, *, json_mode: bool) -> RpcResponseFrame:
-    help_text = hint if json_mode else f"hint: {hint}"
-    return _usage(msg, help_text, json_mode=json_mode)
+def _usage_hint(msg: str, hint: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
+    help_text = hint if (json_mode or toon_mode) else f"hint: {hint}"
+    return _usage(msg, help_text, json_mode=json_mode, toon_mode=toon_mode)
 
 
-def _subcmd_usage(subcmd: str, msg: str, *, json_mode: bool) -> RpcResponseFrame:
-    result = _usage(msg, _compact_subcmd_usage(subcmd), json_mode=json_mode)
-    if json_mode and subcmd in {"cat", "diff", "log", "show"}:
-        error = dict(json.loads(result.stdout), error_code="usage", complete=False)
-        return RpcResponseFrame(exit_code=2, stdout=json.dumps(error) + "\n")
+def _subcmd_usage(
+    subcmd: str,
+    msg: str,
+    *,
+    json_mode: bool,
+    toon_mode: bool = False,
+    sub_help: Mapping[str, str] | None = None,
+) -> RpcResponseFrame:
+    eff_toon = toon_mode and not json_mode
+    compact = _compact_subcmd_usage(subcmd, sub_help=sub_help)
+    result = _usage(msg, compact, json_mode=json_mode, toon_mode=eff_toon)
+    if (json_mode or eff_toon) and subcmd in {"cat", "diff", "log", "show"}:
+        error = {
+            "error": msg,
+            "kind": "usage",
+            "help": compact.strip(),
+            "error_code": "usage",
+            "complete": False,
+        }
+        return RpcResponseFrame(
+            exit_code=2,
+            stdout=json.dumps(error, ensure_ascii=False) + "\n" if json_mode else to_toon(error),
+        )
     return result
 
 
-def _unknown_command_error(subcmd: str, *, json_mode: bool) -> RpcResponseFrame:
-    if subcmd == "board":
-        return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode)
-    return _usage_hint(f"unknown command {subcmd!r}", _UNKNOWN_COMMAND_HINT, json_mode=json_mode)
-
-
-def _consume_value(tokens: list[str], idx: int, flag: str, subcmd: str, *, json_mode: bool) -> tuple[str | None, int, RpcResponseFrame | None]:
+def _consume_value(
+    tokens: list[str],
+    idx: int,
+    flag: str,
+    subcmd: str,
+    *,
+    json_mode: bool,
+    toon_mode: bool = False,
+) -> tuple[str | None, int, RpcResponseFrame | None]:
     tok = tokens[idx]
     if "=" in tok:
         return tok.split("=", 1)[1], idx + 1, None
     if idx + 1 >= len(tokens):
-        return None, idx + 1, _subcmd_usage(subcmd, f"{flag} requires a value", json_mode=json_mode)
+        return None, idx + 1, _subcmd_usage(subcmd, f"{flag} requires a value", json_mode=json_mode, toon_mode=toon_mode)
     return tokens[idx + 1], idx + 2, None
 
 
@@ -382,6 +484,142 @@ def _with_policy_warning_line(rendered: str, warning: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# Stale-notice recipient/delta deduplication & stable event_id helpers (TB4-R4-4.1)
+# ---------------------------------------------------------------------------
+
+
+def _drift_token(prefix: str, drift: Any) -> str:
+    in_path = str(getattr(drift, "input_path", "") or "")
+    built_vid = getattr(drift, "built_from_version_id", None)
+    cur_vid = getattr(drift, "current_version_id", None)
+    deleted = 1 if bool(getattr(drift, "deleted", False)) else 0
+    return f"{prefix}:{in_path}:{built_vid}->{cur_vid}:del={deleted}"
+
+
+def _drift_fingerprint(tokens: Sequence[str]) -> str:
+    canonical = "\n".join(sorted({str(t) for t in tokens if t}))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _stale_item_drift_entries(item: Any) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]], list[str]]:
+    direct = [(_drift_token("d", d), d) for d in (getattr(item, "direct_drifts", ()) or ())]
+    roots = [(_drift_token("r", d), d) for d in (getattr(item, "root_drifts", ()) or ())]
+    via_tokens: list[str] = []
+    if not direct and not roots:
+        via_tokens = [f"v:{p}" for p in (getattr(item, "transitive_via", ()) or ()) if p]
+    return direct, roots, via_tokens
+
+
+def stale_artifact_target_spec(art: Any) -> tuple[str, str, str, tuple[str, ...]]:
+    """Return `(target_key, basis_act_id, drift_fingerprint, drift_tokens)` for a stale artifact."""
+    target_key = f"artifact:{getattr(art, 'artifact_path', '')}"
+    basis_act_id = str(getattr(art, "producer_act_id", "") or "")
+    direct, roots, via = _stale_item_drift_entries(art)
+    tokens = tuple(sorted({*(t for t, _ in direct), *(t for t, _ in roots), *via}))
+    return target_key, basis_act_id, _drift_fingerprint(tokens), tokens
+
+
+def stale_test_target_spec(test: Any) -> tuple[str, str, str, tuple[str, ...]]:
+    """Return `(target_key, basis_act_id, drift_fingerprint, drift_tokens)` for a stale test."""
+    target_key = f"test:{getattr(test, 'framework', '')}:{getattr(test, 'nodeid', '')}"
+    basis_act_id = str(getattr(test, "act_id", "") or "")
+    direct, roots, via = _stale_item_drift_entries(test)
+    tokens = tuple(sorted({*(t for t, _ in direct), *(t for t, _ in roots), *via}))
+    return target_key, basis_act_id, _drift_fingerprint(tokens), tokens
+
+
+def _visible_target(item: Any, is_test: bool, limit: int | None) -> Target:
+    """Bind only reasons displayed by the renderer, including direct/root aliases."""
+    key, basis, fp, tokens = stale_test_target_spec(item) if is_test else stale_artifact_target_spec(item)
+    if limit is None:
+        return key, basis, fp, tokens
+    direct, roots, via = _stale_item_drift_entries(item)
+    shown = [d for _, d in (direct or roots)[:limit]]
+    visible = [token for token, d in direct + roots if d in shown] + via[:limit]
+    return key, basis, _drift_fingerprint(visible), tuple(sorted(set(visible)))
+
+
+def _filter_new_stale_items(
+    items: Sequence[Any],
+    prior_drifts: Mapping[tuple[str, str], set[str]],
+    *,
+    is_test: bool,
+    staged: Mapping[tuple[str, str], set[str]] | None = None,
+) -> tuple[list[Any], list[tuple[str, str, str, tuple[str, ...]]], int]:
+    """Filter stale items against already-notified drifts, emitting only new delta causes.
+
+    Returns `(delta_items, target_specs_for_delta_items, suppressed_item_count)`.
+    Never include a cause carried only by an earlier, possibly redirected response.
+    """
+    delta_items: list[Any] = []
+    target_specs: list[tuple[str, str, str, tuple[str, ...]]] = []
+    suppressed = 0
+    for item in items:
+        target_key, basis_act_id, _, all_tokens = (
+            stale_test_target_spec(item) if is_test else stale_artifact_target_spec(item)
+        )
+        seen = prior_drifts.get((target_key, basis_act_id)) or set()
+        if all_tokens and set(all_tokens).issubset(seen):
+            suppressed += 1
+            continue
+        if not all_tokens and seen:
+            suppressed += 1
+            continue
+        # Within one shell an earlier RPC may be redirected. Split out newly
+        # appearing causes, but let an unchanged row reach the receipt assembler
+        # again. Only there do we know which copy actually survived.
+        emitted = (staged or {}).get((target_key, basis_act_id), set())
+        if emitted and set(all_tokens) - seen - emitted:
+            seen = seen | emitted
+        if seen and dataclasses.is_dataclass(item):
+            direct, roots, via = _stale_item_drift_entries(item)
+            new_direct = tuple(d for tok, d in direct if tok not in seen)
+            new_roots = tuple(d for tok, d in roots if tok not in seen)
+            if direct or roots:
+                if not new_direct and not new_roots:
+                    suppressed += 1
+                    continue
+                delta_item = dataclasses.replace(
+                    item,
+                    direct_drifts=new_direct if new_direct else (),
+                    root_drifts=new_roots if new_roots else (),
+                )
+            elif via:
+                delta_item = dataclasses.replace(item, transitive_via=tuple(t[2:] for t in via if t not in seen))
+            else:
+                delta_item = item
+        else:
+            delta_item = item
+        delta_items.append(delta_item)
+        target_specs.append(_visible_target(delta_item, is_test, None))
+    return delta_items, target_specs, suppressed
+
+
+def compute_stale_target_fingerprint(
+    target_specs: Sequence[tuple[str, str, str, Sequence[str]]],
+) -> str:
+    canonical = "\n".join(sorted(f"{tk}@{basis}#{fp}" for tk, basis, fp, _ in target_specs))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def stable_stale_notice_event_id(
+    session_id: str,
+    channel: str,
+    target_fingerprint: str,
+    *,
+    cmd: str | None = None,
+    attempt_id: str | None = None,
+) -> str:
+    """Return a stable, crash-retry-reusable `event_id` for a stale notice event."""
+    if channel == "auto_mutation":
+        raw = f"sne\0{session_id}\0{channel}\0{target_fingerprint}".encode()
+        return f"sne_{hashlib.sha256(raw).hexdigest()[:16]}"
+    nonce = attempt_id if attempt_id else uuid.uuid4().hex[:12]
+    raw = f"sne\0{session_id}\0{channel}\0{cmd or ''}\0{nonce}\0{target_fingerprint}".encode()
+    return f"sne_{hashlib.sha256(raw).hexdigest()[:16]}"
+
+
 class PFCliDispatcher:
     """Full ProvenanceFS v2 AXI command dispatcher wired to `ValidationRunner`, `publication`, `dead_ends`, and `queries`."""
 
@@ -393,13 +631,35 @@ class PFCliDispatcher:
         client_workspace_root: str | None = None,
         checkpoints: Features | None = None,
         checkpoint_context: Callable[[], Access] = Access,
+        managed_delivery: bool = False,
     ) -> None:
         self.runner = runner
-        self.features = checkpoints or Features()
+        self.features = checkpoints or Features.from_env()
         self.checkpoint_context = checkpoint_context
+        self._top_help, self._sub_help = _command_help(self.features)
+        self._global_hint, self._unknown_hint = _command_hints(self._sub_help)
         # A host-executed validator and a container client may name the same mount differently.
         self.client_workspace_root = client_workspace_root or getattr(runner, "workspace_root", "/")
         self._on_policy_published = on_policy_published
+        self.managed_delivery = bool(managed_delivery)
+        self._pending_notices: list[dict[str, Any]] | None = None
+        self._notice_frames: list[NoticeFrame] | None = None
+
+    @contextlib.contextmanager
+    def capture_notice_frames(self):
+        """Collect this worker's RPC renders only during the enclosing Bash call."""
+        frames: list[NoticeFrame] = []
+        self._notice_frames = frames
+        try:
+            yield frames
+        finally:
+            self._notice_frames = None
+
+    def bind_pending_notices(self, pending: list[dict[str, Any]] | None) -> None:
+        """Bind host-runner `pending_notices` so in-turn stale notices dedupe without premature `delivered`."""
+        self._pending_notices = pending
+        if pending is not None:
+            self.managed_delivery = True
 
     @property
     def store(self) -> Any:
@@ -417,22 +677,15 @@ class PFCliDispatcher:
         return CheckpointQueries(self.store, self.session, self.boundary, self.features, self.checkpoint_context)
 
     def _help(self, target: str = "") -> str:
-        base = "" if target in ("checkpoint", "checkpoints") else _SUB_HELP.get(target, _TOP_HELP)
-        if not (self.features.read or self.features.manual):
-            return base
-        if not target or target == "checkpoints":
-            base += "\n  pf checkpoints [--event manual|delivery] [--limit N] [--cursor N] [--fields LIST] [--json]\n"
-            base += "  Newest first, default 10. Fields: " + ",".join(FIELDS) + ".\n"
-        if self.features.manual and target in ("", "checkpoint"):
-            base += "  pf checkpoint [-m TEXT] [--json]  Save your tracked tree privately.\n"
-        if target in ("", "cat", "diff", "checkpoints", "checkpoint"):
-            base += "  pf cat --at REF PATH | pf diff --from REF --to REF|current [PATH...] [--name-only]\n"
-            base += "  REF: a publication number or visible cp:N.\n"
-            if self.features.read:
-                base += "  cp:tN names a team delivery. cp:prev is the previous confirmed delivery when available.\n"
-        if target in ("", "run") and self.features.execute and self.features.read:
-            base += "  pf run --at cp:prev -- COMMAND  Run on an isolated exact delivery.\n"
-        return base
+        return self._sub_help[target] if target else self._top_help
+
+    def _subcmd_usage(self, subcmd: str, msg: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
+        return _subcmd_usage(subcmd, msg, json_mode=json_mode, toon_mode=toon_mode, sub_help=self._sub_help)
+
+    def _unknown_command_error(self, subcmd: str, *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
+        if subcmd == "board":
+            return _usage_hint(_BOARD_MISUSE_ERROR, _BOARD_MISUSE_HINT, json_mode=json_mode, toon_mode=toon_mode)
+        return _usage_hint(f"unknown command {subcmd!r}", self._unknown_hint, json_mode=json_mode, toon_mode=toon_mode)
 
     def _queries(self) -> FileQueries:
         return FileQueries(self.store, self.session, self.boundary)
@@ -495,6 +748,32 @@ class PFCliDispatcher:
             f"(behind trunk head #{trunk_head}; use --at {trunk_head} or pf sync first)"
         )
 
+    def _load_prior_notified_drifts(self, attempt_id: str | None) -> dict[tuple[str, str], set[str]]:
+        loader = getattr(self.store, "load_notified_stale_drifts", None)
+        prior: dict[tuple[str, str], set[str]] = {}
+        if callable(loader):
+            with contextlib.suppress(Exception):
+                prior = loader(
+                    self.session,
+                    managed_delivery=self.managed_delivery,
+                    attempt_id=attempt_id if self._notice_frames is None else None,
+                )
+        if self._pending_notices:
+            for group in list(self._pending_notices):
+                if (
+                    group.get("session") != self.session
+                    or group.get("channel") != "stale_notice"
+                    or not group.get("sha256")
+                    or group.get("in_request") is False
+                ):
+                    continue
+                for tgt in group.get("targets") or ():
+                    tk = str(tgt.get("target_key") or "")
+                    basis = str(tgt.get("basis_act_id") or "")
+                    if tk and basis:
+                        prior.setdefault((tk, basis), set()).update(str(d) for d in (tgt.get("drifts") or ()) if d)
+        return prior
+
     def _record_stale_notice(
         self,
         cmd: str,
@@ -502,20 +781,75 @@ class PFCliDispatcher:
         attempt_id: str | None,
         stale_artifacts_count: int,
         stale_tests_count: int,
-    ) -> None:
-        if stale_artifacts_count <= 0 and stale_tests_count <= 0:
-            return
+        target_specs: Sequence[tuple[str, str, str, Sequence[str]]] = (),
+        channel: str = "explicit_query",
+        delivery_state: str = str(NoticeDeliveryState.GENERATED),
+        suppressed_count: int | None = None,
+        ignored_count: int | None = None,
+        event_id: str | None = None,
+    ) -> str | None:
+        if (
+            stale_artifacts_count <= 0
+            and stale_tests_count <= 0
+            and delivery_state not in (
+                str(NoticeDeliveryState.SUPPRESSED_DEDUP),
+                str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE),
+            )
+        ):
+            return None
         recorder = getattr(self.store, "record_stale_notice_event", None)
         if not callable(recorder):
-            return
+            return None
+        target_fp = compute_stale_target_fingerprint(target_specs) if target_specs else None
+        eff_event_id = event_id
+        if not eff_event_id and target_fp:
+            if delivery_state in (
+                str(NoticeDeliveryState.SUPPRESSED_DEDUP),
+                str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE),
+            ):
+                eff_event_id = f"sne_{delivery_state[:4]}_{uuid.uuid4().hex[:12]}"
+            else:
+                eff_event_id = stable_stale_notice_event_id(
+                    self.session,
+                    channel,
+                    target_fp,
+                    cmd=cmd,
+                    attempt_id=attempt_id,
+                )
+        persisted_eid: str | None = None
         with contextlib.suppress(Exception):
-            recorder(
+            persisted_eid = recorder(
                 self.session,
                 cmd,
                 attempt_id,
                 int(stale_artifacts_count),
                 int(stale_tests_count),
+                event_id=eff_event_id,
+                delivery_state=delivery_state,
+                target_fingerprint=target_fp,
+                channel=channel,
+                suppressed_count=suppressed_count,
+                ignored_count=ignored_count,
             )
+        if (
+            persisted_eid
+            and target_specs
+            and delivery_state not in (
+                str(NoticeDeliveryState.SUPPRESSED_DEDUP),
+                str(NoticeDeliveryState.IGNORED_NOT_ELIGIBLE),
+            )
+        ):
+            rec_targets = getattr(self.store, "record_stale_notice_targets", None)
+            if callable(rec_targets):
+                with contextlib.suppress(Exception):
+                    rec_targets(
+                        self.session,
+                        persisted_eid,
+                        target_specs,
+                        delivery_state=delivery_state,
+                        attempt_id=attempt_id,
+                    )
+        return persisted_eid
 
     def dispatch(
         self,
@@ -532,6 +866,7 @@ class PFCliDispatcher:
             return RpcResponseFrame(exit_code=0, stdout=f"{PF_CLI_VERSION}\n")
 
         json_mode = False
+        toon_mode = False
         cwd_override: str | None = None
 
         i = 0
@@ -547,12 +882,16 @@ class PFCliDispatcher:
             if tok == "--json":
                 json_mode = True
                 i += 1
+            elif tok == "--toon":
+                toon_mode = True
+                i += 1
             elif tok == "--cwd":
                 if i + 1 >= len(tokens):
                     return _usage_hint(
                         "--cwd requires a value",
-                        _GLOBAL_FLAGS_HINT,
+                        self._global_hint,
                         json_mode=json_mode,
+                        toon_mode=toon_mode,
                     )
                 cwd_override = tokens[i + 1]
                 i += 2
@@ -561,11 +900,20 @@ class PFCliDispatcher:
                 i += 1
             else:
                 eff_json = json_mode or _has_json_flag_before_dd(tokens[i + 1 :])
+                eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(tokens[i + 1 :]))
                 return _usage_hint(
                     f"unknown flag {tok!r}",
-                    _GLOBAL_FLAGS_HINT,
+                    self._global_hint,
                     json_mode=eff_json,
+                    toon_mode=eff_toon,
                 )
+
+        if json_mode and toon_mode:
+            return _usage_hint(
+                "cannot combine --json and --toon",
+                self._global_hint,
+                json_mode=True,
+            )
 
         # AXI §8 Content-first: bare `pf` runs live `status`.
         if i >= len(tokens):
@@ -575,10 +923,29 @@ class PFCliDispatcher:
             subcmd = tokens[i]
             rest = tokens[i + 1 :]
 
-        if subcmd in {"cat", "diff", "show", "log", "checkpoint", "checkpoints"}:
+        if subcmd in {
+            "status",
+            "publish",
+            "sync",
+            "discard",
+            "note",
+            "log",
+            "show",
+            "diff",
+            "cat",
+            "impact",
+            "check",
+            "checkpoint",
+            "checkpoints",
+        }:
             json_mode |= _has_json_flag_before_dd(rest)
+            toon_mode |= _has_toon_flag_before_dd(rest)
+            if json_mode and toon_mode:
+                if subcmd in self._sub_help:
+                    return self._subcmd_usage(subcmd, "cannot combine --json and --toon", json_mode=True)
+                return self._unknown_command_error(subcmd, json_mode=True)
         if subcmd == "help":
-            return self._handle_help(rest, json_mode=json_mode)
+            return self._handle_help(rest, json_mode=json_mode, toon_mode=toon_mode)
 
         try:
             rel_cwd = (
@@ -602,42 +969,54 @@ class PFCliDispatcher:
                 if outside:
                     rel_cwd = None
             if subcmd in ("checkpoint", "checkpoints"):
-                return self._handle_checkpoint(subcmd, rest, json_mode, request_id)
+                return self._handle_checkpoint(subcmd, rest, json_mode, request_id, toon_mode=toon_mode)
             if subcmd == "status":
-                return self._handle_status(rest, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_status(rest, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id)
             if subcmd == "publish":
-                return self._handle_publish(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_publish(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "sync":
-                return self._handle_sync(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_sync(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "discard":
-                return self._handle_discard(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_discard(rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "note":
-                return self._handle_note(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_note(rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "log":
-                return self._handle_log(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_log(rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "show":
-                return self._handle_show(rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_show(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "diff":
-                return self._handle_history("diff", rest, rel_cwd=rel_cwd, json_mode=json_mode)
+                return self._handle_history("diff", rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
             if subcmd == "cat":
-                frame = self._handle_history("cat", rest, rel_cwd=rel_cwd, json_mode=json_mode)
-                if frame.exit_code and not json_mode:
+                frame = self._handle_history("cat", rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode)
+                if frame.exit_code and not (json_mode or toon_mode):
                     return RpcResponseFrame(exit_code=frame.exit_code, stderr=frame.stdout)
                 return frame
             if subcmd == "impact":
-                return self._handle_impact(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_impact(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "check":
-                return self._handle_check(rest, rel_cwd=rel_cwd, json_mode=json_mode, attempt_id=attempt_id)
+                return self._handle_check(
+                    rest, rel_cwd=rel_cwd, json_mode=json_mode, toon_mode=toon_mode, attempt_id=attempt_id
+                )
             if subcmd == "run":
                 return self._handle_run(
                     rest,
                     rel_cwd=rel_cwd,
                     json_mode=json_mode,
+                    toon_mode=toon_mode,
                     stdin_bytes=stdin_bytes,
                     cancel_event=cancel_event,
                 )
             eff_json = json_mode or _has_json_flag_before_dd(rest)
-            return _unknown_command_error(subcmd, json_mode=eff_json)
+            eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(rest))
+            return self._unknown_command_error(subcmd, json_mode=eff_json, toon_mode=eff_toon)
         except (ValueError, FileNotFoundError, OSError, sqlite3.Error) as exc:
             if isinstance(exc, sqlite3.Error) and subcmd not in ("checkpoint", "checkpoints", "cat", "diff", "run"):
                 raise
@@ -647,10 +1026,14 @@ class PFCliDispatcher:
                 exc = checkpoint_error()
             code = exc.code if isinstance(exc, HistoryError) else "invalid_path"
             hint = exc.hint if isinstance(exc, HistoryError) else None
-            error = format_cli_error(str(exc), hint=hint, json_mode=json_mode)
+            eff_toon = toon_mode and not json_mode
+            error = format_cli_error(str(exc), hint=hint, json_mode=json_mode, toon_mode=eff_toon)
             if subcmd in {"cat", "diff", "log", "show", "checkpoint", "checkpoints"}:
-                if json_mode:
-                    error = json.dumps({**json.loads(error), "error_code": code, "complete": False}) + "\n"
+                if json_mode or eff_toon:
+                    err_obj: dict[str, Any] = {"error": str(exc), "kind": "error", "error_code": code, "complete": False}
+                    if hint:
+                        err_obj["help"] = hint
+                    error = _format_structured(err_obj, json_mode=json_mode, toon_mode=eff_toon)
                 else:
                     error = f"code: {code}\n" + error
                     if subcmd == "cat":
@@ -676,7 +1059,7 @@ class PFCliDispatcher:
     # Subcommand handlers
     # ------------------------------------------------------------------
 
-    def _handle_help(self, rest: list[str], *, json_mode: bool) -> RpcResponseFrame:
+    def _handle_help(self, rest: list[str], *, json_mode: bool, toon_mode: bool = False) -> RpcResponseFrame:
         pos: list[str] = []
         end_opts = False
         for idx, tok in enumerate(rest):
@@ -689,11 +1072,16 @@ class PFCliDispatcher:
                 if tok == "--json":
                     json_mode = True
                     continue
+                if tok == "--toon":
+                    toon_mode = True
+                    continue
                 eff_json = json_mode or _has_json_flag_before_dd(rest[idx + 1 :])
+                eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(rest[idx + 1 :]))
                 return _usage_hint(
                     f"unknown flag {tok!r} for `help`",
                     "usage: pf help [<command>] (run 'pf --help' for all commands)",
                     json_mode=eff_json,
+                    toon_mode=eff_toon,
                 )
             pos.append(tok)
 
@@ -702,37 +1090,41 @@ class PFCliDispatcher:
         if len(pos) > 1:
             return _usage_hint(
                 "help accepts at most one <command> argument",
-                f"usage: pf help [<command>]; {_UNKNOWN_COMMAND_HINT}",
+                f"usage: pf help [<command>]; {self._unknown_hint}",
                 json_mode=json_mode,
+                toon_mode=toon_mode,
             )
         target = pos[0]
         if target == "help":
             return RpcResponseFrame(exit_code=0, stdout=self._help())
-        if (target == "checkpoints" and (self.features.read or self.features.manual)) or (
-            target == "checkpoint" and self.features.manual
-        ):
+        if target in self._sub_help:
             return RpcResponseFrame(exit_code=0, stdout=self._help(target))
-        if target in _SUB_HELP:
-            return RpcResponseFrame(exit_code=0, stdout=self._help(target))
-        return _unknown_command_error(target, json_mode=json_mode)
+        return self._unknown_command_error(target, json_mode=json_mode, toon_mode=toon_mode)
 
     def _handle_status(
         self,
         rest: list[str],
         *,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         show_all = False
         for tok in rest:
             if tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["status"])
+                return RpcResponseFrame(exit_code=0, stdout=self._sub_help["status"])
             if tok == "--json":
                 json_mode = True
+            elif tok == "--toon":
+                toon_mode = True
             elif tok == "--all":
                 show_all = True
             else:
-                return _subcmd_usage("status", f"unknown argument {tok!r} for `status`", json_mode=json_mode)
+                return _subcmd_usage(
+                    "status", f"unknown argument {tok!r} for `status`", json_mode=json_mode, toon_mode=toon_mode
+                )
+        if json_mode and toon_mode:
+            return _subcmd_usage("status", "cannot combine --json and --toon", json_mode=True)
 
         report = self.runner.status(
             attempt_id=attempt_id,
@@ -752,30 +1144,54 @@ class PFCliDispatcher:
             )
             if len(filtered_drafts) != len(report.drafts):
                 report = dataclasses.replace(report, drafts=filtered_drafts)
-        tier_a_stale, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
-        tier_a_tests, _ = _split_stale_tests_by_tier(report.staleness.stale_tests)
-        self._record_stale_notice(
-            "status",
-            attempt_id=attempt_id,
-            stale_artifacts_count=len(tier_a_stale),
-            stale_tests_count=len(tier_a_tests),
-        )
+        structured = json_mode or toon_mode
+        visible = []
         policy_warning = self._policy_warning()
-        if json_mode:
+        if structured:
             payload = report.to_dict()
             payload["shared_patterns"] = list(shared_patterns)
             payload["pending_shared_change"] = bool(pending_shared_change)
             if policy_warning is not None:
                 payload["policy_warning"] = policy_warning
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
-        out = format_status_text(
-            report,
-            show_all=show_all,
-            shared_patterns=shared_patterns,
-            pending_shared_change=pending_shared_change,
+            out = _format_structured(payload, json_mode=json_mode, toon_mode=toon_mode)
+        else:
+            out = format_status_text(
+                report,
+                show_all=show_all,
+                shared_patterns=shared_patterns,
+                pending_shared_change=pending_shared_change,
+                visible=visible,
+            )
+            if policy_warning is not None:
+                out = _with_policy_warning_line(out, policy_warning)
+        artifacts, _ = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
+        tests, _ = _split_stale_tests_by_tier(report.staleness.stale_tests)
+        return self._query_response(
+            "status", attempt_id, out, artifacts, tests, None if structured or show_all else visible
         )
-        if policy_warning is not None:
-            out = _with_policy_warning_line(out, policy_warning)
+
+    def _query_response(
+        self,
+        cmd: str,
+        attempt_id: str | None,
+        out: str,
+        artifacts: Sequence[Any],
+        tests: Sequence[Any],
+        visible: list[tuple[Any, bool, str]] | None,
+    ) -> RpcResponseFrame:
+        if visible is None:
+            specs = [*(stale_artifact_target_spec(a) for a in artifacts), *(stale_test_target_spec(t) for t in tests)]
+        else:
+            specs = [_visible_target(item, is_test, EXPLICIT_MAX_DRIFTS_PER_ITEM) for item, is_test, _ in visible]
+        eid = self._record_stale_notice(
+            cmd,
+            attempt_id=attempt_id,
+            stale_artifacts_count=len(artifacts),
+            stale_tests_count=len(tests),
+            target_specs=specs,
+        )
+        if self._notice_frames is not None and attempt_id and eid and specs:
+            self._notice_frames.append(NoticeFrame(attempt_id, out, (Notice(eid, tuple(specs)),)))
         return RpcResponseFrame(exit_code=0, stdout=out)
 
     def _handle_publish(
@@ -784,6 +1200,7 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         reason: str | None = None
@@ -803,37 +1220,52 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["publish"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["publish"])
                 if flag == "--json":
                     json_mode = True
+                    i += 1
+                elif flag == "--toon":
+                    toon_mode = True
                     i += 1
                 elif flag == "--ours":
                     ours = True
                     i += 1
                 elif flag in ("-m", "--message"):
-                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     reason = val
                 elif flag == "--resolve":
-                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "publish", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
                     resolved.append(val)
                 elif flag == "--note":
                     if "=" in tok or i + 2 >= len(rest):
-                        return _subcmd_usage("publish", "--note requires two arguments: PATH TEXT", json_mode=json_mode)
+                        return _subcmd_usage(
+                            "publish",
+                            "--note requires two arguments: PATH TEXT",
+                            json_mode=json_mode,
+                            toon_mode=toon_mode,
+                        )
                     notes[rest[i + 1]] = rest[i + 2]
                     i += 3
                 else:
-                    return _subcmd_usage("publish", f"unknown flag {flag!r} for `publish`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "publish", f"unknown flag {flag!r} for `publish`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 paths.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("publish", "cannot combine --json and --toon", json_mode=True)
+
         if reason is None or not reason.strip():
-            return _subcmd_usage("publish", "-m/--message is required for `publish`", json_mode=json_mode)
+            return _subcmd_usage(
+                "publish", "-m/--message is required for `publish`", json_mode=json_mode, toon_mode=toon_mode
+            )
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -853,40 +1285,131 @@ class PFCliDispatcher:
                 or getattr(self.runner, "on_policy_published", None)
             ),
         )
-        stale_artifacts: tuple[Any, ...] = ()
-        stale_tests: tuple[Any, ...] = ()
-        if res.state == "published":
-            try:
-                staleness_report = StalenessEngine(self.store, self.session).analyze(
+        return self._mutation_response("publish", res, attempt_id, json_mode, toon_mode)
+
+    def _mutation_response(
+        self,
+        cmd: str,
+        res: Any,
+        attempt_id: str | None,
+        json_mode: bool,
+        toon_mode: bool,
+    ) -> RpcResponseFrame:
+        changed = res.state == "published" or (res.state == "synced" and (res.pulled or res.merged))
+        artifacts, tests = (), ()
+        if changed:
+            with contextlib.suppress(Exception):
+                report = StalenessEngine(self.store, self.session).analyze(
                     active_trace=self.runner.resolve_active_trace(attempt_id),
                     attempt_id=attempt_id,
                 )
-                stale_artifacts = staleness_report.stale_artifacts
-                stale_tests = staleness_report.stale_tests
-            except Exception:
-                stale_artifacts = ()
-                stale_tests = ()
-            if stale_artifacts or stale_tests:
-                tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
-                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
-                self._record_stale_notice(
-                    "publish",
-                    attempt_id=attempt_id,
-                    stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=len(tier_a_tests),
+                artifacts, tests = report.stale_artifacts, report.stale_tests
+        tier_a, tier_b = _split_stale_artifacts_by_tier(artifacts)
+        test_a, test_b = _split_stale_tests_by_tier(tests)
+        prior = self._load_prior_notified_drifts(attempt_id) if tier_a or test_a else {}
+        staged: dict[tuple[str, str], set[str]] = {}
+        for frame in self._notice_frames or ():
+            if frame.attempt_id == attempt_id and frame.block:
+                for notice in frame.notices:
+                    for key, basis, _, tokens in notice.targets:
+                        staged.setdefault((key, basis), set()).update(tokens)
+        new_a, specs_a, suppressed_a = _filter_new_stale_items(tier_a, prior, is_test=False, staged=staged)
+        new_t, specs_t, suppressed_t = _filter_new_stale_items(test_a, prior, is_test=True, staged=staged)
+        suppressed = suppressed_a + suppressed_t
+        ignored = len(tier_b) + len(test_b)
+        structured = json_mode or toon_mode
+        state = "none"
+        eid = None
+        notices = []
+        block = prefix = ""
+        if not structured:
+            formatter = format_publish_text if cmd == "publish" else format_sync_text
+            prefix = formatter(res)
+        if new_a or new_t:
+            state = str(NoticeDeliveryState.GENERATED)
+            if structured:
+                rows = [(spec, "") for spec in specs_a + specs_t]
+            else:
+                lines, _, _ = render_mutation_stale_blocks(
+                    [*new_a, *tier_b] if new_a else (),
+                    [*new_t, *test_b] if new_t else (),
                 )
-        exit_code = 1 if res.state == "conflict" else 0
-        if json_mode:
+                block = "".join(line + "\n" for line in lines)
+                split = next((i for i, line in enumerate(lines) if line.startswith("STALE TESTS")), len(lines))
+                sections = {"stale_artifacts": lines[:split], "stale_tests": lines[split:]}
+                rows = [
+                    (_visible_target(item, is_test, AUTO_MAX_DRIFTS_PER_ITEM), line)
+                    for item, is_test, line in visible_stale_rows(new_a, new_t, sections, automatic=True)
+                ]
+            # Managed text rows can survive truncation independently. Structured results
+            # and standalone CLI invocations retain a single event per response.
+            if not structured and self._notice_frames is not None:
+                for index, (spec, line) in enumerate(rows):
+                    is_test = spec[0].startswith("test:")
+                    eid = self._record_stale_notice(
+                        cmd,
+                        attempt_id=attempt_id,
+                        channel="auto_mutation",
+                        target_specs=[spec],
+                        stale_artifacts_count=int(not is_test),
+                        stale_tests_count=int(is_test),
+                        suppressed_count=(suppressed or None) if not index else None,
+                        ignored_count=(ignored or None) if not index else None,
+                    )
+                    if eid:
+                        notices.append(Notice(eid, (spec,), line))
+            else:
+                specs = tuple(spec for spec, _ in rows)
+                eid = self._record_stale_notice(
+                    cmd,
+                    attempt_id=attempt_id,
+                    channel="auto_mutation",
+                    target_specs=specs,
+                    stale_artifacts_count=len(new_a),
+                    stale_tests_count=len(new_t),
+                    suppressed_count=suppressed or None,
+                    ignored_count=ignored or None,
+                )
+                if eid:
+                    notices.append(Notice(eid, specs))
+        elif suppressed or ignored:
+            state = str(
+                NoticeDeliveryState.SUPPRESSED_DEDUP if suppressed else NoticeDeliveryState.IGNORED_NOT_ELIGIBLE
+            )
+            eid = self._record_stale_notice(
+                cmd,
+                attempt_id=attempt_id,
+                channel="auto_mutation",
+                delivery_state=state,
+                stale_artifacts_count=0,
+                stale_tests_count=0,
+                target_specs=[
+                    *(stale_artifact_target_spec(a) for a in tier_a),
+                    *(stale_test_target_spec(t) for t in test_a),
+                ],
+                suppressed_count=suppressed or None,
+                ignored_count=ignored or None,
+            )
+        if structured:
             payload = res.to_dict()
             payload["local"] = self._mutation_state()
-            if res.state == "published":
-                payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
-                payload["stale_tests"] = [t.to_dict() for t in stale_tests]
-            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
-        return RpcResponseFrame(
-            exit_code=exit_code,
-            stdout=self._mutation_text(format_publish_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests)),
-        )
+            if res.state in ("published", "synced"):
+                payload.update(
+                    stale_artifacts=[a.to_dict() for a in artifacts],
+                    stale_tests=[t.to_dict() for t in tests],
+                    new_stale_artifacts=[a.to_dict() for a in new_a],
+                    new_stale_tests=[t.to_dict() for t in new_t],
+                    suppressed_stale_artifact_count=suppressed_a,
+                    suppressed_stale_test_count=suppressed_t,
+                    notice_event_id=eid,
+                    notice_delivery_state=state,
+                )
+            out = _format_structured(payload, json_mode=json_mode, toon_mode=toon_mode)
+        else:
+            out = self._mutation_text(prefix + block)
+        if self._notice_frames is not None and attempt_id and notices:
+            self._notice_frames.append(NoticeFrame(attempt_id, out, tuple(notices), len(prefix), block))
+        return RpcResponseFrame(exit_code=int(res.state == "conflict"), stdout=out)
 
     def _handle_sync(
         self,
@@ -894,6 +1417,7 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
         resolved: list[str] = []
@@ -911,9 +1435,12 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["sync"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["sync"])
                 if flag == "--json":
                     json_mode = True
+                    i += 1
+                elif flag == "--toon":
+                    toon_mode = True
                     i += 1
                 elif flag == "--ours":
                     ours = True
@@ -922,24 +1449,31 @@ class PFCliDispatcher:
                     theirs = True
                     i += 1
                 elif flag == "--resolve":
-                    val, i, err = _consume_value(rest, i, flag, "sync", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "sync", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
                     resolved.append(val)
                 else:
-                    return _subcmd_usage("sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "sync", f"unknown argument {tok!r} for `sync`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 paths.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("sync", "cannot combine --json and --toon", json_mode=True)
         if ours and theirs:
-            return _subcmd_usage("sync", "cannot combine --ours and --theirs for `sync`", json_mode=json_mode)
+            return _subcmd_usage(
+                "sync", "cannot combine --ours and --theirs for `sync`", json_mode=json_mode, toon_mode=toon_mode
+            )
         if paths and not (ours or theirs):
             return _subcmd_usage(
                 "sync",
                 f"positional path argument(s) for `sync` require --ours or --theirs (got {paths[0]!r})",
                 json_mode=json_mode,
+                toon_mode=toon_mode,
             )
 
         scope_paths = _normalize_workspace_scope_paths(
@@ -955,42 +1489,11 @@ class PFCliDispatcher:
             cwd=rel_cwd,
             boundary=self.boundary,
         )
-        stale_artifacts: tuple[Any, ...] = ()
-        stale_tests: tuple[Any, ...] = ()
-        if res.state == "synced" and (res.pulled or res.merged):
-            try:
-                staleness_report = StalenessEngine(self.store, self.session).analyze(
-                    active_trace=self.runner.resolve_active_trace(attempt_id),
-                    attempt_id=attempt_id,
-                )
-                stale_artifacts = staleness_report.stale_artifacts
-                stale_tests = staleness_report.stale_tests
-            except Exception:
-                stale_artifacts = ()
-                stale_tests = ()
-            if stale_artifacts or stale_tests:
-                tier_a_stale, _ = _split_stale_artifacts_by_tier(stale_artifacts)
-                tier_a_tests, _ = _split_stale_tests_by_tier(stale_tests)
-                self._record_stale_notice(
-                    "sync",
-                    attempt_id=attempt_id,
-                    stale_artifacts_count=len(tier_a_stale),
-                    stale_tests_count=len(tier_a_tests),
-                )
-        exit_code = 1 if res.state == "conflict" else 0
-        if json_mode:
-            payload = res.to_dict()
-            payload["local"] = self._mutation_state()
-            if res.state == "synced":
-                payload["stale_artifacts"] = [a.to_dict() for a in stale_artifacts]
-                payload["stale_tests"] = [t.to_dict() for t in stale_tests]
-            return RpcResponseFrame(exit_code=exit_code, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
-        return RpcResponseFrame(
-            exit_code=exit_code,
-            stdout=self._mutation_text(format_sync_text(res, stale_artifacts=stale_artifacts, stale_tests=stale_tests)),
-        )
+        return self._mutation_response("sync", res, attempt_id, json_mode, toon_mode)
 
-    def _handle_discard(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_discard(
+        self, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         note = ""
         paths: list[str] = []
         end_opts = False
@@ -1004,21 +1507,29 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["discard"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["discard"])
                 if flag == "--json":
                     json_mode = True
                     i += 1
+                elif flag == "--toon":
+                    toon_mode = True
+                    i += 1
                 elif flag in ("-m", "--message"):
-                    val, i, err = _consume_value(rest, i, flag, "discard", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "discard", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
                     note = val
                 else:
-                    return _subcmd_usage("discard", f"unknown flag {flag!r} for `discard`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "discard", f"unknown flag {flag!r} for `discard`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 paths.append(tok)
                 i += 1
+
+        if json_mode and toon_mode:
+            return _subcmd_usage("discard", "cannot combine --json and --toon", json_mode=True)
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -1031,12 +1542,16 @@ class PFCliDispatcher:
             cwd=rel_cwd,
             boundary=self.boundary,
         )
-        if json_mode:
+        if json_mode or toon_mode:
             payload = {**res.to_dict(), "local": self._mutation_state()}
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(payload, json_mode=json_mode, toon_mode=toon_mode)
+            )
         return RpcResponseFrame(exit_code=0, stdout=self._mutation_text(format_discard_text(res)))
 
-    def _handle_note(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_note(
+        self, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         msg_flag: str | None = None
         pos: list[str] = []
         end_opts = False
@@ -1050,36 +1565,58 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["note"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["note"])
                 if flag == "--json":
                     json_mode = True
                     i += 1
+                elif flag == "--toon":
+                    toon_mode = True
+                    i += 1
                 elif flag in ("-m", "--message"):
-                    val, i, err = _consume_value(rest, i, flag, "note", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "note", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     msg_flag = val
                 else:
-                    return _subcmd_usage("note", f"unknown flag {flag!r} for `note`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "note", f"unknown flag {flag!r} for `note`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 pos.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("note", "cannot combine --json and --toon", json_mode=True)
+
         if msg_flag is not None:
             if len(pos) != 1:
-                return _subcmd_usage("note", "note with -m requires exactly one <path> argument", json_mode=json_mode)
+                return _subcmd_usage(
+                    "note",
+                    "note with -m requires exactly one <path> argument",
+                    json_mode=json_mode,
+                    toon_mode=toon_mode,
+                )
             ref, message = pos[0], msg_flag
         else:
             if len(pos) != 2:
-                return _subcmd_usage("note", 'note requires <path> "<note>" (or <path> -m "<note>")', json_mode=json_mode)
+                return _subcmd_usage(
+                    "note",
+                    'note requires <path> "<note>" (or <path> -m "<note>")',
+                    json_mode=json_mode,
+                    toon_mode=toon_mode,
+                )
             ref, message = pos[0], pos[1]
 
         res = self._queries().note(ref, message, cwd=rel_cwd)
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res, ensure_ascii=False) + "\n")
+        if json_mode or toon_mode:
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(res, json_mode=json_mode, toon_mode=toon_mode)
+            )
         return RpcResponseFrame(exit_code=0, stdout=format_note_text(res))
 
-    def _handle_log(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_log(
+        self, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         dead_ends = False
         show_all = False
         limit: int | None = None
@@ -1095,9 +1632,12 @@ class PFCliDispatcher:
             if not end_opts and tok.startswith("-"):
                 flag = tok.split("=", 1)[0]
                 if flag in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["log"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["log"])
                 if flag == "--json":
                     json_mode = True
+                    i += 1
+                elif flag == "--toon":
+                    toon_mode = True
                     i += 1
                 elif flag == "--dead-ends":
                     dead_ends = True
@@ -1106,7 +1646,7 @@ class PFCliDispatcher:
                     show_all = True
                     i += 1
                 elif flag == "--limit":
-                    val, i, err = _consume_value(rest, i, flag, "log", json_mode=json_mode)
+                    val, i, err = _consume_value(rest, i, flag, "log", json_mode=json_mode, toon_mode=toon_mode)
                     if err is not None:
                         return err
                     assert val is not None
@@ -1115,15 +1655,27 @@ class PFCliDispatcher:
                         if limit <= 0:
                             raise ValueError
                     except ValueError:
-                        return _subcmd_usage("log", f"--limit must be a positive integer (got {val!r})", json_mode=json_mode)
+                        return _subcmd_usage(
+                            "log",
+                            f"--limit must be a positive integer (got {val!r})",
+                            json_mode=json_mode,
+                            toon_mode=toon_mode,
+                        )
                 else:
-                    return _subcmd_usage("log", f"unknown flag {flag!r} for `log`", json_mode=json_mode)
+                    return _subcmd_usage(
+                        "log", f"unknown flag {flag!r} for `log`", json_mode=json_mode, toon_mode=toon_mode
+                    )
             else:
                 pos.append(tok)
                 i += 1
 
+        if json_mode and toon_mode:
+            return _subcmd_usage("log", "cannot combine --json and --toon", json_mode=True)
+
         if len(pos) > 1:
-            return _subcmd_usage("log", "log accepts at most one <path>[@vN] argument", json_mode=json_mode)
+            return _subcmd_usage(
+                "log", "log accepts at most one <path>[@vN] argument", json_mode=json_mode, toon_mode=toon_mode
+            )
 
         if not pos or _resolves_to_workspace_root(
             pos[0], rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
@@ -1133,8 +1685,11 @@ class PFCliDispatcher:
                 show_all=show_all,
                 limit=TRUNK_LOG_DEFAULT_LIMIT if limit is None else limit,
             )
-            if json_mode:
-                return RpcResponseFrame(exit_code=0, stdout=json.dumps(trunk_res.to_dict(), ensure_ascii=False) + "\n")
+            if json_mode or toon_mode:
+                return RpcResponseFrame(
+                    exit_code=0,
+                    stdout=_format_structured(trunk_res.to_dict(), json_mode=json_mode, toon_mode=toon_mode),
+                )
             return RpcResponseFrame(exit_code=0, stdout=format_trunk_log_text(trunk_res))
 
         res = self._queries().log(
@@ -1144,11 +1699,21 @@ class PFCliDispatcher:
             limit=LOG_DEFAULT_LIMIT if limit is None else limit,
             cwd=rel_cwd,
         )
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
+        if json_mode or toon_mode:
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(res.to_dict(), json_mode=json_mode, toon_mode=toon_mode)
+            )
         return RpcResponseFrame(exit_code=0, stdout=format_log_text(res))
 
-    def _handle_show(self, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_show(
+        self,
+        rest: list[str],
+        *,
+        rel_cwd: str,
+        json_mode: bool,
+        toon_mode: bool = False,
+        attempt_id: str | None = None,
+    ) -> RpcResponseFrame:
         pos: list[str] = []
         end_opts = False
         for tok in rest:
@@ -1157,20 +1722,46 @@ class PFCliDispatcher:
                 continue
             if not end_opts and tok.startswith("-"):
                 if tok in ("-h", "--help"):
-                    return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["show"])
+                    return RpcResponseFrame(exit_code=0, stdout=self._sub_help["show"])
                 if tok == "--json":
                     json_mode = True
                     continue
-                return _subcmd_usage("show", f"unknown flag {tok!r} for `show`", json_mode=json_mode)
+                if tok == "--toon":
+                    toon_mode = True
+                    continue
+                return _subcmd_usage(
+                    "show", f"unknown flag {tok!r} for `show`", json_mode=json_mode, toon_mode=toon_mode
+                )
             pos.append(tok)
 
-        if len(pos) != 1:
-            return _subcmd_usage("show", "show requires exactly one handle (<dN>, <aN>, or <path>[@vN])", json_mode=json_mode)
+        if json_mode and toon_mode:
+            return _subcmd_usage("show", "cannot combine --json and --toon", json_mode=True)
 
-        kind, payload = self._queries().show(pos[0], cwd=rel_cwd)
-        if json_mode:
+        if len(pos) != 1:
+            return _subcmd_usage(
+                "show",
+                "show requires exactly one handle (<dN>, <aN>, or <path>[@vN])",
+                json_mode=json_mode,
+                toon_mode=toon_mode,
+            )
+
+        active_trace = (
+            self.runner.resolve_active_trace(attempt_id)
+            if attempt_id and hasattr(self.runner, "resolve_active_trace")
+            else None
+        )
+        kind, payload = self._queries().show(
+            pos[0],
+            cwd=rel_cwd,
+            active_trace=active_trace,
+            attempt_id=attempt_id,
+        )
+        if json_mode or toon_mode:
             data = payload.to_dict() if hasattr(payload, "to_dict") else payload
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps({"kind": kind, **data}, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=0,
+                stdout=_format_structured({"kind": kind, **data}, json_mode=json_mode, toon_mode=toon_mode),
+            )
         if kind == "pending":
             return RpcResponseFrame(exit_code=0, stdout=to_toon(payload))
         if kind == "dead_end":
@@ -1180,23 +1771,31 @@ class PFCliDispatcher:
         return RpcResponseFrame(exit_code=0, stdout=format_show_version_text(payload))
 
     def _handle_checkpoint(
-        self, cmd: str, rest: list[str], json_mode: bool, request_id: str | None
+        self,
+        cmd: str,
+        rest: list[str],
+        json_mode: bool,
+        request_id: str | None,
+        *,
+        toon_mode: bool = False,
     ) -> RpcResponseFrame:
         manual = cmd == "checkpoint"
         if not (self.features.manual or (not manual and self.features.read)):
-            return _unknown_command_error(cmd, json_mode=json_mode)
+            return self._unknown_command_error(cmd, json_mode=json_mode, toon_mode=toon_mode)
         options = {}
         args = iter(rest)
         allowed = {"-m"} if manual else {"--event", "--limit", "--cursor", "--fields"}
         for token in args:
             if token == "--json":
                 continue
+            if token == "--toon":
+                continue
             if token in ("-h", "--help"):
                 return RpcResponseFrame(exit_code=0, stdout=self._help(cmd))
             key, sep, value = token.partition("=")
             value = value if sep else next(args, "")
             if key not in allowed or key in options or not value or len(value.encode()) > 1024:
-                return _usage_hint(f"invalid option {key!r}", f"pf {cmd} --help", json_mode=json_mode)
+                return self._subcmd_usage(cmd, f"invalid option {key!r}", json_mode=json_mode, toon_mode=toon_mode)
             options[key] = value
         q = self._trees()
         if manual:
@@ -1211,17 +1810,22 @@ class PFCliDispatcher:
                 or not all(v.isascii() and v.isdigit() and len(v) <= 18 for v in (limit, cursor))
                 or not 1 <= int(limit) <= 100
             ):
-                return _usage_hint("invalid list options", "pf checkpoints --help", json_mode=json_mode)
+                return _usage_hint(
+                    "invalid list options", "pf checkpoints --help", json_mode=json_mode, toon_mode=toon_mode
+                )
             data = q.listing(event, int(limit), int(cursor), fields)
         return RpcResponseFrame(
             exit_code=0, stdout=json.dumps(data, ensure_ascii=False) + "\n" if json_mode else to_toon(data)
         )
 
-    def _handle_history(self, cmd: str, rest: list[str], *, rel_cwd: str, json_mode: bool) -> RpcResponseFrame:
+    def _handle_history(
+        self, cmd: str, rest: list[str], *, rel_cwd: str, json_mode: bool, toon_mode: bool = False
+    ) -> RpcResponseFrame:
         pos: list[str] = []
         flags: set[str] = set()
         pubs: dict[str, int | str] = {}
         seen_json = False
+        seen_toon = False
         args = iter(rest)
         for tok in args:
             if tok == "--":
@@ -1231,8 +1835,13 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=self._help(cmd))
             if tok == "--json":
                 if seen_json:
-                    return _subcmd_usage(cmd, "duplicate --json", json_mode=json_mode)
+                    return self._subcmd_usage(cmd, "duplicate --json", json_mode=json_mode, toon_mode=toon_mode)
                 seen_json = True
+                continue
+            if tok == "--toon":
+                if seen_toon:
+                    return self._subcmd_usage(cmd, "duplicate --toon", json_mode=json_mode, toon_mode=toon_mode)
+                seen_toon = True
                 continue
             key, sep, value = tok.partition("=")
             if key in ({"--at"} if cmd == "cat" else {"--from", "--to"}):
@@ -1245,25 +1854,39 @@ class PFCliDispatcher:
                     expected = "one positive publication number"
                     if self.features.read or self.features.manual:
                         expected += " or checkpoint reference"
-                    return _subcmd_usage(cmd, f"{key} requires {expected}", json_mode=json_mode)
+                    return self._subcmd_usage(
+                        cmd, f"{key} requires {expected}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 pubs[key] = ref
             elif cmd == "diff" and tok in ("--stat", "--name-only"):
                 if flags:
-                    return _subcmd_usage(cmd, "choose one of --stat or --name-only", json_mode=json_mode)
+                    return self._subcmd_usage(
+                        cmd, "choose one of --stat or --name-only", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 flags.add(tok)
             elif tok.startswith("-"):
-                return _subcmd_usage(cmd, f"unknown flag {tok!r} for `{cmd}`", json_mode=json_mode)
+                return self._subcmd_usage(
+                    cmd, f"unknown flag {tok!r} for `{cmd}`", json_mode=json_mode, toon_mode=toon_mode
+                )
             else:
                 pos.append(tok)
 
+        structured = json_mode or toon_mode
         q = self._queries()
         if cmd == "cat":
             if len(pos) != 1:
-                return _subcmd_usage("cat", "cat requires exactly one <path>[@vN] argument", json_mode=json_mode)
+                return self._subcmd_usage(
+                    "cat",
+                    "cat requires exactly one <path>[@vN] argument",
+                    json_mode=json_mode,
+                    toon_mode=toon_mode,
+                )
             at = pubs.get("--at")
             if isinstance(at, str):
                 if "@" in pos[0] and parse_file_ref(pos[0], cwd=rel_cwd)[1] is not None:
-                    return _subcmd_usage(cmd, "Cannot combine file version and tree", json_mode=json_mode)
+                    return self._subcmd_usage(
+                        cmd, "Cannot combine file version and tree", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 handle, data = self._trees().cat(at, pos[0], rel_cwd)
                 state = "readable" if data else "empty"
             else:
@@ -1271,7 +1894,7 @@ class PFCliDispatcher:
                 data = content.require_bytes(handle)
                 state = content.state
             raw = RpcResponseFrame.from_raw_bytes(exit_code=0, stdout=data)
-            if not json_mode:
+            if not structured:
                 return raw
             result = dict(
                 ref=pos[0],
@@ -1286,23 +1909,36 @@ class PFCliDispatcher:
                 result["content"] = raw.stdout
             else:
                 result["content_b64"] = raw.stdout_b64
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(result, ensure_ascii=False) + "\n")
+            return RpcResponseFrame(
+                exit_code=0, stdout=_format_structured(result, json_mode=json_mode, toon_mode=toon_mode)
+            )
 
         stat_only = bool(flags)
         names = "--name-only" in flags
         if pubs:
             if len(pubs) != 2:
-                return _subcmd_usage("diff", "Use both --from PUB and --to PUB", json_mode=json_mode)
+                return self._subcmd_usage(
+                    "diff",
+                    "Use both --from REF and --to REF|current"
+                    if (self.features.read or self.features.manual)
+                    else "Use both --from PUB and --to PUB",
+                    json_mode=json_mode,
+                    toon_mode=toon_mode,
+                )
             if any(isinstance(ref, str) for ref in pubs.values()):
                 result = self._trees().diff(pubs["--from"], pubs["--to"], pos, rel_cwd, stat_only)
                 if names:
                     result["paths"] = [item["path"] for item in result["items"]]
-                rendered = json.dumps(result, ensure_ascii=False) + "\n" if json_mode else render_diff(result, names)
-                scope_notice = render_diff_scope(result) if names and not json_mode else ""
+                rendered = (
+                    _format_structured(result, json_mode=json_mode, toon_mode=toon_mode)
+                    if structured
+                    else render_diff(result, names)
+                )
+                scope_notice = render_diff_scope(result) if names and not structured else ""
                 return RpcResponseFrame(exit_code=0, stdout=rendered, stderr=scope_notice)
             result = q.diff_publications(pubs["--from"], pubs["--to"], pos, cwd=rel_cwd, stat_only=stat_only)
             changes = [item for item in result["items"] if item["action"] != "unchanged"]
-            if not result["complete"] and not json_mode:
+            if not result["complete"] and not structured:
                 raise HistoryError("incomplete", "Unknown comparison input", "Use --json for per-path states.")
             rendered = (
                 "\n".join(
@@ -1315,11 +1951,15 @@ class PFCliDispatcher:
         elif len(pos) == 2 and any(parse_file_ref(r, cwd=rel_cwd)[1] is not None for r in pos):
             result = q.diff_versions(*pos, stat_only=stat_only, cwd=rel_cwd)
             if names:
-                return _subcmd_usage(cmd, "--name-only requires drafts or publications", json_mode=json_mode)
+                return _subcmd_usage(
+                    cmd, "--name-only requires drafts or publications", json_mode=json_mode, toon_mode=toon_mode
+                )
             rendered = format_diff_versions_text(result, stat_only=stat_only)
         else:
             if any(parse_file_ref(r, cwd=rel_cwd)[1] is not None for r in pos if r not in (".", "/", "..", "./")):
-                return _subcmd_usage(cmd, "Compare exactly two file references", json_mode=json_mode)
+                return _subcmd_usage(
+                    cmd, "Compare exactly two file references", json_mode=json_mode, toon_mode=toon_mode
+                )
             scope_paths = _normalize_workspace_scope_paths(
                 [r.removeprefix("literal:") for r in pos], rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
             )
@@ -1330,8 +1970,8 @@ class PFCliDispatcher:
             paths = [item["path"] for item in changes]
             result["paths"] = paths
             rendered = "".join(path + "\n" for path in paths)
-        if json_mode:
-            rendered = json.dumps(result, ensure_ascii=False) + "\n"
+        if structured:
+            rendered = _format_structured(result, json_mode=json_mode, toon_mode=toon_mode)
         return RpcResponseFrame(exit_code=0 if result.get("complete", True) else 1, stdout=rendered)
 
     def _handle_impact(
@@ -1340,8 +1980,10 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
+        show_all = False
         paths: list[str] = []
         end_opts = False
         for tok in rest:
@@ -1349,27 +1991,42 @@ class PFCliDispatcher:
                 end_opts = True
                 continue
             if not end_opts and tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["impact"])
+                return RpcResponseFrame(exit_code=0, stdout=self._sub_help["impact"])
             if not end_opts and tok == "--json":
                 json_mode = True
                 continue
+            if not end_opts and tok == "--toon":
+                toon_mode = True
+                continue
+            if not end_opts and tok == "--all":
+                show_all = True
+                continue
             if not end_opts and tok.startswith("-"):
-                return _subcmd_usage("impact", f"unknown flag {tok!r} for `impact`", json_mode=json_mode)
+                return _subcmd_usage(
+                    "impact", f"unknown flag {tok!r} for `impact`", json_mode=json_mode, toon_mode=toon_mode
+                )
             paths.append(tok)
+
+        if json_mode and toon_mode:
+            return _subcmd_usage("impact", "cannot combine --json and --toon", json_mode=True)
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         report = self.runner.impact(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
-        self._record_stale_notice(
+        visible = []
+        if json_mode or toon_mode:
+            out = _format_structured(report.to_dict(), json_mode=json_mode, toon_mode=toon_mode)
+        else:
+            out = format_impact_text(report, show_all=show_all, visible=visible)
+        return self._query_response(
             "impact",
-            attempt_id=attempt_id,
-            stale_artifacts_count=len(report.stale_artifacts),
-            stale_tests_count=len(report.stale_tests),
+            attempt_id,
+            out,
+            report.stale_artifacts,
+            report.stale_tests,
+            None if json_mode or toon_mode or show_all else visible,
         )
-        if json_mode:
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(report.to_dict(), ensure_ascii=False) + "\n")
-        return RpcResponseFrame(exit_code=0, stdout=format_impact_text(report))
 
     def _handle_check(
         self,
@@ -1377,8 +2034,10 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         attempt_id: str | None = None,
     ) -> RpcResponseFrame:
+        show_all = False
         paths: list[str] = []
         end_opts = False
         for tok in rest:
@@ -1386,34 +2045,48 @@ class PFCliDispatcher:
                 end_opts = True
                 continue
             if not end_opts and tok in ("-h", "--help"):
-                return RpcResponseFrame(exit_code=0, stdout=_SUB_HELP["check"])
+                return RpcResponseFrame(exit_code=0, stdout=self._sub_help["check"])
             if not end_opts and tok == "--json":
                 json_mode = True
                 continue
+            if not end_opts and tok == "--toon":
+                toon_mode = True
+                continue
+            if not end_opts and tok == "--all":
+                show_all = True
+                continue
             if not end_opts and tok.startswith("-"):
-                return _subcmd_usage("check", f"unknown flag {tok!r} for `check`", json_mode=json_mode)
+                return _subcmd_usage(
+                    "check", f"unknown flag {tok!r} for `check`", json_mode=json_mode, toon_mode=toon_mode
+                )
             paths.append(tok)
+
+        if json_mode and toon_mode:
+            return _subcmd_usage("check", "cannot combine --json and --toon", json_mode=True)
 
         scope_paths = _normalize_workspace_scope_paths(
             paths, rel_cwd=rel_cwd, workspace_root=self.client_workspace_root
         )
         report = self.runner.check(scope_paths, cwd=rel_cwd, attempt_id=attempt_id)
-        self._record_stale_notice(
-            "check",
-            attempt_id=attempt_id,
-            stale_artifacts_count=len(report.staleness.stale_artifacts),
-            stale_tests_count=len(report.staleness.stale_tests),
-        )
         policy_warning = self._policy_warning()
-        if json_mode:
+        visible = []
+        if json_mode or toon_mode:
             payload = report.to_dict()
             if policy_warning is not None:
                 payload["policy_warning"] = policy_warning
-            return RpcResponseFrame(exit_code=0, stdout=json.dumps(payload, ensure_ascii=False) + "\n")
-        out = format_check_text(report)
-        if policy_warning is not None:
-            out = _with_policy_warning_line(out, policy_warning)
-        return RpcResponseFrame(exit_code=0, stdout=out)
+            out = _format_structured(payload, json_mode=json_mode, toon_mode=toon_mode)
+        else:
+            out = format_check_text(report, show_all=show_all, visible=visible)
+            if policy_warning is not None:
+                out = _with_policy_warning_line(out, policy_warning)
+        return self._query_response(
+            "check",
+            attempt_id,
+            out,
+            report.staleness.stale_artifacts,
+            report.staleness.stale_tests,
+            None if json_mode or toon_mode or show_all else visible,
+        )
 
     def _handle_run(
         self,
@@ -1421,6 +2094,7 @@ class PFCliDispatcher:
         *,
         rel_cwd: str,
         json_mode: bool,
+        toon_mode: bool = False,
         stdin_bytes: bytes | None,
         cancel_event: threading.Event | None,
     ) -> RpcResponseFrame:
@@ -1443,24 +2117,27 @@ class PFCliDispatcher:
                 return RpcResponseFrame(exit_code=0, stdout=self._help("run"))
             option = tok.partition("=")[0]
             if option in seen_options:
-                return _subcmd_usage("run", f"duplicate {option}", json_mode=json_mode)
+                return self._subcmd_usage("run", f"duplicate {option}", json_mode=json_mode, toon_mode=toon_mode)
             seen_options.add(option)
             if tok == "--json":
                 json_mode = True
+                i += 1
+            elif tok == "--toon":
+                toon_mode = True
                 i += 1
             elif tok == "--check":
                 explicit_check = True
                 i += 1
             elif tok in ("--at-base", "--at") or tok.startswith("--at="):
                 if at_base:
-                    return _subcmd_usage("run", "choose one tree reference", json_mode=json_mode)
+                    return self._subcmd_usage("run", "choose one tree reference", json_mode=json_mode, toon_mode=toon_mode)
                 i += 1
                 if tok == "--at-base":
                     at_base = True
                     continue
                 if tok == "--at":
                     if i == len(rest):
-                        return _subcmd_usage("run", "--at requires a value", json_mode=json_mode)
+                        return self._subcmd_usage("run", "--at requires a value", json_mode=json_mode, toon_mode=toon_mode)
                     raw_pub = rest[i]
                     i += 1
                 else:
@@ -1470,11 +2147,13 @@ class PFCliDispatcher:
                     if isinstance(publication, str) and (at_base or not (self.features.read and self.features.execute)):
                         raise ValueError
                 except ValueError:
-                    return _subcmd_usage("run", f"invalid --at reference: {raw_pub!r}", json_mode=json_mode)
+                    return self._subcmd_usage(
+                        "run", f"invalid --at reference: {raw_pub!r}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 at_base = True
             elif tok == "--cwd":
                 if i + 1 >= len(rest):
-                    return _subcmd_usage("run", "--cwd requires a value", json_mode=json_mode)
+                    return self._subcmd_usage("run", "--cwd requires a value", json_mode=json_mode, toon_mode=toon_mode)
                 run_cwd = _relative_cwd(rest[i + 1])
                 i += 2
             elif tok.startswith("--cwd="):
@@ -1482,29 +2161,41 @@ class PFCliDispatcher:
                 i += 1
             elif tok == "--timeout":
                 if i + 1 >= len(rest):
-                    return _subcmd_usage("run", "--timeout requires a value", json_mode=json_mode)
+                    return self._subcmd_usage("run", "--timeout requires a value", json_mode=json_mode, toon_mode=toon_mode)
                 try:
                     timeout = float(rest[i + 1])
                 except ValueError:
-                    return _subcmd_usage("run", f"invalid --timeout value: {rest[i + 1]!r}", json_mode=json_mode)
+                    return self._subcmd_usage(
+                        "run", f"invalid --timeout value: {rest[i + 1]!r}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 i += 2
             elif tok.startswith("--timeout="):
                 raw_t = tok.split("=", 1)[1]
                 try:
                     timeout = float(raw_t)
                 except ValueError:
-                    return _subcmd_usage("run", f"invalid --timeout value: {raw_t!r}", json_mode=json_mode)
+                    return self._subcmd_usage(
+                        "run", f"invalid --timeout value: {raw_t!r}", json_mode=json_mode, toon_mode=toon_mode
+                    )
                 i += 1
             else:
-                return _subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=json_mode)
+                eff_json = json_mode or _has_json_flag_before_dd(rest[i + 1 :])
+                eff_toon = (not eff_json) and (toon_mode or _has_toon_flag_before_dd(rest[i + 1 :]))
+                return self._subcmd_usage("run", f"unknown flag {tok!r} for `run`", json_mode=eff_json, toon_mode=eff_toon)
+
+        if json_mode and toon_mode:
+            return self._subcmd_usage("run", "cannot combine --json and --toon", json_mode=True)
 
         if at_base and explicit_check:
-            return _subcmd_usage("run", "cannot combine --check with --at-base or --at", json_mode=json_mode)
+            return self._subcmd_usage(
+                "run", "cannot combine --check with --at-base or --at", json_mode=json_mode, toon_mode=toon_mode
+            )
 
         cmd_argv = rest[i:]
         if not cmd_argv:
-            return _subcmd_usage("run", "missing command to execute", json_mode=json_mode)
+            return self._subcmd_usage("run", "missing command to execute", json_mode=json_mode, toon_mode=toon_mode)
 
+        structured = json_mode or toon_mode
         if isinstance(publication, str):
             try:
                 ref, res = self.runner.run_at_checkpoint(
@@ -1520,7 +2211,7 @@ class PFCliDispatcher:
                 raise
             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 raise checkpoint_error("isolation_failed") from exc
-            if json_mode:
+            if structured:
                 data = dict(
                     ref=ref,
                     exit_code=res.returncode,
@@ -1531,7 +2222,9 @@ class PFCliDispatcher:
                     stderr=res.stderr.decode("utf-8", "replace"),
                 )
                 return RpcResponseFrame(
-                    exit_code=res.returncode, stdout=json.dumps(data) + "\n", cancelled=res.cancelled
+                    exit_code=res.returncode,
+                    stdout=_format_structured(data, json_mode=json_mode, toon_mode=toon_mode),
+                    cancelled=res.cancelled,
                 )
             return RpcResponseFrame.from_raw_bytes(
                 exit_code=res.returncode, stdout=res.stdout, stderr=res.stderr, cancelled=res.cancelled
@@ -1546,10 +2239,10 @@ class PFCliDispatcher:
                     stdin_bytes=stdin_bytes,
                     cancel_event=cancel_event,
                 )
-                if json_mode:
+                if structured:
                     return RpcResponseFrame(
                         exit_code=res.returncode,
-                        stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
+                        stdout=_format_structured(res.to_dict(), json_mode=json_mode, toon_mode=toon_mode),
                         cancelled=res.cancelled,
                     )
                 stdout = res.stdout
@@ -1574,10 +2267,10 @@ class PFCliDispatcher:
                 cancel_event=cancel_event,
                 explicit_check=explicit_check,
             )
-            if json_mode:
+            if structured:
                 return RpcResponseFrame(
                     exit_code=res.returncode,
-                    stdout=json.dumps(res.to_dict(), ensure_ascii=False) + "\n",
+                    stdout=_format_structured(res.to_dict(), json_mode=json_mode, toon_mode=toon_mode),
                     cancelled=res.cancelled,
                 )
             return RpcResponseFrame(
@@ -1594,5 +2287,5 @@ class PFCliDispatcher:
             )
             return RpcResponseFrame(
                 exit_code=1,
-                stdout=format_cli_error(str(exc), hint=hint, json_mode=json_mode),
+                stdout=format_cli_error(str(exc), hint=hint, json_mode=json_mode, toon_mode=toon_mode),
             )

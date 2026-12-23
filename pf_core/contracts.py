@@ -92,6 +92,24 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 # - pf_activity_read_observations(act_id, path, kind, version, first_ts_ns) [TB4-R3-7.7]
 # - activities.read_evidence: `ReadEvidence` value; NULL on rows recorded before TB4-R3-7.7
 #   (those rows used legacy open-implies-read semantics and are never re-tagged).
+# - activities.input_completeness: `InputCompleteness` value (`observed` | `confirmed_empty` |
+#   `partial` | `unobserved`); NULL on rows recorded before TB4-R4-2.1 (never backfilled).
+# - activities.workspace_scope: `WorkspaceScope` value (`in_tree` | `foreign_tree` |
+#   `snapshot_isolated` | `unknown`); NULL on rows recorded before TB4-R4-2.1 (never backfilled).
+# - pf_activity_test_cases.input_completeness: per-test-case `InputCompleteness` value; NULL on
+#   rows recorded before TB4-R4-2.1 (never backfilled).
+# - pf_activity_test_cases.definition_resolution: `DefinitionResolution` value (`framework_direct` |
+#   `unique_build_resolved` | `unknown`); NULL on rows recorded before TB4-R4-2.2 (never backfilled).
+# - pf_activity_test_cases.workspace_scope: per-test-case `WorkspaceScope` value (`in_tree` |
+#   `foreign_tree` | `snapshot_isolated` | `unknown`); NULL on rows recorded before TB4-R4-2.2.
+# - pf_stale_notice_events.(event_id, delivery_state, target_fingerprint, delivered_at_ns,
+#   channel, suppressed_count, ignored_count, logical_id, call_id): additive 3-stage notice
+#   delivery and suppression accounting columns (TB4-R4-4.1); NULL on pre-R4 rows.
+# - pf_notice_deliveries.(event_id, delivery_state, delivered_at_ns): additive 3-stage passive
+#   notice delivery tracking (TB4-R4-4.1); NULL on pre-R4 rows.
+# - pf_stale_notice_targets(session_id, target_key, basis_act_id, drift_fingerprint, event_id,
+#   delivery_state, drifts_json, attempt_id, logical_id, call_id, created_at_ns, delivered_at_ns):
+#   per-recipient stale-risk deduplication ledger (TB4-R4-4.1).
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -179,6 +197,30 @@ class PassiveNoticeKind(StrEnum):
     FILE_NOTE = "file_note"
     DEAD_END = "dead_end"
     IN_FLIGHT = "in_flight"
+
+
+class NoticeDeliveryState(StrEnum):
+    """Three-stage delivery lifecycle and suppression accounting for notices (TB4-R4-1.3 / 4.1).
+
+    - `GENERATED`: CLI or `FileQueries` created the notice and persisted a stable `event_id`.
+    - `SELECTED_FOR_REQUEST`: Host runner attached the receipt / `pf_context` carrying `event_id`
+      into an outbound LLM request payload.
+    - `DELIVERED`: Outbound LLM request returned `status='ok'` and host atomically confirmed
+      receipt (reusing the same `event_id` across crash/retry).
+    - `SUPPRESSED_DEDUP`: Candidate automatic reminder was suppressed because the exact
+      `(recipient, target, basis, drift_fingerprint)` was already surfaced in the active cycle.
+    - `IGNORED_NOT_ELIGIBLE`: Candidate was ineligible for proactive delivery (e.g., silent
+      discard without `-m`, or Tier B local-only outside trunk dirs on automatic mutation).
+    - `UNKNOWN`: Delivery into an accepted LLM turn could not be verified (e.g., legacy row
+      without `event_id`/`delivery_state`). Never counted as delivered.
+    """
+
+    GENERATED = "generated"
+    SELECTED_FOR_REQUEST = "selected_for_request"
+    DELIVERED = "delivered"
+    SUPPRESSED_DEDUP = "suppressed_dedup"
+    IGNORED_NOT_ELIGIBLE = "ignored_not_eligible"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,6 +610,94 @@ class ReadEvidence(StrEnum):
 
     SYSCALL = "syscall"
     LEGACY_OPEN = "legacy_open"
+
+
+class InputCompleteness(StrEnum):
+    """Four-state input observation completeness for an activity or test unit.
+
+    - `OBSERVED`: >= 1 proven workspace causal read recorded with no truncation, malformed
+      trace lines, `MAP`/`UNPROVEN` read observation, or unseparated compound-command
+      sub-operation pollution.
+    - `CONFIRMED_EMPTY`: Complete untruncated `pf.trace.v3` / `pf.trace.v4` lifecycle
+      (`CMD_START` + `CMD_END`, `malformed_lines == 0`, no `TRUNCATED`, no `MAP`/`UNPROVEN`,
+      `read_evidence == "syscall"`) proving 0 workspace input reads.
+    - `PARTIAL`: Observation present but incomplete — truncated/malformed trace, `MAP`/
+      `UNPROVEN` read observation, uncertain artifact lineage, incomplete trace lifecycle,
+      or unseparated compound shell command whose reads remain at the activity layer.
+    - `UNOBSERVED`: No valid `pf-trace` stream (untraced command, synthetic 0-read
+      observation without trace, or legacy SQLite row with NULL evidence).
+    """
+
+    OBSERVED = "observed"
+    CONFIRMED_EMPTY = "confirmed_empty"
+    PARTIAL = "partial"
+    UNOBSERVED = "unobserved"
+
+
+class WorkspaceScope(StrEnum):
+    """Execution tree scope for an activity or test record.
+
+    - `IN_TREE`: Executed against the session's active workspace tree.
+    - `FOREIGN_TREE`: Executed against an external directory/copy outside the session's
+      active workspace tree.
+    - `SNAPSHOT_ISOLATED`: Executed via isolated snapshot (`pf run --at-base`, `--at PUB`,
+      `--at cp:prev`); never overwrites active-tree conclusions.
+    - `UNKNOWN`: Legacy row or incomplete provenance where tree scope cannot be established.
+    """
+
+    IN_TREE = "in_tree"
+    FOREIGN_TREE = "foreign_tree"
+    SNAPSHOT_ISOLATED = "snapshot_isolated"
+    UNKNOWN = "unknown"
+
+
+class DefinitionResolution(StrEnum):
+    """How a test case's definition `file_path` was established (`pf_activity_test_cases.definition_resolution`).
+
+    - `FRAMEWORK_DIRECT`: Test framework natively emitted the definition file path
+      (e.g. `pytest`, `vitest`, `jest`, `cargo test` crate/integration/doctest target,
+      explicit `standalone_script`, or explicit `.py` target to `unittest`).
+    - `UNIQUE_BUILD_RESOLVED`: Test parser plugin uniquely resolved the definition file
+      from the actual observed read/build file set of that execution (e.g. `go_test`
+      uniquely matching a test function across observed `*_test.go` files in the package).
+    - `UNKNOWN`: Definition file could not be uniquely resolved (multi-match ambiguity,
+      same-name package ambiguity, dynamic/generated test name, uncertain build condition,
+      external copy outside workspace, suite-level aggregate, or legacy NULL `file_path`).
+    """
+
+    FRAMEWORK_DIRECT = "framework_direct"
+    UNIQUE_BUILD_RESOLVED = "unique_build_resolved"
+    UNKNOWN = "unknown"
+
+
+class CoverageStatus(StrEnum):
+    """Seven-state orthogonal current-target verification status (TB4-R4-1.3 / TB4-R4-3.1).
+
+    - `VERIFIED_CLEAN`: Live target has a valid in-tree (or shareable peer) trusted passing
+      record whose proven causal inputs match current live versions (content + exec bit)
+      with no superseding failure.
+    - `STALE`: Live target has a valid historical record and >= 1 proven direct or transitive
+      causal input changed or was deleted. Non-blocking; does not imply failure.
+    - `FAILED`: Live target's latest covering in-tree execution on current non-drifted inputs
+      exited with `fail` or `error`. Higher priority than `verified_clean`; never masked by
+      foreign-tree passes.
+    - `UNVERIFIED`: Live target has no recorded test or artifact verification covering it.
+      Explicitly distinct from `verified_clean`.
+    - `UNKNOWN`: Coverage cannot be established due to unknown definition location,
+      unobserved/legacy NULL evidence, or ambiguous scope. Never masquerades as `verified_clean`.
+    - `PARTIAL`: Only a subset of targets or inputs was observed with full causality, or
+      producer ambiguity remains alongside verified items.
+    - `RETIRED`: Proven-deleted test definition or deleted/renamed artifact. Exits active
+      reminders and live impact while historical `aN` records remain queryable.
+    """
+
+    VERIFIED_CLEAN = "verified_clean"
+    STALE = "stale"
+    FAILED = "failed"
+    UNVERIFIED = "unverified"
+    UNKNOWN = "unknown"
+    PARTIAL = "partial"
+    RETIRED = "retired"
 
 
 class ReadObservationKind(StrEnum):

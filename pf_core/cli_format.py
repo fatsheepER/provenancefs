@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from .contracts import Tier
@@ -18,7 +18,16 @@ PF_CLI_VERSION = "0.2.0"
 
 DEFAULT_CMD_PREVIEW_CHARS = 120
 DEFAULT_DISPLAY_PATH_CHARS = 120
+AUTO_REMINDER_MAX_CHARS = 600
+EXPLICIT_RISK_SUMMARY_MAX_CHARS = 1200
+AUTO_REMINDER_MAX_PATH_CHARS = 64
+AUTO_REMINDER_CJK_MAX_PATH_CHARS = 48
+EXPLICIT_SUMMARY_MAX_PATH_CHARS = 96
+EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS = 72
+AUTO_MAX_DRIFTS_PER_ITEM = 2
+EXPLICIT_MAX_DRIFTS_PER_ITEM = 3
 DEFAULT_ACTIVITY_EDGES_LIMIT = 10
+DEFAULT_IMPACT_FRESH_LIMIT = 10
 DEFAULT_STATUS_DRAFTS_LIMIT = 8
 DEFAULT_STATUS_PEER_UPDATES_LIMIT = 5
 DEFAULT_STATUS_IN_FLIGHT_LIMIT = 5
@@ -61,6 +70,18 @@ def _escape_path_controls(raw: str) -> str:
     return "".join(out)
 
 
+def _has_multibyte_chars(text: str) -> bool:
+    return any(ord(ch) > 127 for ch in text)
+
+
+def _effective_path_limit(text: str, *, ascii_max: int | None, cjk_max: int | None = None) -> int | None:
+    if ascii_max is None:
+        return None
+    if cjk_max is not None and _has_multibyte_chars(text):
+        return min(ascii_max, cjk_max)
+    return ascii_max
+
+
 def format_display_path(path: Any, *, max_len: int | None = DEFAULT_DISPLAY_PATH_CHARS) -> str:
     """Escape control characters (e.g. embedded newlines) and bound pathological path lengths for text CLI output."""
     escaped = _escape_path_controls(str(path or ""))
@@ -79,9 +100,56 @@ def format_display_handle(handle: Any, *, max_len: int | None = DEFAULT_DISPLAY_
     match = _DISPLAY_HANDLE_SUFFIX_RE.search(text)
     if match is not None and match.start() > 0:
         suffix = match.group(0)
-        path_max = None if max_len is None else max(16, max_len - len(suffix))
+        path_max = None if max_len is None else max(8, max_len - len(suffix))
         return f"{format_display_path(text[: match.start()], max_len=path_max)}{suffix}"
     return format_display_path(text, max_len=max_len)
+
+
+def format_display_nodeid(nodeid: Any, *, max_len: int | None = None) -> str:
+    """Sanitize and bound `path::case_name` nodeids while preserving the test case suffix."""
+    escaped = _escape_path_controls(str(nodeid or ""))
+    if max_len is None or len(escaped) <= max_len:
+        return escaped
+    if "::" in escaped:
+        path_part, case_part = escaped.split("::", 1)
+        suffix = f"::{case_part}"
+        if len(suffix) < max_len - 8:
+            path_budget = max_len - len(suffix)
+            return f"{format_display_path(path_part, max_len=path_budget)}{suffix}"
+    return format_display_path(escaped, max_len=max_len)
+
+
+def format_display_drift(
+    drift: Any,
+    *,
+    max_path_len: int | None = None,
+    cjk_path_len: int | None = None,
+) -> str:
+    """Format an `InputDrift` with optional path elision while preserving version/deleted facts."""
+    if max_path_len is None:
+        return drift.format_short()
+    raw_path = str(getattr(drift, "input_path", "") or "")
+    eff_max = _effective_path_limit(raw_path, ascii_max=max_path_len, cjk_max=cjk_path_len)
+    disp_path = format_display_path(raw_path, max_len=eff_max)
+    built_vid = int(getattr(drift, "built_from_version_id", 0) or 0)
+    built_ver = getattr(drift, "built_from_version", None)
+    built_is_draft = bool(getattr(drift, "built_from_is_draft", False))
+    if built_vid <= 0:
+        built_h = f"{disp_path} (pending)"
+    else:
+        tag = f"@~{built_ver}" if built_is_draft else f"@v{built_ver}"
+        built_h = f"{disp_path}{tag}"
+    deleted = bool(getattr(drift, "deleted", False))
+    cur_ver = getattr(drift, "current_version", None)
+    cur_vid = getattr(drift, "current_version_id", None)
+    cur_is_draft = bool(getattr(drift, "is_draft", False))
+    if deleted or cur_ver is None:
+        return f"from {built_h}, now deleted"
+    if cur_vid is not None and int(cur_vid) < 0:
+        cur_tag = "pending"
+    else:
+        cur_tag = f"@~{cur_ver}" if cur_is_draft else f"@v{cur_ver}"
+    return f"from {built_h}, now {cur_tag}"
 
 
 def _is_bare_dir_draft(draft: Any) -> bool:
@@ -133,22 +201,24 @@ def _stale_artifact_sort_key(art: Any) -> tuple[int, str]:
     return (3, path)
 
 
-def _stale_test_sort_key(test: Any) -> tuple[int, str, str]:
+def _stale_test_sort_key(test: Any) -> tuple[int, int, str, str]:
     rank = getattr(test, "scope_rank", None)
     nodeid = str(getattr(test, "nodeid", ""))
     framework = str(getattr(test, "framework", ""))
+    raw_status = str(getattr(test, "last_status", getattr(test, "status", "")) or "").lower()
+    severity = 0 if raw_status in ("fail", "error") else 1
     if rank is not None:
-        return (int(rank), nodeid, framework)
+        return (int(rank), severity, nodeid, framework)
     file_path = getattr(test, "file_path", None)
     if not file_path or "/" not in str(file_path):
-        return (2, nodeid, framework)
+        return (2, severity, nodeid, framework)
     if getattr(test, "in_trunk", False):
-        return (0, nodeid, framework)
+        return (0, severity, nodeid, framework)
     if getattr(test, "in_trunk_dir", True):
-        return (1, nodeid, framework)
+        return (1, severity, nodeid, framework)
     if framework == "script":
-        return (3, nodeid, framework)
-    return (2, nodeid, framework)
+        return (3, severity, nodeid, framework)
+    return (2, severity, nodeid, framework)
 
 
 def _split_by_tier(
@@ -173,6 +243,849 @@ def _split_stale_artifacts_by_tier(stale_artifacts: Sequence[Any]) -> tuple[list
 
 def _split_stale_tests_by_tier(stale_tests: Sequence[Any]) -> tuple[list[Any], list[Any]]:
     return _split_by_tier(stale_tests, _stale_test_sort_key)
+
+
+def _format_stale_artifact_line(
+    art: Any,
+    *,
+    show_all: bool,
+    max_path_len: int | None,
+    cjk_path_len: int | None,
+    max_drifts: int | None,
+) -> tuple[str, bool, str]:
+    """Return `(formatted_line, had_collapsed_drifts, expand_handle)` for a stale artifact."""
+    handle = str(getattr(art, "handle", getattr(art, "artifact_path", "")) or "")
+    if show_all or max_path_len is None:
+        return art.format_compact(), False, handle
+    eff_target_max = _effective_path_limit(handle, ascii_max=max_path_len, cjk_max=cjk_path_len)
+    art_h = format_display_handle(handle, max_len=eff_target_max)
+    drift_path_max = max(24, max_path_len - 12)
+    drift_cjk_max = max(20, (cjk_path_len or max_path_len) - 10)
+    direct = tuple(getattr(art, "direct_drifts", ()) or ())
+    collapsed = False
+    if direct:
+        limit = len(direct) if max_drifts is None else max(1, max_drifts)
+        shown = [format_display_drift(d, max_path_len=drift_path_max, cjk_path_len=drift_cjk_max) for d in direct[:limit]]
+        rem = len(direct) - len(shown)
+        reasons = "; ".join(shown)
+        if rem > 0:
+            reasons += f" (+{rem} more)"
+            collapsed = True
+        return f"{art_h} ({reasons})", collapsed, handle
+    via = tuple(getattr(art, "transitive_via", ()) or ())
+    via_limit = len(via) if max_drifts is None else max(1, max_drifts)
+    via_shown = [
+        format_display_path(p, max_len=_effective_path_limit(str(p), ascii_max=drift_path_max, cjk_max=drift_cjk_max))
+        for p in via[:via_limit]
+    ]
+    via_str = ", ".join(via_shown)
+    if len(via) > len(via_shown):
+        via_str += f" (+{len(via) - len(via_shown)} more)"
+        collapsed = True
+    roots = tuple(getattr(art, "root_drifts", ()) or ())
+    if roots:
+        r_limit = len(roots) if max_drifts is None else max(1, max_drifts)
+        r_shown = [format_display_drift(d, max_path_len=drift_path_max, cjk_path_len=drift_cjk_max) for d in roots[:r_limit]]
+        r_str = "; ".join(r_shown)
+        if len(roots) > len(r_shown):
+            r_str += f" (+{len(roots) - len(r_shown)} more)"
+            collapsed = True
+        return f"{art_h} (via {via_str}; {r_str})", collapsed, handle
+    return f"{art_h} (via {via_str})", collapsed, handle
+
+
+def _format_stale_test_line(
+    test: Any,
+    *,
+    show_all: bool,
+    max_path_len: int | None,
+    cjk_path_len: int | None,
+    max_drifts: int | None,
+) -> tuple[str, bool, str]:
+    """Return `(formatted_line, had_collapsed_drifts, act_id)` for a stale test."""
+    act_id = str(getattr(test, "act_id", "") or "")
+    if show_all or max_path_len is None:
+        return test.format_compact(), False, act_id
+    raw_nid = str(getattr(test, "nodeid", "") or "")
+    eff_target_max = _effective_path_limit(raw_nid, ascii_max=max_path_len, cjk_max=cjk_path_len)
+    disp_nid = format_display_nodeid(raw_nid, max_len=eff_target_max)
+    badge = f"[{getattr(test, 'last_status', '')}, {act_id}]"
+    drift_path_max = max(24, max_path_len - 12)
+    drift_cjk_max = max(20, (cjk_path_len or max_path_len) - 10)
+    direct = tuple(getattr(test, "direct_drifts", ()) or ())
+    collapsed = False
+    if direct:
+        limit = len(direct) if max_drifts is None else max(1, max_drifts)
+        shown = [format_display_drift(d, max_path_len=drift_path_max, cjk_path_len=drift_cjk_max) for d in direct[:limit]]
+        rem = len(direct) - len(shown)
+        reasons = "; ".join(shown)
+        if rem > 0:
+            reasons += f" (+{rem} more)"
+            collapsed = True
+        return f"{disp_nid} {badge} ({reasons})", collapsed, act_id
+    via = tuple(getattr(test, "transitive_via", ()) or ())
+    via_limit = len(via) if max_drifts is None else max(1, max_drifts)
+    via_shown = [
+        format_display_path(p, max_len=_effective_path_limit(str(p), ascii_max=drift_path_max, cjk_max=drift_cjk_max))
+        for p in via[:via_limit]
+    ]
+    via_str = ", ".join(via_shown)
+    if len(via) > len(via_shown):
+        via_str += f" (+{len(via) - len(via_shown)} more)"
+        collapsed = True
+    roots = tuple(getattr(test, "root_drifts", ()) or ())
+    if roots:
+        r_limit = len(roots) if max_drifts is None else max(1, max_drifts)
+        r_shown = [format_display_drift(d, max_path_len=drift_path_max, cjk_path_len=drift_cjk_max) for d in roots[:r_limit]]
+        r_str = "; ".join(r_shown)
+        if len(roots) > len(r_shown):
+            r_str += f" (+{len(roots) - len(r_shown)} more)"
+            collapsed = True
+        return f"{disp_nid} {badge} (via {via_str}; {r_str})", collapsed, act_id
+    return f"{disp_nid} {badge} (via {via_str})", collapsed, act_id
+
+
+def _format_failed_test_line(
+    test: Any,
+    *,
+    show_all: bool,
+    max_path_len: int | None,
+    cjk_path_len: int | None,
+) -> str:
+    if show_all or max_path_len is None:
+        return test.format_compact()
+    raw_nid = str(getattr(test, "nodeid", "") or "")
+    disp_nid = format_display_nodeid(
+        raw_nid,
+        max_len=_effective_path_limit(raw_nid, ascii_max=max_path_len, cjk_max=cjk_path_len),
+    )
+    msg_head = getattr(test, "message_head", None)
+    tail = f" - {compact_text(msg_head, 64)}" if msg_head else ""
+    last_ev = getattr(test, "last_trusted_evidence", None)
+    act_id = getattr(test, "act_id", "")
+    prior = f" (last pass: {last_ev.act_id})" if last_ev is not None and last_ev.act_id != act_id else ""
+    return f"{disp_nid} [{getattr(test, 'status', '')}, {act_id}]{tail}{prior}"
+
+
+def _format_ambiguous_artifact_line(
+    art: Any,
+    *,
+    show_all: bool,
+    max_path_len: int | None,
+    cjk_path_len: int | None,
+) -> str:
+    if show_all or max_path_len is None:
+        return art.format_compact()
+    handle = str(getattr(art, "handle", getattr(art, "artifact_path", "")) or "")
+    disp_h = format_display_handle(
+        handle,
+        max_len=_effective_path_limit(handle, ascii_max=max_path_len, cjk_max=cjk_path_len),
+    )
+    cands = tuple(getattr(art, "candidates", ()) or ())
+    parts: list[str] = []
+    drift_max = max(24, max_path_len - 16)
+    for c in cands[:2]:
+        state = "stale" if c.is_stale else "fresh"
+        if c.is_primary:
+            state = f"primary, {state}"
+        if c.direct_drifts:
+            d0 = format_display_drift(c.direct_drifts[0], max_path_len=drift_max, cjk_path_len=cjk_path_len)
+            extra = f" (+{len(c.direct_drifts) - 1})" if len(c.direct_drifts) > 1 else ""
+            parts.append(f"{c.act_id} [{state}: {d0}{extra}]")
+        else:
+            in_p = [
+                format_display_path(p, max_len=_effective_path_limit(str(p), ascii_max=drift_max, cjk_max=cjk_path_len))
+                for p in c.input_paths[:1]
+            ]
+            in_str = ", ".join(in_p) if in_p else "0 inputs"
+            if len(c.input_paths) > 1:
+                in_str += f" (+{len(c.input_paths) - 1})"
+            parts.append(f"{c.act_id} [{state}: {in_str}]")
+    if len(cands) > 2:
+        parts.append(f"+{len(cands) - 2} more")
+    return f"{disp_h} ({len(cands)} candidate producers: {'; '.join(parts)})"
+
+
+def _format_unknown_coverage_line(
+    item: Any,
+    *,
+    show_all: bool,
+    max_path_len: int | None,
+    cjk_path_len: int | None,
+) -> str:
+    if show_all or max_path_len is None:
+        return item.format_compact()
+    raw_tid = str(getattr(item, "target_id", "") or "")
+    disp_tid = format_display_nodeid(
+        raw_tid,
+        max_len=_effective_path_limit(raw_tid, ascii_max=max_path_len, cjk_max=cjk_path_len),
+    )
+    last_status = getattr(item, "last_status", None)
+    status_part = f"{last_status}, " if last_status is not None else ""
+    return f"{disp_tid} [{status_part}{getattr(item, 'act_id', '')}] ({getattr(item, 'input_completeness', '')}: {getattr(item, 'reason', '')})"
+
+
+def _format_fresh_artifact_line(
+    art: Any,
+    *,
+    show_all: bool,
+    max_path_len: int | None,
+    cjk_path_len: int | None,
+) -> str:
+    if show_all or max_path_len is None:
+        return art.format_compact()
+    handle = str(getattr(art, "handle", getattr(art, "artifact_path", "")) or "")
+    disp_h = format_display_handle(
+        handle,
+        max_len=_effective_path_limit(handle, ascii_max=max_path_len, cjk_max=cjk_path_len),
+    )
+    cmd_preview = compact_text(getattr(art, "producer_cmd", ""), 80)
+    return f"{disp_h} (by {getattr(art, 'producer_act_id', '')}: {cmd_preview})"
+
+
+def _format_fresh_test_line(
+    test: Any,
+    *,
+    show_all: bool,
+    max_path_len: int | None,
+    cjk_path_len: int | None,
+) -> str:
+    if show_all or max_path_len is None:
+        return test.format_compact()
+    raw_nid = str(getattr(test, "nodeid", "") or "")
+    disp_nid = format_display_nodeid(
+        raw_nid,
+        max_len=_effective_path_limit(raw_nid, ascii_max=max_path_len, cjk_max=cjk_path_len),
+    )
+    status = getattr(test, "status", "")
+    msg_head = getattr(test, "message_head", None)
+    tail = f" - {compact_text(msg_head, 64)}" if msg_head and str(status) in ("fail", "error") else ""
+    peer_label = getattr(test, "author_label", None) or getattr(test, "session_id", None)
+    peer_tag = f", peer {peer_label}" if getattr(test, "peer_verified", False) and peer_label else ""
+    return f"{disp_nid} [{status}, {getattr(test, 'act_id', '')}{peer_tag}]{tail}"
+
+
+def _shrink_single_item_preserving_handle(line: str, max_chars: int) -> str:
+    """Trim an oversized single item line to `<= max_chars` while keeping `[status, aN]` or `@vN/@~N` intact."""
+    if len(line) <= max_chars:
+        return line
+    if max_chars <= 8:
+        return line[:max_chars]
+    # Preserve `[pass, a1]` / `[fail, a10]` badge if present.
+    badge_match = re.search(r" \[[^\]]+\]", line)
+    if badge_match is not None:
+        prefix_raw = line[: badge_match.start()]
+        badge = badge_match.group(0)
+        rest = line[badge_match.end() :]
+        # Keep drift count tail like `(+23 more))` if present.
+        more_match = re.search(r"\(\+\d+ more\)\)?$", rest)
+        tail_note = f" ({more_match.group(0).rstrip(')')})" if more_match else ""
+        fixed_len = len(badge) + len(tail_note)
+        if fixed_len + 10 <= max_chars:
+            avail_prefix = max_chars - fixed_len
+            indent = "  " if prefix_raw.startswith("  ") else ""
+            body_prefix = prefix_raw[len(indent) :]
+            short_prefix = indent + format_display_nodeid(body_prefix, max_len=max(8, avail_prefix - len(indent)))
+            cand = f"{short_prefix}{badge}{tail_note}"
+            if len(cand) <= max_chars:
+                return cand
+        if len(badge) + 10 <= max_chars:
+            avail_prefix = max_chars - len(badge)
+            indent = "  " if prefix_raw.startswith("  ") else ""
+            body_prefix = prefix_raw[len(indent) :]
+            short_prefix = indent + format_display_nodeid(body_prefix, max_len=max(8, avail_prefix - len(indent)))
+            return f"{short_prefix}{badge}"
+    # Preserve leading artifact handle `path@vN` / `path@~N`.
+    handle_match = re.match(r"^(\s*)(\S+@[v~]\d+)(.*)$", line)
+    if handle_match is not None:
+        indent, handle, rest = handle_match.groups()
+        more_match = re.search(r"\(\+\d+ more\)\)?$", rest)
+        tail_note = f" ({more_match.group(0).rstrip(')')})" if more_match else ""
+        avail_h = max_chars - len(indent) - len(tail_note)
+        if avail_h >= 12:
+            cand = f"{indent}{format_display_handle(handle, max_len=avail_h)}{tail_note}"
+            if len(cand) <= max_chars:
+                return cand
+    return format_display_path(line, max_len=max_chars)
+
+
+def _render_budgeted_list_section(
+    header: str,
+    item_lines: Sequence[str],
+    *,
+    total_count: int,
+    budget_chars: int,
+    item_limit: int,
+    expand_cmd: str,
+    tier_b_footer: str | None = None,
+    allow_inline_single: bool = True,
+    collapsed_single_hint: str | None = None,
+) -> tuple[list[str], int]:
+    """Render a section strictly within `budget_chars`, keeping counts, short handles, and expand hints."""
+    if total_count == 0 and not tier_b_footer:
+        return [], 0
+    if total_count == 0 and tier_b_footer:
+        line = f"{header} (0): {tier_b_footer}"
+        if len(line) > budget_chars:
+            line = _shrink_single_item_preserving_handle(line, budget_chars)
+        return [line], 0
+
+    if allow_inline_single and total_count == 1 and not tier_b_footer and item_lines:
+        inline = f"{header}: {item_lines[0]}"
+        hint_line = f"  hint: {collapsed_single_hint}" if collapsed_single_hint else None
+        if hint_line and len(inline) + 1 + len(hint_line) <= budget_chars:
+            return [inline, hint_line], 1
+        if len(inline) <= budget_chars:
+            return [inline], 1
+        avail = max(16, budget_chars - len(header) - 2)
+        if hint_line and budget_chars - len(header) - 2 - 1 - len(hint_line) >= 28:
+            shrunk = _shrink_single_item_preserving_handle(
+                item_lines[0], budget_chars - len(header) - 2 - 1 - len(hint_line)
+            )
+            return [f"{header}: {shrunk}", hint_line], 1
+        shrunk = _shrink_single_item_preserving_handle(item_lines[0], avail)
+        return [f"{header}: {shrunk}"], 1
+
+    head_line = f"{header} ({total_count}):"
+    if len(head_line) >= budget_chars:
+        return [head_line[:budget_chars]], 0
+
+    lines: list[str] = [head_line]
+    used = len(head_line)
+    tb_line = f"  {tier_b_footer}" if tier_b_footer else None
+    tb_cost = (1 + len(tb_line)) if tb_line else 0
+
+    capped = list(item_lines[:item_limit])
+    kept = 0
+    reserve_tb = tb_cost if (tb_line and used + tb_cost <= budget_chars) else 0
+    for raw_item in capped:
+        item_line = f"  {raw_item}"
+        rem_after = total_count - (kept + 1)
+        overflow_line = f"  ... (+{rem_after} more; run `{expand_cmd}`)" if rem_after > 0 else None
+        ov_cost = (1 + len(overflow_line)) if overflow_line else 0
+        projected = used + 1 + len(item_line) + ov_cost + reserve_tb
+        if projected <= budget_chars:
+            lines.append(item_line)
+            used += 1 + len(item_line)
+            kept += 1
+        else:
+            if kept == 0:
+                rem_after_one = max(0, total_count - 1)
+                ov_one = f"  ... (+{rem_after_one} more; run `{expand_cmd}`)" if rem_after_one > 0 else None
+                ov_one_cost = (1 + len(ov_one)) if ov_one else 0
+                avail_one = budget_chars - used - 1 - ov_one_cost - reserve_tb
+                if avail_one < 18:
+                    avail_one = budget_chars - used - 1 - ov_one_cost
+                if avail_one >= 18:
+                    shrunk = _shrink_single_item_preserving_handle(item_line, avail_one)
+                    lines.append(shrunk)
+                    used += 1 + len(shrunk)
+                    kept = 1
+                elif budget_chars - used - 1 >= 18:
+                    # Drop overflow footer only if even minimal item + footer cannot both fit;
+                    # prefer compact summary line with expand command.
+                    compact_ov = f"  (+{total_count} item(s); run `{expand_cmd}`)"
+                    if used + 1 + len(compact_ov) <= budget_chars:
+                        lines.append(compact_ov)
+                        used += 1 + len(compact_ov)
+                        return lines, 0
+            break
+
+    rem_final = total_count - kept
+    if rem_final > 0:
+        ov_line = f"  ... (+{rem_final} more; run `{expand_cmd}`)"
+        if used + 1 + len(ov_line) <= budget_chars:
+            lines.append(ov_line)
+            used += 1 + len(ov_line)
+        else:
+            short_ov = f"  (+{rem_final} more; `{expand_cmd}`)"
+            if used + 1 + len(short_ov) <= budget_chars:
+                lines.append(short_ov)
+                used += 1 + len(short_ov)
+    elif collapsed_single_hint and kept == 1:
+        hint_line = f"  hint: {collapsed_single_hint}"
+        if used + 1 + len(hint_line) <= budget_chars:
+            lines.append(hint_line)
+            used += 1 + len(hint_line)
+
+    if tb_line and used + 1 + len(tb_line) <= budget_chars:
+        lines.append(tb_line)
+        used += 1 + len(tb_line)
+
+    return lines, kept
+
+
+def _render_explicit_risk_sections(
+    *,
+    tier_a_stale_art: Sequence[Any],
+    tier_b_stale_art: Sequence[Any],
+    ambig_artifacts: Sequence[Any],
+    tier_a_stale_tests: Sequence[Any],
+    tier_b_stale_tests: Sequence[Any],
+    failed_tests: Sequence[Any],
+    unknown_cov: Sequence[Any],
+    show_all: bool,
+    expand_cmd: str,
+    emit_empty_stale_artifacts: bool = True,
+    budget_chars: int = EXPLICIT_RISK_SUMMARY_MAX_CHARS,
+) -> dict[str, list[str]]:
+    """Render all 5 explicit risk summary sections within the frozen 1,200-char budget (lossless on `--all`)."""
+    ordered_ambig = sorted(ambig_artifacts, key=_stale_artifact_sort_key)
+    ordered_failed = sorted(failed_tests, key=_stale_test_sort_key)
+
+    if show_all:
+        out: dict[str, list[str]] = {
+            "stale_artifacts": [],
+            "ambiguous_artifacts": [],
+            "stale_tests": [],
+            "failed_tests": [],
+            "unknown_coverage": [],
+        }
+        all_art = [*tier_a_stale_art, *tier_b_stale_art]
+        if all_art or emit_empty_stale_artifacts:
+            _append_section_lines(out["stale_artifacts"], "STALE ARTIFACTS", [a.format_compact() for a in all_art], limit=None)
+        if ordered_ambig:
+            _append_section_lines(
+                out["ambiguous_artifacts"], "AMBIGUOUS ARTIFACTS", [a.format_compact() for a in ordered_ambig], limit=None
+            )
+        all_tests = [*tier_a_stale_tests, *tier_b_stale_tests]
+        if all_tests:
+            _append_section_lines(out["stale_tests"], "STALE TESTS", [t.format_compact() for t in all_tests], limit=None)
+        if ordered_failed:
+            _append_section_lines(
+                out["failed_tests"], "FAILED TESTS", [t.format_compact() for t in ordered_failed], limit=None
+            )
+        if unknown_cov:
+            _append_section_lines(
+                out["unknown_coverage"], "UNKNOWN COVERAGE", [u.format_compact() for u in unknown_cov], limit=None
+            )
+        return out
+
+    # Prepare compact formatted lines for each risk section.
+    art_lines: list[str] = []
+    art_collapsed = False
+    art_first_handle = ""
+    for idx, art in enumerate(tier_a_stale_art):
+        ln, col, handle = _format_stale_artifact_line(
+            art,
+            show_all=False,
+            max_path_len=EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+            cjk_path_len=EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+            max_drifts=EXPLICIT_MAX_DRIFTS_PER_ITEM,
+        )
+        art_lines.append(ln)
+        if idx == 0:
+            art_collapsed = col
+            art_first_handle = handle
+
+    test_lines: list[str] = []
+    test_collapsed = False
+    test_first_act = ""
+    for idx, t in enumerate(tier_a_stale_tests):
+        ln, col, act_id = _format_stale_test_line(
+            t,
+            show_all=False,
+            max_path_len=EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+            cjk_path_len=EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+            max_drifts=EXPLICIT_MAX_DRIFTS_PER_ITEM,
+        )
+        test_lines.append(ln)
+        if idx == 0:
+            test_collapsed = col
+            test_first_act = act_id
+
+    failed_lines = [
+        _format_failed_test_line(
+            t,
+            show_all=False,
+            max_path_len=EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+            cjk_path_len=EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+        )
+        for t in ordered_failed
+    ]
+    ambig_lines = [
+        _format_ambiguous_artifact_line(
+            a,
+            show_all=False,
+            max_path_len=EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+            cjk_path_len=EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+        )
+        for a in ordered_ambig
+    ]
+    unknown_lines = [
+        _format_unknown_coverage_line(
+            u,
+            show_all=False,
+            max_path_len=EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+            cjk_path_len=EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+        )
+        for u in unknown_cov
+    ]
+
+    tb_art_footer = (
+        f"+{len(tier_b_stale_art)} unpublished local stale artifact(s) outside trunk dirs ({expand_cmd})"
+        if tier_b_stale_art
+        else None
+    )
+    tb_art_zero = (
+        f"+{len(tier_b_stale_art)} unpublished local outside trunk dirs ({expand_cmd})"
+        if tier_b_stale_art
+        else None
+    )
+    tb_test_footer = (
+        f"+{len(tier_b_stale_tests)} unpublished local stale test(s) outside trunk dirs ({expand_cmd})"
+        if tier_b_stale_tests
+        else None
+    )
+
+    specs: dict[str, dict[str, Any]] = {}
+    if tier_a_stale_art or tier_b_stale_art:
+        specs["stale_artifacts"] = dict(
+            header="STALE ARTIFACTS",
+            items=art_lines,
+            total=len(tier_a_stale_art),
+            limit=DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
+            tier_b_footer=tb_art_zero if not tier_a_stale_art else tb_art_footer,
+            collapsed_hint=(
+                f"run `pf show {art_first_handle}` or `{expand_cmd}` for full drifts"
+                if (art_collapsed and len(tier_a_stale_art) == 1 and art_first_handle)
+                else None
+            ),
+        )
+    if ambig_lines:
+        specs["ambiguous_artifacts"] = dict(
+            header="AMBIGUOUS ARTIFACTS",
+            items=ambig_lines,
+            total=len(ambig_lines),
+            limit=DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
+            tier_b_footer=None,
+            collapsed_hint=None,
+        )
+    if tier_a_stale_tests or tier_b_stale_tests:
+        specs["stale_tests"] = dict(
+            header="STALE TESTS",
+            items=test_lines,
+            total=len(tier_a_stale_tests),
+            limit=DEFAULT_STATUS_STALE_TESTS_LIMIT,
+            tier_b_footer=tb_test_footer,
+            collapsed_hint=(
+                f"run `pf show {test_first_act}` or `{expand_cmd}` for full drifts"
+                if (test_collapsed and len(tier_a_stale_tests) == 1 and test_first_act)
+                else None
+            ),
+        )
+    if failed_lines:
+        specs["failed_tests"] = dict(
+            header="FAILED TESTS",
+            items=failed_lines,
+            total=len(failed_lines),
+            limit=DEFAULT_STATUS_STALE_TESTS_LIMIT,
+            tier_b_footer=None,
+            collapsed_hint=None,
+        )
+    if unknown_lines:
+        specs["unknown_coverage"] = dict(
+            header="UNKNOWN COVERAGE",
+            items=unknown_lines,
+            total=len(unknown_lines),
+            limit=DEFAULT_STATUS_STALE_TESTS_LIMIT,
+            tier_b_footer=None,
+            collapsed_hint=None,
+        )
+
+    out = {
+        "stale_artifacts": ["STALE ARTIFACTS: none"] if (emit_empty_stale_artifacts and "stale_artifacts" not in specs) else [],
+        "ambiguous_artifacts": [],
+        "stale_tests": [],
+        "failed_tests": [],
+        "unknown_coverage": [],
+    }
+    if not specs:
+        return out
+
+    # Account for fixed `STALE ARTIFACTS: none` line if present alongside other risk sections.
+    fixed_none_chars = (len("STALE ARTIFACTS: none") + 1) if out["stale_artifacts"] else 0
+    sep_chars = max(0, len(specs) - 1)
+    avail_total = max(64, budget_chars - fixed_none_chars - sep_chars)
+
+    # First pass: natural bounded size per section.
+    natural: dict[str, tuple[list[str], int]] = {}
+    for key, sp in specs.items():
+        natural[key] = _render_budgeted_list_section(
+            sp["header"],
+            sp["items"],
+            total_count=sp["total"],
+            budget_chars=avail_total,
+            item_limit=sp["limit"],
+            expand_cmd=expand_cmd,
+            tier_b_footer=sp["tier_b_footer"],
+            collapsed_single_hint=sp["collapsed_hint"],
+        )
+
+    def _sec_len(lines_list: Sequence[str]) -> int:
+        return len("\n".join(lines_list)) if lines_list else 0
+
+    if sum(_sec_len(v[0]) for v in natural.values()) <= avail_total:
+        for key, (sec_lines, _) in natural.items():
+            out[key] = sec_lines
+        return out
+
+    # Priority order: failing > stale tests > stale artifacts > ambiguous > unknown.
+    priority_order = [
+        k
+        for k in ("failed_tests", "stale_tests", "stale_artifacts", "ambiguous_artifacts", "unknown_coverage")
+        if k in specs
+    ]
+    desired = {k: _sec_len(natural[k][0]) for k in priority_order}
+    base_floor = min(160, max(80, avail_total // len(priority_order)))
+    alloc = {k: min(desired[k], base_floor) for k in priority_order}
+    surplus = avail_total - sum(alloc.values())
+    for k in priority_order:
+        if surplus <= 0:
+            break
+        need = max(0, desired[k] - alloc[k])
+        give = min(need, surplus)
+        alloc[k] += give
+        surplus -= give
+
+    rendered: dict[str, tuple[list[str], int]] = {}
+    for k in priority_order:
+        sp = specs[k]
+        rendered[k] = _render_budgeted_list_section(
+            sp["header"],
+            sp["items"],
+            total_count=sp["total"],
+            budget_chars=alloc[k],
+            item_limit=sp["limit"],
+            expand_cmd=expand_cmd,
+            tier_b_footer=sp["tier_b_footer"],
+            collapsed_single_hint=sp["collapsed_hint"],
+        )
+
+    # Redistribute unused chars (from discrete line boundaries) to still-truncated higher-priority sections.
+    leftover = avail_total - sum(_sec_len(rendered[k][0]) for k in priority_order)
+    if leftover > 24:
+        for k in priority_order:
+            if leftover <= 24:
+                break
+            cur_lines, cur_kept = rendered[k]
+            sp = specs[k]
+            if cur_kept >= min(sp["total"], sp["limit"]):
+                continue
+            cur_used = _sec_len(cur_lines)
+            new_budget = cur_used + leftover
+            new_lines, new_kept = _render_budgeted_list_section(
+                sp["header"],
+                sp["items"],
+                total_count=sp["total"],
+                budget_chars=new_budget,
+                item_limit=sp["limit"],
+                expand_cmd=expand_cmd,
+                tier_b_footer=sp["tier_b_footer"],
+                collapsed_single_hint=sp["collapsed_hint"],
+            )
+            new_used = _sec_len(new_lines)
+            if new_used <= new_budget and new_kept >= cur_kept:
+                leftover -= new_used - cur_used
+                rendered[k] = (new_lines, new_kept)
+
+    for k in priority_order:
+        out[k] = rendered[k][0]
+    return out
+
+
+def visible_stale_rows(
+    artifacts: Sequence[Any],
+    tests: Sequence[Any],
+    sections: dict[str, list[str]],
+    *,
+    show_all: bool = False,
+    automatic: bool = False,
+) -> list[tuple[Any, bool, str]]:
+    """Pair renderer inputs with their intact output rows before any shell processing.
+
+    Sections retain sorted prefixes. A shortened first row can have lost every
+    reason, so count only complete rows, excluding counts, hints and overflow.
+    """
+    rows = []
+    for is_test, items, key, formatter, header in (
+        (False, artifacts, "stale_artifacts", _format_stale_artifact_line, "STALE ARTIFACTS"),
+        (True, tests, "stale_tests", _format_stale_test_line, "STALE TESTS"),
+    ):
+        lines = sections[key]
+        if not lines:
+            continue
+        inline = lines[0].startswith(header + ": ")
+        for item, line in zip(items, lines if inline else lines[1:], strict=False):
+            rendered, _, _ = formatter(
+                item,
+                show_all=show_all,
+                max_path_len=AUTO_REMINDER_MAX_PATH_CHARS if automatic else EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+                cjk_path_len=AUTO_REMINDER_CJK_MAX_PATH_CHARS if automatic else EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+                max_drifts=AUTO_MAX_DRIFTS_PER_ITEM if automatic else EXPLICIT_MAX_DRIFTS_PER_ITEM,
+            )
+            if line != (header + ": " if inline else "  ") + rendered:
+                break
+            rows.append((item, is_test, line + "\n"))
+    return rows
+
+
+def render_mutation_stale_blocks(
+    stale_artifacts: Sequence[Any],
+    stale_tests: Sequence[Any],
+    *,
+    max_chars: int = AUTO_REMINDER_MAX_CHARS,
+) -> tuple[list[str], int, int]:
+    """Render automatic mutation stale blocks (`publish` / `sync`) strictly within `max_chars` (frozen 600)."""
+    tier_a_art, tier_b_art = _split_stale_artifacts_by_tier(stale_artifacts)
+    tier_a_test, tier_b_test = _split_stale_tests_by_tier(stale_tests)
+    if not tier_a_art and not tier_a_test:
+        return [], 0, 0
+    if max_chars <= 0:
+        return [], 0, 0
+
+    art_lines: list[str] = []
+    art_collapsed = False
+    art_first_handle = ""
+    for idx, art in enumerate(tier_a_art):
+        ln, col, handle = _format_stale_artifact_line(
+            art,
+            show_all=False,
+            max_path_len=AUTO_REMINDER_MAX_PATH_CHARS,
+            cjk_path_len=AUTO_REMINDER_CJK_MAX_PATH_CHARS,
+            max_drifts=AUTO_MAX_DRIFTS_PER_ITEM,
+        )
+        art_lines.append(ln)
+        if idx == 0:
+            art_collapsed = col
+            art_first_handle = handle
+
+    test_lines: list[str] = []
+    test_collapsed = False
+    test_first_act = ""
+    for idx, t in enumerate(tier_a_test):
+        ln, col, act_id = _format_stale_test_line(
+            t,
+            show_all=False,
+            max_path_len=AUTO_REMINDER_MAX_PATH_CHARS,
+            cjk_path_len=AUTO_REMINDER_CJK_MAX_PATH_CHARS,
+            max_drifts=AUTO_MAX_DRIFTS_PER_ITEM,
+        )
+        test_lines.append(ln)
+        if idx == 0:
+            test_collapsed = col
+            test_first_act = act_id
+
+    tb_art_footer = (
+        f"+{len(tier_b_art)} unpublished local stale artifact(s) outside trunk dirs (pf status --all)"
+        if tier_b_art
+        else None
+    )
+    tb_test_footer = (
+        f"+{len(tier_b_test)} unpublished local stale test(s) outside trunk dirs (pf status --all)"
+        if tier_b_test
+        else None
+    )
+
+    art_hint = (
+        f"run `pf show {art_first_handle}` or `pf status --all` for all drifts"
+        if (art_collapsed and len(tier_a_art) == 1 and art_first_handle)
+        else None
+    )
+    test_hint = (
+        f"run `pf show {test_first_act}` or `pf status --all` for all drifts"
+        if (test_collapsed and len(tier_a_test) == 1 and test_first_act)
+        else None
+    )
+
+    if tier_a_art and not tier_a_test:
+        lines, kept_a = _render_budgeted_list_section(
+            "STALE ARTIFACTS",
+            art_lines,
+            total_count=len(tier_a_art),
+            budget_chars=max_chars,
+            item_limit=DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT,
+            expand_cmd="pf status",
+            tier_b_footer=tb_art_footer,
+            allow_inline_single=False,
+            collapsed_single_hint=art_hint,
+        )
+        return lines, kept_a, 0
+
+    if tier_a_test and not tier_a_art:
+        lines, kept_t = _render_budgeted_list_section(
+            "STALE TESTS",
+            test_lines,
+            total_count=len(tier_a_test),
+            budget_chars=max_chars,
+            item_limit=DEFAULT_MUTATION_STALE_TESTS_LIMIT,
+            expand_cmd="pf status",
+            tier_b_footer=tb_test_footer,
+            allow_inline_single=False,
+            collapsed_single_hint=test_hint,
+        )
+        return lines, 0, kept_t
+
+    # Both non-empty: share `max_chars - 1` (newline between blocks), prioritizing STALE TESTS on surplus.
+    avail = max(32, max_chars - 1)
+    nat_a, kept_a_nat = _render_budgeted_list_section(
+        "STALE ARTIFACTS",
+        art_lines,
+        total_count=len(tier_a_art),
+        budget_chars=avail,
+        item_limit=DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT,
+        expand_cmd="pf status",
+        tier_b_footer=tb_art_footer,
+        allow_inline_single=False,
+        collapsed_single_hint=art_hint,
+    )
+    nat_t, kept_t_nat = _render_budgeted_list_section(
+        "STALE TESTS",
+        test_lines,
+        total_count=len(tier_a_test),
+        budget_chars=avail,
+        item_limit=DEFAULT_MUTATION_STALE_TESTS_LIMIT,
+        expand_cmd="pf status",
+        tier_b_footer=tb_test_footer,
+        allow_inline_single=False,
+        collapsed_single_hint=test_hint,
+    )
+    len_a = len("\n".join(nat_a))
+    len_t = len("\n".join(nat_t))
+    if len_a + len_t <= avail:
+        return [*nat_a, *nat_t], kept_a_nat, kept_t_nat
+
+    half = avail // 2
+    bud_a = min(len_a, half)
+    bud_t = min(len_t, avail - bud_a)
+    if bud_a + bud_t < avail:
+        extra = avail - (bud_a + bud_t)
+        bud_a += min(extra, max(0, len_a - bud_a))
+
+    out_a, kept_a = _render_budgeted_list_section(
+        "STALE ARTIFACTS",
+        art_lines,
+        total_count=len(tier_a_art),
+        budget_chars=bud_a,
+        item_limit=DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT,
+        expand_cmd="pf status",
+        tier_b_footer=tb_art_footer,
+        allow_inline_single=False,
+        collapsed_single_hint=art_hint,
+    )
+    rem_for_t = max(0, avail - len("\n".join(out_a)))
+    out_t, kept_t = _render_budgeted_list_section(
+        "STALE TESTS",
+        test_lines,
+        total_count=len(tier_a_test),
+        budget_chars=rem_for_t,
+        item_limit=DEFAULT_MUTATION_STALE_TESTS_LIMIT,
+        expand_cmd="pf status",
+        tier_b_footer=tb_test_footer,
+        allow_inline_single=False,
+        collapsed_single_hint=test_hint,
+    )
+    return [*out_a, *out_t], kept_a, kept_t
 
 
 def _append_tiered_stale_section(
@@ -330,22 +1243,82 @@ def to_toon(data: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def format_usage_error(message: str, help_text: str, *, json_mode: bool = False) -> str:
+def format_usage_error(
+    message: str,
+    help_text: str,
+    *,
+    json_mode: bool = False,
+    toon_mode: bool = False,
+) -> str:
+    payload = {"error": message, "kind": "usage", "help": help_text.strip()}
     if json_mode:
-        return json.dumps({"error": message, "kind": "usage", "help": help_text.strip()}, ensure_ascii=False) + "\n"
+        return json.dumps(payload, ensure_ascii=False) + "\n"
+    if toon_mode:
+        return to_toon(payload)
     return f"error: {message}\n{help_text.rstrip()}\n"
 
 
-def format_cli_error(message: str, *, hint: str | None = None, json_mode: bool = False) -> str:
+def format_cli_error(
+    message: str,
+    *,
+    hint: str | None = None,
+    json_mode: bool = False,
+    toon_mode: bool = False,
+) -> str:
+    payload: dict[str, Any] = {"error": message, "kind": "error"}
+    if hint:
+        payload["help"] = hint
     if json_mode:
-        payload: dict[str, Any] = {"error": message, "kind": "error"}
-        if hint:
-            payload["help"] = hint
         return json.dumps(payload, ensure_ascii=False) + "\n"
+    if toon_mode:
+        return to_toon(payload)
     lines = [f"error: {message}"]
     if hint:
         lines.append(f"help: {hint}")
     return "\n".join(lines) + "\n"
+
+
+_EMPTY_REASON_TEXT: dict[str, str] = {
+    "no_recorded_dependents": "no recorded artifacts or tests depend on this scope",
+    "missing_evidence": "evidence incomplete (see UNKNOWN COVERAGE; do not assume verified_clean)",
+    "target_retired": "target path is no longer live (history remains queryable via pf log / pf show)",
+}
+
+
+def _format_empty_reason_text(empty_reason: str | None) -> str | None:
+    if not empty_reason:
+        return None
+    return _EMPTY_REASON_TEXT.get(empty_reason, empty_reason)
+
+
+def _format_evidence_inputs_preview(inputs: Sequence[Mapping[str, Any]] | None, *, limit: int = 6) -> str:
+    if not inputs:
+        return "(0 inputs)"
+    handles = [format_display_handle(it.get("handle") or it.get("path")) for it in inputs]
+    if len(handles) <= limit:
+        return ", ".join(handles)
+    return ", ".join(handles[:limit]) + f" (+{len(handles) - limit} more)"
+
+
+def _format_evidence_drifts_preview(
+    direct_drifts: Sequence[Mapping[str, Any]] | None,
+    transitive_via: Sequence[str] | None,
+    *,
+    limit: int = 3,
+) -> str:
+    parts: list[str] = []
+    if direct_drifts:
+        for d in direct_drifts[:limit]:
+            in_p = format_display_path(d.get("input_path"))
+            if d.get("deleted"):
+                parts.append(f"{in_p} (deleted)")
+            else:
+                parts.append(in_p)
+        if len(direct_drifts) > limit:
+            parts.append(f"+{len(direct_drifts) - limit} more")
+    if transitive_via:
+        parts.append("via " + ", ".join(format_display_path(p) for p in transitive_via[:limit]))
+    return "; ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +1332,7 @@ def format_status_text(
     show_all: bool = False,
     shared_patterns: Sequence[str] = (),
     pending_shared_change: bool = False,
+    visible: list | None = None,
 ) -> str:
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
     tier_a_stale, tier_b_stale = _split_stale_artifacts_by_tier(report.staleness.stale_artifacts)
@@ -373,12 +1347,21 @@ def format_status_text(
         if tier_b_tests
         else str(len(tier_a_tests))
     )
+    cov_status = getattr(report.staleness, "effective_coverage_status", None)
+    ver_a = int(getattr(report.staleness, "verified_artifact_count", 0) or 0)
+    ver_t = int(getattr(report.staleness, "verified_test_count", 0) or 0)
+    unknown_cov = tuple(getattr(report.staleness, "unknown_coverage", ()) or ())
+    cov_part = (
+        f" | coverage: {cov_status} | verified: {ver_a}a/{ver_t}t | unknown: {len(unknown_cov)}"
+        if cov_status
+        else ""
+    )
     behind = f" (behind by {report.trunk_head - report.basis})" if report.behind_trunk else ""
     lines: list[str] = [
         f"session: {report.session_id} | basis: #{report.basis} | head: #{report.trunk_head}{behind}",
         (
             f"drafts: {len(visible_drafts)} | stale_artifacts: {stale_art_summary} "
-            f"| stale_tests: {stale_test_summary} | scope: local workspace"
+            f"| stale_tests: {stale_test_summary}{cov_part} | scope: local workspace"
         ),
     ]
     eff_shared = tuple(shared_patterns) if shared_patterns else tuple(getattr(report, "shared_patterns", ()) or ())
@@ -406,18 +1389,30 @@ def format_status_text(
             )
         _append_section_lines(lines, "CONFLICTS", conf_items)
 
-    # 2. STALE ARTIFACTS (Tier A default max 5 + Tier B collapsed summary; lossless on --all).
-    _append_tiered_stale_section(
-        lines,
-        "STALE ARTIFACTS",
-        tier_a_stale,
-        tier_b_stale,
+    # Pre-compute the 5 explicit risk sections under the frozen 1,200-char budget (lossless on `--all`).
+    ambig_artifacts = tuple(getattr(report.staleness, "ambiguous_artifacts", ()) or ())
+    failed_tests = tuple(getattr(report.staleness, "failed_tests", ()) or ())
+    risk_sections = _render_explicit_risk_sections(
+        tier_a_stale_art=tier_a_stale,
+        tier_b_stale_art=tier_b_stale,
+        ambig_artifacts=ambig_artifacts,
+        tier_a_stale_tests=tier_a_tests,
+        tier_b_stale_tests=tier_b_tests,
+        failed_tests=failed_tests,
+        unknown_cov=unknown_cov,
         show_all=show_all,
-        limit=DEFAULT_STATUS_STALE_ARTIFACTS_LIMIT,
-        zero_tier_a_msg="unpublished local outside trunk dirs (pf status --all)",
-        tier_b_footer_noun="stale artifact(s)",
-        emit_when_empty=True,
+        expand_cmd="pf status --all",
+        emit_empty_stale_artifacts=True,
     )
+    if visible is not None:
+        visible.extend(visible_stale_rows(tier_a_stale, tier_a_tests, risk_sections, show_all=show_all))
+
+
+    # 2. STALE ARTIFACTS (Tier A default max 5 + Tier B collapsed summary; lossless on --all).
+    lines.extend(risk_sections["stale_artifacts"])
+
+    # 2b. AMBIGUOUS ARTIFACTS (multiple visible producers with distinct causal inputs).
+    lines.extend(risk_sections["ambiguous_artifacts"])
 
     # 3. PEER UPDATES (default max 5; collapse non-overlapping unsynced peer files).
     peer_updates = tuple(getattr(report, "peer_updates", ()) or ())
@@ -448,7 +1443,9 @@ def format_status_text(
             syms = item.get("symbols") or []
             sym_part = f" ({', '.join(syms[:4])})" if syms else ""
             disp_path = format_display_path(item.get("path"), max_len=path_limit)
-            return f"{item.get('author_label')} {item.get('action')} {disp_path}{sym_part} [unpublished]"
+            ck = item.get("collision_kind")
+            tag = f"[{ck}; unpublished]" if ck else "[unpublished]"
+            return f"{item.get('author_label')} {item.get('action')} {disp_path}{sym_part} {tag}"
 
         tier_a = [item for item in in_flight if item.get("tier", "A") != "B"]
         tier_b = [item for item in in_flight if item.get("tier", "A") == "B"]
@@ -519,17 +1516,13 @@ def format_status_text(
         lines.append("DRAFTS: none")
 
     # 6. STALE TESTS (Tier A default max 10 + Tier B collapsed summary; lossless on --all).
-    _append_tiered_stale_section(
-        lines,
-        "STALE TESTS",
-        tier_a_tests,
-        tier_b_tests,
-        show_all=show_all,
-        limit=DEFAULT_STATUS_STALE_TESTS_LIMIT,
-        zero_tier_a_msg="unpublished local stale test(s) outside trunk dirs (pf status --all)",
-        tier_b_footer_noun="stale test(s)",
-        emit_when_empty=False,
-    )
+    lines.extend(risk_sections["stale_tests"])
+
+    # 6b. FAILED TESTS (explicit non-drifted in-tree FAIL/ERROR; never masked by foreign passes).
+    lines.extend(risk_sections["failed_tests"])
+
+    # 6c. UNKNOWN COVERAGE (explicit evidence gaps; never silently treated as verified_clean).
+    lines.extend(risk_sections["unknown_coverage"])
 
     # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
     raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
@@ -581,70 +1574,174 @@ def format_status_text(
     return "\n".join(lines) + "\n"
 
 
-def format_impact_text(report: ImpactReport) -> str:
+def format_impact_text(report: ImpactReport, *, show_all: bool = False, visible: list | None = None) -> str:
     lines: list[str] = []
-    targets_label = ", ".join(report.target_paths) if report.target_paths else "(workspace)"
+    if report.target_paths:
+        if show_all:
+            targets_label = ", ".join(report.target_paths)
+        else:
+            disp_targets = [
+                format_display_path(
+                    p,
+                    max_len=_effective_path_limit(
+                        str(p),
+                        ascii_max=EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+                        cjk_max=EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+                    ),
+                )
+                for p in report.target_paths[:5]
+            ]
+            targets_label = ", ".join(disp_targets)
+            if len(report.target_paths) > 5:
+                targets_label += f" (+{len(report.target_paths) - 5} more)"
+    else:
+        targets_label = "(workspace)"
+    cov_status = getattr(report, "effective_coverage_status", None)
+    ver_a = int(getattr(report, "verified_artifact_count", len(report.fresh_artifacts)) or 0)
+    ver_t = int(getattr(report, "verified_test_count", 0) or 0)
+    unknown_cov = tuple(getattr(report, "unknown_coverage", ()) or ())
+    cov_part = (
+        f" | coverage: {cov_status} | verified: {ver_a}a/{ver_t}t | unknown: {len(unknown_cov)}"
+        if cov_status
+        else ""
+    )
     lines.append(
-        f"impact: {targets_label} | stale_artifacts: {len(report.stale_artifacts)} | stale_tests: {len(report.stale_tests)}"
+        f"impact: {targets_label}{cov_part} | stale_artifacts: {len(report.stale_artifacts)} | stale_tests: {len(report.stale_tests)}"
     )
     ordered_stale = sorted(report.stale_artifacts, key=_stale_artifact_sort_key)
-    _append_section_lines(
-        lines,
-        "STALE ARTIFACTS",
-        [a.format_compact() for a in ordered_stale],
+    ordered_stale_tests = sorted(report.stale_tests, key=_stale_test_sort_key)
+    ambig_artifacts = tuple(getattr(report, "ambiguous_artifacts", ()) or ())
+    failed_tests = tuple(getattr(report, "failed_tests", ()) or ())
+    risk_sections = _render_explicit_risk_sections(
+        tier_a_stale_art=ordered_stale,
+        tier_b_stale_art=(),
+        ambig_artifacts=ambig_artifacts,
+        tier_a_stale_tests=ordered_stale_tests,
+        tier_b_stale_tests=(),
+        failed_tests=failed_tests,
+        unknown_cov=unknown_cov,
+        show_all=show_all,
+        expand_cmd="pf impact --all",
+        emit_empty_stale_artifacts=True,
     )
-    if report.stale_tests:
-        ordered_stale_tests = sorted(report.stale_tests, key=_stale_test_sort_key)
-        _append_section_lines(
-            lines,
-            "STALE TESTS",
-            [t.format_compact() for t in ordered_stale_tests],
-        )
+    if visible is not None:
+        visible.extend(visible_stale_rows(ordered_stale, ordered_stale_tests, risk_sections, show_all=show_all))
+
+    lines.extend(risk_sections["stale_artifacts"])
+    lines.extend(risk_sections["ambiguous_artifacts"])
+    lines.extend(risk_sections["stale_tests"])
+    lines.extend(risk_sections["failed_tests"])
     if report.fresh_artifacts:
         _append_section_lines(
             lines,
             "FRESH ARTIFACTS",
-            [a.format_compact() for a in report.fresh_artifacts],
+            [
+                _format_fresh_artifact_line(
+                    a,
+                    show_all=show_all,
+                    max_path_len=None if show_all else EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+                    cjk_path_len=None if show_all else EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+                )
+                for a in report.fresh_artifacts
+            ],
+            limit=None if show_all else DEFAULT_IMPACT_FRESH_LIMIT,
+            overflow_cmd="pf impact --all",
         )
     if report.fresh_tests:
         _append_section_lines(
             lines,
             "FRESH TESTS",
-            [t.format_compact() for t in report.fresh_tests],
+            [
+                _format_fresh_test_line(
+                    t,
+                    show_all=show_all,
+                    max_path_len=None if show_all else EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+                    cjk_path_len=None if show_all else EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+                )
+                for t in report.fresh_tests
+            ],
+            limit=None if show_all else DEFAULT_IMPACT_FRESH_LIMIT,
+            overflow_cmd="pf impact --all",
         )
+    lines.extend(risk_sections["unknown_coverage"])
+    reason_txt = _format_empty_reason_text(getattr(report, "effective_empty_reason", None))
+    if reason_txt:
+        lines.append(f"reason: {reason_txt}")
     return "\n".join(lines) + "\n"
 
 
-def format_check_text(report: Any) -> str:
-    state = "fresh" if report.is_fresh else "stale"
-    scope = ", ".join(report.target_paths) if report.target_paths else "all"
+def format_check_text(report: Any, *, show_all: bool = False, visible: list | None = None) -> str:
+    failed_tests = tuple(getattr(report.staleness, "failed_tests", ()) or ())
+    state = "failed" if failed_tests else ("fresh" if report.is_fresh else "stale")
+    if report.target_paths:
+        if show_all:
+            scope = ", ".join(report.target_paths)
+        else:
+            disp_scope = [
+                format_display_path(
+                    p,
+                    max_len=_effective_path_limit(
+                        str(p),
+                        ascii_max=EXPLICIT_SUMMARY_MAX_PATH_CHARS,
+                        cjk_max=EXPLICIT_SUMMARY_CJK_MAX_PATH_CHARS,
+                    ),
+                )
+                for p in report.target_paths[:5]
+            ]
+            scope = ", ".join(disp_scope)
+            if len(report.target_paths) > 5:
+                scope += f" (+{len(report.target_paths) - 5} more)"
+    else:
+        scope = "all"
     visible_drafts = [d for d in report.drafts if not _is_bare_dir_draft(d)]
+    cov_status = getattr(report.staleness, "effective_coverage_status", None)
+    unknown_cov = tuple(getattr(report.staleness, "unknown_coverage", ()) or ())
+    cov_part = f" | coverage: {cov_status} | unknown: {len(unknown_cov)}" if cov_status else ""
     lines: list[str] = [
-        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_tests: {len(report.staleness.stale_tests)}",
+        f"check: {state} (scope={scope}) | drafts: {len(visible_drafts)} | stale_artifacts: {len(report.staleness.stale_artifacts)} | stale_tests: {len(report.staleness.stale_tests)}{cov_part}",
     ]
     ordered_stale = sorted(report.staleness.stale_artifacts, key=_stale_artifact_sort_key)
-    _append_section_lines(
-        lines,
-        "STALE ARTIFACTS",
-        [a.format_compact() for a in ordered_stale],
+    ordered_stale_tests = sorted(report.staleness.stale_tests, key=_stale_test_sort_key)
+    ambig_artifacts = tuple(getattr(report.staleness, "ambiguous_artifacts", ()) or ())
+    risk_sections = _render_explicit_risk_sections(
+        tier_a_stale_art=ordered_stale,
+        tier_b_stale_art=(),
+        ambig_artifacts=ambig_artifacts,
+        tier_a_stale_tests=ordered_stale_tests,
+        tier_b_stale_tests=(),
+        failed_tests=failed_tests,
+        unknown_cov=unknown_cov,
+        show_all=show_all,
+        expand_cmd="pf check --all",
+        emit_empty_stale_artifacts=True,
     )
-    if report.staleness.stale_tests:
-        ordered_stale_tests = sorted(report.staleness.stale_tests, key=_stale_test_sort_key)
-        _append_section_lines(
-            lines,
-            "STALE TESTS",
-            [t.format_compact() for t in ordered_stale_tests],
-        )
+    if visible is not None:
+        visible.extend(visible_stale_rows(ordered_stale, ordered_stale_tests, risk_sections, show_all=show_all))
+
+    lines.extend(risk_sections["stale_artifacts"])
+    lines.extend(risk_sections["ambiguous_artifacts"])
+    lines.extend(risk_sections["stale_tests"])
+    lines.extend(risk_sections["failed_tests"])
+    lines.extend(risk_sections["unknown_coverage"])
+    reason_txt = _format_empty_reason_text(getattr(report.staleness, "effective_empty_reason", None))
+    if reason_txt:
+        lines.append(f"reason: {reason_txt}")
     if report.recent_activities:
         act_items = [
             (
-                f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (in-flight)"
+                f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS) if not show_all else a.cmd} (in-flight)"
                 if getattr(a, "ended_ns", -1) is None
-                else f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS)} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
+                else f"{a.act_id}: {compact_text(a.cmd, DEFAULT_CMD_PREVIEW_CHARS) if not show_all else a.cmd} (exit={a.exit_code}, {a.duration_ms}ms, r={len(a.reads)}, w={len(a.writes)})"
             )
             for a in report.recent_activities
         ]
-        _append_section_lines(lines, "RECENT ACTIVITIES", act_items, limit=5, overflow_cmd="pf check --json")
+        _append_section_lines(
+            lines,
+            "RECENT ACTIVITIES",
+            act_items,
+            limit=None if show_all else 5,
+            overflow_cmd="pf check --all",
+        )
     enclosing_act_id = getattr(report, "enclosing_in_flight_act_id", None) or getattr(
         getattr(report, "staleness", None), "enclosing_in_flight_act_id", None
     )
@@ -788,34 +1885,19 @@ def _format_conflict_block(item: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _append_mutation_stale_artifacts(lines: list[str], stale_artifacts: Sequence[Any]) -> None:
-    tier_a, tier_b = _split_stale_artifacts_by_tier(stale_artifacts)
-    if not tier_a:
-        return
-    lines.append(f"STALE ARTIFACTS ({len(tier_a)}):")
-    for art in tier_a[:DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT]:
-        lines.append(f"  {art.format_compact()}")
-    if len(tier_a) > DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT:
-        lines.append(f"  ... (+{len(tier_a) - DEFAULT_MUTATION_STALE_ARTIFACTS_LIMIT} more; run `pf status`)")
-    if tier_b:
-        lines.append(
-            f"  +{len(tier_b)} unpublished local stale artifact(s) outside trunk dirs (pf status --all)"
-        )
-
-
-def _append_mutation_stale_tests(lines: list[str], stale_tests: Sequence[Any]) -> None:
-    tier_a, tier_b = _split_stale_tests_by_tier(stale_tests)
-    if not tier_a:
-        return
-    lines.append(f"STALE TESTS ({len(tier_a)}):")
-    for test in tier_a[:DEFAULT_MUTATION_STALE_TESTS_LIMIT]:
-        lines.append(f"  {test.format_compact()}")
-    if len(tier_a) > DEFAULT_MUTATION_STALE_TESTS_LIMIT:
-        lines.append(f"  ... (+{len(tier_a) - DEFAULT_MUTATION_STALE_TESTS_LIMIT} more; run `pf status`)")
-    if tier_b:
-        lines.append(
-            f"  +{len(tier_b)} unpublished local stale test(s) outside trunk dirs (pf status --all)"
-        )
+def _append_mutation_stale_blocks(
+    lines: list[str],
+    stale_artifacts: Sequence[Any],
+    stale_tests: Sequence[Any],
+    *,
+    max_chars: int = AUTO_REMINDER_MAX_CHARS,
+) -> None:
+    block_lines, _, _ = render_mutation_stale_blocks(
+        stale_artifacts,
+        stale_tests,
+        max_chars=max_chars,
+    )
+    lines.extend(block_lines)
 
 
 def format_publish_text(
@@ -823,6 +1905,7 @@ def format_publish_text(
     *,
     stale_artifacts: Sequence[Any] = (),
     stale_tests: Sequence[Any] = (),
+    auto_budget_chars: int = AUTO_REMINDER_MAX_CHARS,
 ) -> str:
     if result.state == "no_changes":
         return f"publish: 0 draft changes to publish (head #{result.head}, no-op)\n"
@@ -851,7 +1934,7 @@ def format_publish_text(
             delta_parts.append(c.changed_lines)
         if c.symbols:
             delta_parts.append(" ".join(c.symbols[:4]))
-        change_items.append(f"{c.handle} [{', '.join(delta_parts)}]")
+        change_items.append(f"{format_display_handle(c.handle)} [{', '.join(delta_parts)}]")
     _append_section_lines(lines, "CHANGES", change_items)
     if result.merged:
         _append_section_lines(
@@ -865,8 +1948,7 @@ def format_publish_text(
             "PULLED",
             [f"{p['version']} [{p['peer']}, {p['action']}]" for p in result.pulled],
         )
-    _append_mutation_stale_artifacts(lines, stale_artifacts)
-    _append_mutation_stale_tests(lines, stale_tests)
+    _append_mutation_stale_blocks(lines, stale_artifacts, stale_tests, max_chars=auto_budget_chars)
     return "\n".join(lines) + "\n"
 
 
@@ -882,6 +1964,7 @@ def format_sync_text(
     *,
     stale_artifacts: Sequence[Any] = (),
     stale_tests: Sequence[Any] = (),
+    auto_budget_chars: int = AUTO_REMINDER_MAX_CHARS,
 ) -> str:
     if result.state == "conflict":
         lines = [
@@ -921,8 +2004,7 @@ def format_sync_text(
             "AUTO-MERGED",
             [f"{m['path']} -> {m['merged']} (draft {m['draft']} + public {m['public']})" for m in result.merged],
         )
-    _append_mutation_stale_artifacts(lines, stale_artifacts)
-    _append_mutation_stale_tests(lines, stale_tests)
+    _append_mutation_stale_blocks(lines, stale_artifacts, stale_tests, max_chars=auto_budget_chars)
     return "\n".join(lines) + "\n"
 
 
@@ -1125,6 +2207,15 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
     )
     if act.get("read_evidence") == "legacy_open":
         lines.append("read_evidence: legacy_open (recorded before read-syscall tracing; opens counted as reads)")
+    comp = act.get("input_completeness")
+    ws_scope = act.get("workspace_scope")
+    if comp or (ws_scope and ws_scope != "in_tree"):
+        meta_parts: list[str] = []
+        if comp:
+            meta_parts.append(f"input_completeness={comp}")
+        if ws_scope and ws_scope != "in_tree":
+            meta_parts.append(f"workspace_scope={ws_scope}")
+        lines.append("evidence: " + ", ".join(meta_parts))
     observed = act.get("read_observations") or ()
     if observed:
         _append_section_lines(
@@ -1137,6 +2228,55 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
     _append_section_lines(
         lines, "WRITES", [w["handle"] for w in writes], limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand
     )
+    evidence = data.get("evidence") or {}
+    art_evals = evidence.get("artifact_evaluations") or ()
+    if art_evals:
+        art_lines: list[str] = []
+        for ae in art_evals:
+            in_str = _format_evidence_inputs_preview(ae.get("causal_inputs"))
+            parts = [f"inputs: {in_str}", f"why: {ae.get('selection_reason')}"]
+            if ae.get("primary_act_id"):
+                parts.append(f"primary: {ae['primary_act_id']}")
+            drifts_str = _format_evidence_drifts_preview(ae.get("direct_drifts"), ae.get("transitive_via"))
+            if drifts_str:
+                parts.append(f"drifted: {drifts_str}")
+            art_lines.append(
+                f"{format_display_handle(ae.get('artifact_handle'))} "
+                f"[{ae.get('evidence_role')}, coverage={ae.get('coverage_status')}] ({'; '.join(parts)})"
+            )
+        _append_section_lines(lines, "ARTIFACT LINEAGE", art_lines, limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand)
+    test_evals = evidence.get("test_evaluations") or ()
+    if test_evals:
+        test_lines: list[str] = []
+        for te in test_evals:
+            in_str = _format_evidence_inputs_preview(te.get("causal_inputs"))
+            parts = [f"inputs: {in_str}", f"why: {te.get('selection_reason')}"]
+            if te.get("retained_over"):
+                ret_str = ", ".join(f"{r['act_id']} ({r['reason']})" for r in te["retained_over"][:3])
+                parts.append(f"retained over: {ret_str}")
+            if te.get("governed_by"):
+                parts.append(f"governed_by: {te['governed_by']}")
+            if te.get("superseded_by"):
+                parts.append(f"superseded_by: {te['superseded_by']}")
+            drifts_str = _format_evidence_drifts_preview(te.get("direct_drifts"), te.get("transitive_via"))
+            if drifts_str:
+                parts.append(f"drifted: {drifts_str}")
+            test_lines.append(
+                f"{te.get('nodeid')} [{te.get('status')}, {te.get('evidence_role')}, "
+                f"coverage={te.get('coverage_status')}] ({'; '.join(parts)})"
+            )
+        _append_section_lines(lines, "TEST RESULTS", test_lines, limit=DEFAULT_ACTIVITY_EDGES_LIMIT, overflow_cmd=expand)
+    elif act.get("test_result"):
+        tr = act["test_result"]
+        cases = tr.get("cases") or ()
+        if cases:
+            _append_section_lines(
+                lines,
+                "TEST RESULTS",
+                [f"{c.get('nodeid')} [{c.get('status')}]" for c in cases],
+                limit=DEFAULT_ACTIVITY_EDGES_LIMIT,
+                overflow_cmd=expand,
+            )
     if data.get("stdout", "").strip():
         lines.append("STDOUT:")
         lines.append(data["stdout"].rstrip("\n"))
@@ -1196,6 +2336,70 @@ def format_show_version_text(data: dict[str, Any]) -> str:
     if data.get("merge_parents"):
         mp = ", ".join(f"{p['role']}:{p['handle']}({p['author_label']})" for p in data["merge_parents"])
         lines.append(f"merge_parents: {mp}")
+    prod_cands = data.get("producer_candidates") or ()
+    art_ev = data.get("artifact_evidence")
+    if prod_cands and data.get("producer_ambiguous"):
+        lines.append(f"PRODUCER CANDIDATES (ambiguous, {len(prod_cands)}):")
+        for cand in prod_cands:
+            lines.append(f"  {cand.get('compact') or cand.get('act_id')}")
+    elif isinstance(art_ev, dict):
+        in_str = _format_evidence_inputs_preview(art_ev.get("causal_inputs"))
+        parts = [f"inputs: {in_str}", f"why: {art_ev.get('selection_reason')}"]
+        drifts_str = _format_evidence_drifts_preview(art_ev.get("direct_drifts"), art_ev.get("transitive_via"))
+        if drifts_str:
+            parts.append(f"drifted: {drifts_str}")
+        lines.append(
+            f"PRODUCER: {art_ev.get('primary_act_id')} [coverage={art_ev.get('coverage_status')}] ({'; '.join(parts)})"
+        )
+    defined_tests = data.get("defined_tests") or ()
+    if defined_tests:
+        dt_lines: list[str] = []
+        for dt in defined_tests:
+            in_str = _format_evidence_inputs_preview(dt.get("causal_inputs"))
+            parts = [f"inputs: {in_str}", f"why: {dt.get('selection_reason')}"]
+            if dt.get("retained_over"):
+                ret_str = ", ".join(f"{r['act_id']} ({r['reason']})" for r in dt["retained_over"][:3])
+                parts.append(f"retained over: {ret_str}")
+            drifts_str = _format_evidence_drifts_preview(dt.get("direct_drifts"), dt.get("transitive_via"))
+            if drifts_str:
+                parts.append(f"drifted: {drifts_str}")
+            dt_lines.append(
+                f"{dt.get('nodeid')} [{dt.get('status')}, {dt.get('act_id')}, "
+                f"coverage={dt.get('coverage_status')}] ({'; '.join(parts)})"
+            )
+        _append_section_lines(
+            lines,
+            "DEFINED TESTS",
+            dt_lines,
+            limit=DEFAULT_ACTIVITY_EDGES_LIMIT,
+            overflow_cmd=f"pf show {data['handle']} --json",
+        )
+    imp_sum = data.get("impact_summary")
+    if isinstance(imp_sum, dict):
+        dep_items: list[str] = []
+        for item in imp_sum.get("stale_artifacts") or ():
+            dep_items.append(f"stale artifact: {item.get('compact') or item.get('handle')}")
+        for item in imp_sum.get("ambiguous_artifacts") or ():
+            dep_items.append(f"ambiguous artifact: {item.get('compact') or item.get('handle')}")
+        for item in imp_sum.get("stale_tests") or ():
+            dep_items.append(f"stale test: {item.get('compact') or item.get('nodeid')}")
+        for item in imp_sum.get("failed_tests") or ():
+            dep_items.append(f"failed test: {item.get('compact') or item.get('nodeid')}")
+        for item in imp_sum.get("fresh_artifacts") or ():
+            dep_items.append(f"fresh artifact: {item.get('compact') or item.get('handle')}")
+        for item in imp_sum.get("fresh_tests") or ():
+            if item.get("status") not in ("fail", "error"):
+                dep_items.append(f"fresh test: {item.get('compact') or item.get('nodeid')}")
+        for item in imp_sum.get("unknown_coverage") or ():
+            dep_items.append(f"unknown: {item.get('compact') or item.get('target_id')}")
+        if dep_items:
+            _append_section_lines(
+                lines,
+                f"DEPENDENTS (coverage={imp_sum.get('coverage_status')})",
+                dep_items,
+                limit=5,
+                overflow_cmd=f"pf impact {data['path']}",
+            )
     for n in data.get("notes") or ():
         lines.append(f'note [{n["session"]}]: "{n["note"]}"')
     if data.get("content"):
@@ -1233,3 +2437,64 @@ def format_diff_versions_text(data: dict[str, Any], *, stat_only: bool = False) 
     if stat_only or not data.get("diff"):
         return header + "\n"
     return f"{header}\n{data['diff'].rstrip()}\n"
+
+
+# ---------------------------------------------------------------------------
+# Offline measurement of rendered mutation sections. Not used for delivery or editing.
+# ---------------------------------------------------------------------------
+
+_MUTATION_HEADER_RE = re.compile(r"^(?:synced: |published: #)")
+_EXPLICIT_HEADER_RE = re.compile(r"^(?:session: |check: |impact: )")
+_STALE_SECTION_RE = re.compile(r"^(STALE ARTIFACTS|STALE TESTS)(?: \(\d+\))?:(.*)$")
+_TOOL_TRUNCATION_MARKER_RE = re.compile(r"^\.\.\. \[truncated \d+ chars; total \d+ chars\] \.\.\.$")
+
+
+def _extract_stale_section_items(lines: Sequence[str], start_idx: int) -> tuple[str, list[str], int]:
+    """Return `(section_kind, item_lines, end_idx)` for a `STALE ARTIFACTS`/`STALE TESTS` block."""
+    match = _STALE_SECTION_RE.match(lines[start_idx])
+    assert match is not None
+    kind = match.group(1)
+    inline = match.group(2).strip()
+    items: list[str] = []
+    if inline and inline != "none" and not inline.startswith("+"):
+        items.append(inline)
+    end_idx = start_idx + 1
+    while end_idx < len(lines) and lines[end_idx].startswith("  "):
+        stripped = lines[end_idx].strip()
+        if (
+            stripped
+            and not stripped.startswith("... (+")
+            and not stripped.startswith("(+")
+            and not stripped.startswith("+")
+            and not stripped.startswith("hint:")
+        ):
+            items.append(stripped)
+        end_idx += 1
+    return kind, items, end_idx
+
+
+def extract_mutation_auto_stale_blocks(output: str) -> list[tuple[int, int, str, list[str]]]:
+    """Locate `(start_line_idx, end_line_idx, kind, block_lines)` for mutation auto-stale blocks in `output`."""
+    if not output or ("STALE TESTS" not in output and "STALE ARTIFACTS" not in output):
+        return []
+    lines = output.splitlines()
+    blocks: list[tuple[int, int, str, list[str]]] = []
+    in_mutation = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _TOOL_TRUNCATION_MARKER_RE.match(line) or _EXPLICIT_HEADER_RE.match(line) or line.startswith("local: basis #"):
+            in_mutation = False
+            i += 1
+            continue
+        if _MUTATION_HEADER_RE.match(line):
+            in_mutation = True
+            i += 1
+            continue
+        if in_mutation and _STALE_SECTION_RE.match(line):
+            kind, _, end_idx = _extract_stale_section_items(lines, i)
+            blocks.append((i, end_idx, kind, lines[i:end_idx]))
+            i = end_idx
+            continue
+        i += 1
+    return blocks

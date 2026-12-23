@@ -20,8 +20,8 @@
 #include <unistd.h>
 
 #define PF_RUN_USAGE_HELP \
-    "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json] [--] <cmd...>\n" \
-    "flags: --check, --at-base, --at PUB (N or pub:N), --cwd DIR, --timeout SEC, --json, --help"
+    "usage: pf run [--check | --at-base | --at PUB] [--cwd DIR] [--timeout SEC] [--json | --toon] [--] <cmd...>\n" \
+    "flags: --check, --at-base, --at PUB (N or pub:N), --cwd DIR, --timeout SEC, --json, --toon, --help"
 
 #define PF_PASSTHROUGH_KILL_GRACE_MS 1000
 
@@ -79,6 +79,7 @@ static bool has_json_flag_before_dd(int argc, char *const *argv) {
 
 typedef struct {
     bool global_json;
+    bool global_toon;
     const char *global_cwd;
     int subcmd_idx;
     bool is_run;
@@ -102,6 +103,9 @@ static void parse_global_prefix(int argc, char *const *argv, pf_global_parse_t *
         }
         if (strcmp(tok, "--json") == 0) {
             out->global_json = true;
+            i += 1;
+        } else if (strcmp(tok, "--toon") == 0) {
+            out->global_toon = true;
             i += 1;
         } else if (strcmp(tok, "--cwd") == 0) {
             if (i + 1 >= argc) {
@@ -547,6 +551,7 @@ static int run_local_passthrough(int run_argc, char **run_argv,
                                  const pf_global_parse_t *gp,
                                  const char *cur_cwd) {
     bool json_mode = gp->global_json;
+    bool toon_mode = gp->global_toon;
     const char *cwd_opt = gp->global_cwd;
     bool has_timeout = false;
     double timeout_sec = 0.0;
@@ -564,6 +569,9 @@ static int run_local_passthrough(int run_argc, char **run_argv,
         }
         if (strcmp(tok, "--json") == 0) {
             json_mode = true;
+            j += 1;
+        } else if (strcmp(tok, "--toon") == 0) {
+            toon_mode = true;
             j += 1;
         } else if (strcmp(tok, "--check") == 0) {
             is_check = true;
@@ -623,10 +631,22 @@ static int run_local_passthrough(int run_argc, char **run_argv,
         return 2;
     }
 
+    if (json_mode && toon_mode) {
+        emit_axi_usage_error("cannot combine --json and --toon", true);
+        return 2;
+    }
+
     if (json_mode) {
         emit_axi_error("`pf run --json` is not supported inside an already-traced shell",
                        "run the command directly without `pf run`",
                        true);
+        return 2;
+    }
+
+    if (toon_mode) {
+        emit_axi_error("`pf run --toon` is not supported inside an already-traced shell",
+                       "run the command directly without `pf run`",
+                       false);
         return 2;
     }
 

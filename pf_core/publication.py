@@ -1550,8 +1550,8 @@ def publish(
                         (sid, path, vid),
                     )
                     store.db.execute(
-                        "UPDATE changes SET base=? WHERE session=? AND path=?",
-                        (vid, sid, path),
+                        "UPDATE changes SET base=?, draft_cycle_id=CAST(version AS TEXT) || ':pub' || ? WHERE session=? AND path=?",
+                        (vid, str(pub_id), sid, path),
                     )
                     if path != "/" and not (stat.S_ISDIR(cur_mode) and prev_mode != 0):
                         published_entries.append(

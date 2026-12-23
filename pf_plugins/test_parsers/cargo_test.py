@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
+from pf_core.contracts import DefinitionResolution
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
     TestCaseOutcome,
@@ -21,9 +23,11 @@ if TYPE_CHECKING:
 
 from ._cmd_utils import (
     fold_test_cases,
+    is_foreign_workspace_scope,
     make_case,
     normalize_case_file_path,
     parse_duration_ms,
+    parse_workspace_root,
     split_command_segments,
     strip_ansi,
 )
@@ -84,6 +88,108 @@ _TEST_RESULT_RE = re.compile(
     r"(?:;\s+finished\s+in\s+(?P<num>\d+(?:\.\d+)?)(?P<unit>ms|s))?"
 )
 _STDOUT_HDR_RE = re.compile(r"^----\s+(?P<name>.+?)\s+stdout\s+----\s*$")
+_RUST_FN_RE = re.compile(r"\bfn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+def _strip_rust_comments_and_strings(text: str) -> str:
+    """Strip Rust `//`, nested `/* ... */`, and string literals while keeping code tokens."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and text[i] == "/" and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif i + 1 < n and text[i] == "*" and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _resolve_cargo_submodule_file(
+    crate_root: str,
+    raw_name: str,
+    observed_rs: set[str],
+    read_observed_file: Callable[[str], str | None] | None,
+    fn_cache: dict[str, frozenset[str]],
+) -> tuple[str | None, str]:
+    """Refine Rust unittest `mod_a::tests::test_x` to a unique observed submodule `.rs` file if possible."""
+    if read_observed_file is None or "::" not in raw_name:
+        return crate_root, str(DefinitionResolution.FRAMEWORK_DIRECT)
+
+    parts = [p for p in raw_name.split("::") if p]
+    if len(parts) < 2:
+        return crate_root, str(DefinitionResolution.FRAMEWORK_DIRECT)
+    fn_name = parts[-1]
+    mod_parts = parts[:-1]
+    base_dir = PurePosixPath(crate_root).parent
+    base_prefix = "" if str(base_dir) == "." else base_dir.as_posix()
+
+    candidates: list[str] = []
+    for end in range(len(mod_parts), 0, -1):
+        sub = "/".join(mod_parts[:end])
+        for rel_cand in (
+            posixpath.join(base_prefix, f"{sub}.rs") if base_prefix else f"{sub}.rs",
+            posixpath.join(base_prefix, sub, "mod.rs") if base_prefix else f"{sub}/mod.rs",
+        ):
+            if rel_cand in observed_rs and rel_cand != crate_root and rel_cand not in candidates:
+                candidates.append(rel_cand)
+
+    if not candidates:
+        return crate_root, str(DefinitionResolution.FRAMEWORK_DIRECT)
+
+    def _funcs_in(path: str) -> frozenset[str]:
+        if path in fn_cache:
+            return fn_cache[path]
+        text = read_observed_file(path)
+        if not text:
+            fn_cache[path] = frozenset()
+            return frozenset()
+        stripped = _strip_rust_comments_and_strings(text)
+        funcs = frozenset(m.group("name") for m in _RUST_FN_RE.finditer(stripped))
+        fn_cache[path] = funcs
+        return funcs
+
+    matched_sub = [cand for cand in candidates if fn_name in _funcs_in(cand)]
+    in_root = crate_root in observed_rs and fn_name in _funcs_in(crate_root)
+    if len(matched_sub) == 1 and not in_root:
+        return matched_sub[0], str(DefinitionResolution.UNIQUE_BUILD_RESOLVED)
+    if len(matched_sub) > 1 or (len(matched_sub) == 1 and in_root):
+        return None, str(DefinitionResolution.UNKNOWN)
+    return crate_root, str(DefinitionResolution.FRAMEWORK_DIRECT)
 
 
 def _has_cargo_test_filter(args: Sequence[str]) -> bool:
@@ -237,6 +343,12 @@ class CargoTestParserPlugin(BaseTestParserPlugin):
         text = strip_ansi(raw_combined if isinstance(raw_combined, str) and raw_combined else ctx.combined_output)
         lines = text.splitlines()
         failure_msgs = _extract_cargo_failure_messages(lines)
+        ws_root = parse_workspace_root(ctx.extra)
+        is_foreign = is_foreign_workspace_scope(ctx.extra)
+        raw_reader = ctx.extra.get("read_observed_file") if ctx.extra else None
+        read_observed_file = raw_reader if (callable(raw_reader) and not is_foreign) else None
+        observed_rs = {p for p in (*ctx.read_paths, *ctx.write_paths) if p.endswith(".rs")}
+        rust_fn_cache: dict[str, frozenset[str]] = {}
 
         cases: list[TestCaseOutcome] = []
         current_src: str | None = None
@@ -250,7 +362,11 @@ class CargoTestParserPlugin(BaseTestParserPlugin):
 
             m_run = _RUNNING_RE.match(raw)
             if m_run:
-                current_src = normalize_case_file_path(m_run.group("src"), cwd=ctx.cwd)
+                current_src = (
+                    None
+                    if is_foreign
+                    else normalize_case_file_path(m_run.group("src"), cwd=ctx.cwd, workspace_root=ws_root)
+                )
                 current_src_cases = 0
                 in_doctests = False
                 continue
@@ -287,6 +403,7 @@ class CargoTestParserPlugin(BaseTestParserPlugin):
                             file_complete=bool(run_complete and filtered == 0),
                             scope="file",
                             suite_key=current_src,
+                            definition_resolution=str(DefinitionResolution.FRAMEWORK_DIRECT),
                         )
                     )
                 continue
@@ -312,12 +429,34 @@ class CargoTestParserPlugin(BaseTestParserPlugin):
             )
 
             fp = current_src
+            def_res = (
+                str(DefinitionResolution.FRAMEWORK_DIRECT)
+                if fp is not None
+                else str(DefinitionResolution.UNKNOWN)
+            )
             if in_doctests and " - " in raw_name:
                 doc_file = raw_name.split(" - ", 1)[0].strip()
-                fp = normalize_case_file_path(doc_file, cwd=ctx.cwd) or fp
+                doc_fp = (
+                    None
+                    if is_foreign
+                    else normalize_case_file_path(doc_file, cwd=ctx.cwd, workspace_root=ws_root)
+                )
+                fp = doc_fp or fp
+                def_res = (
+                    str(DefinitionResolution.FRAMEWORK_DIRECT)
+                    if fp is not None
+                    else str(DefinitionResolution.UNKNOWN)
+                )
                 nodeid = raw_name
             elif current_src:
                 nodeid = f"{current_src}::{raw_name}"
+                fp, def_res = _resolve_cargo_submodule_file(
+                    current_src,
+                    raw_name,
+                    observed_rs,
+                    read_observed_file,
+                    rust_fn_cache,
+                )
             else:
                 nodeid = raw_name
 
@@ -335,6 +474,7 @@ class CargoTestParserPlugin(BaseTestParserPlugin):
                     file_complete=bool(run_complete and fp),
                     scope="case",
                     suite_key=current_src or fp,
+                    definition_resolution=def_res,
                 )
             )
             current_src_cases += 1

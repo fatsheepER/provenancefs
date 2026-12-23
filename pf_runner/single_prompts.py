@@ -108,9 +108,13 @@ def build_single_agent_persistent_context(
     )
 
 
-def build_single_agent_workspace_prompt(arm: Arm | str) -> str:
+def build_single_agent_workspace_prompt(
+    arm: Arm | str,
+    *,
+    checkpoint_features: Features | None = None,
+) -> str:
     """Build the symmetric N=1 Level 1 English workspace tool reference for Git or PF."""
-    return build_level1_workspace_reference(arm, workers_count=1)
+    return build_level1_workspace_reference(arm, workers_count=1, checkpoint_features=checkpoint_features)
 
 
 def build_single_agent_system_prompt(
@@ -122,10 +126,15 @@ def build_single_agent_system_prompt(
     )
 
 
-def build_post_fork_system_prompt(arm: Arm | str, *, base_system: str = SYSTEM) -> str:
+def build_post_fork_system_prompt(
+    arm: Arm | str,
+    *,
+    base_system: str = SYSTEM,
+    checkpoint_features: Features | None = None,
+) -> str:
     """Build a symmetric single-agent post-fork system prompt reusing the Level 1 N=1 tool reference."""
     resolved_arm = coerce_arm(arm)
-    ws_section = build_single_agent_workspace_prompt(resolved_arm)
+    ws_section = build_single_agent_workspace_prompt(resolved_arm, checkpoint_features=checkpoint_features)
     if resolved_arm == Arm.PF:
         fork_sentence = (
             "- Prior workspace history and command lineage were recorded in the background and can be "

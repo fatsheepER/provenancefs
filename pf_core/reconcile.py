@@ -843,14 +843,14 @@ class Reconciliation:
         write_ts_select = "w.write_done_ns" if "write_done_ns" in write_cols else "NULL AS write_done_ns"
         exact_select = "w.exact_causal" if "exact_causal" in write_cols else "NULL AS exact_causal"
         group_select = "w.input_group" if "input_group" in write_cols else "NULL AS input_group"
-        evidence_select = (
-            "a.read_evidence" if "read_evidence" in self._table_columns("activities") else "NULL AS read_evidence"
-        )
+        act_cols = self._table_columns("activities")
+        evidence_select = "a.read_evidence" if "read_evidence" in act_cols else "NULL AS read_evidence"
+        comp_select = "a.input_completeness" if "input_completeness" in act_cols else "NULL AS input_completeness"
         act_row = self.db.execute(
             f"""
             SELECT a.act_id, a.session_id, a.cmd, a.cwd, a.exit_code, a.duration_ms,
                    a.started_ns, a.ended_ns, {write_ts_select}, {exact_select}, {group_select},
-                   {evidence_select}
+                   {evidence_select}, {comp_select}
             FROM pf_activity_writes w
             JOIN activities a ON a.act_id = w.act_id
             WHERE w.path = ? AND w.version = ?
@@ -863,14 +863,23 @@ class Reconciliation:
         exact_causal: bool | None = None
         input_group: str | None = None
         read_evidence: str | None = None
+        input_completeness: str | None = None
         if act_row is not None:
+            has_any_read = (
+                self.db.execute(
+                    "SELECT 1 FROM pf_activity_reads WHERE act_id = ? LIMIT 1", (str(act_row["act_id"]),)
+                ).fetchone()
+                is not None
+            )
             if act_row["read_evidence"] is not None:
                 read_evidence = str(act_row["read_evidence"])
-            elif self.db.execute(
-                "SELECT 1 FROM pf_activity_reads WHERE act_id = ? LIMIT 1", (str(act_row["act_id"]),)
-            ).fetchone() is not None:
+            elif has_any_read:
                 # NULL with recorded reads predates TB4-R3-7.7 (legacy open-implies-read semantics).
                 read_evidence = str(ReadEvidence.LEGACY_OPEN)
+            if act_row["input_completeness"] is not None:
+                input_completeness = str(act_row["input_completeness"])
+            elif not has_any_read:
+                input_completeness = "unobserved"
             if act_row["write_done_ns"] is not None:
                 write_done_ns = int(act_row["write_done_ns"])
             if act_row["exact_causal"] is not None:
@@ -912,6 +921,7 @@ class Reconciliation:
         # Objective evidence-quality facts: how read edges were established and whether the
         # producer's input set is complete (`exact_causal=0` keeps known inputs only).
         freshness["read_evidence"] = read_evidence
+        freshness["input_completeness"] = input_completeness
         freshness["complete"] = exact_causal
         return {
             "version": version.handle,
@@ -1121,10 +1131,10 @@ class Reconciliation:
         else:
             self.db.execute(
                 """
-                INSERT INTO changes(session, path, version, base) VALUES(?, ?, ?, ?)
+                INSERT INTO changes(session, path, version, base, draft_cycle_id) VALUES(?, ?, ?, ?, ?)
                 ON CONFLICT(session, path) DO UPDATE SET version=excluded.version, base=excluded.base
                 """,
-                (self.session, path, desired.id, peer.id),
+                (self.session, path, desired.id, peer.id, f"{desired.id}:sync{self.head}"),
             )
 
     def _conflict_advice(self, path: str, kind: str) -> str:

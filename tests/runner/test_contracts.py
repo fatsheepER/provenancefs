@@ -28,6 +28,7 @@ from pf_runner.contracts import (
     SummaryMetrics,
     WorkerStateSnapshot,
     WorkerStatus,
+    container_prefix_for_run_id,
     is_standard_run_id,
 )
 
@@ -55,6 +56,14 @@ def test_standard_run_id_helper() -> None:
     assert "tb4-r1-" in SYSTEMD_UNIT_PREFIXES
     assert "tb4-r2-" in SYSTEMD_UNIT_PREFIXES
     assert "tb4-r3-" in SYSTEMD_UNIT_PREFIXES
+
+
+@pytest.mark.parametrize("arm", ["Git", "PF"])
+def test_r4_runtime_prefix_is_registered(arm: str) -> None:
+    run_id = f"TB4-R4-6.2-example-n3-{arm}-001"
+    assert is_standard_run_id(run_id)
+    assert container_prefix_for_run_id(run_id) == "tb4-r4-"
+    assert "tb4-r4-" in SYSTEMD_UNIT_PREFIXES
 
 
 def test_run_state_round_trip_with_integrity_warning() -> None:

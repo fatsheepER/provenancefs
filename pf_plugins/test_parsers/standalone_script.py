@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from pf_core.contracts import normalize_relpath
+from pf_core.contracts import DefinitionResolution, normalize_relpath
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
     TestCaseOutcome,
@@ -32,7 +32,13 @@ from pf_core.plugin_api import (
     extract_pf_run_args,
 )
 
-from ._cmd_utils import is_python_interpreter, split_command_segments, strip_ansi, strip_python_flags
+from ._cmd_utils import (
+    is_foreign_workspace_scope,
+    is_python_interpreter,
+    split_command_segments,
+    strip_ansi,
+    strip_python_flags,
+)
 
 if TYPE_CHECKING:
     from pf_core.observer import ExecutionUnitSummary
@@ -491,11 +497,13 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
             # Used only by `match_unit_in_context` when `unit` exit code is checked in `parse_unit`.
             return TestCaseOutcome(nodeid="__pending__", status=TestCaseStatus.PASS, framework=self.name)
 
-        if script_rel is not None:
+        is_foreign = is_foreign_workspace_scope(extra)
+        if script_rel is not None and not is_foreign:
             nodeid = script_rel
             file_path: str | None = script_rel
             file_complete = True
             scope = "file"
+            def_res = str(DefinitionResolution.FRAMEWORK_DIRECT)
         else:
             canonical_exe_path = unit.exec_realpath or unit.exec_path
             if canonical_exe_path:
@@ -508,6 +516,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
             file_path = None
             file_complete = False
             scope = "case"
+            def_res = str(DefinitionResolution.UNKNOWN)
 
         status = TestCaseStatus.PASS if rc == 0 else TestCaseStatus.FAIL
         duration_ms: int | None = None
@@ -528,6 +537,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
             framework=self.name,
             file_complete=file_complete,
             scope=scope,
+            definition_resolution=def_res,
         )
 
     def match_unit_in_context(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> bool:
@@ -585,9 +595,10 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
                 return _resolve_raw_path(seg[0], ctx.cwd, ws_root)
             return None
 
+        is_foreign = is_foreign_workspace_scope(extra)
         if is_explicit:
             script_rel: str | None = None
-            if len(segments) == 1:
+            if len(segments) == 1 and not is_foreign:
                 script_rel = _extract_seg_script(segments[0])
             if script_rel is not None:
                 if is_derived_fn is not None and is_derived_fn(script_rel):
@@ -601,6 +612,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
                         framework=self.name,
                         file_complete=True,
                         scope="file",
+                        definition_resolution=str(DefinitionResolution.FRAMEWORK_DIRECT),
                     ),
                 )
             nodeid = clean_message_head(ctx.cmd, max_chars=120) or "check"
@@ -612,10 +624,13 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
                     file_path=None,
                     framework=self.name,
                     file_complete=False,
+                    definition_resolution=str(DefinitionResolution.UNKNOWN),
                 ),
             )
 
         assert is_policy_test_path is not None
+        if is_foreign:
+            return ()
         cases: list[TestCaseOutcome] = []
         seen: set[str] = set()
         for seg in segments:
@@ -637,6 +652,7 @@ class StandaloneTestScriptPlugin(BaseTestParserPlugin):
                         framework=self.name,
                         file_complete=True,
                         scope="file",
+                        definition_resolution=str(DefinitionResolution.FRAMEWORK_DIRECT),
                     )
                 )
         return tuple(cases)
