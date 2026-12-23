@@ -377,10 +377,26 @@ def parse_shell_command(command: str) -> ParsedShellCommand:
 
 
 def _extract_shell_c_script_from_seg(seg: ShellSegment) -> str | None:
-    """Return the inline script body for `sh/bash/dash/zsh -c/-lc/-ec ...`, else `None`."""
-    if not seg.cmd_name or seg.cmd_name.lower() not in _SHELL_BASENAMES:
+    """Return the inline script body for `sh/bash/dash/zsh -c ...` or `su [user] -c ...`, else `None`."""
+    if not seg.cmd_name:
         return None
+    name = seg.cmd_name.lower()
     args = seg.args
+    if name == "su":
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-c", "--command"):
+                return args[i + 1] if i + 1 < len(args) else None
+            if arg.startswith("--command="):
+                return arg.split("=", 1)[1]
+            if arg in ("-s", "--shell", "-g", "--group", "-G", "--supp-group") and i + 1 < len(args):
+                i += 2
+                continue
+            i += 1
+        return None
+    if name not in _SHELL_BASENAMES:
+        return None
     i = 0
     while i < len(args):
         arg = args[i]

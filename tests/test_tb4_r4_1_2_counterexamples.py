@@ -441,13 +441,6 @@ def test_ctl_02b_deleted_intermediate_artifact_exits_while_downstream_stays_stal
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-3.1): _latest_test_cases overwrites "
-        "in-tree Go test evidence with a later foreign-tree 0-input run of the same nodeid."
-    ),
-)
 def test_ce_03a_foreign_tree_zero_input_go_run_does_not_mask_in_tree_evidence(
     tmp_path: Path,
 ) -> None:
@@ -501,14 +494,6 @@ def test_ce_03a_foreign_tree_zero_input_go_run_does_not_mask_in_tree_evidence(
         assert "example.com/demo/pkg/calc" in {t.nodeid for t in eng.analyze().stale_tests}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "TB4-R4-1.2 baseline failure (target: TB4-R4-3.1 / TB4-R4-3.2): foreign-tree "
-        "pytest run masks in-tree evidence AND impact() cannot distinguish unverified files "
-        "from verified-clean files."
-    ),
-)
 def test_ce_03b_pytest_foreign_tree_masking_and_unverified_vs_clean_distinction(
     tmp_path: Path,
 ) -> None:

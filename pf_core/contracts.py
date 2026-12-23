@@ -638,6 +638,36 @@ class DefinitionResolution(StrEnum):
     UNKNOWN = "unknown"
 
 
+class CoverageStatus(StrEnum):
+    """Seven-state orthogonal current-target verification status (TB4-R4-1.3 / TB4-R4-3.1).
+
+    - `VERIFIED_CLEAN`: Live target has a valid in-tree (or shareable peer) trusted passing
+      record whose proven causal inputs match current live versions (content + exec bit)
+      with no superseding failure.
+    - `STALE`: Live target has a valid historical record and >= 1 proven direct or transitive
+      causal input changed or was deleted. Non-blocking; does not imply failure.
+    - `FAILED`: Live target's latest covering in-tree execution on current non-drifted inputs
+      exited with `fail` or `error`. Higher priority than `verified_clean`; never masked by
+      foreign-tree passes.
+    - `UNVERIFIED`: Live target has no recorded test or artifact verification covering it.
+      Explicitly distinct from `verified_clean`.
+    - `UNKNOWN`: Coverage cannot be established due to unknown definition location,
+      unobserved/legacy NULL evidence, or ambiguous scope. Never masquerades as `verified_clean`.
+    - `PARTIAL`: Only a subset of targets or inputs was observed with full causality, or
+      producer ambiguity remains alongside verified items.
+    - `RETIRED`: Proven-deleted test definition or deleted/renamed artifact. Exits active
+      reminders and live impact while historical `aN` records remain queryable.
+    """
+
+    VERIFIED_CLEAN = "verified_clean"
+    STALE = "stale"
+    FAILED = "failed"
+    UNVERIFIED = "unverified"
+    UNKNOWN = "unknown"
+    PARTIAL = "partial"
+    RETIRED = "retired"
+
+
 class ReadObservationKind(StrEnum):
     """Per-path evidence that did not produce an exact read edge (`pf_activity_read_observations`).
 

@@ -542,6 +542,17 @@ def format_status_text(
         emit_when_empty=False,
     )
 
+    # 6b. FAILED TESTS (explicit non-drifted in-tree FAIL/ERROR; never masked by foreign passes).
+    failed_tests = tuple(getattr(report.staleness, "failed_tests", ()) or ())
+    if failed_tests:
+        ordered_failed = sorted(failed_tests, key=_stale_test_sort_key)
+        _append_section_lines(
+            lines,
+            "FAILED TESTS",
+            [t.format_compact() for t in ordered_failed],
+            limit=None if show_all else DEFAULT_STATUS_STALE_TESTS_LIMIT,
+        )
+
     # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
     raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
     recent_de = raw_recent_de if show_all else tuple(d for d in raw_recent_de if not _is_silent_dead_end(d))
@@ -619,6 +630,14 @@ def format_impact_text(report: ImpactReport) -> str:
             "STALE TESTS",
             [t.format_compact() for t in ordered_stale_tests],
         )
+    failed_tests = tuple(getattr(report, "failed_tests", ()) or ())
+    if failed_tests:
+        ordered_failed = sorted(failed_tests, key=_stale_test_sort_key)
+        _append_section_lines(
+            lines,
+            "FAILED TESTS",
+            [t.format_compact() for t in ordered_failed],
+        )
     if report.fresh_artifacts:
         _append_section_lines(
             lines,
@@ -661,6 +680,14 @@ def format_check_text(report: Any) -> str:
             lines,
             "STALE TESTS",
             [t.format_compact() for t in ordered_stale_tests],
+        )
+    failed_tests = tuple(getattr(report.staleness, "failed_tests", ()) or ())
+    if failed_tests:
+        ordered_failed = sorted(failed_tests, key=_stale_test_sort_key)
+        _append_section_lines(
+            lines,
+            "FAILED TESTS",
+            [t.format_compact() for t in ordered_failed],
         )
     if report.recent_activities:
         act_items = [

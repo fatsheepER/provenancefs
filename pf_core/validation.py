@@ -202,6 +202,7 @@ class StatusReport:
             "in_flight_peers": list(self.in_flight_peers),
             "recent_dead_ends": list(self.recent_dead_ends),
             "fresh": self.is_fresh,
+            "coverage_status": self.staleness.effective_coverage_status,
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_test_count": len(self.staleness.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.staleness.stale_artifacts],
@@ -217,6 +218,9 @@ class StatusReport:
                 for a in self.recent_activities
             ],
         }
+        if self.staleness.failed_tests:
+            payload["failed_test_count"] = len(self.staleness.failed_tests)
+            payload["failed_tests"] = [t.to_dict() for t in self.staleness.failed_tests]
         if self.staleness.ambiguous_artifacts:
             payload["ambiguous_artifact_count"] = len(self.staleness.ambiguous_artifacts)
             payload["ambiguous_artifacts"] = [a.to_dict() for a in self.staleness.ambiguous_artifacts]
@@ -254,6 +258,7 @@ class CheckReport:
             "trunk_head": self.trunk_head,
             "target_paths": list(self.target_paths),
             "fresh": self.is_fresh,
+            "coverage_status": self.staleness.effective_coverage_status,
             "draft_count": len(self.drafts),
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_test_count": len(self.staleness.stale_tests),
@@ -261,6 +266,9 @@ class CheckReport:
             "stale_tests": [t.to_dict() for t in self.staleness.stale_tests],
             "recent_activities": [a.to_dict() for a in self.recent_activities],
         }
+        if self.staleness.failed_tests:
+            payload["failed_test_count"] = len(self.staleness.failed_tests)
+            payload["failed_tests"] = [t.to_dict() for t in self.staleness.failed_tests]
         if self.staleness.ambiguous_artifacts:
             payload["ambiguous_artifact_count"] = len(self.staleness.ambiguous_artifacts)
             payload["ambiguous_artifacts"] = [a.to_dict() for a in self.staleness.ambiguous_artifacts]
@@ -958,6 +966,8 @@ class ValidationRunner:
                 enclosing_in_flight_act_id=imp.enclosing_in_flight_act_id,
                 unknown_coverage=imp.unknown_coverage,
                 ambiguous_artifacts=imp.ambiguous_artifacts,
+                failed_tests=imp.failed_tests,
+                coverage_status=imp.coverage_status,
             )
             target_paths = imp.target_paths
         else:

@@ -35,6 +35,7 @@ from .contracts import (
     DEFAULT_MAX_TEXT_BYTES,
     PARTIAL_READ_OBSERVATION_KINDS,
     AccessMode,
+    CoverageStatus,
     DefinitionResolution,
     InputCompleteness,
     ReadEvidence,
@@ -399,6 +400,104 @@ class DependentArtifact:
 
 
 @dataclass(frozen=True, slots=True)
+class TestEvidenceRef:
+    """Compact reference to a test execution record (`latest_attempt` or `last_trusted_evidence`)."""
+
+    act_id: str
+    status: TestCaseStatus
+    workspace_scope: str = str(WorkspaceScope.UNKNOWN)
+    input_completeness: str = str(InputCompleteness.UNOBSERVED)
+    definition_resolution: str | None = None
+    file_path: str | None = None
+    message_head: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "act_id": self.act_id,
+            "status": str(self.status),
+            "workspace_scope": self.workspace_scope,
+            "input_completeness": self.input_completeness,
+        }
+        if self.definition_resolution is not None:
+            payload["definition_resolution"] = self.definition_resolution
+        if self.file_path is not None:
+            payload["file_path"] = self.file_path
+        if self.message_head is not None:
+            payload["message_head"] = self.message_head
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class FailedTestRecord:
+    """Non-blocking current failing/erroring test case on current non-drifted in-tree inputs."""
+
+    act_id: str
+    framework: str
+    nodeid: str
+    status: TestCaseStatus
+    message_head: str | None = None
+    file_path: str | None = None
+    via_paths: tuple[str, ...] = ()
+    in_trunk: bool = False
+    in_trunk_dir: bool = True
+    definition_resolution: str | None = None
+    workspace_scope: str = str(WorkspaceScope.UNKNOWN)
+    input_completeness: str = str(InputCompleteness.OBSERVED)
+    latest_attempt: TestEvidenceRef | None = None
+    last_trusted_evidence: TestEvidenceRef | None = None
+
+    @property
+    def scope_rank(self) -> int:
+        if self.in_trunk:
+            return 0
+        if not self.file_path or "/" not in self.file_path:
+            return 2
+        if self.in_trunk_dir:
+            return 1
+        if self.framework == "script":
+            return 3
+        return 2
+
+    @property
+    def tier(self) -> str:
+        return "A" if self.scope_rank < 3 else "B"
+
+    def format_compact(self) -> str:
+        tail = f" - {self.message_head}" if self.message_head else ""
+        prior = (
+            f" (last pass: {self.last_trusted_evidence.act_id})"
+            if self.last_trusted_evidence is not None and self.last_trusted_evidence.act_id != self.act_id
+            else ""
+        )
+        return f"{self.nodeid} [{self.status}, {self.act_id}]{tail}{prior}"
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "act_id": self.act_id,
+            "framework": self.framework,
+            "nodeid": self.nodeid,
+            "status": str(self.status),
+            "message_head": self.message_head,
+            "file_path": self.file_path,
+            "via_paths": list(self.via_paths),
+            "in_trunk": self.in_trunk,
+            "in_trunk_dir": self.in_trunk_dir,
+            "scope_rank": self.scope_rank,
+            "tier": self.tier,
+            "workspace_scope": self.workspace_scope,
+            "input_completeness": self.input_completeness,
+            "compact": self.format_compact(),
+        }
+        if self.definition_resolution is not None:
+            payload["definition_resolution"] = self.definition_resolution
+        if self.latest_attempt is not None:
+            payload["latest_attempt"] = self.latest_attempt.to_dict()
+        if self.last_trusted_evidence is not None:
+            payload["last_trusted_evidence"] = self.last_trusted_evidence.to_dict()
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
 class StaleTestRecord:
     """Non-blocking case-level staleness record derived when a TestParserPlugin matched."""
 
@@ -414,6 +513,8 @@ class StaleTestRecord:
     in_trunk: bool = False
     in_trunk_dir: bool = True
     definition_resolution: str | None = None
+    latest_attempt: TestEvidenceRef | None = None
+    last_trusted_evidence: TestEvidenceRef | None = None
 
     @property
     def is_transitive(self) -> bool:
@@ -473,6 +574,10 @@ class StaleTestRecord:
         }
         if self.definition_resolution is not None:
             payload["definition_resolution"] = self.definition_resolution
+        if self.latest_attempt is not None:
+            payload["latest_attempt"] = self.latest_attempt.to_dict()
+        if self.last_trusted_evidence is not None:
+            payload["last_trusted_evidence"] = self.last_trusted_evidence.to_dict()
         return payload
 
 
@@ -488,6 +593,8 @@ class DependentTest:
     file_path: str | None = None
     via_paths: tuple[str, ...] = ()
     definition_resolution: str | None = None
+    latest_attempt: TestEvidenceRef | None = None
+    last_trusted_evidence: TestEvidenceRef | None = None
 
     def format_compact(self) -> str:
         tail = f" - {self.message_head}" if self.message_head and self.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR) else ""
@@ -506,6 +613,10 @@ class DependentTest:
         }
         if self.definition_resolution is not None:
             payload["definition_resolution"] = self.definition_resolution
+        if self.latest_attempt is not None:
+            payload["latest_attempt"] = self.latest_attempt.to_dict()
+        if self.last_trusted_evidence is not None:
+            payload["last_trusted_evidence"] = self.last_trusted_evidence.to_dict()
         return payload
 
 
@@ -689,6 +800,8 @@ class StalenessReport:
     enclosing_in_flight_act_id: str | None = None
     unknown_coverage: tuple[UnknownCoverageRecord, ...] = ()
     ambiguous_artifacts: tuple[AmbiguousArtifactDetail, ...] = ()
+    failed_tests: tuple[FailedTestRecord, ...] = ()
+    coverage_status: str | None = None
 
     @property
     def is_fresh(self) -> bool:
@@ -698,15 +811,33 @@ class StalenessReport:
             and not any(a.has_stale_candidate for a in self.ambiguous_artifacts)
         )
 
+    @property
+    def effective_coverage_status(self) -> str:
+        if self.coverage_status is not None:
+            return self.coverage_status
+        if self.failed_tests:
+            return str(CoverageStatus.FAILED)
+        if not self.is_fresh:
+            return str(CoverageStatus.STALE)
+        if self.unknown_coverage:
+            return str(CoverageStatus.UNKNOWN)
+        if self.ambiguous_artifacts:
+            return str(CoverageStatus.PARTIAL)
+        return str(CoverageStatus.UNVERIFIED)
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "session_id": self.session_id,
             "fresh": self.is_fresh,
+            "coverage_status": self.effective_coverage_status,
             "stale_artifact_count": len(self.stale_artifacts),
             "stale_test_count": len(self.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
             "stale_tests": [t.to_dict() for t in self.stale_tests],
         }
+        if self.failed_tests:
+            payload["failed_test_count"] = len(self.failed_tests)
+            payload["failed_tests"] = [t.to_dict() for t in self.failed_tests]
         if self.ambiguous_artifacts:
             payload["ambiguous_artifact_count"] = len(self.ambiguous_artifacts)
             payload["ambiguous_artifacts"] = [a.to_dict() for a in self.ambiguous_artifacts]
@@ -731,6 +862,8 @@ class ImpactReport:
     enclosing_in_flight_act_id: str | None = None
     unknown_coverage: tuple[UnknownCoverageRecord, ...] = ()
     ambiguous_artifacts: tuple[AmbiguousArtifactDetail, ...] = ()
+    failed_tests: tuple[FailedTestRecord, ...] = ()
+    coverage_status: str | None = None
 
     @property
     def is_fresh(self) -> bool:
@@ -740,11 +873,33 @@ class ImpactReport:
             and not any(a.has_stale_candidate for a in self.ambiguous_artifacts)
         )
 
+    @property
+    def effective_coverage_status(self) -> str:
+        if self.coverage_status is not None:
+            return self.coverage_status
+        if self.failed_tests or any(
+            t.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR) for t in self.fresh_tests
+        ):
+            return str(CoverageStatus.FAILED)
+        if not self.is_fresh:
+            return str(CoverageStatus.STALE)
+        has_verified = bool(self.fresh_artifacts) or any(
+            t.status not in (TestCaseStatus.FAIL, TestCaseStatus.ERROR) for t in self.fresh_tests
+        )
+        if self.unknown_coverage:
+            return str(CoverageStatus.PARTIAL if has_verified else CoverageStatus.UNKNOWN)
+        if self.ambiguous_artifacts:
+            return str(CoverageStatus.PARTIAL)
+        if has_verified:
+            return str(CoverageStatus.VERIFIED_CLEAN)
+        return str(CoverageStatus.UNVERIFIED)
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "session_id": self.session_id,
             "target_paths": list(self.target_paths),
             "fresh": self.is_fresh,
+            "coverage_status": self.effective_coverage_status,
             "stale_artifact_count": len(self.stale_artifacts),
             "stale_test_count": len(self.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.stale_artifacts],
@@ -752,6 +907,9 @@ class ImpactReport:
             "fresh_artifacts": [a.to_dict() for a in self.fresh_artifacts],
             "fresh_tests": [t.to_dict() for t in self.fresh_tests],
         }
+        if self.failed_tests:
+            payload["failed_test_count"] = len(self.failed_tests)
+            payload["failed_tests"] = [t.to_dict() for t in self.failed_tests]
         if self.ambiguous_artifacts:
             payload["ambiguous_artifact_count"] = len(self.ambiguous_artifacts)
             payload["ambiguous_artifacts"] = [a.to_dict() for a in self.ambiguous_artifacts]
@@ -828,6 +986,21 @@ class _ActivityInfo:
     raw_input_completeness: str | None = None
     write_exact_causal: dict[str, bool] = field(default_factory=dict)
     write_has_input_group: dict[str, bool] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _TargetTestState:
+    """Resolved active-tree evidence state for a single `(framework, nodeid)` test target."""
+
+    governing_act: _ActivityInfo
+    governing_case: TestCaseOutcome
+    latest_attempt_act: _ActivityInfo
+    latest_attempt_case: TestCaseOutcome
+    last_trusted_act: _ActivityInfo | None = None
+    last_trusted_case: TestCaseOutcome | None = None
+    failed_override_act: _ActivityInfo | None = None
+    failed_override_case: TestCaseOutcome | None = None
+    extra_unknown_records: list[UnknownCoverageRecord] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -3668,16 +3841,210 @@ class StalenessEngine:
             return True, old_dir
         return False, None
 
-    def _latest_test_cases(
+    def _file_incarnation_roots(
         self,
-        activities: dict[str, _ActivityInfo],
-        producers: dict[str, _ActivityInfo],
-        live: Mapping[str, LiveFileNode] | None = None,
-    ) -> dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]]:
-        """Map each live observed `(framework, nodeid)` to its latest relevant `(activity, case)` execution."""
+        vid: int,
+        ctx: _GraphState,
+        roots_cache: dict[int, frozenset[int]],
+    ) -> frozenset[int]:
+        """Return non-tombstone root version IDs of `vid`'s live file incarnation.
+
+        Walks `versions.previous` and `pf_merge_parents`, stopping at any deletion tombstone
+        (`mode == 0`). Two versions belong to the same live incarnation iff their root sets
+        intersect; unlink/discard-of-new-file followed by recreate yields disjoint root sets.
+        """
+        cached = roots_cache.get(vid)
+        if cached is not None:
+            return cached
+        visited: set[int] = set()
+        roots: set[int] = set()
+        stack: list[int] = [vid]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            _, cur_mode = self._version_meta_for_id(cur, ctx.version_meta)
+            if cur_mode == 0:
+                continue
+            parents: list[int] = []
+            prev_id = self._version_previous_for_id(cur, ctx.version_previous)
+            if prev_id is not None:
+                parents.append(prev_id)
+            for mp in ctx.merge_parents.get(cur, ()):
+                if mp not in parents:
+                    parents.append(mp)
+            live_parents: list[int] = []
+            for pvid in parents:
+                _, p_mode = self._version_meta_for_id(pvid, ctx.version_meta)
+                if p_mode != 0:
+                    live_parents.append(pvid)
+            if not live_parents:
+                roots.add(cur)
+            else:
+                for pvid in live_parents:
+                    if pvid not in visited:
+                        stack.append(pvid)
+        result = frozenset(roots)
+        roots_cache[vid] = result
+        return result
+
+    def _is_case_live_and_same_incarnation(
+        self,
+        act: _ActivityInfo,
+        case: TestCaseOutcome,
+        case_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+        ctx: _GraphState,
+        roots_cache: dict[int, frozenset[int]],
+    ) -> bool:
+        """Return True iff `case`'s proven `file_path` is live AND in the same incarnation."""
+        if not case.file_path:
+            return True
+        fp = _safe_relpath(case.file_path)
+        if fp is None:
+            return True
+        live_node = ctx.live.get(fp)
+        if live_node is None:
+            return False
+        fp_entry = case_inputs.get(fp)
+        if fp_entry is None:
+            fp_entry = act.writes.get(fp)
+        case_fp_vid = fp_entry[0] if fp_entry is not None else None
+        if case_fp_vid is not None and case_fp_vid > 0:
+            if live_node.version_id > 0:
+                if live_node.version_id == case_fp_vid:
+                    return True
+                live_roots = self._file_incarnation_roots(live_node.version_id, ctx, roots_cache)
+                case_roots = self._file_incarnation_roots(case_fp_vid, ctx, roots_cache)
+                return bool(live_roots & case_roots)
+            node_row = self.store.db.execute(
+                """
+                SELECT n.version, v.mode
+                FROM nodes n
+                JOIN versions v ON v.id = n.version
+                WHERE n.session = ? AND n.path = ?
+                """,
+                (self.session, fp),
+            ).fetchone()
+            if node_row is None or int(node_row["mode"]) == 0:
+                return False
+            comm_vid = int(node_row["version"])
+            if comm_vid == case_fp_vid:
+                return True
+            live_roots = self._file_incarnation_roots(comm_vid, ctx, roots_cache)
+            case_roots = self._file_incarnation_roots(case_fp_vid, ctx, roots_cache)
+            return bool(live_roots & case_roots)
+        act_ts = act.ended_ns if act.ended_ns is not None else act.started_ns
+        del_ev = self.store.db.execute(
+            """
+            SELECT 1 FROM events
+            WHERE session = ? AND path = ? AND op = 'unlink' AND ts_ns > ?
+            LIMIT 1
+            """,
+            (self.session, fp, act_ts),
+        ).fetchone()
+        return del_ev is None
+
+    @staticmethod
+    def _make_evidence_ref(
+        act: _ActivityInfo,
+        case: TestCaseOutcome,
+        *,
+        resolved_comp: str | None = None,
+    ) -> TestEvidenceRef:
+        eff_scope = case.workspace_scope or act.workspace_scope
+        eff_comp = resolved_comp if resolved_comp is not None else (case.input_completeness or act.input_completeness)
+        eff_def = (
+            case.definition_resolution
+            if case.definition_resolution is not None
+            else (str(DefinitionResolution.UNKNOWN) if case.file_path is None else None)
+        )
+        return TestEvidenceRef(
+            act_id=act.act_id,
+            status=case.status,
+            workspace_scope=eff_scope,
+            input_completeness=eff_comp,
+            definition_resolution=eff_def,
+            file_path=case.file_path,
+            message_head=case.message_head,
+        )
+
+    @staticmethod
+    def _has_proven_test_inputs(
+        inputs: Mapping[str, tuple[int, int, Tier, bool]],
+        is_unknown: bool,
+        comp: str,
+    ) -> bool:
+        return bool(inputs) and (not is_unknown) and comp != str(InputCompleteness.UNOBSERVED)
+
+    def _case_has_effective_drift(
+        self,
+        act: _ActivityInfo,
+        case: TestCaseOutcome,
+        active_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+        ctx: _GraphState,
+        stale_artifacts: dict[str, StaleArtifactDetail],
+    ) -> bool:
+        direct, via, _ = self._activity_staleness_detail(
+            act,
+            ctx.live,
+            stale_artifacts,
+            known_paths=ctx.known_paths,
+            test_group=case.test_group,
+            test_ended_ns=case.test_ended_ns,
+            resolved_inputs=active_inputs,
+            version_meta=ctx.version_meta,
+            policy=ctx.policy,
+        )
+        norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
+        filtered_direct = tuple(
+            d
+            for d in direct
+            if self._keep_test_input_drift(
+                d,
+                case_file_path=norm_case_fp,
+                active_inputs=active_inputs,
+                live=ctx.live,
+                trunk_paths=ctx.trunk_paths,
+                trunk_dirs=ctx.trunk_dirs,
+                policy=ctx.policy,
+            )
+        )
+        if not filtered_direct and not via:
+            return False
+        drift_paths = (
+            {d.input_path for d in filtered_direct}
+            if filtered_direct
+            else {
+                d.input_path
+                for p in via
+                if p in stale_artifacts
+                for d in stale_artifacts[p].root_drifts
+            }
+        )
+        if drift_paths and not self._case_matches_paths(act, case, drift_paths):
+            return False
+        siblings = self._sibling_case_files(act, case)
+        if siblings:
+            case_direct = tuple(d for d in filtered_direct if d.input_path not in siblings)
+            case_via = tuple(p for p in via if p not in siblings)
+            return bool(case_direct or case_via)
+        return True
+
+    def _resolve_test_targets(
+        self,
+        ctx: _GraphState,
+        stale_artifacts: dict[str, StaleArtifactDetail],
+    ) -> dict[tuple[str, str], _TargetTestState]:
+        """Resolve each live active-tree `(framework, nodeid)` target under the 4-factor superseding gate."""
+        activities = ctx.activities
+        producers = ctx.producers
+        live = ctx.live
+        roots_cache: dict[int, frozenset[int]] = {}
+
         relevant_act_ids: set[str] = {a.act_id for a in activities.values() if a.session_id == self.session}
         relevant_act_ids.update(p.act_id for p in producers.values() if p.act_id in activities)
-        latest: dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]] = {}
+        targets: dict[tuple[str, str], _TargetTestState] = {}
         ordered = sorted(
             (activities[aid] for aid in relevant_act_ids if activities[aid].test_cases),
             key=lambda a: (
@@ -3692,12 +4059,8 @@ class StalenessEngine:
             ),
         )
 
-        def _case_inputs(a: _ActivityInfo, c: TestCaseOutcome) -> set[str]:
-            m = (
-                a.test_inputs.get(c.test_group)
-                if c.test_group is not None and c.test_group in a.test_inputs
-                else a.reads
-            )
+        def _case_inputs_set(a: _ActivityInfo, c: TestCaseOutcome) -> set[str]:
+            m, _, _, _ = self._resolve_test_case_inputs(a, c)
             return set(m)
 
         def _covers_old_suite_dir(
@@ -3706,7 +4069,7 @@ class StalenessEngine:
             old_dir: str,
             new_inputs: set[str],
         ) -> bool:
-            old_inputs = _case_inputs(old_act, old_case)
+            old_inputs = _case_inputs_set(old_act, old_case)
             if not old_inputs:
                 return True
             if old_dir == ".":
@@ -3715,11 +4078,52 @@ class StalenessEngine:
                 scoped_old = {p for p in old_inputs if p == old_dir or p.startswith(old_dir + "/")}
             if not scoped_old:
                 return old_inputs.issubset(new_inputs)
-            live_scoped = {p for p in scoped_old if live is None or p in live}
+            live_scoped = {p for p in scoped_old if p in live}
             return live_scoped.issubset(new_inputs)
 
+        def _concurrent_blocked(
+            inc_act: _ActivityInfo,
+            inc_case: TestCaseOutcome,
+            inc_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+            new_act: _ActivityInfo,
+            new_case: TestCaseOutcome,
+            new_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+        ) -> bool:
+            if new_act.act_id == inc_act.act_id:
+                return False
+            new_end = new_act.ended_ns if new_act.ended_ns is not None else new_act.started_ns
+            inc_end = inc_act.ended_ns if inc_act.ended_ns is not None else inc_act.started_ns
+            if not (new_act.started_ns < inc_end and inc_act.started_ns < new_end):
+                return False
+            inc_drifted = self._case_has_effective_drift(inc_act, inc_case, inc_inputs, ctx, stale_artifacts)
+            new_drifted = self._case_has_effective_drift(new_act, new_case, new_inputs, ctx, stale_artifacts)
+            if not inc_drifted and new_drifted:
+                return True
+            return inc_drifted == new_drifted and new_act.started_ns < inc_act.started_ns
+
+        def _can_prune_old(
+            old_state: _TargetTestState,
+            new_act: _ActivityInfo,
+            new_case: TestCaseOutcome,
+            new_inputs: Mapping[str, tuple[int, int, Tier, bool]],
+            new_proven: bool,
+        ) -> bool:
+            old_inputs, old_unknown, _, old_comp = self._resolve_test_case_inputs(
+                old_state.governing_act, old_state.governing_case
+            )
+            old_proven = self._has_proven_test_inputs(old_inputs, old_unknown, old_comp)
+            if old_proven and not new_proven:
+                return False
+            return not _concurrent_blocked(
+                old_state.governing_act,
+                old_state.governing_case,
+                old_inputs,
+                new_act,
+                new_case,
+                new_inputs,
+            )
+
         for act in ordered:
-            # Group by `test_group` so multi-unit activities apply earlier runs before later ones.
             grouped: dict[str | None, list[TestCaseOutcome]] = {}
             group_order: dict[str | None, int] = {}
             for idx, case in enumerate(act.test_cases):
@@ -3741,45 +4145,143 @@ class StalenessEngine:
                     if tg is not None and tg in act.test_inputs
                     else act.reads
                 )
+                prior_trusted_by_key: dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]] = {
+                    k: (st.last_trusted_act, st.last_trusted_case)
+                    for k, st in targets.items()
+                    if st.last_trusted_act is not None and st.last_trusted_case is not None
+                }
                 current_group_inputs: set[str] = set(group_in_map)
                 for gc in group_cases:
                     if gc.file_path:
                         current_group_inputs.add(_safe_relpath(gc.file_path) or gc.file_path)
 
                 for case in group_cases:
+                    # Gate 1: Tree scope — foreign-tree and snapshot-isolated runs never govern active tree.
+                    eff_scope = case.workspace_scope or act.workspace_scope
+                    if eff_scope in (str(WorkspaceScope.FOREIGN_TREE), str(WorkspaceScope.SNAPSHOT_ISOLATED)):
+                        continue
+
                     fw = case.framework or act.test_framework or "unknown"
+                    key = (fw, case.nodeid)
                     cur_group_id = (act.act_id, case.test_group)
                     scope = self._effective_case_scope(case)
                     fp = self._case_fp(case)
 
+                    new_inputs, new_is_unknown, new_unknown_reason, new_comp = self._resolve_test_case_inputs(
+                        act, case
+                    )
+                    new_proven = self._has_proven_test_inputs(new_inputs, new_is_unknown, new_comp)
+
+                    inc = targets.get(key)
+                    if inc is not None:
+                        inc_inputs, inc_unknown, _, inc_comp = self._resolve_test_case_inputs(
+                            inc.governing_act, inc.governing_case
+                        )
+                        inc_same_incarnation = self._is_case_live_and_same_incarnation(
+                            inc.governing_act, inc.governing_case, inc_inputs, ctx, roots_cache
+                        )
+                        inc_proven = inc_same_incarnation and self._has_proven_test_inputs(
+                            inc_inputs, inc_unknown, inc_comp
+                        )
+
+                        # Gate 3a: Unobserved or 0-input confirmed_empty must never mask proven in-tree evidence.
+                        if inc_proven and (
+                            new_comp == str(InputCompleteness.UNOBSERVED)
+                            or (new_comp == str(InputCompleteness.CONFIRMED_EMPTY) and not new_inputs)
+                        ):
+                            if (
+                                eff_scope == str(WorkspaceScope.IN_TREE)
+                                and new_is_unknown
+                                and new_unknown_reason is not None
+                            ):
+                                inc.latest_attempt_act = act
+                                inc.latest_attempt_case = case
+                                gap = UnknownCoverageRecord(
+                                    act_id=act.act_id,
+                                    target_kind="test",
+                                    target_id=case.nodeid,
+                                    reason=new_unknown_reason,
+                                    input_completeness=new_comp,
+                                    framework=fw,
+                                    file_path=case.file_path,
+                                    last_status=case.status,
+                                    workspace_scope=eff_scope,
+                                    definition_resolution=case.definition_resolution,
+                                )
+                                if gap not in inc.extra_unknown_records:
+                                    inc.extra_unknown_records.append(gap)
+                            continue
+
+                        # Gate 3b: Coverage-shrinking partial run keeps proven incumbent dependencies
+                        # while surfacing latest_attempt, unknown_coverage, and any new FAIL/ERROR.
+                        if inc_proven and new_comp == str(InputCompleteness.PARTIAL) and new_is_unknown:
+                            inc_live_inputs = {p for p in inc_inputs if p in live}
+                            coverage_shrunk = (not new_inputs) or (
+                                bool(inc_live_inputs) and not inc_live_inputs.issubset(set(new_inputs))
+                            )
+                            if coverage_shrunk:
+                                inc.latest_attempt_act = act
+                                inc.latest_attempt_case = case
+                                gap = UnknownCoverageRecord(
+                                    act_id=act.act_id,
+                                    target_kind="test",
+                                    target_id=case.nodeid,
+                                    reason=new_unknown_reason or "partial_inputs",
+                                    input_completeness=new_comp,
+                                    framework=fw,
+                                    file_path=case.file_path,
+                                    last_status=case.status,
+                                    workspace_scope=eff_scope,
+                                    definition_resolution=case.definition_resolution,
+                                )
+                                if gap not in inc.extra_unknown_records:
+                                    inc.extra_unknown_records.append(gap)
+                                if case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
+                                    inc.failed_override_act = act
+                                    inc.failed_override_case = case
+                                continue
+
+                        # Gate 4: Concurrent completion ordering.
+                        if inc_same_incarnation and _concurrent_blocked(
+                            inc.governing_act,
+                            inc.governing_case,
+                            inc_inputs,
+                            act,
+                            case,
+                            new_inputs,
+                        ):
+                            continue
+
+                    # Rule A & Rule B scope pruning (guarded by non-degradation & concurrency checks).
                     if scope == "file":
-                        # Rule A (file -> case/file): unfiltered file-level PASS overrides earlier
-                        # case/file records for the same `(fw, file_path)`; file-level FAIL/ERROR
-                        # leaves previously exposed failing cases intact.
                         if fp and case.status == TestCaseStatus.PASS and case.file_complete:
                             to_drop = [
-                                key
-                                for key, (old_act, old_case) in latest.items()
-                                if key[0] == fw
-                                and (old_act.act_id, old_case.test_group) != cur_group_id
-                                and self._effective_case_scope(old_case) in ("case", "file")
-                                and self._case_fp(old_case) == fp
+                                old_key
+                                for old_key, old_state in targets.items()
+                                if old_key[0] == fw
+                                and (old_state.governing_act.act_id, old_state.governing_case.test_group)
+                                != cur_group_id
+                                and self._effective_case_scope(old_state.governing_case) in ("case", "file")
+                                and self._case_fp(old_state.governing_case) == fp
+                                and _can_prune_old(old_state, act, case, new_inputs, new_proven)
                             ]
-                            for key in to_drop:
-                                del latest[key]
-                        # Rule B (file -> suite): unfiltered passing file run overrides matching or
-                        # deterministically covered parent-scope suite records in the same `fw`.
+                            for old_key in to_drop:
+                                del targets[old_key]
                         if case.status == TestCaseStatus.PASS and case.file_complete and case.suite_key:
                             to_drop = []
-                            for key, (old_act, old_case) in latest.items():
+                            for old_key, old_state in targets.items():
+                                old_act = old_state.governing_act
+                                old_case = old_state.governing_case
                                 if (
-                                    key[0] != fw
+                                    old_key[0] != fw
                                     or (old_act.act_id, old_case.test_group) == cur_group_id
                                     or self._effective_case_scope(old_case) != "suite"
                                 ):
                                     continue
+                                if not _can_prune_old(old_state, act, case, new_inputs, new_proven):
+                                    continue
                                 if old_case.suite_key == case.suite_key:
-                                    to_drop.append(key)
+                                    to_drop.append(old_key)
                                     continue
                                 is_sup, old_dir = self._suite_key_is_superset(case.suite_key, old_case.suite_key)
                                 if (
@@ -3787,48 +4289,52 @@ class StalenessEngine:
                                     and old_dir is not None
                                     and _covers_old_suite_dir(old_act, old_case, old_dir, current_group_inputs)
                                 ):
-                                    to_drop.append(key)
-                            for key in to_drop:
-                                del latest[key]
+                                    to_drop.append(old_key)
+                            for old_key in to_drop:
+                                del targets[old_key]
                     elif scope == "case":
-                        # Rule A (case -> file & full-file case pruning): unfiltered full-file case runs
-                        # override earlier file-level records and prune unrepeated older cases for `(fw, fp)`.
                         if fp and case.file_complete:
                             to_drop = [
-                                key
-                                for key, (old_act, old_case) in latest.items()
-                                if key[0] == fw
-                                and (old_act.act_id, old_case.test_group) != cur_group_id
-                                and self._effective_case_scope(old_case) in ("case", "file")
-                                and self._case_fp(old_case) == fp
+                                old_key
+                                for old_key, old_state in targets.items()
+                                if old_key[0] == fw
+                                and (old_state.governing_act.act_id, old_state.governing_case.test_group)
+                                != cur_group_id
+                                and self._effective_case_scope(old_state.governing_case) in ("case", "file")
+                                and self._case_fp(old_state.governing_case) == fp
+                                and _can_prune_old(old_state, act, case, new_inputs, new_proven)
                             ]
-                            for key in to_drop:
-                                del latest[key]
+                            for old_key in to_drop:
+                                del targets[old_key]
                         elif fp is None and case.file_complete and case.suite_key:
                             to_drop = [
-                                key
-                                for key, (old_act, old_case) in latest.items()
-                                if key[0] == fw
-                                and (old_act.act_id, old_case.test_group) != cur_group_id
-                                and self._effective_case_scope(old_case) == "case"
-                                and self._case_fp(old_case) is None
-                                and old_case.suite_key == case.suite_key
+                                old_key
+                                for old_key, old_state in targets.items()
+                                if old_key[0] == fw
+                                and (old_state.governing_act.act_id, old_state.governing_case.test_group)
+                                != cur_group_id
+                                and self._effective_case_scope(old_state.governing_case) == "case"
+                                and self._case_fp(old_state.governing_case) is None
+                                and old_state.governing_case.suite_key == case.suite_key
+                                and _can_prune_old(old_state, act, case, new_inputs, new_proven)
                             ]
-                            for key in to_drop:
-                                del latest[key]
-                        # Rule B (case -> suite): unfiltered full-case-producing run overrides matching
-                        # or deterministically covered parent-scope older suite records in the same `fw`.
+                            for old_key in to_drop:
+                                del targets[old_key]
                         if case.file_complete and case.suite_key:
                             to_drop = []
-                            for key, (old_act, old_case) in latest.items():
+                            for old_key, old_state in targets.items():
+                                old_act = old_state.governing_act
+                                old_case = old_state.governing_case
                                 if (
-                                    key[0] != fw
+                                    old_key[0] != fw
                                     or (old_act.act_id, old_case.test_group) == cur_group_id
                                     or self._effective_case_scope(old_case) != "suite"
                                 ):
                                     continue
+                                if not _can_prune_old(old_state, act, case, new_inputs, new_proven):
+                                    continue
                                 if old_case.suite_key == case.suite_key:
-                                    to_drop.append(key)
+                                    to_drop.append(old_key)
                                     continue
                                 is_sup, old_dir = self._suite_key_is_superset(case.suite_key, old_case.suite_key)
                                 if (
@@ -3836,20 +4342,22 @@ class StalenessEngine:
                                     and old_dir is not None
                                     and _covers_old_suite_dir(old_act, old_case, old_dir, current_group_inputs)
                                 ):
-                                    to_drop.append(key)
-                            for key in to_drop:
-                                del latest[key]
+                                    to_drop.append(old_key)
+                            for old_key in to_drop:
+                                del targets[old_key]
                     elif scope == "suite" and case.status == TestCaseStatus.PASS and case.file_complete:
-                        # Rule B (suite -> suite/case/file): ONLY unfiltered, passing (`status=PASS`)
-                        # suite runs override older records in the same `fw`.
                         to_drop = []
-                        for key, (old_act, old_case) in latest.items():
-                            if key[0] != fw or (old_act.act_id, old_case.test_group) == cur_group_id:
+                        for old_key, old_state in targets.items():
+                            old_act = old_state.governing_act
+                            old_case = old_state.governing_case
+                            if old_key[0] != fw or (old_act.act_id, old_case.test_group) == cur_group_id:
+                                continue
+                            if not _can_prune_old(old_state, act, case, new_inputs, new_proven):
                                 continue
                             old_scope = self._effective_case_scope(old_case)
                             if old_scope == "suite":
                                 if case.suite_key and old_case.suite_key == case.suite_key:
-                                    to_drop.append(key)
+                                    to_drop.append(old_key)
                                     continue
                                 is_sup, old_dir = self._suite_key_is_superset(
                                     case.suite_key, old_case.suite_key
@@ -3861,44 +4369,94 @@ class StalenessEngine:
                                         old_act, old_case, old_dir, current_group_inputs
                                     )
                                 ):
-                                    to_drop.append(key)
+                                    to_drop.append(old_key)
                             else:
                                 old_fp = self._case_fp(old_case)
                                 if old_fp is not None and old_fp in current_group_inputs:
-                                    to_drop.append(key)
+                                    to_drop.append(old_key)
                                     continue
                                 if case.suite_key is not None and old_case.suite_key == case.suite_key:
-                                    to_drop.append(key)
+                                    to_drop.append(old_key)
                                     continue
                                 if case.suite_key is not None and old_case.suite_key is not None:
                                     is_sup, _ = self._suite_key_is_superset(
                                         case.suite_key, old_case.suite_key
                                     )
                                     if is_sup and (old_fp is None or old_fp in current_group_inputs):
-                                        to_drop.append(key)
-                        for key in to_drop:
-                            del latest[key]
+                                        to_drop.append(old_key)
+                        for old_key in to_drop:
+                            del targets[old_key]
 
                     # Safety guard: a filtered (`file_complete=False`) passing file/suite record must never
                     # overwrite an earlier unfiltered (`file_complete=True`) file/suite record.
                     if scope in ("file", "suite") and not case.file_complete and case.status == TestCaseStatus.PASS:
-                        prev = latest.get((fw, case.nodeid))
+                        prev_state = targets.get(key)
                         if (
-                            prev is not None
-                            and (prev[0].act_id, prev[1].test_group) != cur_group_id
-                            and prev[1].file_complete
-                            and self._effective_case_scope(prev[1]) in ("file", "suite")
+                            prev_state is not None
+                            and (prev_state.governing_act.act_id, prev_state.governing_case.test_group)
+                            != cur_group_id
+                            and prev_state.governing_case.file_complete
+                            and self._effective_case_scope(prev_state.governing_case) in ("file", "suite")
                         ):
                             continue
 
-                    latest[(fw, case.nodeid)] = (act, case)
-        if live is not None:
-            latest = {
-                key: pair
-                for key, pair in latest.items()
-                if self._is_live_test_case(pair[1], live)
-            }
-        return latest
+                    if inc is not None and inc.last_trusted_act is not None:
+                        prev_trusted_act = inc.last_trusted_act
+                        prev_trusted_case = inc.last_trusted_case
+                    elif key in prior_trusted_by_key:
+                        prev_trusted_act, prev_trusted_case = prior_trusted_by_key[key]
+                    else:
+                        prev_trusted_act = None
+                        prev_trusted_case = None
+                    is_trusted_pass = (
+                        case.status == TestCaseStatus.PASS
+                        and not new_is_unknown
+                        and new_comp in (str(InputCompleteness.OBSERVED), str(InputCompleteness.CONFIRMED_EMPTY))
+                    )
+                    targets[key] = _TargetTestState(
+                        governing_act=act,
+                        governing_case=case,
+                        latest_attempt_act=act,
+                        latest_attempt_case=case,
+                        last_trusted_act=act if is_trusted_pass else prev_trusted_act,
+                        last_trusted_case=case if is_trusted_pass else prev_trusted_case,
+                    )
+
+        # Gate 2: Post-superseding liveness & same-incarnation filter.
+        live_targets: dict[tuple[str, str], _TargetTestState] = {}
+        for key, state in targets.items():
+            gov_inputs, _, _, _ = self._resolve_test_case_inputs(state.governing_act, state.governing_case)
+            if self._is_case_live_and_same_incarnation(
+                state.governing_act, state.governing_case, gov_inputs, ctx, roots_cache
+            ):
+                live_targets[key] = state
+        return live_targets
+
+    def _latest_test_cases(
+        self,
+        activities: dict[str, _ActivityInfo],
+        producers: dict[str, _ActivityInfo],
+        live: Mapping[str, LiveFileNode] | None = None,
+    ) -> dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]]:
+        """Compatibility wrapper returning `{key: (governing_act, governing_case)}`."""
+        ctx = _GraphState(
+            live=dict(live) if live is not None else {},
+            activities=activities,
+            producers=producers,
+            producer_candidates={},
+            known_paths=set(live) if live is not None else set(),
+            trunk_paths=set(),
+            trunk_dirs={"/"},
+            enclosing_in_flight_act_id=None,
+            policy=self.store.resolve_policy(self.session),
+            version_meta={},
+            published_min_pub={},
+            max_pub=0,
+            merge_parents={},
+            version_previous={},
+        )
+        resolved = self._resolve_test_targets(ctx, {})
+        return {k: (st.governing_act, st.governing_case) for k, st in resolved.items()}
 
     @staticmethod
     def _resolve_test_case_inputs(
@@ -4085,22 +4643,19 @@ class StalenessEngine:
                 return True
         return bool(not drift.deleted and parent_path(p) in trunk_dirs)
 
-    def _compute_stale_tests(
+    def _evaluate_test_targets(
         self,
-        live: dict[str, LiveFileNode],
-        activities: dict[str, _ActivityInfo],
-        producers: dict[str, _ActivityInfo],
+        ctx: _GraphState,
         stale_artifacts: dict[str, StaleArtifactDetail],
-        known_paths: set[str] | None = None,
-        trunk_paths: set[str] | None = None,
-        trunk_dirs: set[str] | None = None,
-        policy: PolicyEngine | None = None,
-        version_meta: dict[int, tuple[str | None, int]] | None = None,
-    ) -> tuple[list[StaleTestRecord], list[UnknownCoverageRecord]]:
-        trunk_path_set = trunk_paths or set()
-        trunk_dir_set = trunk_dirs if trunk_dirs is not None else {"/"}
-        eff_policy = policy if policy is not None else self.store.resolve_policy(self.session)
-        eff_version_meta = version_meta if version_meta is not None else {}
+        *,
+        resolved_targets: Mapping[tuple[str, str], _TargetTestState] | None = None,
+    ) -> tuple[list[StaleTestRecord], list[FailedTestRecord], list[UnknownCoverageRecord], bool]:
+        live = ctx.live
+        known_paths = ctx.known_paths
+        trunk_path_set = ctx.trunk_paths
+        trunk_dir_set = ctx.trunk_dirs
+        eff_policy = ctx.policy
+        eff_version_meta = ctx.version_meta
 
         def _build_case_roots(
             direct_drifts: Sequence[InputDrift],
@@ -4118,14 +4673,30 @@ class StalenessEngine:
                 ]
             )
 
-        latest_cases = self._latest_test_cases(activities, producers, live=live)
+        targets_map = (
+            resolved_targets
+            if resolved_targets is not None
+            else self._resolve_test_targets(ctx, stale_artifacts)
+        )
         stale_tests: list[StaleTestRecord] = []
+        failed_tests: list[FailedTestRecord] = []
         unknown_coverage: list[UnknownCoverageRecord] = []
+        seen_unknown: set[tuple[str, str, str, str]] = set()
+        has_verified_clean_test = False
         act_cache: dict[
             tuple[str, str | None, str | None],
             tuple[tuple[InputDrift, ...], tuple[str, ...], tuple[InputDrift, ...]],
         ] = {}
-        for (framework, _nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+
+        def _add_unknown(rec: UnknownCoverageRecord) -> None:
+            uk = (rec.act_id, rec.target_kind, rec.target_id, rec.reason)
+            if uk not in seen_unknown:
+                seen_unknown.add(uk)
+                unknown_coverage.append(rec)
+
+        for (framework, _nodeid), state in sorted(targets_map.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+            act = state.governing_act
+            case = state.governing_case
             active_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
             eff_scope = case.workspace_scope or act.workspace_scope
             has_unknown_def = (
@@ -4137,8 +4708,18 @@ class StalenessEngine:
                 if case.definition_resolution is not None
                 else (str(DefinitionResolution.UNKNOWN) if case.file_path is None else None)
             )
+            latest_ref = self._make_evidence_ref(state.latest_attempt_act, state.latest_attempt_case)
+            trusted_ref = (
+                self._make_evidence_ref(state.last_trusted_act, state.last_trusted_case)
+                if state.last_trusted_act is not None and state.last_trusted_case is not None
+                else None
+            )
+
+            for extra_u in state.extra_unknown_records:
+                _add_unknown(extra_u)
+
             if is_unknown and unknown_reason is not None:
-                unknown_coverage.append(
+                _add_unknown(
                     UnknownCoverageRecord(
                         act_id=act.act_id,
                         target_kind="test",
@@ -4156,7 +4737,7 @@ class StalenessEngine:
                 str(WorkspaceScope.FOREIGN_TREE),
                 str(WorkspaceScope.SNAPSHOT_ISOLATED),
             ):
-                unknown_coverage.append(
+                _add_unknown(
                     UnknownCoverageRecord(
                         act_id=act.act_id,
                         target_kind="test",
@@ -4170,8 +4751,50 @@ class StalenessEngine:
                         definition_resolution=str(DefinitionResolution.UNKNOWN),
                     )
                 )
+
             norm_case_fp = _safe_relpath(case.file_path) if case.file_path else None
-            # For unseparated compound commands, active_inputs is narrowed per case.file_path.
+            if norm_case_fp is not None:
+                in_trunk = norm_case_fp in trunk_path_set
+                in_trunk_dir = (
+                    in_trunk
+                    or ("/" not in norm_case_fp)
+                    or (parent_path(norm_case_fp) in trunk_dir_set)
+                )
+            else:
+                in_trunk = False
+                in_trunk_dir = True
+
+            # Surface any coverage-shrinking partial failure override immediately without dropping
+            # incumbent drift detection below.
+            if state.failed_override_act is not None and state.failed_override_case is not None:
+                f_act = state.failed_override_act
+                f_case = state.failed_override_case
+                f_inputs, _, _, f_comp = self._resolve_test_case_inputs(f_act, f_case)
+                f_scope = f_case.workspace_scope or f_act.workspace_scope
+                f_def = (
+                    f_case.definition_resolution
+                    if f_case.definition_resolution is not None
+                    else (str(DefinitionResolution.UNKNOWN) if f_case.file_path is None else None)
+                )
+                failed_tests.append(
+                    FailedTestRecord(
+                        act_id=f_act.act_id,
+                        framework=framework,
+                        nodeid=f_case.nodeid,
+                        status=f_case.status,
+                        message_head=f_case.message_head,
+                        file_path=f_case.file_path or case.file_path,
+                        via_paths=tuple(sorted(set(f_inputs) | set(active_inputs))),
+                        in_trunk=in_trunk,
+                        in_trunk_dir=in_trunk_dir,
+                        definition_resolution=f_def,
+                        workspace_scope=f_scope,
+                        input_completeness=f_comp,
+                        latest_attempt=latest_ref,
+                        last_trusted_evidence=trusted_ref,
+                    )
+                )
+
             narrow_key = norm_case_fp if unknown_reason == "unseparated_compound" else None
             cache_key = (act.act_id, case.test_group, narrow_key)
             if cache_key not in act_cache:
@@ -4200,49 +4823,103 @@ class StalenessEngine:
                     policy=eff_policy,
                 )
             )
-            if not filtered_direct and not via:
-                continue
-            filtered_roots = _build_case_roots(filtered_direct, via)
-            drift_paths = {d.input_path for d in (filtered_direct if filtered_direct else filtered_roots)}
-            if not self._case_matches_paths(act, case, drift_paths):
-                continue
-            siblings = self._sibling_case_files(act, case)
-            if siblings:
-                case_direct = tuple(d for d in filtered_direct if d.input_path not in siblings)
-                case_via = tuple(p for p in via if p not in siblings)
-                case_roots = _build_case_roots(case_direct, case_via)
-            else:
-                case_direct, case_via, case_roots = filtered_direct, via, filtered_roots
-            if not case_direct and not case_via:
-                continue
-            if norm_case_fp is not None:
-                in_trunk = norm_case_fp in trunk_path_set
-                in_trunk_dir = (
-                    in_trunk
-                    or ("/" not in norm_case_fp)
-                    or (parent_path(norm_case_fp) in trunk_dir_set)
+            has_drift = bool(filtered_direct or via)
+            case_direct: tuple[InputDrift, ...] = ()
+            case_via: tuple[str, ...] = ()
+            case_roots: tuple[InputDrift, ...] = ()
+            if has_drift:
+                filtered_roots = _build_case_roots(filtered_direct, via)
+                drift_paths = {d.input_path for d in (filtered_direct if filtered_direct else filtered_roots)}
+                if self._case_matches_paths(act, case, drift_paths):
+                    siblings = self._sibling_case_files(act, case)
+                    if siblings:
+                        case_direct = tuple(d for d in filtered_direct if d.input_path not in siblings)
+                        case_via = tuple(p for p in via if p not in siblings)
+                        case_roots = _build_case_roots(case_direct, case_via)
+                    else:
+                        case_direct, case_via, case_roots = filtered_direct, via, filtered_roots
+
+            if case_direct or case_via:
+                stale_tests.append(
+                    StaleTestRecord(
+                        act_id=act.act_id,
+                        framework=framework,
+                        nodeid=case.nodeid,
+                        last_status=case.status,
+                        message_head=case.message_head,
+                        file_path=case.file_path,
+                        direct_drifts=case_direct,
+                        transitive_via=case_via,
+                        root_drifts=case_roots,
+                        in_trunk=in_trunk,
+                        in_trunk_dir=in_trunk_dir,
+                        definition_resolution=eff_def_res,
+                        latest_attempt=latest_ref,
+                        last_trusted_evidence=trusted_ref,
+                    )
                 )
-            else:
-                in_trunk = False
-                in_trunk_dir = True
-            stale_tests.append(
-                StaleTestRecord(
-                    act_id=act.act_id,
-                    framework=framework,
-                    nodeid=case.nodeid,
-                    last_status=case.status,
-                    message_head=case.message_head,
-                    file_path=case.file_path,
-                    direct_drifts=case_direct,
-                    transitive_via=case_via,
-                    root_drifts=case_roots,
-                    in_trunk=in_trunk,
-                    in_trunk_dir=in_trunk_dir,
-                    definition_resolution=eff_def_res,
-                )
-            )
+            elif case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
+                if state.failed_override_act is None:
+                    failed_tests.append(
+                        FailedTestRecord(
+                            act_id=act.act_id,
+                            framework=framework,
+                            nodeid=case.nodeid,
+                            status=case.status,
+                            message_head=case.message_head,
+                            file_path=case.file_path,
+                            via_paths=tuple(sorted(active_inputs)),
+                            in_trunk=in_trunk,
+                            in_trunk_dir=in_trunk_dir,
+                            definition_resolution=eff_def_res,
+                            workspace_scope=eff_scope,
+                            input_completeness=eff_comp,
+                            latest_attempt=latest_ref,
+                            last_trusted_evidence=trusted_ref,
+                        )
+                    )
+            elif (
+                case.status == TestCaseStatus.PASS
+                and not is_unknown
+                and not has_unknown_def
+                and state.failed_override_act is None
+            ):
+                has_verified_clean_test = True
+
         stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
+        failed_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
         unknown_coverage.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
+        return stale_tests, failed_tests, unknown_coverage, has_verified_clean_test
+
+    def _compute_stale_tests(
+        self,
+        live: dict[str, LiveFileNode],
+        activities: dict[str, _ActivityInfo],
+        producers: dict[str, _ActivityInfo],
+        stale_artifacts: dict[str, StaleArtifactDetail],
+        known_paths: set[str] | None = None,
+        trunk_paths: set[str] | None = None,
+        trunk_dirs: set[str] | None = None,
+        policy: PolicyEngine | None = None,
+        version_meta: dict[int, tuple[str | None, int]] | None = None,
+    ) -> tuple[list[StaleTestRecord], list[UnknownCoverageRecord]]:
+        ctx = _GraphState(
+            live=live,
+            activities=activities,
+            producers=producers,
+            producer_candidates={},
+            known_paths=known_paths or set(live),
+            trunk_paths=trunk_paths or set(),
+            trunk_dirs=trunk_dirs if trunk_dirs is not None else {"/"},
+            enclosing_in_flight_act_id=None,
+            policy=policy if policy is not None else self.store.resolve_policy(self.session),
+            version_meta=version_meta if version_meta is not None else {},
+            published_min_pub={},
+            max_pub=0,
+            merge_parents={},
+            version_previous={},
+        )
+        stale_tests, _, unknown_coverage, _ = self._evaluate_test_targets(ctx, stale_artifacts)
         return stale_tests, unknown_coverage
 
     def analyze(
@@ -4251,7 +4928,7 @@ class StalenessEngine:
         active_trace: ActiveTraceEntry | None = None,
         attempt_id: str | None = None,
     ) -> StalenessReport:
-        """Return full non-blocking `STALE ARTIFACTS` and `STALE TESTS` for the session."""
+        """Return full non-blocking `STALE ARTIFACTS`, `STALE TESTS`, `FAILED TESTS`, and coverage status."""
         ctx = self._load_graph_context(active_trace=active_trace, attempt_id=attempt_id)
         stale_artifacts_map = self._compute_stale_artifacts(
             ctx.live,
@@ -4264,16 +4941,11 @@ class StalenessEngine:
         )
         ambiguous_artifacts_map = self._compute_ambiguous_artifacts(ctx, stale_artifacts_map)
         artifact_unknown = self._compute_artifact_unknown_coverage(ctx)
-        stale_tests, test_unknown = self._compute_stale_tests(
-            ctx.live,
-            ctx.activities,
-            ctx.producers,
+        resolved_targets = self._resolve_test_targets(ctx, stale_artifacts_map)
+        stale_tests, failed_tests, test_unknown, has_verified_clean_test = self._evaluate_test_targets(
+            ctx,
             stale_artifacts_map,
-            known_paths=ctx.known_paths,
-            trunk_paths=ctx.trunk_paths,
-            trunk_dirs=ctx.trunk_dirs,
-            policy=ctx.policy,
-            version_meta=ctx.version_meta,
+            resolved_targets=resolved_targets,
         )
         ordered_artifacts = tuple(
             sorted(stale_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
@@ -4285,6 +4957,26 @@ class StalenessEngine:
             [*artifact_unknown, *test_unknown],
             key=lambda u: (u.target_kind, u.target_id, u.act_id),
         )
+        artifact_unknown_paths = {u.target_id for u in artifact_unknown}
+        has_verified_clean_target = has_verified_clean_test or any(
+            art_path in ctx.live
+            and art_path not in stale_artifacts_map
+            and art_path not in ambiguous_artifacts_map
+            and art_path not in artifact_unknown_paths
+            for art_path in ctx.producers
+        )
+        if failed_tests:
+            cov_status = str(CoverageStatus.FAILED)
+        elif ordered_artifacts or stale_tests or any(a.has_stale_candidate for a in ordered_ambiguous):
+            cov_status = str(CoverageStatus.STALE)
+        elif all_unknown:
+            cov_status = str(CoverageStatus.PARTIAL if has_verified_clean_target else CoverageStatus.UNKNOWN)
+        elif ordered_ambiguous:
+            cov_status = str(CoverageStatus.PARTIAL)
+        elif has_verified_clean_target:
+            cov_status = str(CoverageStatus.VERIFIED_CLEAN)
+        else:
+            cov_status = str(CoverageStatus.UNVERIFIED)
         return StalenessReport(
             session_id=self.session,
             stale_artifacts=ordered_artifacts,
@@ -4292,6 +4984,8 @@ class StalenessEngine:
             enclosing_in_flight_act_id=ctx.enclosing_in_flight_act_id,
             unknown_coverage=tuple(all_unknown),
             ambiguous_artifacts=ordered_ambiguous,
+            failed_tests=tuple(failed_tests),
+            coverage_status=cov_status,
         )
 
     def _resolve_target_paths(self, paths: Sequence[str], *, cwd: str = ".") -> tuple[str, ...]:
@@ -4398,16 +5092,13 @@ class StalenessEngine:
             distinct_acts_by_path=ambig_acts_by_path,
         )
         all_artifact_unknown = self._compute_artifact_unknown_coverage(ctx)
-        all_stale_tests, all_test_unknown = self._compute_stale_tests(
-            live,
-            activities,
-            producers,
-            stale_artifacts_map,
-            known_paths=known_paths,
-            trunk_paths=trunk_paths,
-            trunk_dirs=trunk_dirs,
-            policy=policy,
-            version_meta=version_meta,
+        resolved_targets = self._resolve_test_targets(ctx, stale_artifacts_map)
+        all_stale_tests, all_failed_tests, all_test_unknown, has_global_verified_test = (
+            self._evaluate_test_targets(
+                ctx,
+                stale_artifacts_map,
+                resolved_targets=resolved_targets,
+            )
         )
         all_unknown_coverage = sorted(
             [*all_artifact_unknown, *all_test_unknown],
@@ -4417,6 +5108,30 @@ class StalenessEngine:
 
         if not paths and not targets:
             # No explicit paths and no local drafts: return global session staleness (e.g. from peer updates).
+            artifact_unknown_paths = {u.target_id for u in all_artifact_unknown}
+            has_global_verified = has_global_verified_test or any(
+                art_path in live
+                and art_path not in stale_artifacts_map
+                and art_path not in ambiguous_artifacts_map
+                and art_path not in artifact_unknown_paths
+                for art_path in producers
+            )
+            if all_failed_tests:
+                global_cov = str(CoverageStatus.FAILED)
+            elif (
+                stale_artifacts_map
+                or all_stale_tests
+                or any(a.has_stale_candidate for a in ambiguous_artifacts_map.values())
+            ):
+                global_cov = str(CoverageStatus.STALE)
+            elif all_unknown_coverage:
+                global_cov = str(CoverageStatus.PARTIAL if has_global_verified else CoverageStatus.UNKNOWN)
+            elif ambiguous_artifacts_map:
+                global_cov = str(CoverageStatus.PARTIAL)
+            elif has_global_verified:
+                global_cov = str(CoverageStatus.VERIFIED_CLEAN)
+            else:
+                global_cov = str(CoverageStatus.UNVERIFIED)
             return ImpactReport(
                 session_id=self.session,
                 target_paths=(),
@@ -4431,6 +5146,8 @@ class StalenessEngine:
                 ambiguous_artifacts=tuple(
                     sorted(ambiguous_artifacts_map.values(), key=lambda a: (a.scope_rank, a.artifact_path))
                 ),
+                failed_tests=tuple(all_failed_tests),
+                coverage_status=global_cov,
             )
 
         target_set = set(targets)
@@ -4560,18 +5277,30 @@ class StalenessEngine:
                     )
                 )
 
-        # Select impacted stale vs fresh latest test cases (per (framework, nodeid)).
+        # Select impacted stale, failed, and fresh resolved test cases (per (framework, nodeid)).
         stale_test_by_key = {(st.framework, st.nodeid): st for st in all_stale_tests}
-        latest_cases = self._latest_test_cases(activities, producers, live=live)
+        failed_test_by_key = {(ft.framework, ft.nodeid): ft for ft in all_failed_tests}
         impacted_stale_tests: list[StaleTestRecord] = []
+        impacted_failed_tests: list[FailedTestRecord] = []
         impacted_fresh_tests: list[DependentTest] = []
         impacted_unknown: list[UnknownCoverageRecord] = [
             u
             for u in all_artifact_unknown
             if u.target_id in closure_paths or u.target_id in target_set
         ]
+        seen_impacted_unknown: set[tuple[str, str, str, str]] = {
+            (u.act_id, u.target_kind, u.target_id, u.reason) for u in impacted_unknown
+        }
 
-        for (framework, nodeid), (act, case) in sorted(latest_cases.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        def _add_impacted_unknown(rec: UnknownCoverageRecord) -> None:
+            uk = (rec.act_id, rec.target_kind, rec.target_id, rec.reason)
+            if uk not in seen_impacted_unknown:
+                seen_impacted_unknown.add(uk)
+                impacted_unknown.append(rec)
+
+        for (framework, nodeid), state in sorted(resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+            act = state.governing_act
+            case = state.governing_case
             case_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
             eff_scope = case.workspace_scope or act.workspace_scope
             has_unknown_def = (
@@ -4583,15 +5312,15 @@ class StalenessEngine:
                 if case.definition_resolution is not None
                 else (str(DefinitionResolution.UNKNOWN) if case.file_path is None else None)
             )
+            norm_fp = _safe_relpath(case.file_path) if case.file_path else None
             if is_unknown and unknown_reason is not None:
-                norm_fp = _safe_relpath(case.file_path) if case.file_path else None
                 touches_target = (
                     (norm_fp is not None and norm_fp in closure_paths)
                     or any(p in closure_paths for p in act.reads)
                     or unknown_reason in ("unobserved_inputs", "legacy_missing_evidence")
                 )
                 if touches_target:
-                    impacted_unknown.append(
+                    _add_impacted_unknown(
                         UnknownCoverageRecord(
                             act_id=act.act_id,
                             target_kind="test",
@@ -4613,7 +5342,7 @@ class StalenessEngine:
                     p in closure_paths for p in act.reads
                 )
                 if touches_target:
-                    impacted_unknown.append(
+                    _add_impacted_unknown(
                         UnknownCoverageRecord(
                             act_id=act.act_id,
                             target_kind="test",
@@ -4637,9 +5366,54 @@ class StalenessEngine:
                 matched_reads = [p for p in matched_reads if p not in siblings]
                 if not matched_reads:
                     continue
+
+            for extra_u in state.extra_unknown_records:
+                _add_impacted_unknown(extra_u)
+
+            latest_ref = self._make_evidence_ref(state.latest_attempt_act, state.latest_attempt_case)
+            trusted_ref = (
+                self._make_evidence_ref(state.last_trusted_act, state.last_trusted_case)
+                if state.last_trusted_act is not None and state.last_trusted_case is not None
+                else None
+            )
             st = stale_test_by_key.get((framework, nodeid))
+            ft = failed_test_by_key.get((framework, nodeid))
+            if ft is not None:
+                impacted_failed_tests.append(
+                    FailedTestRecord(
+                        act_id=ft.act_id,
+                        framework=ft.framework,
+                        nodeid=ft.nodeid,
+                        status=ft.status,
+                        message_head=ft.message_head,
+                        file_path=ft.file_path,
+                        via_paths=tuple(matched_reads),
+                        in_trunk=ft.in_trunk,
+                        in_trunk_dir=ft.in_trunk_dir,
+                        definition_resolution=ft.definition_resolution,
+                        workspace_scope=ft.workspace_scope,
+                        input_completeness=ft.input_completeness,
+                        latest_attempt=ft.latest_attempt,
+                        last_trusted_evidence=ft.last_trusted_evidence,
+                    )
+                )
             if st is not None:
                 impacted_stale_tests.append(st)
+            elif ft is not None:
+                impacted_fresh_tests.append(
+                    DependentTest(
+                        act_id=ft.act_id,
+                        framework=framework,
+                        nodeid=ft.nodeid,
+                        status=ft.status,
+                        message_head=ft.message_head,
+                        file_path=ft.file_path,
+                        via_paths=tuple(matched_reads),
+                        definition_resolution=ft.definition_resolution,
+                        latest_attempt=latest_ref,
+                        last_trusted_evidence=trusted_ref,
+                    )
+                )
             else:
                 impacted_fresh_tests.append(
                     DependentTest(
@@ -4651,13 +5425,41 @@ class StalenessEngine:
                         file_path=case.file_path,
                         via_paths=tuple(matched_reads),
                         definition_resolution=eff_def_res,
+                        latest_attempt=latest_ref,
+                        last_trusted_evidence=trusted_ref,
                     )
                 )
 
         impacted_stale_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
         impacted_ambiguous_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
         impacted_stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
+        impacted_failed_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
         impacted_unknown.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
+
+        all_targets_retired = bool(targets) and all(
+            (p not in live) and (p in known_paths) for p in targets
+        )
+        has_verified_clean = bool(impacted_fresh_artifacts) or any(
+            t.status == TestCaseStatus.PASS for t in impacted_fresh_tests
+        )
+        if impacted_failed_tests:
+            cov_status = str(CoverageStatus.FAILED)
+        elif (
+            impacted_stale_artifacts
+            or impacted_stale_tests
+            or any(a.has_stale_candidate for a in impacted_ambiguous_artifacts)
+        ):
+            cov_status = str(CoverageStatus.STALE)
+        elif impacted_unknown:
+            cov_status = str(CoverageStatus.PARTIAL if has_verified_clean else CoverageStatus.UNKNOWN)
+        elif impacted_ambiguous_artifacts:
+            cov_status = str(CoverageStatus.PARTIAL)
+        elif has_verified_clean:
+            cov_status = str(CoverageStatus.VERIFIED_CLEAN)
+        elif all_targets_retired:
+            cov_status = str(CoverageStatus.RETIRED)
+        else:
+            cov_status = str(CoverageStatus.UNVERIFIED)
 
         return ImpactReport(
             session_id=self.session,
@@ -4669,4 +5471,6 @@ class StalenessEngine:
             enclosing_in_flight_act_id=enclosing_act_id,
             unknown_coverage=tuple(impacted_unknown),
             ambiguous_artifacts=tuple(impacted_ambiguous_artifacts),
+            failed_tests=tuple(impacted_failed_tests),
+            coverage_status=cov_status,
         )

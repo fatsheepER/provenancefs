@@ -339,6 +339,28 @@ def is_foreign_workspace_scope(extra: Mapping[str, object] | object | None) -> b
     return str(extra.get("workspace_scope") or "") == str(WorkspaceScope.FOREIGN_TREE)  # type: ignore[union-attr]
 
 
+def targets_are_foreign(
+    targets: Sequence[str],
+    *,
+    workspace_root: PurePosixPath | None,
+    has_workspace_reads: bool,
+) -> bool:
+    """Return True when explicit test targets are all outside `workspace_root` with 0 workspace reads."""
+    if has_workspace_reads or not targets:
+        return False
+    saw_abs = False
+    for raw in targets:
+        cleaned = (raw or "").strip().split("::", 1)[0].replace("\\", "/")
+        if not cleaned or not cleaned.startswith("/"):
+            return False
+        saw_abs = True
+        if workspace_root is not None:
+            cand = PurePosixPath(posixpath.normpath(cleaned))
+            if cand == workspace_root or cand.is_relative_to(workspace_root):
+                return False
+    return saw_abs
+
+
 def normalize_case_file_path(
     raw_path: str | None,
     *,

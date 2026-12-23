@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from pf_core.contracts import DefinitionResolution
+from pf_core.contracts import DefinitionResolution, WorkspaceScope
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
     TestCaseOutcome,
@@ -51,6 +51,7 @@ from ._cmd_utils import (
     split_command_segments,
     strip_ansi,
     strip_python_flags,
+    targets_are_foreign,
 )
 
 # ---------------------------------------------------------------------------
@@ -456,9 +457,9 @@ def _extract_pytest_cli_args(
     return None
 
 
-def _pytest_suite_key(args: Sequence[str] | None, *, cwd: str) -> str | None:
+def _extract_pytest_targets(args: Sequence[str] | None) -> list[str]:
     if args is None:
-        return f"pytest:{normalize_target_path('.', cwd=cwd)}"
+        return []
     targets: list[str] = []
     i = 0
     n = len(args)
@@ -475,6 +476,13 @@ def _pytest_suite_key(args: Sequence[str] | None, *, cwd: str) -> str | None:
             continue
         targets.append(tok)
         i += 1
+    return targets
+
+
+def _pytest_suite_key(args: Sequence[str] | None, *, cwd: str) -> str | None:
+    if args is None:
+        return f"pytest:{normalize_target_path('.', cwd=cwd)}"
+    targets = _extract_pytest_targets(args)
     if any("::" in t for t in targets):
         return None
     if not targets:
@@ -585,6 +593,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
             ctx,
             file_complete=_is_pytest_run_file_complete(ctx, unit=unit),
             suite_key=_pytest_suite_key(pargs, cwd=ctx.cwd),
+            targets=_extract_pytest_targets(pargs),
         )
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
@@ -595,6 +604,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
             ctx,
             file_complete=_is_pytest_run_file_complete(ctx),
             suite_key=_pytest_suite_key(pargs, cwd=ctx.cwd),
+            targets=_extract_pytest_targets(pargs),
         )
 
     def _parse_body(
@@ -603,9 +613,15 @@ class PytestParserPlugin(BaseTestParserPlugin):
         *,
         file_complete: bool = False,
         suite_key: str | None = None,
+        targets: Sequence[str] = (),
     ) -> TestParseResult | None:
         ws_root = parse_workspace_root(ctx.extra)
-        is_foreign = is_foreign_workspace_scope(ctx.extra)
+        is_foreign = is_foreign_workspace_scope(ctx.extra) or targets_are_foreign(
+            targets,
+            workspace_root=ws_root,
+            has_workspace_reads=bool(ctx.read_paths),
+        )
+        foreign_scope = str(WorkspaceScope.FOREIGN_TREE) if is_foreign else None
         cases: list[TestCaseOutcome] = []
 
         # Optional structured sideband inputs (e.g., CTRF JSON or hook JSONL in ctx.extra).
@@ -827,6 +843,26 @@ class PytestParserPlugin(BaseTestParserPlugin):
         folded = fold_test_cases(cases)
         if not folded:
             return None
+        if foreign_scope is not None:
+            folded = tuple(
+                TestCaseOutcome(
+                    nodeid=c.nodeid,
+                    status=c.status,
+                    duration_ms=c.duration_ms,
+                    message_head=c.message_head,
+                    file_path=None,
+                    test_group=c.test_group,
+                    test_ended_ns=c.test_ended_ns,
+                    framework=c.framework,
+                    file_complete=False,
+                    scope=c.scope,
+                    suite_key=c.suite_key,
+                    input_completeness=c.input_completeness,
+                    definition_resolution=str(DefinitionResolution.UNKNOWN),
+                    workspace_scope=foreign_scope,
+                )
+                for c in folded
+            )
         return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=folded)
 
 
@@ -1207,6 +1243,11 @@ class UnittestParserPlugin(BaseTestParserPlugin):
     def _parse_body(self, ctx: TestParseContext, *, inv: _UnittestInvocation) -> TestParseResult | None:
         ws_root = parse_workspace_root(ctx.extra)
         is_foreign = is_foreign_workspace_scope(ctx.extra)
+        if not is_foreign and not ctx.read_paths and inv.suite_key:
+            sk_target = inv.suite_key.split(":", 1)[1].split("|", 1)[0]
+            if targets_are_foreign([sk_target], workspace_root=ws_root, has_workspace_reads=False):
+                is_foreign = True
+        foreign_scope = str(WorkspaceScope.FOREIGN_TREE) if is_foreign else None
         text = strip_ansi(ctx.combined_output)
         failure_blocks = _parse_unittest_failure_blocks(text)
         cases: list[TestCaseOutcome] = []
@@ -1345,4 +1386,24 @@ class UnittestParserPlugin(BaseTestParserPlugin):
         folded = fold_test_cases(cases)
         if not folded:
             return None
+        if foreign_scope is not None:
+            folded = tuple(
+                TestCaseOutcome(
+                    nodeid=c.nodeid,
+                    status=c.status,
+                    duration_ms=c.duration_ms,
+                    message_head=c.message_head,
+                    file_path=None,
+                    test_group=c.test_group,
+                    test_ended_ns=c.test_ended_ns,
+                    framework=c.framework,
+                    file_complete=False,
+                    scope=c.scope,
+                    suite_key=c.suite_key,
+                    input_completeness=c.input_completeness,
+                    definition_resolution=str(DefinitionResolution.UNKNOWN),
+                    workspace_scope=foreign_scope,
+                )
+                for c in folded
+            )
         return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=folded)
