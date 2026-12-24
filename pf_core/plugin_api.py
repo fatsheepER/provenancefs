@@ -1054,6 +1054,21 @@ class PluginRegistry:
                                 ctx,
                                 use_outer_stdio_fallback=use_outer_stdio_fallback,
                             )
+                            ancestors: list[ExecutionUnitSummary] = []
+                            anc_id = unit.parent_unit_id
+                            seen_anc: set[int] = {unit.unit_id}
+                            while anc_id is not None and anc_id not in seen_anc:
+                                seen_anc.add(anc_id)
+                                anc_u = by_id.get(anc_id)
+                                if anc_u is None:
+                                    break
+                                ancestors.append(anc_u)
+                                anc_id = anc_u.parent_unit_id
+                            if ancestors:
+                                unit_ctx = replace(
+                                    unit_ctx,
+                                    extra={**unit_ctx.extra, "parent_units": tuple(ancestors)},
+                                )
                             unit_ctx = replace(
                                 unit_ctx, child_units=tuple(by_id[uid] for uid in children_by_id.get(unit.unit_id, ()))
                             )

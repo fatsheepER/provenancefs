@@ -491,6 +491,7 @@ class FailedTestRecord:
     last_trusted_evidence: TestEvidenceRef | None = None
     selection_reason: str | None = None
     retained_over: tuple[dict[str, str], ...] = ()
+    verification_conditions: str | None = None
 
     @property
     def scope_rank(self) -> int:
@@ -567,6 +568,7 @@ class StaleTestRecord:
     last_trusted_evidence: TestEvidenceRef | None = None
     selection_reason: str | None = None
     retained_over: tuple[dict[str, str], ...] = ()
+    verification_conditions: str | None = None
 
     @property
     def is_transitive(self) -> bool:
@@ -656,6 +658,7 @@ class DependentTest:
     peer_verified: bool = False
     selection_reason: str | None = None
     retained_over: tuple[dict[str, str], ...] = ()
+    verification_conditions: str | None = None
 
     def format_compact(self) -> str:
         tail = (
@@ -1165,6 +1168,7 @@ class _TestDecisionRecord:
     reason: str
     superseded_by: str | None = None
     case: TestCaseOutcome | None = None
+    condition_key: str | None = None
 
 
 @dataclass(slots=True)
@@ -1176,7 +1180,7 @@ class _SessionEvaluation:
     ambiguous_artifacts_map: dict[str, AmbiguousArtifactDetail]
     ambig_acts_by_path: dict[str, list[_ActivityInfo]]
     artifact_unknown: list[UnknownCoverageRecord]
-    resolved_targets: dict[tuple[str, str], _TargetTestState]
+    resolved_targets: dict[tuple[str, str, str | None], _TargetTestState]
     stale_tests: list[StaleTestRecord]
     failed_tests: list[FailedTestRecord]
     fresh_tests: list[DependentTest]
@@ -1185,6 +1189,22 @@ class _SessionEvaluation:
     decision_log: list[_TestDecisionRecord] = field(default_factory=list)
     changed_builds: list[StaleTestRecord] = field(default_factory=list)
     builds_without_tests: int = 0
+
+
+def _case_condition_slot(act_id: str, case: TestCaseOutcome) -> str | None:
+    """Return the verification-condition slot key for `(act_id, case)`.
+
+    - Legacy/unconditioned test cases (`case.verification is None`) map to `None`.
+    - Confirmed verification conditions map to their canonical `conditions` string so distinct
+      configurations (e.g. default vs `-tags=green`) never collide or silently evict each other.
+    - Unconfirmed verification failures (`case.verification.conditions is None`) get a unique
+      non-colliding slot so unresolved risk is preserved without masking confirmed slots.
+    """
+    if case.verification is None:
+        return None
+    if case.verification.conditions is not None:
+        return case.verification.conditions
+    return f"unconfirmed:{act_id}:{case.test_group or ''}"
 
 
 @dataclass(slots=True)
@@ -4365,9 +4385,9 @@ class StalenessEngine:
         stale_artifacts: dict[str, StaleArtifactDetail],
         *,
         decision_log: list[_TestDecisionRecord] | None = None,
-    ) -> dict[tuple[str, str], _TargetTestState]:
-        """Resolve each live active-tree `(framework, nodeid)` target under the 4-factor superseding gate
-        and 5-condition peer re-verification sharing gate.
+    ) -> dict[tuple[str, str, str | None], _TargetTestState]:
+        """Resolve each live active-tree `(framework, nodeid, condition_slot)` target under the 4-factor
+        superseding gate and 5-condition peer re-verification sharing gate.
 
         Phase 1 resolves `self.session`'s own activities strictly in chronological order.
         Phase 2 applies qualifying shareable peer `PASS` runs (all inputs published <= max_pub,
@@ -4393,7 +4413,7 @@ class StalenessEngine:
                 a.rowid,
             ),
         )
-        targets: dict[tuple[str, str], _TargetTestState] = {}
+        targets: dict[tuple[str, str, str | None], _TargetTestState] = {}
 
         def _log_decision(
             d_act: _ActivityInfo,
@@ -4429,6 +4449,7 @@ class StalenessEngine:
                     reason=reason,
                     superseded_by=superseded_by,
                     case=d_case,
+                    condition_key=_case_condition_slot(d_act.act_id, d_case),
                 )
             )
 
@@ -4520,7 +4541,7 @@ class StalenessEngine:
                     if tg is not None and tg in act.test_inputs
                     else act.reads
                 )
-                prior_trusted_by_key: dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]] = {
+                prior_trusted_by_key: dict[tuple[str, str, str | None], tuple[_ActivityInfo, TestCaseOutcome]] = {
                     k: (st.last_trusted_act, st.last_trusted_case)
                     for k, st in targets.items()
                     if st.last_trusted_act is not None and st.last_trusted_case is not None
@@ -4532,7 +4553,8 @@ class StalenessEngine:
 
                 for case in group_cases:
                     fw = case.framework or act.test_framework or "unknown"
-                    key = (fw, case.nodeid)
+                    cond_key = _case_condition_slot(act.act_id, case)
+                    key = (fw, case.nodeid, cond_key)
                     eff_scope = case.workspace_scope or act.workspace_scope
 
                     if case.workspace_scope == WorkspaceScope.UNKNOWN:
@@ -4545,10 +4567,10 @@ class StalenessEngine:
                             if eff_scope == str(WorkspaceScope.FOREIGN_TREE)
                             else "snapshot_isolated_non_governing"
                         )
-                        inc_existing = targets.get(key)
-                        if inc_existing is not None:
-                            _record_retained_over(inc_existing.retained_over, act.act_id, scope_reason)
-                            inc_existing.selection_reason = "retained_over_non_superseding"
+                        for tk, inc_existing in targets.items():
+                            if tk[0] == fw and tk[1] == case.nodeid:
+                                _record_retained_over(inc_existing.retained_over, act.act_id, scope_reason)
+                                inc_existing.selection_reason = "retained_over_non_superseding"
                         _log_decision(act, case, role="retained_history", reason=scope_reason)
                         continue
 
@@ -4567,7 +4589,8 @@ class StalenessEngine:
                         or (
                             case.status == TestCaseStatus.PASS
                             and (
-                                (case.scope == "build" and (not case.verification.conditions or not new_proven))
+                                not case.verification.conditions
+                                or (case.scope == "build" and not new_proven)
                                 or (
                                     new_comp == InputCompleteness.PARTIAL
                                     and inc is not None
@@ -4578,6 +4601,27 @@ class StalenessEngine:
                     ):
                         _log_decision(act, case, role="retained_history", reason="unconfirmed_execution")
                         continue
+                    if inc is None and case.status not in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
+                        has_same_cond_covered = any(
+                            tk[0] == fw and tk[2] == cond_key and case.covers(ost.governing_case)
+                            for tk, ost in targets.items()
+                        )
+                        if not has_same_cond_covered:
+                            other_live_states: list[_TargetTestState] = []
+                            for tk, ost in targets.items():
+                                if tk[0] == fw and tk[1] == case.nodeid and tk[2] != cond_key:
+                                    o_in, _, _, _ = self._resolve_test_case_inputs(
+                                        ost.governing_act, ost.governing_case
+                                    )
+                                    if self._is_case_live_and_same_incarnation(
+                                        ost.governing_act, ost.governing_case, o_in, ctx, roots_cache
+                                    ):
+                                        other_live_states.append(ost)
+                            if other_live_states:
+                                for ost in other_live_states:
+                                    _record_retained_over(ost.retained_over, act.act_id, "different_verification")
+                                _log_decision(act, case, role="retained_history", reason="different_verification")
+                                continue
                     if inc is not None:
                         if not case.covers(inc.governing_case) and not (
                             case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR)
@@ -4955,7 +4999,7 @@ class StalenessEngine:
                     )
 
         # Gate 2 (after Phase 1): retain only live same-incarnation own targets before Phase 2.
-        own_live_targets: dict[tuple[str, str], _TargetTestState] = {}
+        own_live_targets: dict[tuple[str, str, str | None], _TargetTestState] = {}
         for key, state in targets.items():
             gov_inputs, _, _, gov_comp = self._resolve_test_case_inputs(state.governing_act, state.governing_case)
             if self._is_case_live_and_same_incarnation(
@@ -5070,13 +5114,16 @@ class StalenessEngine:
                         continue
 
                     fw = case.framework or act.test_framework or "unknown"
-                    key = (fw, case.nodeid)
+                    cond_key = _case_condition_slot(act.act_id, case)
+                    key = (fw, case.nodeid, cond_key)
                     cur_group_id = (act.act_id, case.test_group)
                     scope = self._effective_case_scope(case)
                     fp = self._case_fp(case)
 
                     inc = targets.get(key)
-                    if scope == "build" and inc is None:
+                    if inc is None and (
+                        scope == "build" or any(tk[0] == fw and tk[1] == case.nodeid for tk in targets)
+                    ):
                         continue
                     if inc is not None:
                         if not _can_peer_replace_or_prune_state(
@@ -5265,7 +5312,12 @@ class StalenessEngine:
             version_previous={},
         )
         resolved = self._resolve_test_targets(ctx, {})
-        return {k: (st.governing_act, st.governing_case) for k, st in resolved.items()}
+        out: dict[tuple[str, str], tuple[_ActivityInfo, TestCaseOutcome]] = {}
+        for (fw, nid, _cond), st in resolved.items():
+            pair = (fw, nid)
+            if pair not in out or st.governing_case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
+                out[pair] = (st.governing_act, st.governing_case)
+        return out
 
     @staticmethod
     def _resolve_test_case_inputs(
@@ -5299,6 +5351,10 @@ class StalenessEngine:
             if not inputs or len(inputs) != len(proof.inputs) or eff_comp != InputCompleteness.OBSERVED:
                 return inputs, True, "partial_inputs", eff_comp
             return inputs, False, None, eff_comp
+
+        if case.verification is not None and not case.verification.conditions:
+            source = act.test_inputs.get(case.test_group, {}) if case.test_group else act.reads
+            return source, True, "unknown_verification_conditions", eff_comp
 
         if case.test_group is not None:
             if case.test_group in act.test_inputs:
@@ -5484,7 +5540,7 @@ class StalenessEngine:
         ctx: _GraphState,
         stale_artifacts: dict[str, StaleArtifactDetail],
         *,
-        resolved_targets: Mapping[tuple[str, str], _TargetTestState] | None = None,
+        resolved_targets: Mapping[tuple[str, str, str | None], _TargetTestState] | None = None,
     ) -> tuple[
         list[StaleTestRecord],
         list[FailedTestRecord],
@@ -5535,7 +5591,9 @@ class StalenessEngine:
                 seen_unknown.add(uk)
                 unknown_coverage.append(rec)
 
-        for (framework, _nodeid), state in sorted(targets_map.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        for (framework, _nodeid, cond_key), state in sorted(
+            targets_map.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2] or "")
+        ):
             act = state.governing_act
             case = state.governing_case
             active_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
@@ -5636,6 +5694,7 @@ class StalenessEngine:
                         last_trusted_evidence=trusted_ref,
                         selection_reason="partial_coverage_shrunk_fail_override",
                         retained_over=ret_over,
+                        verification_conditions=cond_key,
                     )
                 )
 
@@ -5704,6 +5763,7 @@ class StalenessEngine:
                         last_trusted_evidence=trusted_ref,
                         selection_reason=sel_reason,
                         retained_over=ret_over,
+                        verification_conditions=cond_key,
                     )
                 )
             elif case.status in (TestCaseStatus.FAIL, TestCaseStatus.ERROR):
@@ -5730,6 +5790,7 @@ class StalenessEngine:
                             last_trusted_evidence=trusted_ref,
                             selection_reason=sel_reason,
                             retained_over=ret_over,
+                            verification_conditions=cond_key,
                         )
                     )
             elif (
@@ -5755,12 +5816,13 @@ class StalenessEngine:
                         last_trusted_evidence=trusted_ref,
                         selection_reason=sel_reason,
                         retained_over=ret_over,
+                        verification_conditions=cond_key,
                     )
                 )
 
-        stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
-        failed_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
-        fresh_tests.sort(key=lambda t: (t.nodeid, t.framework))
+        stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework, t.verification_conditions or "", t.act_id))
+        failed_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework, t.verification_conditions or "", t.act_id))
+        fresh_tests.sort(key=lambda t: (t.nodeid, t.framework, t.verification_conditions or "", t.act_id))
         unknown_coverage.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
         return stale_tests, failed_tests, fresh_tests, unknown_coverage
 
@@ -5830,23 +5892,33 @@ class StalenessEngine:
         # A successful build is not a passed test. If it later drifts, retain
         # the evidence for active inspection without emitting a duplicate test alert.
         changed_builds = []
-        stale_keys = set()
+        stale_keys: set[tuple[str, str, str | None]] = set()
+        unhealthy_build_targets: set[tuple[str, str]] = {
+            (ft.framework, ft.nodeid) for ft in failed_tests
+        }
         for record in stale_tests:
-            key = (record.framework, record.nodeid)
+            key = (record.framework, record.nodeid, record.verification_conditions)
             case = resolved_targets[key].governing_case
-            if case.scope == "build" and case.status == TestCaseStatus.PASS:
-                stale_keys.add(key)
-                changed_builds.append(record)
+            if case.scope == "build":
+                unhealthy_build_targets.add((record.framework, record.nodeid))
+                if case.status == TestCaseStatus.PASS:
+                    stale_keys.add(key)
+                    changed_builds.append(record)
         if stale_keys:
-            stale_tests = [t for t in stale_tests if (t.framework, t.nodeid) not in stale_keys]
-        builds_without_tests = sum(
-            1
-            for key, state in resolved_targets.items()
-            if key not in stale_keys
-            and state.governing_case.scope == "build"
-            and state.governing_case.status == TestCaseStatus.PASS
-            and state.governing_case.verification
-            and state.governing_case.verification.execution == "no_test_files"
+            stale_tests = [
+                t for t in stale_tests if (t.framework, t.nodeid, t.verification_conditions) not in stale_keys
+            ]
+        builds_without_tests = len(
+            {
+                (key[0], key[1])
+                for key, state in resolved_targets.items()
+                if key not in stale_keys
+                and (key[0], key[1]) not in unhealthy_build_targets
+                and state.governing_case.scope == "build"
+                and state.governing_case.status == TestCaseStatus.PASS
+                and state.governing_case.verification
+                and state.governing_case.verification.execution == "no_test_files"
+            }
         )
         artifact_unknown_paths = {u.target_id for u in artifact_unknown}
         verified_artifact_paths = sorted(
@@ -6237,18 +6309,19 @@ class StalenessEngine:
                     )
                 )
 
-        # Select impacted stale, failed, and fresh resolved test cases (per (framework, nodeid)).
+        # Select impacted stale, failed, and fresh resolved test cases (per (framework, nodeid, condition_slot)).
         all_targets_retired = bool(targets) and all(
             (p not in live) and (p in known_paths) for p in targets
         )
-        stale_test_by_key = {(st.framework, st.nodeid): st for st in all_stale_tests}
-        failed_test_by_key = {(ft.framework, ft.nodeid): ft for ft in all_failed_tests}
+        stale_test_by_key = {(st.framework, st.nodeid, st.verification_conditions): st for st in all_stale_tests}
+        failed_test_by_key = {(ft.framework, ft.nodeid, ft.verification_conditions): ft for ft in all_failed_tests}
         impacted_stale_tests: list[StaleTestRecord] = []
         impacted_failed_tests: list[FailedTestRecord] = []
         impacted_fresh_tests: list[DependentTest] = []
         impacted_builds: list[StaleTestRecord] = []
-        changed_by_key = {(t.framework, t.nodeid): t for t in ev.changed_builds}
-        builds_without_tests = 0
+        changed_by_key = {(t.framework, t.nodeid, t.verification_conditions): t for t in ev.changed_builds}
+        clean_no_test_builds: set[tuple[str, str]] = set()
+        unhealthy_impacted_builds: set[tuple[str, str]] = set()
         impacted_unknown: list[UnknownCoverageRecord] = [
             u
             for u in all_artifact_unknown
@@ -6264,7 +6337,9 @@ class StalenessEngine:
                 seen_impacted_unknown.add(uk)
                 impacted_unknown.append(rec)
 
-        for (framework, nodeid), state in sorted(resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        for (framework, nodeid, cond_key), state in sorted(
+            resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2] or "")
+        ):
             act = state.governing_act
             case = state.governing_case
             case_inputs, is_unknown, unknown_reason, eff_comp = self._resolve_test_case_inputs(act, case)
@@ -6348,9 +6423,12 @@ class StalenessEngine:
             )
             sel_reason = state.selection_reason
             ret_over = tuple(dict(r) for r in state.retained_over)
-            st = stale_test_by_key.get((framework, nodeid))
-            ft = failed_test_by_key.get((framework, nodeid))
+            t_key = (framework, nodeid, cond_key)
+            st = stale_test_by_key.get(t_key)
+            ft = failed_test_by_key.get(t_key)
             if ft is not None:
+                if case.scope == "build":
+                    unhealthy_impacted_builds.add((framework, nodeid))
                 impacted_failed_tests.append(
                     FailedTestRecord(
                         act_id=ft.act_id,
@@ -6369,15 +6447,19 @@ class StalenessEngine:
                         last_trusted_evidence=ft.last_trusted_evidence,
                         selection_reason=ft.selection_reason,
                         retained_over=ft.retained_over,
+                        verification_conditions=ft.verification_conditions,
                     )
                 )
             if st is not None:
+                if case.scope == "build":
+                    unhealthy_impacted_builds.add((framework, nodeid))
                 impacted_stale_tests.append(st)
             elif case.scope == "build":
-                if (framework, nodeid) in changed_by_key:
-                    impacted_builds.append(changed_by_key[framework, nodeid])
+                if t_key in changed_by_key:
+                    unhealthy_impacted_builds.add((framework, nodeid))
+                    impacted_builds.append(changed_by_key[t_key])
                 elif not ft and case.verification and case.verification.execution == "no_test_files":
-                    builds_without_tests += 1
+                    clean_no_test_builds.add((framework, nodeid))
                 continue
             elif ft is not None:
                 impacted_fresh_tests.append(
@@ -6397,6 +6479,7 @@ class StalenessEngine:
                         peer_verified=(act.session_id != self.session),
                         selection_reason=ft.selection_reason,
                         retained_over=ft.retained_over,
+                        verification_conditions=ft.verification_conditions,
                     )
                 )
             else:
@@ -6417,13 +6500,19 @@ class StalenessEngine:
                         peer_verified=(act.session_id != self.session),
                         selection_reason=sel_reason,
                         retained_over=ret_over,
+                        verification_conditions=cond_key,
                     )
                 )
 
+        builds_without_tests = len(clean_no_test_builds - unhealthy_impacted_builds)
         impacted_stale_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
         impacted_ambiguous_artifacts.sort(key=lambda a: (a.scope_rank, a.artifact_path))
-        impacted_stale_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
-        impacted_failed_tests.sort(key=lambda t: (t.scope_rank, t.nodeid, t.framework))
+        impacted_stale_tests.sort(
+            key=lambda t: (t.scope_rank, t.nodeid, t.framework, t.verification_conditions or "", t.act_id)
+        )
+        impacted_failed_tests.sort(
+            key=lambda t: (t.scope_rank, t.nodeid, t.framework, t.verification_conditions or "", t.act_id)
+        )
         impacted_unknown.sort(key=lambda u: (u.target_kind, u.target_id, u.act_id))
 
         has_verified_clean = bool(impacted_fresh_artifacts) or any(
@@ -6491,10 +6580,11 @@ class StalenessEngine:
     def _build_governing_test_evidence_dict(
         self,
         framework: str,
+        cond_key: str | None,
         state: _TargetTestState,
         ev: _SessionEvaluation,
-        stale_test_by_key: Mapping[tuple[str, str], StaleTestRecord],
-        failed_test_by_key: Mapping[tuple[str, str], FailedTestRecord],
+        stale_test_by_key: Mapping[tuple[str, str, str | None], StaleTestRecord],
+        failed_test_by_key: Mapping[tuple[str, str, str | None], FailedTestRecord],
     ) -> dict[str, Any]:
         act = state.governing_act
         case = state.governing_case
@@ -6510,7 +6600,7 @@ class StalenessEngine:
             if case.definition_resolution is not None
             else (str(DefinitionResolution.UNKNOWN) if case.file_path is None else None)
         )
-        key = (framework, case.nodeid)
+        key = (framework, case.nodeid, cond_key)
         st = stale_test_by_key.get(key)
         ft = failed_test_by_key.get(key)
         unknown_reasons: list[str] = []
@@ -6601,26 +6691,31 @@ class StalenessEngine:
         if act is None:
             return {"test_evaluations": [], "artifact_evaluations": []}
 
-        stale_test_by_key = {(st.framework, st.nodeid): st for st in (*ev.stale_tests, *ev.changed_builds)}
-        failed_test_by_key = {(ft.framework, ft.nodeid): ft for ft in ev.failed_tests}
+        stale_test_by_key = {
+            (st.framework, st.nodeid, st.verification_conditions): st
+            for st in (*ev.stale_tests, *ev.changed_builds)
+        }
+        failed_test_by_key = {(ft.framework, ft.nodeid, ft.verification_conditions): ft for ft in ev.failed_tests}
         artifact_unknown_by_path = {u.target_id: u for u in ev.artifact_unknown}
 
         test_evals: list[dict[str, Any]] = []
-        seen_test_keys: set[tuple[str, str, str | None]] = set()
+        seen_test_keys: set[tuple[str, str, str | None, str | None]] = set()
 
         # 1. Governing live test cases produced by this activity.
-        for (framework, nodeid), state in sorted(ev.resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        for (framework, nodeid, cond_key), state in sorted(
+            ev.resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2] or "")
+        ):
             if state.governing_act.act_id == act_id:
-                seen_test_keys.add((framework, nodeid, state.governing_case.test_group))
+                seen_test_keys.add((framework, nodeid, cond_key, state.governing_case.test_group))
                 test_evals.append(
                     self._build_governing_test_evidence_dict(
-                        framework, state, ev, stale_test_by_key, failed_test_by_key
+                        framework, cond_key, state, ev, stale_test_by_key, failed_test_by_key
                     )
                 )
             elif state.failed_override_act is not None and state.failed_override_act.act_id == act_id:
                 f_case = state.failed_override_case
                 assert f_case is not None
-                seen_test_keys.add((framework, nodeid, f_case.test_group))
+                seen_test_keys.add((framework, nodeid, cond_key, f_case.test_group))
                 f_inputs, _, _, f_comp = self._effective_causal_inputs_for_case(act, f_case, policy=ev.ctx.policy)
                 test_evals.append(
                     {
@@ -6644,7 +6739,7 @@ class StalenessEngine:
         for dec in ev.decision_log:
             if dec.act_id != act_id:
                 continue
-            key = (dec.framework, dec.nodeid)
+            key = (dec.framework, dec.nodeid, dec.condition_key)
             record = (*key, dec.case.test_group if dec.case else None)
             if record in seen_test_keys:
                 continue
@@ -6854,15 +6949,20 @@ class StalenessEngine:
             out["artifact_evidence"] = art_ev
 
         # 2. Live test cases defined in `norm`.
-        stale_test_by_key = {(st.framework, st.nodeid): st for st in (*ev.stale_tests, *ev.changed_builds)}
-        failed_test_by_key = {(ft.framework, ft.nodeid): ft for ft in ev.failed_tests}
+        stale_test_by_key = {
+            (st.framework, st.nodeid, st.verification_conditions): st
+            for st in (*ev.stale_tests, *ev.changed_builds)
+        }
+        failed_test_by_key = {(ft.framework, ft.nodeid, ft.verification_conditions): ft for ft in ev.failed_tests}
         defined_tests: list[dict[str, Any]] = []
-        for (framework, _nodeid), state in sorted(ev.resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        for (framework, _nodeid, cond_key), state in sorted(
+            ev.resolved_targets.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2] or "")
+        ):
             fp = _safe_relpath(state.governing_case.file_path) if state.governing_case.file_path else None
             if fp == norm:
                 defined_tests.append(
                     self._build_governing_test_evidence_dict(
-                        framework, state, ev, stale_test_by_key, failed_test_by_key
+                        framework, cond_key, state, ev, stale_test_by_key, failed_test_by_key
                     )
                 )
         if defined_tests:

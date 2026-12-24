@@ -161,6 +161,8 @@ class ExecutionUnitSummary:
     # None denotes a legacy/manual summary. An observed empty set is authoritative.
     direct_read_paths: tuple[str, ...] | None = None
     subtree_read_paths: tuple[str, ...] | None = None
+    # External absolute paths read (and not written) by this unit's subtree outside workspace_root.
+    subtree_external_read_paths: tuple[str, ...] | None = None
 
     @property
     def effective_exit_code(self) -> int | None:
@@ -1396,6 +1398,8 @@ def _compute_exact_causal_graph(
     unit_reads: dict[int, list[tuple[str, str | None, int, int]]] = {}
     unit_writes: dict[int, set[str]] = {}
     unit_explicit_writes: dict[int, set[str]] = {}
+    unit_external_reads: dict[int, set[str]] = {}
+    unit_external_writes: dict[int, set[str]] = {}
     # file_write_log[raw_norm]: list of (ts_ns, eidx, unit_id, is_overwrite, is_rename, raw_src_or_None)
     file_write_log: dict[str, list[tuple[int, int, int, bool, bool, str | None]]] = {}
     file_write_eidxs: dict[str, list[int]] = {}
@@ -1416,11 +1420,21 @@ def _compute_exact_causal_graph(
                 continue
             if ev.mode in (AccessMode.READ, AccessMode.READ_WRITE, AccessMode.EXEC):
                 unit_reads.setdefault(u, []).append((raw, scoped, ev.ts_ns, eidx))
+                if (
+                    root is not None
+                    and scoped is None
+                    and raw.startswith("/")
+                    and raw not in _PSEUDO_FS_EXACT
+                    and not raw.startswith(_PSEUDO_FS_PREFIXES)
+                ):
+                    unit_external_reads.setdefault(u, set()).add(raw)
             if ev.mode in (AccessMode.WRITE, AccessMode.TRUNCATE, AccessMode.READ_WRITE):
                 is_ow = ev.mode == AccessMode.TRUNCATE
                 if _is_eligible_cached(raw, scoped):
                     file_write_log.setdefault(raw, []).append((ev.ts_ns, eidx, u, is_ow, False, None))
                     file_write_eidxs.setdefault(raw, []).append(eidx)
+                if scoped is None and root is not None and raw.startswith("/"):
+                    unit_external_writes.setdefault(u, set()).add(raw)
                 if scoped is not None:
                     target_write_log.setdefault(scoped, []).append((ev.ts_ns, eidx, u, is_ow, False, None, None))
                     path_muts.setdefault(scoped, []).append(("write", ev.ts_ns, eidx, u, is_ow, None))
@@ -1445,6 +1459,8 @@ def _compute_exact_causal_graph(
             if _is_eligible_cached(raw_dst, scoped_dst):
                 file_write_log.setdefault(raw_dst, []).append((ev.ts_ns, eidx, u, True, True, src_elig))
                 file_write_eidxs.setdefault(raw_dst, []).append(eidx)
+            if scoped_dst is None and root is not None and raw_dst.startswith("/"):
+                unit_external_writes.setdefault(u, set()).add(raw_dst)
             if scoped_dst is not None:
                 target_write_log.setdefault(scoped_dst, []).append(
                     (ev.ts_ns, eidx, u, True, True, src_elig, scoped_src)
@@ -1474,6 +1490,14 @@ def _compute_exact_causal_graph(
             raw = _norm_path(oev.path)
             scoped = scope_path(oev.path)
             unit_reads.setdefault(u, []).append((raw, scoped, oev.ts_ns, oeidx))
+            if (
+                root is not None
+                and scoped is None
+                and raw.startswith("/")
+                and raw not in _PSEUDO_FS_EXACT
+                and not raw.startswith(_PSEUDO_FS_PREFIXES)
+            ):
+                unit_external_reads.setdefault(u, set()).add(raw)
 
     def _contributing_writers_of_file(
         raw_path: str,
@@ -2122,6 +2146,14 @@ def _compute_exact_causal_graph(
         for desc_u in desc_list:
             subtree_writes.update(unit_writes.get(desc_u, ()))
             subtree_explicit_writes.update(unit_explicit_writes.get(desc_u, ()))
+        subtree_ext_reads: tuple[str, ...] | None = None
+        if root is not None:
+            ext_r = set(unit_external_reads.get(u, ()))
+            ext_w = set(unit_external_writes.get(u, ()))
+            for desc_u in desc_list:
+                ext_r.update(unit_external_reads.get(desc_u, ()))
+                ext_w.update(unit_external_writes.get(desc_u, ()))
+            subtree_ext_reads = tuple(sorted(ext_r - ext_w))
         if is_terminal:
             s_out, s_err, s_comb = _stitch_unit_stdio(u, set(desc_list))
         else:
@@ -2148,6 +2180,7 @@ def _compute_exact_causal_graph(
                 causal_read_paths=causal_reads,
                 direct_read_paths=tuple(sorted(direct_reads)),
                 subtree_read_paths=tuple(sorted(subtree_reads)),
+                subtree_external_read_paths=subtree_ext_reads,
                 stdio_stdout=s_out,
                 stdio_stderr=s_err,
                 stdio_combined=s_comb,

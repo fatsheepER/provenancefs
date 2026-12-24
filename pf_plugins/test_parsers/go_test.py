@@ -22,6 +22,7 @@ import json
 import platform
 import posixpath
 import re
+import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -38,7 +39,7 @@ from pf_core.plugin_api import (
     Verification,
     clean_message_head,
 )
-from pf_core.queries import parse_shell_command
+from pf_core.shell_syntax import ShellSegment, resolve_shell_command_env
 
 if TYPE_CHECKING:
     from pf_core.observer import ExecutionUnitSummary
@@ -46,8 +47,10 @@ if TYPE_CHECKING:
 from ._cmd_utils import (
     fold_test_cases,
     is_foreign_workspace_scope,
+    is_standard_system_or_runtime_path,
     make_case,
     parse_duration_ms,
+    runtime_prefixes_from_unit,
     split_command_segments,
     strip_ansi,
 )
@@ -184,6 +187,62 @@ class _GoBuildConfig:
     goarch: str | None
     race: bool
     cgo_enabled: bool | None
+    uncertain: bool = False
+
+
+_GO_RELEVANT_ENV = frozenset(
+    {
+        "GOOS",
+        "GOARCH",
+        "CGO_ENABLED",
+        "GOFLAGS",
+        "GOEXPERIMENT",
+        "GOWORK",
+        "GOENV",
+    }
+)
+_TRANSPARENT_WRAPPERS = frozenset({"env", "exec", "timeout", "pf", "pf-trace"})
+_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh"})
+
+
+def _extract_inline_shell_script(unit: ExecutionUnitSummary) -> str | None:
+    """Return the inline `-c` script string if `unit` is a `sh/bash/dash/zsh -c ...` invocation."""
+    exe = PurePosixPath(unit.exec_path).name.lower() if unit.exec_path else ""
+    if exe not in _SHELL_NAMES or len(unit.argv) < 3:
+        return None
+    i = 1
+    while i < len(unit.argv):
+        arg = unit.argv[i]
+        if arg in ("-", "--") or not arg.startswith("-"):
+            return None
+        if arg == "-o" and i + 1 < len(unit.argv):
+            i += 2
+            continue
+        body = arg[1:]
+        if body and set(body) <= {"c", "l", "e", "x", "u", "v"}:
+            if "c" in body:
+                return unit.argv[i + 1] if i + 1 < len(unit.argv) else None
+            i += 1
+            continue
+        return None
+    return None
+
+
+def _has_opaque_wrapper_parent(ctx: TestParseContext) -> bool:
+    """Return True if an ancestor process is a script or non-transparent wrapper (e.g. `sh run.sh`, `make`)."""
+    parents = ctx.extra.get("parent_units") if ctx.extra else None
+    if not isinstance(parents, Sequence):
+        return False
+    for parent in parents:
+        exe = PurePosixPath(getattr(parent, "exec_path", "") or "").name.lower()
+        if not exe or exe in _TRANSPARENT_WRAPPERS:
+            continue
+        if exe in _SHELL_NAMES:
+            if _extract_inline_shell_script(parent) is not None:
+                continue
+            return True
+        return True
+    return False
 
 
 def _extract_go_env_and_args(
@@ -196,36 +255,51 @@ def _extract_go_env_and_args(
         for k, v in ctx.extra["go_env"].items():  # type: ignore[union-attr]
             env_map[str(k)] = str(v)
 
-    # Scan raw shell tokens for inline env assignments preceding `go test` (e.g. `GOOS=darwin go test`).
-    parsed = parse_shell_command(ctx.extra.get("invocation_cmd") or ctx.cmd or "")
-    candidates = []
-    if not parsed.parse_error:
-        for seg in parsed.segments:
-            toks = list(seg.tokens)
-            seg_env: dict[str, str] = {}
-            idx = int(bool(toks) and PurePosixPath(toks[0]).name == "env")
-            while idx < len(toks) and "=" in toks[idx] and not toks[idx].startswith("-"):
-                key, val = toks[idx].split("=", 1)
-                if key.isidentifier():
-                    seg_env[key] = val
-                    idx += 1
-                    continue
-                break
-            if idx >= len(toks) or PurePosixPath(toks[idx]).name != "go":
-                continue
-            if unit and tuple(toks[idx + 1 :]) != unit.argv[1:]:
-                continue
-            if _test_args(toks[idx:])[1] is not None:
-                candidates.append(
-                    {k: v for k, v in seg_env.items() if k in ("GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS")}
-                )
-    if candidates:
-        # Identical argv alone cannot distinguish two different inline environments.
-        if any(c != candidates[0] for c in candidates):
-            env_map["ambiguous"] = "1"
-        else:
-            for k, v in candidates[0].items():
-                env_map.setdefault(k, v)
+    def _matches_go_segment(seg: ShellSegment) -> bool:
+        if not seg.cmd_name or seg.cmd_name.lower() != "go":
+            return False
+        if unit is not None and unit.argv and tuple(seg.args) != tuple(unit.argv[1:]):
+            return False
+        return _test_args([seg.cmd_name, *seg.args])[1] is not None
+
+    # Resolve effective env bindings from the nearest visible shell invocation (direct command or ancestor `-c`).
+    # When `unit` is present, `ctx.cmd` is synthesized from `unit.argv` and must NOT mask wrapper invocations.
+    cmd_sources: list[str] = []
+    if ctx.extra:
+        parents = ctx.extra.get("parent_units")
+        if isinstance(parents, Sequence):
+            for parent in parents:
+                script = _extract_inline_shell_script(parent)
+                if script and script.strip():
+                    cmd_sources.append(script)
+        inv_cmd = ctx.extra.get("invocation_cmd")
+        if isinstance(inv_cmd, str) and inv_cmd.strip() and inv_cmd not in cmd_sources:
+            cmd_sources.append(inv_cmd)
+    if unit is None and ctx.cmd and ctx.cmd.strip() and ctx.cmd not in cmd_sources:
+        cmd_sources.append(ctx.cmd)
+
+    resolved_any = False
+    for raw_cmd in cmd_sources:
+        res = resolve_shell_command_env(
+            raw_cmd,
+            env_keys=_GO_RELEVANT_ENV,
+            match_segment=_matches_go_segment,
+        )
+        if res.matched_count > 0:
+            resolved_any = True
+            if res.uncertain:
+                env_map["uncertain"] = "1"
+            else:
+                for k, v in res.env.items():
+                    env_map.setdefault(k, v)
+            break
+        if res.uncertain or res.saw_relevant_env or res.has_opaque_shell:
+            env_map["uncertain"] = "1"
+            resolved_any = True
+            break
+
+    if not resolved_any and unit is not None and _has_opaque_wrapper_parent(ctx):
+        env_map["uncertain"] = "1"
 
     if unit is not None and unit.argv:
         _, args = _test_args(unit.argv)
@@ -246,29 +320,40 @@ def _parse_go_build_config(
     env_map, args = _extract_go_env_and_args(ctx, unit=unit)
     tags: set[str] = set()
     race = False
-    i = 0
-    n = len(args)
-    while i < n:
-        tok = args[i]
-        if tok == "--":
-            break
-        if tok in ("-tags", "--tags") and i + 1 < n:
-            raw_tags = args[i + 1]
-            for part in re.split(r"[\s,]+", raw_tags.strip()):
-                if part:
-                    tags.add(part)
-            i += 2
-            continue
-        if tok.startswith(("-tags=", "--tags=")):
-            raw_tags = tok.split("=", 1)[1]
-            for part in re.split(r"[\s,]+", raw_tags.strip()):
-                if part:
-                    tags.add(part)
+
+    def _consume_flags(flag_seq: Sequence[str]) -> None:
+        nonlocal race
+        i = 0
+        n = len(flag_seq)
+        while i < n:
+            tok = flag_seq[i]
+            if tok == "--":
+                break
+            if tok in ("-tags", "--tags") and i + 1 < n:
+                raw_tags = flag_seq[i + 1]
+                for part in re.split(r"[\s,]+", raw_tags.strip()):
+                    if part:
+                        tags.add(part)
+                i += 2
+                continue
+            if tok.startswith(("-tags=", "--tags=")):
+                raw_tags = tok.split("=", 1)[1]
+                for part in re.split(r"[\s,]+", raw_tags.strip()):
+                    if part:
+                        tags.add(part)
+                i += 1
+                continue
+            if tok in ("-race", "--race") or tok in ("-race=true", "--race=true", "-race=1", "--race=1"):
+                race = True
             i += 1
-            continue
-        if tok in ("-race", "--race") or tok in ("-race=true", "--race=true", "-race=1", "--race=1"):
-            race = True
-        i += 1
+
+    goflags_raw = env_map.get("GOFLAGS")
+    if goflags_raw:
+        try:
+            _consume_flags(shlex.split(goflags_raw))
+        except ValueError:
+            _consume_flags(goflags_raw.split())
+    _consume_flags(args)
 
     goos = env_map.get("GOOS") or _default_host_goos()
     goarch = env_map.get("GOARCH") or _default_host_goarch()
@@ -284,6 +369,7 @@ def _parse_go_build_config(
         goarch=goarch.lower() if goarch else None,
         race=race,
         cgo_enabled=cgo_enabled,
+        uncertain="uncertain" in env_map,
     )
 
 
@@ -308,6 +394,8 @@ def _kleene_or(a: bool | None, b: bool | None) -> bool | None:
 
 
 def _eval_go_build_tag(tag: str, cfg: _GoBuildConfig) -> bool | None:
+    if cfg.uncertain:
+        return None
     if tag in cfg.tags:
         return True
     if tag == "race":
@@ -790,9 +878,6 @@ def _target_context(ctx: TestParseContext, unit: ExecutionUnitSummary) -> TestPa
     root = ctx.extra.get("workspace_root")
     if ctx.extra.get("workspace_scope") == WorkspaceScope.SNAPSHOT_ISOLATED:
         return ctx
-    env, _ = _extract_go_env_and_args(ctx, unit=unit)
-    if "ambiguous" in env:
-        return replace(ctx, extra={**ctx.extra, "workspace_scope": WorkspaceScope.UNKNOWN})
     if not root:
         return ctx
     cwd = posixpath.normpath(posixpath.join(str(root), ctx.cwd, change or "."))
@@ -810,6 +895,18 @@ def _target_context(ctx: TestParseContext, unit: ExecutionUnitSummary) -> TestPa
             path = PurePosixPath(posixpath.normpath(posixpath.join(cwd, arg)))
             if not path.is_relative_to(tree):
                 scope = WorkspaceScope.UNKNOWN if ctx.read_paths else WorkspaceScope.FOREIGN_TREE
+    # External .go source reads outside GOROOT/system/GOMODCACHE indicate mixed external code
+    # (e.g. `go.mod` local `replace` or `GOWORK` pointing to another workspace).
+    if scope == WorkspaceScope.IN_TREE and unit.subtree_external_read_paths is not None:
+        rt_prefixes = runtime_prefixes_from_unit(unit)
+        for raw_ext in unit.subtree_external_read_paths:
+            if raw_ext.endswith(".go") and not is_standard_system_or_runtime_path(
+                raw_ext,
+                runtime_prefixes=rt_prefixes,
+                pkg_part_pairs=(("pkg", "mod"),),
+            ):
+                scope = WorkspaceScope.UNKNOWN
+                break
     return replace(ctx, extra={**ctx.extra, "workspace_scope": scope})
 
 
@@ -871,12 +968,25 @@ def _package_evidence(
                 "pgo",
             }:
                 flags.append(next(tokens, ""))
-        flag_key = (
-            hashlib.sha256(json.dumps([flags, env.get("GOFLAGS")]).encode()).hexdigest()
-            if flags or env.get("GOFLAGS")
+        extra_env_digest = (
+            hashlib.sha256(
+                json.dumps(
+                    [
+                        [k, env[k]]
+                        for k in sorted(env)
+                        if k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV")
+                    ]
+                ).encode()
+            ).hexdigest()
+            if any(k in env for k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV"))
             else None
         )
-        if checks and cfg.goos and cfg.goarch and execution != "cached":
+        flag_key = (
+            hashlib.sha256(json.dumps([flags, extra_env_digest]).encode()).hexdigest()
+            if flags or extra_env_digest
+            else None
+        )
+        if "uncertain" not in env and checks and cfg.goos and cfg.goarch and execution != "cached":
             conditions = json.dumps(
                 [
                     directory,
@@ -1062,9 +1172,26 @@ class GoTestParserPlugin(BaseTestParserPlugin):
             scope = ctx.extra.get("workspace_scope")
             cfg = _parse_go_build_config(ctx, unit=unit)
             env, _ = _extract_go_env_and_args(ctx, unit=unit)
-            flags = hashlib.sha256(env["GOFLAGS"].encode()).hexdigest() if env.get("GOFLAGS") else None
-            key = json.dumps(
-                [cfg.goos, cfg.goarch, cfg.cgo_enabled, cfg.race, sorted(cfg.tags), flags], separators=(",", ":")
+            extra_env_digest = (
+                hashlib.sha256(
+                    json.dumps(
+                        [
+                            [k, env[k]]
+                            for k in sorted(env)
+                            if k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV")
+                        ]
+                    ).encode()
+                ).hexdigest()
+                if any(k in env for k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV"))
+                else None
+            )
+            key = (
+                None
+                if "uncertain" in env
+                else json.dumps(
+                    [cfg.goos, cfg.goarch, cfg.cgo_enabled, cfg.race, sorted(cfg.tags), extra_env_digest],
+                    separators=(",", ":"),
+                )
             )
             for row in fold_test_cases(rows):
                 cached = packages.get(row.suite_key or "") == "cached"

@@ -7,6 +7,7 @@ import posixpath
 import re
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from pathlib import PurePosixPath
 
 from pf_core.contracts import DefinitionResolution, WorkspaceScope, normalize_relpath
@@ -361,6 +362,89 @@ def targets_are_foreign(
             if cand == workspace_root or cand.is_relative_to(workspace_root):
                 return False
     return saw_abs
+
+
+def targets_are_in_tree(
+    targets: Sequence[str],
+    *,
+    workspace_root: PurePosixPath | None,
+    cwd: str = ".",
+) -> bool:
+    """Return True iff `targets` is non-empty and every explicit target resolves inside `workspace_root`."""
+    if not targets or workspace_root is None:
+        return False
+    for raw in targets:
+        cleaned = (raw or "").strip().split("::", 1)[0].replace("\\", "/")
+        if not cleaned:
+            return False
+        resolved = posixpath.normpath(posixpath.join(str(workspace_root), cwd, cleaned))
+        if not resolved.startswith("/"):
+            return False
+        cand = PurePosixPath(resolved)
+        if not cand.is_relative_to(workspace_root):
+            return False
+    return True
+
+
+_SYSTEM_READONLY_PREFIXES = (
+    PurePosixPath("/usr"),
+    PurePosixPath("/lib"),
+    PurePosixPath("/lib64"),
+    PurePosixPath("/etc"),
+    PurePosixPath("/bin"),
+    PurePosixPath("/sbin"),
+)
+
+
+def runtime_prefixes_from_unit(unit: object | None) -> tuple[PurePosixPath, ...]:
+    """Derive objective installation prefixes from an execution unit's `exec_path` and `exec_realpath`."""
+    if unit is None:
+        return ()
+    prefixes: list[PurePosixPath] = []
+    seen: set[str] = set()
+    for raw in (getattr(unit, "exec_path", None), getattr(unit, "exec_realpath", None)):
+        if not raw or not isinstance(raw, str):
+            continue
+        norm = posixpath.normpath(raw)
+        if not norm.startswith("/"):
+            continue
+        p = PurePosixPath(norm)
+        parent = p.parent
+        if parent.name in ("bin", "Scripts", "libexec") and str(parent.parent) != "/":
+            pref = parent.parent
+            key = str(pref)
+            if key not in seen:
+                seen.add(key)
+                prefixes.append(pref)
+    return tuple(prefixes)
+
+
+def is_standard_system_or_runtime_path(
+    raw_path: str,
+    *,
+    runtime_prefixes: Sequence[PurePosixPath] = (),
+    pkg_dir_names: AbstractSet[str] = frozenset(),
+    pkg_part_pairs: Sequence[tuple[str, str]] = (),
+) -> bool:
+    """Return True iff `raw_path` belongs to standard OS/runtime/package-cache directories."""
+    norm = posixpath.normpath(raw_path)
+    if not norm.startswith("/"):
+        return False
+    p = PurePosixPath(norm)
+    for pref in runtime_prefixes:
+        if p == pref or p.is_relative_to(pref):
+            return True
+    for sys_pref in _SYSTEM_READONLY_PREFIXES:
+        if p == sys_pref or p.is_relative_to(sys_pref):
+            return True
+    parts = p.parts
+    if pkg_dir_names and any(part in pkg_dir_names for part in parts):
+        return True
+    if pkg_part_pairs and len(parts) >= 2:
+        for i in range(len(parts) - 1):
+            if (parts[i], parts[i + 1]) in pkg_part_pairs:
+                return True
+    return False
 
 
 def normalize_case_file_path(

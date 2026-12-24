@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import importlib.machinery
 import json
+import posixpath
 import re
 from collections.abc import Iterable, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -34,6 +35,7 @@ from pf_core.plugin_api import (
     clean_message_head,
     normalize_test_status,
 )
+from pf_core.shell_syntax import ShellSegment, resolve_shell_command_env
 
 if TYPE_CHECKING:
     from pf_core.observer import ExecutionUnitSummary
@@ -44,14 +46,17 @@ from ._cmd_utils import (
     fold_test_cases,
     is_foreign_workspace_scope,
     is_python_interpreter,
+    is_standard_system_or_runtime_path,
     make_case,
     normalize_case_file_path,
     normalize_target_path,
     parse_workspace_root,
+    runtime_prefixes_from_unit,
     split_command_segments,
     strip_ansi,
     strip_python_flags,
     targets_are_foreign,
+    targets_are_in_tree,
 )
 
 # ---------------------------------------------------------------------------
@@ -527,6 +532,176 @@ def _extract_pytest_summary_footer(text: str) -> tuple[dict[str, int], int | Non
     return None
 
 
+_PY_EXTERNAL_CODE_SUFFIXES = (".py", ".pyc", ".pyo", ".pyi", ".so", ".pyd")
+_PY_PKG_DIR_NAMES = frozenset({"site-packages", "dist-packages"})
+_PY_ENV_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME"})
+_PY_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh"})
+
+
+def _extract_parent_inline_script(unit: ExecutionUnitSummary) -> str | None:
+    exe = PurePosixPath(unit.exec_path).name.lower() if unit.exec_path else ""
+    if exe not in _PY_SHELL_NAMES or len(unit.argv) < 3:
+        return None
+    i = 1
+    while i < len(unit.argv):
+        arg = unit.argv[i]
+        if arg in ("-", "--") or not arg.startswith("-"):
+            return None
+        if arg == "-o" and i + 1 < len(unit.argv):
+            i += 2
+            continue
+        body = arg[1:]
+        if body and set(body) <= {"c", "l", "e", "x", "u", "v"}:
+            if "c" in body:
+                return unit.argv[i + 1] if i + 1 < len(unit.argv) else None
+            i += 1
+            continue
+        return None
+    return None
+
+
+def _resolve_python_env_for_unit(
+    ctx: TestParseContext,
+    *,
+    unit: ExecutionUnitSummary | None,
+    match_segment_fn,
+) -> tuple[dict[str, str], bool]:
+    cmd_sources: list[str] = []
+    if ctx.extra:
+        parents = ctx.extra.get("parent_units")
+        if isinstance(parents, Sequence):
+            for parent in parents:
+                script = _extract_parent_inline_script(parent)
+                if script and script.strip():
+                    cmd_sources.append(script)
+        inv_cmd = ctx.extra.get("invocation_cmd")
+        if isinstance(inv_cmd, str) and inv_cmd.strip() and inv_cmd not in cmd_sources:
+            cmd_sources.append(inv_cmd)
+    if unit is None and ctx.cmd and ctx.cmd.strip() and ctx.cmd not in cmd_sources:
+        cmd_sources.append(ctx.cmd)
+
+    for raw_cmd in cmd_sources:
+        res = resolve_shell_command_env(
+            raw_cmd,
+            env_keys=_PY_ENV_KEYS,
+            match_segment=match_segment_fn,
+        )
+        if res.matched_count > 0:
+            return res.env, res.uncertain
+        if res.uncertain or res.saw_relevant_env:
+            return {}, True
+    return {}, False
+
+
+def _foreign_pythonpath_entries(
+    raw_pythonpath: str | None,
+    *,
+    cwd: str,
+    ws_root: PurePosixPath | None,
+) -> tuple[PurePosixPath, ...]:
+    if not raw_pythonpath or ws_root is None:
+        return ()
+    base_cwd = (
+        posixpath.normpath(cwd)
+        if cwd.startswith("/")
+        else posixpath.normpath(posixpath.join(str(ws_root), cwd))
+    )
+    foreign: list[PurePosixPath] = []
+    for raw_entry in raw_pythonpath.split(":"):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        resolved = posixpath.normpath(entry if entry.startswith("/") else posixpath.join(base_cwd, entry))
+        if not resolved.startswith("/"):
+            continue
+        cand = PurePosixPath(resolved)
+        if cand != ws_root and not cand.is_relative_to(ws_root):
+            foreign.append(cand)
+    return tuple(foreign)
+
+
+def _detect_python_mixed_implementation(
+    ctx: TestParseContext,
+    *,
+    unit: ExecutionUnitSummary | None,
+    ws_root: PurePosixPath | None,
+    match_segment_fn,
+) -> tuple[bool, bool]:
+    """Return `(has_external_impl_load, has_uncertain_python_env)` from OS reads and explicit env.
+
+    Distinguishes normal external runtime/library dependencies (interpreter prefix, venv, stdlib,
+    site-packages/dist-packages, system libraries, and files written by the test unit itself)
+    from loaded external-tree implementation code (e.g. via `PYTHONPATH=../old/src` or `sys.path`).
+    """
+    if ws_root is None:
+        return False, False
+    env_map, uncertain_env = _resolve_python_env_for_unit(
+        ctx, unit=unit, match_segment_fn=match_segment_fn
+    )
+    eff_cwd = unit.cwd if (unit is not None and unit.cwd) else ctx.cwd
+    foreign_pp = _foreign_pythonpath_entries(
+        env_map.get("PYTHONPATH"),
+        cwd=eff_cwd,
+        ws_root=ws_root,
+    )
+
+    if unit is not None and unit.subtree_external_read_paths is not None:
+        rt_prefixes = runtime_prefixes_from_unit(unit)
+        for raw_ext in unit.subtree_external_read_paths:
+            norm_ext = posixpath.normpath(raw_ext)
+            if not norm_ext.startswith("/"):
+                continue
+            ext_p = PurePosixPath(norm_ext)
+            # 1. Any file read under an explicit out-of-tree PYTHONPATH entry proves external loading.
+            if any(ext_p == fp or ext_p.is_relative_to(fp) for fp in foreign_pp):
+                return True, False
+            # 2. Any out-of-tree Python code/extension read outside OS/interpreter/site-packages
+            #    proves mixed implementation even without explicit PYTHONPATH (e.g. sys.path.insert).
+            lower = norm_ext.lower()
+            if lower.endswith(_PY_EXTERNAL_CODE_SUFFIXES) and not is_standard_system_or_runtime_path(
+                norm_ext,
+                runtime_prefixes=rt_prefixes,
+                pkg_dir_names=_PY_PKG_DIR_NAMES,
+            ):
+                return True, False
+        return False, False
+
+    # Fallback when no OS external-read trace is available: honor explicit external PYTHONPATH.
+    if foreign_pp or uncertain_env:
+        return True, uncertain_env
+    return False, False
+
+
+def _matches_pytest_segment(seg: ShellSegment, unit: ExecutionUnitSummary | None) -> bool:
+    if not seg.cmd_name:
+        return False
+    toks = [seg.cmd_name, *seg.args]
+    pargs = _extract_pytest_args_from_tokens(toks)
+    if pargs is None:
+        return False
+    if unit is not None and unit.argv:
+        u_toks = [unit.exec_path, *unit.argv[1:]] if unit.exec_path else list(unit.argv)
+        u_pargs = _extract_pytest_args_from_tokens(u_toks)
+        if u_pargs is not None and tuple(pargs) != tuple(u_pargs):
+            return False
+    return True
+
+
+def _matches_unittest_segment(seg: ShellSegment, unit: ExecutionUnitSummary | None) -> bool:
+    if not seg.cmd_name:
+        return False
+    toks = [seg.cmd_name, *seg.args]
+    uargs = _extract_unittest_args_from_tokens(toks)
+    if uargs is None:
+        return False
+    if unit is not None and unit.argv:
+        u_toks = [unit.exec_path, *unit.argv[1:]] if unit.exec_path else list(unit.argv)
+        unit_uargs = _extract_unittest_args_from_tokens(u_toks)
+        if unit_uargs is not None and tuple(uargs) != tuple(unit_uargs):
+            return False
+    return True
+
+
 class PytestParserPlugin(BaseTestParserPlugin):
     """Test parser plugin for `pytest` / `py.test` / `python -m pytest`."""
 
@@ -594,6 +769,7 @@ class PytestParserPlugin(BaseTestParserPlugin):
             file_complete=_is_pytest_run_file_complete(ctx, unit=unit),
             suite_key=_pytest_suite_key(pargs, cwd=ctx.cwd),
             targets=_extract_pytest_targets(pargs),
+            unit=unit,
         )
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
@@ -614,15 +790,36 @@ class PytestParserPlugin(BaseTestParserPlugin):
         file_complete: bool = False,
         suite_key: str | None = None,
         targets: Sequence[str] = (),
+        unit: ExecutionUnitSummary | None = None,
     ) -> TestParseResult | None:
         ws_root = parse_workspace_root(ctx.extra)
+        is_snapshot = ctx.extra.get("workspace_scope") == str(WorkspaceScope.SNAPSHOT_ISOLATED)
         external = {targets_are_foreign([target], workspace_root=ws_root, cwd=ctx.cwd) for target in targets}
         is_foreign = is_foreign_workspace_scope(ctx.extra) or external == {True}
-        foreign_scope = str(WorkspaceScope.FOREIGN_TREE) if is_foreign else None
+        foreign_scope: str | None = str(WorkspaceScope.FOREIGN_TREE) if is_foreign else None
+        explicit_in_tree = False
         if len(external) > 1:
             # A shared pytest root can rebase both trees to the same node ID.
             is_foreign = True
             foreign_scope = str(WorkspaceScope.UNKNOWN)
+        if not is_snapshot and not is_foreign:
+            mixed_impl, uncertain_env = _detect_python_mixed_implementation(
+                ctx,
+                unit=unit,
+                ws_root=ws_root,
+                match_segment_fn=lambda seg: _matches_pytest_segment(seg, unit),
+            )
+            if mixed_impl:
+                is_foreign = True
+                foreign_scope = str(WorkspaceScope.UNKNOWN)
+            elif (
+                ctx.extra.get("workspace_scope") == str(WorkspaceScope.UNKNOWN)
+                and not uncertain_env
+                and targets_are_in_tree(targets, workspace_root=ws_root, cwd=ctx.cwd)
+                and bool(ctx.read_paths)
+            ):
+                # Launched from an external cwd with explicit in-tree targets and proven in-tree reads.
+                explicit_in_tree = True
         cases: list[TestCaseOutcome] = []
 
         # Optional structured sideband inputs (e.g., CTRF JSON or hook JSONL in ctx.extra).
@@ -864,6 +1061,8 @@ class PytestParserPlugin(BaseTestParserPlugin):
                 )
                 for c in folded
             )
+        elif explicit_in_tree:
+            folded = tuple(replace(c, workspace_scope=str(WorkspaceScope.IN_TREE)) for c in folded)
         return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=folded)
 
 
@@ -1233,7 +1432,7 @@ class UnittestParserPlugin(BaseTestParserPlugin):
         if not self.match_unit(unit):
             return None
         inv = _parse_unittest_invocation(ctx, unit=unit)
-        return self._parse_body(ctx, inv=inv)
+        return self._parse_body(ctx, inv=inv, unit=unit)
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
@@ -1241,14 +1440,39 @@ class UnittestParserPlugin(BaseTestParserPlugin):
         inv = _parse_unittest_invocation(ctx)
         return self._parse_body(ctx, inv=inv)
 
-    def _parse_body(self, ctx: TestParseContext, *, inv: _UnittestInvocation) -> TestParseResult | None:
+    def _parse_body(
+        self,
+        ctx: TestParseContext,
+        *,
+        inv: _UnittestInvocation,
+        unit: ExecutionUnitSummary | None = None,
+    ) -> TestParseResult | None:
         ws_root = parse_workspace_root(ctx.extra)
+        is_snapshot = ctx.extra.get("workspace_scope") == str(WorkspaceScope.SNAPSHOT_ISOLATED)
         is_foreign = is_foreign_workspace_scope(ctx.extra)
         if not is_foreign and inv.suite_key:
             sk_target = inv.suite_key.split(":", 1)[1].split("|", 1)[0]
             if targets_are_foreign([sk_target], workspace_root=ws_root, cwd=ctx.cwd):
                 is_foreign = True
         foreign_scope = str(WorkspaceScope.FOREIGN_TREE) if is_foreign else None
+        explicit_in_tree = False
+        if not is_snapshot and not is_foreign:
+            mixed_impl, uncertain_env = _detect_python_mixed_implementation(
+                ctx,
+                unit=unit,
+                ws_root=ws_root,
+                match_segment_fn=lambda seg: _matches_unittest_segment(seg, unit),
+            )
+            if mixed_impl:
+                is_foreign = True
+                foreign_scope = str(WorkspaceScope.UNKNOWN)
+            elif (
+                ctx.extra.get("workspace_scope") == str(WorkspaceScope.UNKNOWN)
+                and not uncertain_env
+                and inv.single_file_target is not None
+                and bool(ctx.read_paths)
+            ):
+                explicit_in_tree = True
         text = strip_ansi(ctx.combined_output)
         failure_blocks = _parse_unittest_failure_blocks(text)
         cases: list[TestCaseOutcome] = []
@@ -1407,4 +1631,6 @@ class UnittestParserPlugin(BaseTestParserPlugin):
                 )
                 for c in folded
             )
+        elif explicit_in_tree:
+            folded = tuple(replace(c, workspace_scope=str(WorkspaceScope.IN_TREE)) for c in folded)
         return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=folded)
