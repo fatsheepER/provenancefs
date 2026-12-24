@@ -488,12 +488,11 @@ def parse_shell_command(command: str) -> ParsedShellCommand:
     )
 
 
-def _extract_shell_c_script_from_seg(seg: ShellSegment) -> str | None:
+def inline_shell_script(command: str | None, args: Sequence[str]) -> str | None:
     """Return the inline script body for `sh/bash/dash/zsh -c ...` or `su [user] -c ...`, else `None`."""
-    if not seg.cmd_name:
+    if not command:
         return None
-    name = seg.cmd_name.lower()
-    args = seg.args
+    name = PurePosixPath(command).name.lower()
     if name == "su":
         i = 0
         while i < len(args):
@@ -552,7 +551,7 @@ def _inherit_shell_env(outer: ShellSegment, inner: ShellSegment) -> ShellSegment
     )
 
 
-def split_shell_pipelines(command: str, *, _depth: int = 0) -> list[list[ShellSegment]]:
+def split_shell_pipelines(command: str, *, _depth: int = 0, expand: bool = True) -> list[list[ShellSegment]]:
     """Split a POSIX shell command into sequential pipelines (each a list of piped `ShellSegment`s).
 
     Recursively expands simple `sh/bash/dash/zsh -c/-lc/-ec` wrapper pipelines up to depth 4,
@@ -591,8 +590,8 @@ def split_shell_pipelines(command: str, *, _depth: int = 0) -> list[list[ShellSe
     result: list[list[ShellSegment]] = []
     for raw_pipe in raw_pipelines:
         segs = [_extract_segment_command(s, command_has_heredoc=has_heredoc) for s in raw_pipe]
-        if len(segs) == 1 and _depth < _MAX_SHELL_EXPAND_DEPTH:
-            inner = _extract_shell_c_script_from_seg(segs[0])
+        if expand and len(segs) == 1 and _depth < _MAX_SHELL_EXPAND_DEPTH:
+            inner = inline_shell_script(segs[0].cmd_name, segs[0].args)
             if inner is not None and inner.strip():
                 expanded = split_shell_pipelines(inner, _depth=_depth + 1)
                 if expanded:
@@ -610,6 +609,9 @@ def resolve_shell_command_env(
     *,
     env_keys: AbstractSet[str],
     match_segment: Callable[[ShellSegment], bool],
+    inherited: dict[str, str] | None = None,
+    _unknown: frozenset[str] = frozenset(),
+    _depth: int = 0,
 ) -> ShellEnvResolution:
     """Resolve effective environment variables in `env_keys` for segments matching `match_segment`.
 
@@ -633,11 +635,13 @@ def resolve_shell_command_env(
             has_opaque_shell=True,
         )
 
-    pipelines = split_shell_pipelines(text)
+    # Flattening a shell before interpreting its builtins loses child unsets
+    # and leaks child exports back into later commands in the parent.
+    pipelines = split_shell_pipelines(text, expand=False)
     has_conditional = any(t == "||" for t in tokens)
-    shell_vars: dict[str, str] = {}
-    exported: dict[str, str] = {}
-    uncertain_keys: set[str] = set()
+    exported = dict(inherited or {})
+    shell_vars = exported.copy()
+    uncertain_keys = set(_unknown)
     has_opaque_shell = has_cmd_subst
     saw_relevant_env = False
     candidates: list[tuple[dict[str, str], bool]] = []
@@ -649,6 +653,11 @@ def resolve_shell_command_env(
                 has_opaque_shell = True
             if seg.cmd_name in _SHELL_OPAQUE_BUILTINS:
                 has_opaque_shell = True
+
+            # Pipeline components cannot reliably update the enclosing shell.
+            if len(pipe) > 1 and seg.cmd_name in (None, "export", "unset"):
+                uncertain_keys.update(env_keys)
+                continue
 
             # Track bare shell variable assignments (e.g. `GOFLAGS=-tags=green`).
             if seg.cmd_name is None and seg.env_assignments:
@@ -708,29 +717,41 @@ def resolve_shell_command_env(
             if any(k in env_keys for k in seg_assigns) or any(k in env_keys for k in seg.env_unsets):
                 saw_relevant_env = True
 
-            if not match_segment(seg):
+            script = inline_shell_script(seg.cmd_name, seg.args)
+            if script is None and not match_segment(seg):
                 continue
 
             eff: dict[str, str] = {} if seg.env_clears else {k: v for k, v in exported.items() if k in env_keys}
-            seg_uncertain = False
-            if not seg.env_clears:
-                for uk in uncertain_keys:
-                    if uk in env_keys and uk not in seg.env_unsets and uk not in seg_assigns:
-                        seg_uncertain = True
-            for u_key in seg.env_unsets:
-                eff.pop(u_key, None)
-            for k, v in seg_assigns.items():
-                if k in env_keys:
-                    if _SHELL_VAR_REF_RE.search(v) or has_cmd_subst:
-                        seg_uncertain = True
-                        eff.pop(k, None)
-                    else:
-                        eff[k] = v
-            if seg.env_dynamic and (
-                not seg_assigns or any(k in env_keys and _SHELL_VAR_REF_RE.search(v) for k, v in seg_assigns.items())
-            ):
-                seg_uncertain = True
-            candidates.append((eff, seg_uncertain))
+            unknown = set() if seg.env_clears else uncertain_keys.difference(seg.env_unsets)
+            for key in seg.env_unsets:
+                eff.pop(key, None)
+            for key, value in seg_assigns.items():
+                if key not in env_keys:
+                    continue
+                if _SHELL_VAR_REF_RE.search(value) or has_cmd_subst:
+                    unknown.add(key)
+                    eff.pop(key, None)
+                else:
+                    unknown.discard(key)
+                    eff[key] = value
+            if has_opaque_shell or (seg.env_dynamic and not seg_assigns):
+                unknown.update(env_keys)
+            if script is None:
+                candidates.append((eff, bool(unknown)))
+                continue
+            if _depth >= _MAX_SHELL_EXPAND_DEPTH:
+                has_opaque_shell = True
+                continue
+            child = resolve_shell_command_env(
+                script,
+                env_keys=env_keys,
+                match_segment=match_segment,
+                inherited=eff,
+                _unknown=frozenset(unknown),
+                _depth=_depth + 1,
+            )
+            saw_relevant_env |= child.saw_relevant_env
+            candidates.extend([(child.env, child.uncertain)] * child.matched_count)
 
     if not candidates:
         return ShellEnvResolution(

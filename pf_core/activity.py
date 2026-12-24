@@ -2562,6 +2562,8 @@ class ActivityRecorder:
         )
         parse_extra.setdefault("workspace_root", workspace_root)
         parse_extra.setdefault("workspace_scope", str(act_workspace_scope))
+        # Membership is scoped to this session. Unread candidates never become input edges.
+        parse_extra["workspace_has_path"] = known_read_paths.__contains__
         parse_extra.setdefault("resolved_read_map", resolved_read_map)
         parse_extra.setdefault("read_observed_file", _read_observed_file)
         parse_ctx = TestParseContext(

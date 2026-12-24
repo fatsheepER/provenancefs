@@ -1,8 +1,9 @@
-"""TB4-R4-5.10 regressions: effective config binding, multi-condition failures, and mixed-tree attribution."""
+"""TB4-R4-5.10 and 5.11 regressions: effective config binding, multi-condition failures, and mixed-tree attribution."""
 
 from __future__ import annotations
 
 import os
+import shlex
 from dataclasses import replace
 
 import pytest
@@ -666,3 +667,135 @@ def test_observer_excludes_self_written_external_tmp_files_but_keeps_preexisting
     res = build_default_registry().parse_test_activity(ctx)
     assert res is not None and res.cases[0].workspace_scope == WorkspaceScope.IN_TREE
     assert isinstance(res.cases[0], TestCaseOutcome)
+
+
+# TB4-R4-5.11: the parent shell, actual binary and loaded module are part of the proof.
+@pytest.mark.parametrize(
+    "outer,inner,expected",
+    [
+        ("GOFLAGS=-tags=green sh -c", "", "green"),
+        ("export GOFLAGS=-tags=green; bash -c", "", "green"),
+        ("GOFLAGS=-tags=green sh -c", "export GOFLAGS=-tags=blue; ", "blue"),
+        ("GOFLAGS=-tags=green sh -c", "GOFLAGS=-tags=blue ", "blue"),
+        ("GOFLAGS=-tags=green sh -c", "unset GOFLAGS; ", ""),
+        ("GOFLAGS=-tags=green sh -c", "env -u GOFLAGS ", ""),
+        ("GOFLAGS=-tags=green sh -c", "env -i ", ""),
+        ("GOFLAGS=$FLAGS sh -c", "", None),
+        ("su builder -c", "", ""),
+    ],
+)
+def test_nested_go_conditions_with_observed_parents(go_store, outer, inner, expected):
+    command = "go test -count=1 -v ./p"
+    script = inner + command + " >/tmp/out 2>&1; cat /tmp/out"
+    invocation = f"{outer} '{script}'"
+    parent = ExecutionUnitSummary(unit_id=1, exec_path="/bin/bash", argv=("bash", "-c", invocation), is_terminal=False)
+    child = replace(parent, unit_id=2, parent_unit_id=1, exec_path="/bin/sh", argv=("sh", "-c", script))
+    if outer.startswith("su "):
+        child = replace(child, exec_path="/bin/su", argv=("su", "builder", "-c", script))
+    failure = _record(go_store, _go(FAIL_CASE, code=1), cmd=command)
+    result = _record(go_store, parent, child, _go(PASS_CASE, uid=3, parent_uid=2), cmd=invocation)
+    eng = StalenessEngine(go_store, "w1")
+    case = next(c for c in result.test_result.cases if c.scope == "case")
+    if expected is None:
+        assert case.verification.conditions is None
+    else:
+        prefix = f"GOFLAGS=-tags={expected} " if expected else ""
+        direct = _record(go_store, _go(PASS_CASE), cmd=prefix + command)
+        control = next(c for c in direct.test_result.cases if c.scope == "case")
+        assert case.verification.conditions == control.verification.conditions
+    assert [f.act_id for f in eng.analyze().failed_tests] == ([] if expected == "" else [failure.act_id])
+
+
+def test_nested_exports_do_not_leak_and_ambiguous_repeats_do_not_clear(go_store):
+    command = "go test -count=1 -v ./p"
+    fail = _record(go_store, _go(FAIL_CASE, code=1), cmd=command)
+    repeat = f"GOFLAGS=-tags=green sh -c '{command}'; {command}"
+    _record(go_store, _go(PASS_CASE), _go(PASS_CASE, uid=2), cmd=repeat)
+    eng = StalenessEngine(go_store, "w1")
+    assert [f.act_id for f in eng.analyze().failed_tests] == [fail.act_id]
+    _record(go_store, _go(PASS_CASE), cmd=f"sh -c 'export GOFLAGS=-tags=green; true'; {command}")
+    assert eng.analyze().coverage_status == "verified_clean"
+
+
+@pytest.mark.parametrize("flag", ["ldflags", "gcflags", "asmflags"])
+def test_binary_options_are_private_and_independent_across_reopen(go_store, flag):
+    def run(code, *flags):
+        args = (*flags, "./p")
+        return _record(
+            go_store,
+            _go(FAIL_CASE if code else PASS_CASE, code=code, args=args),
+            _vet(0),
+            cmd="go test " + shlex.join(args),
+        )
+
+    value = "-X example.org/m/p.key=private-value"
+    base = run(1)
+    alt = run(1, f"-{flag}", value)
+    for scope in ("case", "build"):
+        proofs = [next(c for c in r.test_result.cases if c.scope == scope).verification for r in (base, alt)]
+        assert proofs[0].conditions and proofs[1].conditions and proofs[0].conditions != proofs[1].conditions
+        assert "private-value" not in proofs[1].conditions
+    run(0, "-json", f"-{flag}={value}")
+    with Store(go_store.path, read_only=True) as reopened:
+        eng = StalenessEngine(reopened, "w1")
+        assert {f.act_id for f in eng.analyze().failed_tests} == {base.act_id}
+        assert {f.act_id for f in eng.impact(["p/p.go"]).failed_tests} == {base.act_id}
+        assert not any(e.get("superseded_by") for e in eng.inspect_activity(base.act_id)["test_evaluations"])
+    run(0, "-v", "-count=1")
+    assert not StalenessEngine(go_store, "w1").analyze().failed_tests
+
+
+@pytest.mark.parametrize(
+    "installed",
+    [
+        "site-packages/numberlib.py",
+        "dist-packages/numberlib/__init__.py",
+        "site-packages/__pycache__/numberlib.cpython-313.pyc",
+        "site-packages/numberlib.cpython-313-x86_64-linux-gnu.so",
+    ],
+)
+def test_installed_project_cannot_replace_local_or_peer_evidence(py_store, installed):
+    cmd = "python -m pytest -v test_value.py"
+    argv = tuple(cmd.split())
+    fail = _record(py_store, _py_unit("test_value.py::test_value FAILED [100%]\n", argv=argv, code=1), cmd=cmd)
+    external = "/home/user/.venv/lib/python3.13/" + installed
+    passed = _py_unit(
+        "test_value.py::test_value PASSED [100%]\n", argv=argv, reads=("test_value.py",), ext_reads=(external,)
+    )
+    for worker in ("w1", "w2"):
+        other = _record(py_store, passed, worker=worker, cmd=cmd)
+        with Store(py_store.path, read_only=True) as db:
+            eng = StalenessEngine(db, "w1")
+            assert [f.act_id for f in eng.analyze().failed_tests] == [fail.act_id]
+            row = StalenessEngine(db, worker).inspect_activity(other.act_id)["test_evaluations"][0]
+            assert row["workspace_scope"] == "unknown" and row["evidence_role"] != "governing"
+            assert [v["path"] for v in row["causal_inputs"]] == ["test_value.py"]
+            assert external not in str(row)
+    # A different qualified module with the same basename is an ordinary dependency.
+    clean = replace(
+        passed,
+        subtree_external_read_paths=("/venv/lib/site-packages/tools/numberlib.py",),
+        subtree_read_paths=("test_value.py", "src/numberlib.py"),
+        causal_read_paths=("test_value.py", "src/numberlib.py"),
+        direct_read_paths=("test_value.py", "src/numberlib.py"),
+    )
+    _record(py_store, clean, cmd=cmd)
+    assert StalenessEngine(py_store, "w1").analyze().coverage_status == "verified_clean"
+
+
+def test_missing_external_observations_do_not_certify_a_pass(py_store):
+    argv = ("python", "-m", "pytest", "-v", "test_value.py")
+    cmd = shlex.join(argv)
+    failure = _record(py_store, _py_unit("test_value.py::test_value FAILED [100%]\n", argv=argv, code=1), cmd=cmd)
+    incomplete = _py_unit(
+        "test_value.py::test_value PASSED [100%]\n", argv=argv, reads=("test_value.py",), ext_reads=None
+    )
+    _record(py_store, incomplete, cmd=cmd)
+    assert [f.act_id for f in StalenessEngine(py_store, "w1").analyze().failed_tests] == [failure.act_id]
+
+
+def test_inherited_tag_replaced_by_explicit_same_condition(go_store):
+    failure = _record(go_store, _go(FAIL_CASE, code=1), cmd="GOFLAGS=-tags=green sh -c 'go test -count=1 -v ./p'")
+    repaired = _record(go_store, _go(PASS_CASE, args=("-tags=green", "./p")), cmd="go test -tags=green ./p")
+    rows = StalenessEngine(go_store, "w1").inspect_activity(failure.act_id)["test_evaluations"]
+    assert [r.get("superseded_by") for r in rows if r["stage"] == "test"] == [repaired.act_id]

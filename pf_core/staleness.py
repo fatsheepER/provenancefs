@@ -2267,6 +2267,7 @@ class StalenessEngine:
                 "workspace_root": active_trace.workspace_root,
                 "workspace_scope": str(pre_overlay_scope),
                 "resolved_read_map": resolved_read_map,
+                "workspace_has_path": known_read_paths.__contains__,
                 "read_observed_file": _read_overlay_file,
             },
             exec_units=exited_units,

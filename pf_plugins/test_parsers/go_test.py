@@ -39,7 +39,7 @@ from pf_core.plugin_api import (
     Verification,
     clean_message_head,
 )
-from pf_core.shell_syntax import ShellSegment, resolve_shell_command_env
+from pf_core.shell_syntax import ShellSegment
 
 if TYPE_CHECKING:
     from pf_core.observer import ExecutionUnitSummary
@@ -50,6 +50,7 @@ from ._cmd_utils import (
     is_standard_system_or_runtime_path,
     make_case,
     parse_duration_ms,
+    resolve_unit_env,
     runtime_prefixes_from_unit,
     split_command_segments,
     strip_ansi,
@@ -187,6 +188,7 @@ class _GoBuildConfig:
     goarch: str | None
     race: bool
     cgo_enabled: bool | None
+    options_digest: str | None
     uncertain: bool = False
 
 
@@ -201,48 +203,6 @@ _GO_RELEVANT_ENV = frozenset(
         "GOENV",
     }
 )
-_TRANSPARENT_WRAPPERS = frozenset({"env", "exec", "timeout", "pf", "pf-trace"})
-_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh"})
-
-
-def _extract_inline_shell_script(unit: ExecutionUnitSummary) -> str | None:
-    """Return the inline `-c` script string if `unit` is a `sh/bash/dash/zsh -c ...` invocation."""
-    exe = PurePosixPath(unit.exec_path).name.lower() if unit.exec_path else ""
-    if exe not in _SHELL_NAMES or len(unit.argv) < 3:
-        return None
-    i = 1
-    while i < len(unit.argv):
-        arg = unit.argv[i]
-        if arg in ("-", "--") or not arg.startswith("-"):
-            return None
-        if arg == "-o" and i + 1 < len(unit.argv):
-            i += 2
-            continue
-        body = arg[1:]
-        if body and set(body) <= {"c", "l", "e", "x", "u", "v"}:
-            if "c" in body:
-                return unit.argv[i + 1] if i + 1 < len(unit.argv) else None
-            i += 1
-            continue
-        return None
-    return None
-
-
-def _has_opaque_wrapper_parent(ctx: TestParseContext) -> bool:
-    """Return True if an ancestor process is a script or non-transparent wrapper (e.g. `sh run.sh`, `make`)."""
-    parents = ctx.extra.get("parent_units") if ctx.extra else None
-    if not isinstance(parents, Sequence):
-        return False
-    for parent in parents:
-        exe = PurePosixPath(getattr(parent, "exec_path", "") or "").name.lower()
-        if not exe or exe in _TRANSPARENT_WRAPPERS:
-            continue
-        if exe in _SHELL_NAMES:
-            if _extract_inline_shell_script(parent) is not None:
-                continue
-            return True
-        return True
-    return False
 
 
 def _extract_go_env_and_args(
@@ -262,43 +222,8 @@ def _extract_go_env_and_args(
             return False
         return _test_args([seg.cmd_name, *seg.args])[1] is not None
 
-    # Resolve effective env bindings from the nearest visible shell invocation (direct command or ancestor `-c`).
-    # When `unit` is present, `ctx.cmd` is synthesized from `unit.argv` and must NOT mask wrapper invocations.
-    cmd_sources: list[str] = []
-    if ctx.extra:
-        parents = ctx.extra.get("parent_units")
-        if isinstance(parents, Sequence):
-            for parent in parents:
-                script = _extract_inline_shell_script(parent)
-                if script and script.strip():
-                    cmd_sources.append(script)
-        inv_cmd = ctx.extra.get("invocation_cmd")
-        if isinstance(inv_cmd, str) and inv_cmd.strip() and inv_cmd not in cmd_sources:
-            cmd_sources.append(inv_cmd)
-    if unit is None and ctx.cmd and ctx.cmd.strip() and ctx.cmd not in cmd_sources:
-        cmd_sources.append(ctx.cmd)
-
-    resolved_any = False
-    for raw_cmd in cmd_sources:
-        res = resolve_shell_command_env(
-            raw_cmd,
-            env_keys=_GO_RELEVANT_ENV,
-            match_segment=_matches_go_segment,
-        )
-        if res.matched_count > 0:
-            resolved_any = True
-            if res.uncertain:
-                env_map["uncertain"] = "1"
-            else:
-                for k, v in res.env.items():
-                    env_map.setdefault(k, v)
-            break
-        if res.uncertain or res.saw_relevant_env or res.has_opaque_shell:
-            env_map["uncertain"] = "1"
-            resolved_any = True
-            break
-
-    if not resolved_any and unit is not None and _has_opaque_wrapper_parent(ctx):
+    env_map, uncertain = resolve_unit_env(ctx, _GO_RELEVANT_ENV, _matches_go_segment, inherited=env_map)
+    if uncertain:
         env_map["uncertain"] = "1"
 
     if unit is not None and unit.argv:
@@ -312,48 +237,73 @@ def _extract_go_env_and_args(
     return env_map, []
 
 
+# The test binary and package are built by the same invocation. Preserve
+# value boundaries, including a linker argument that itself starts with "-".
+_GO_VALUE_FLAGS = frozenset(
+    {
+        "asmflags",
+        "buildmode",
+        "compiler",
+        "covermode",
+        "coverpkg",
+        "exec",
+        "gccgoflags",
+        "gcflags",
+        "installsuffix",
+        "ldflags",
+        "mod",
+        "modfile",
+        "overlay",
+        "p",
+        "pgo",
+        "pkgdir",
+        "tags",
+        "toolexec",
+        "vet",
+        "parallel",
+        "shuffle",
+        "cpu",
+    }
+)
+_GO_SELECTION_FLAGS = frozenset({"run", "skip", "count", "timeout", "list", "bench", "fuzz"})
+
+
 def _parse_go_build_config(
     ctx: TestParseContext,
     *,
     unit: ExecutionUnitSummary | None = None,
 ) -> _GoBuildConfig:
+    """Interpret build options once for definition selection, packages and cases."""
     env_map, args = _extract_go_env_and_args(ctx, unit=unit)
+    settings = [(k, env_map[k]) for k in ("GOEXPERIMENT", "GOWORK", "GOENV") if k in env_map]
+    uncertain = "uncertain" in env_map
+    try:
+        defaults = shlex.split(env_map.get("GOFLAGS", ""))
+    except ValueError:
+        defaults = []
+        uncertain = True
     tags: set[str] = set()
     race = False
-
-    def _consume_flags(flag_seq: Sequence[str]) -> None:
-        nonlocal race
-        i = 0
-        n = len(flag_seq)
-        while i < n:
-            tok = flag_seq[i]
-            if tok == "--":
+    for flags in (defaults, args):
+        tokens = iter(flags)
+        for token in tokens:
+            if token in ("-args", "--args", "--"):
+                settings.extend(("arg", arg) for arg in tokens)
                 break
-            if tok in ("-tags", "--tags") and i + 1 < n:
-                raw_tags = flag_seq[i + 1]
-                for part in re.split(r"[\s,]+", raw_tags.strip()):
-                    if part:
-                        tags.add(part)
-                i += 2
+            if not token.startswith("-"):
                 continue
-            if tok.startswith(("-tags=", "--tags=")):
-                raw_tags = tok.split("=", 1)[1]
-                for part in re.split(r"[\s,]+", raw_tags.strip()):
-                    if part:
-                        tags.add(part)
-                i += 1
-                continue
-            if tok in ("-race", "--race") or tok in ("-race=true", "--race=true", "-race=1", "--race=1"):
-                race = True
-            i += 1
-
-    goflags_raw = env_map.get("GOFLAGS")
-    if goflags_raw:
-        try:
-            _consume_flags(shlex.split(goflags_raw))
-        except ValueError:
-            _consume_flags(goflags_raw.split())
-    _consume_flags(args)
+            name, equals, value = token.lstrip("-").partition("=")
+            name = name.removeprefix("test.")
+            if not equals and (name in _GO_VALUE_FLAGS or name in _GO_SELECTION_FLAGS):
+                value = next(tokens, "")
+            if name == "tags":
+                tags = set(filter(None, re.split(r"[\s,]+", value.strip())))
+            elif name == "race":
+                race = not equals or value.lower() in ("true", "1", "t")
+            elif name not in _GO_SELECTION_FLAGS and name not in ("v", "json", "x"):
+                settings.append((name, value))
+    if tags:
+        settings.append(("tags", ",".join(sorted(tags))))
 
     goos = env_map.get("GOOS") or _default_host_goos()
     goarch = env_map.get("GOARCH") or _default_host_goarch()
@@ -369,7 +319,8 @@ def _parse_go_build_config(
         goarch=goarch.lower() if goarch else None,
         race=race,
         cgo_enabled=cgo_enabled,
-        uncertain="uncertain" in env_map,
+        options_digest=hashlib.sha256(json.dumps(settings).encode()).hexdigest() if settings else None,
+        uncertain=uncertain,
     )
 
 
@@ -914,14 +865,13 @@ def _package_evidence(
     ctx: TestParseContext,
     unit: ExecutionUnitSummary | None,
     resolver: _GoDefinitionResolver | None,
+    cfg: _GoBuildConfig,
     pkg: str,
     execution: str,
     failed: bool,
 ) -> TestCaseOutcome:
     target = resolver.package_inputs(pkg) if resolver else None
     scope = ctx.extra.get("workspace_scope")
-    cfg = _parse_go_build_config(ctx, unit=unit)
-    env, args = _extract_go_env_and_args(ctx, unit=unit)
     checks: set[str] = set()
     inputs: tuple[str, ...] = ()
     conditions = None
@@ -946,47 +896,7 @@ def _package_evidence(
                     checks.add("compile")
             if tool == "compile" and "-p" in argv and argv[argv.index("-p") + 1 :][:1] == (pkg,):
                 checks.add("compile")
-        # Avoid persisting arbitrary flag values or process environment data.
-        flags = []
-        tokens = iter(args)
-        for flag in tokens:
-            if not flag.startswith("-") or flag in ("-v", "-json") or flag.startswith(("-count=", "-timeout=")):
-                continue
-            flags.append(flag)
-            if flag.lstrip("-") in {
-                "tags",
-                "mod",
-                "modfile",
-                "compiler",
-                "gcflags",
-                "asmflags",
-                "ldflags",
-                "vet",
-                "toolexec",
-                "buildmode",
-                "pkgdir",
-                "pgo",
-            }:
-                flags.append(next(tokens, ""))
-        extra_env_digest = (
-            hashlib.sha256(
-                json.dumps(
-                    [
-                        [k, env[k]]
-                        for k in sorted(env)
-                        if k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV")
-                    ]
-                ).encode()
-            ).hexdigest()
-            if any(k in env for k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV"))
-            else None
-        )
-        flag_key = (
-            hashlib.sha256(json.dumps([flags, extra_env_digest]).encode()).hexdigest()
-            if flags or extra_env_digest
-            else None
-        )
-        if "uncertain" not in env and checks and cfg.goos and cfg.goarch and execution != "cached":
+        if not cfg.uncertain and checks and cfg.goos and cfg.goarch and execution != "cached":
             conditions = json.dumps(
                 [
                     directory,
@@ -994,8 +904,8 @@ def _package_evidence(
                     cfg.goos,
                     cfg.goarch,
                     cfg.cgo_enabled,
-                    sorted(cfg.tags),
-                    flag_key,
+                    cfg.race,
+                    cfg.options_digest,
                 ],
                 separators=(",", ":"),
             )
@@ -1141,8 +1051,7 @@ class GoTestParserPlugin(BaseTestParserPlugin):
     def _build_resolver(
         self,
         ctx: TestParseContext,
-        *,
-        unit: ExecutionUnitSummary | None = None,
+        cfg: _GoBuildConfig,
     ) -> _GoDefinitionResolver | None:
         if is_foreign_workspace_scope(ctx.extra) or ctx.extra.get("workspace_scope") == WorkspaceScope.UNKNOWN:
             return None
@@ -1153,7 +1062,6 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         for wp in ctx.write_paths:
             if wp.endswith("_test.go") or wp == "go.mod" or wp.endswith("/go.mod"):
                 observed.append(wp)
-        cfg = _parse_go_build_config(ctx, unit=unit)
         return _GoDefinitionResolver(observed, raw_reader, cfg)
 
     def _parse_body(
@@ -1163,35 +1071,17 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         pkg_complete: bool = False,
         unit: ExecutionUnitSummary | None = None,
     ) -> TestParseResult | None:
-        resolver = self._build_resolver(ctx, unit=unit)
+        cfg = _parse_go_build_config(ctx, unit=unit)
+        resolver = self._build_resolver(ctx, cfg)
         text = strip_ansi(ctx.combined_output)
         packages: dict[str, str] = {}
 
         def finish(rows: list[TestCaseOutcome]) -> TestParseResult | None:
             results = []
             scope = ctx.extra.get("workspace_scope")
-            cfg = _parse_go_build_config(ctx, unit=unit)
-            env, _ = _extract_go_env_and_args(ctx, unit=unit)
-            extra_env_digest = (
-                hashlib.sha256(
-                    json.dumps(
-                        [
-                            [k, env[k]]
-                            for k in sorted(env)
-                            if k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV")
-                        ]
-                    ).encode()
-                ).hexdigest()
-                if any(k in env for k in ("GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOENV"))
-                else None
-            )
-            key = (
-                None
-                if "uncertain" in env
-                else json.dumps(
-                    [cfg.goos, cfg.goarch, cfg.cgo_enabled, cfg.race, sorted(cfg.tags), extra_env_digest],
-                    separators=(",", ":"),
-                )
+            key = None if cfg.uncertain else json.dumps(
+                [cfg.goos, cfg.goarch, cfg.cgo_enabled, cfg.race, cfg.options_digest],
+                separators=(",", ":"),
             )
             for row in fold_test_cases(rows):
                 cached = packages.get(row.suite_key or "") == "cached"
@@ -1211,7 +1101,7 @@ class GoTestParserPlugin(BaseTestParserPlugin):
             for pkg, execution in packages.items():
                 if execution == "package" and unit is None:
                     continue
-                results.append(_package_evidence(ctx, unit, resolver, pkg, execution, execution == "build_failed"))
+                results.append(_package_evidence(ctx, unit, resolver, cfg, pkg, execution, execution == "build_failed"))
             return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=tuple(results)) if results else None
 
         json_cases = _parse_go_json(text, pkg_complete=pkg_complete, resolver=resolver, packages=packages)

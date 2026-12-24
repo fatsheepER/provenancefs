@@ -19,7 +19,7 @@ import importlib.machinery
 import json
 import posixpath
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
@@ -35,7 +35,7 @@ from pf_core.plugin_api import (
     clean_message_head,
     normalize_test_status,
 )
-from pf_core.shell_syntax import ShellSegment, resolve_shell_command_env
+from pf_core.shell_syntax import ShellSegment
 
 if TYPE_CHECKING:
     from pf_core.observer import ExecutionUnitSummary
@@ -51,6 +51,7 @@ from ._cmd_utils import (
     normalize_case_file_path,
     normalize_target_path,
     parse_workspace_root,
+    resolve_unit_env,
     runtime_prefixes_from_unit,
     split_command_segments,
     strip_ansi,
@@ -535,62 +536,6 @@ def _extract_pytest_summary_footer(text: str) -> tuple[dict[str, int], int | Non
 _PY_EXTERNAL_CODE_SUFFIXES = (".py", ".pyc", ".pyo", ".pyi", ".so", ".pyd")
 _PY_PKG_DIR_NAMES = frozenset({"site-packages", "dist-packages"})
 _PY_ENV_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME"})
-_PY_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh"})
-
-
-def _extract_parent_inline_script(unit: ExecutionUnitSummary) -> str | None:
-    exe = PurePosixPath(unit.exec_path).name.lower() if unit.exec_path else ""
-    if exe not in _PY_SHELL_NAMES or len(unit.argv) < 3:
-        return None
-    i = 1
-    while i < len(unit.argv):
-        arg = unit.argv[i]
-        if arg in ("-", "--") or not arg.startswith("-"):
-            return None
-        if arg == "-o" and i + 1 < len(unit.argv):
-            i += 2
-            continue
-        body = arg[1:]
-        if body and set(body) <= {"c", "l", "e", "x", "u", "v"}:
-            if "c" in body:
-                return unit.argv[i + 1] if i + 1 < len(unit.argv) else None
-            i += 1
-            continue
-        return None
-    return None
-
-
-def _resolve_python_env_for_unit(
-    ctx: TestParseContext,
-    *,
-    unit: ExecutionUnitSummary | None,
-    match_segment_fn,
-) -> tuple[dict[str, str], bool]:
-    cmd_sources: list[str] = []
-    if ctx.extra:
-        parents = ctx.extra.get("parent_units")
-        if isinstance(parents, Sequence):
-            for parent in parents:
-                script = _extract_parent_inline_script(parent)
-                if script and script.strip():
-                    cmd_sources.append(script)
-        inv_cmd = ctx.extra.get("invocation_cmd")
-        if isinstance(inv_cmd, str) and inv_cmd.strip() and inv_cmd not in cmd_sources:
-            cmd_sources.append(inv_cmd)
-    if unit is None and ctx.cmd and ctx.cmd.strip() and ctx.cmd not in cmd_sources:
-        cmd_sources.append(ctx.cmd)
-
-    for raw_cmd in cmd_sources:
-        res = resolve_shell_command_env(
-            raw_cmd,
-            env_keys=_PY_ENV_KEYS,
-            match_segment=match_segment_fn,
-        )
-        if res.matched_count > 0:
-            return res.env, res.uncertain
-        if res.uncertain or res.saw_relevant_env:
-            return {}, True
-    return {}, False
 
 
 def _foreign_pythonpath_entries(
@@ -620,6 +565,44 @@ def _foreign_pythonpath_entries(
     return tuple(foreign)
 
 
+def _installed_module(path: PurePosixPath) -> PurePosixPath | None:
+    """Recover an import-relative module, preserving package and namespace components."""
+    if path.suffix.lower() not in _PY_EXTERNAL_CODE_SUFFIXES:
+        return None
+    for i, part in enumerate(path.parts):
+        if part in _PY_PKG_DIR_NAMES:
+            rel = PurePosixPath(*path.parts[i + 1 :])
+            break
+    else:
+        return None
+    if rel.parent.name == "__pycache__":
+        cache = _PYC_CACHE_RE.fullmatch(rel.name)
+        if not cache:
+            return None
+        module = rel.parent.parent / cache.group(1)
+    elif rel.suffix == ".so":
+        module = PurePosixPath(_strip_so_suffix(str(rel)) or rel.stem)
+    else:
+        module = rel.with_suffix("")
+    if module.name == "__init__":
+        module = module.parent
+    return module if module.parts and all(x.isidentifier() for x in module.parts) else None
+
+
+def _has_local_module(
+    module: PurePosixPath,
+    roots: set[PurePosixPath],
+    has_path: Callable[[str], bool],
+) -> bool:
+    # Query the managed snapshot, never the host's sys.path. A collision is
+    # evidence of ambiguity, not proof of an import or a source dependency.
+    for root in roots:
+        base = str(root / module)
+        if any(has_path(base + suffix) for suffix in (".py", "/__init__.py", ".pyx", ".so")):
+            return True
+    return False
+
+
 def _detect_python_mixed_implementation(
     ctx: TestParseContext,
     *,
@@ -635,9 +618,7 @@ def _detect_python_mixed_implementation(
     """
     if ws_root is None:
         return False, False
-    env_map, uncertain_env = _resolve_python_env_for_unit(
-        ctx, unit=unit, match_segment_fn=match_segment_fn
-    )
+    env_map, uncertain_env = resolve_unit_env(ctx, _PY_ENV_KEYS, match_segment_fn)
     eff_cwd = unit.cwd if (unit is not None and unit.cwd) else ctx.cwd
     foreign_pp = _foreign_pythonpath_entries(
         env_map.get("PYTHONPATH"),
@@ -647,6 +628,22 @@ def _detect_python_mixed_implementation(
 
     if unit is not None and unit.subtree_external_read_paths is not None:
         rt_prefixes = runtime_prefixes_from_unit(unit)
+        has_path = ctx.extra.get("workspace_has_path")
+        roots = {PurePosixPath("."), PurePosixPath("src")}
+        cwd_path = PurePosixPath(posixpath.normpath(posixpath.join(str(ws_root), eff_cwd)))
+        if cwd_path.is_relative_to(ws_root):
+            local = cwd_path.relative_to(ws_root)
+            roots.update((local, local / "src"))
+        for entry in env_map.get("PYTHONPATH", "").split(":"):
+            entry_path = PurePosixPath(posixpath.normpath(posixpath.join(str(cwd_path), entry)))
+            if entry_path.is_relative_to(ws_root):
+                roots.add(entry_path.relative_to(ws_root))
+        # A venv may itself live below the workspace. Its installed copy
+        # remains distinct from the module in the project's import roots.
+        for local_read in unit.subtree_read_paths or ():
+            module = _installed_module(PurePosixPath(local_read))
+            if module and (not callable(has_path) or _has_local_module(module, roots, has_path)):
+                return True, False
         for raw_ext in unit.subtree_external_read_paths:
             norm_ext = posixpath.normpath(raw_ext)
             if not norm_ext.startswith("/"):
@@ -658,7 +655,12 @@ def _detect_python_mixed_implementation(
             # 2. Any out-of-tree Python code/extension read outside OS/interpreter/site-packages
             #    proves mixed implementation even without explicit PYTHONPATH (e.g. sys.path.insert).
             lower = norm_ext.lower()
-            if lower.endswith(_PY_EXTERNAL_CODE_SUFFIXES) and not is_standard_system_or_runtime_path(
+            if not lower.endswith(_PY_EXTERNAL_CODE_SUFFIXES):
+                continue
+            module = _installed_module(ext_p)
+            if module and (not callable(has_path) or _has_local_module(module, roots, has_path)):
+                return True, False
+            if not is_standard_system_or_runtime_path(
                 norm_ext,
                 runtime_prefixes=rt_prefixes,
                 pkg_dir_names=_PY_PKG_DIR_NAMES,
@@ -666,7 +668,10 @@ def _detect_python_mixed_implementation(
                 return True, False
         return False, False
 
-    # Fallback when no OS external-read trace is available: honor explicit external PYTHONPATH.
+    # Missing external observations cannot attest an installed-vs-local
+    # choice. Keep legacy output-only parsing available when there is no unit.
+    if unit is not None and unit.subtree_read_paths is not None and unit.subtree_external_read_paths is None:
+        return True, True
     if foreign_pp or uncertain_env:
         return True, uncertain_env
     return False, False
