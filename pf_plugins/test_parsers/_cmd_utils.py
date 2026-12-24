@@ -343,14 +343,16 @@ def targets_are_foreign(
     targets: Sequence[str],
     *,
     workspace_root: PurePosixPath | None,
-    has_workspace_reads: bool,
+    cwd: str = ".",
 ) -> bool:
-    """Return True when explicit test targets are all outside `workspace_root` with 0 workspace reads."""
-    if has_workspace_reads or not targets:
+    """Explicit external targets remain external even when the process read workspace data."""
+    if not targets:
         return False
     saw_abs = False
     for raw in targets:
         cleaned = (raw or "").strip().split("::", 1)[0].replace("\\", "/")
+        if cleaned and workspace_root:
+            cleaned = posixpath.normpath(posixpath.join(str(workspace_root), cwd, cleaned))
         if not cleaned or not cleaned.startswith("/"):
             return False
         saw_abs = True

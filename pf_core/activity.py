@@ -2593,6 +2593,9 @@ class ActivityRecorder:
                 if case.test_group and case.test_group in unit_by_group:
                     seen_groups.setdefault(case.test_group, None)
 
+            completed_writes = {
+                path: (vid, write_mtime_ns_map[path]) for path, vid, *_ in write_rows if path in write_mtime_ns_map
+            }
             for group in seen_groups:
                 unit = unit_by_group[group]
                 unit_end_ns = unit.ended_ns if unit.ended_ns > 0 else None
@@ -2622,11 +2625,17 @@ class ActivityRecorder:
                         )
                     ):
                         continue
-                    in_vid = read_vid_by_path.get(in_rel)
-                    if in_vid is None:
-                        continue
+                    # A source created by an earlier process is not an external
+                    # activity input, but a later test can consume its frozen version.
+                    prior_write = completed_writes.get(in_rel)
+                    if prior_write and prior_write[1] <= unit.started_ns and in_rel in (unit.subtree_read_paths or ()):
+                        in_vid = prior_write[0]
+                    else:
+                        in_vid = read_vid_by_path.get(in_rel)
+                        if in_vid is None:
+                            continue
                     in_trs = transitions_by_path.get(in_rel)
-                    if in_trs and trace_uses_wall_clock and unit_end_ns is not None:
+                    if in_trs and trace_uses_wall_clock and unit_end_ns is not None and in_rel in read_vid_by_path:
                         in_ts_list = read_ts_by_path.get(in_rel, ())
                         idx = bisect_right(in_ts_list, unit_end_ns)
                         eff_ts = in_ts_list[idx - 1] if idx > 0 else unit_end_ns
@@ -2694,11 +2703,6 @@ class ActivityRecorder:
             for case in parsed_test.cases:
                 if case.test_group is not None and case.test_group in unit_by_group:
                     unit = unit_by_group[case.test_group]
-                    unit_has_io = bool(
-                        test_input_counts_by_group.get(case.test_group, 0) > 0
-                        or unit.causal_read_paths
-                        or unit.written_paths
-                    )
                     if has_partial_trace:
                         c_comp = InputCompleteness.PARTIAL
                     elif test_input_counts_by_group.get(case.test_group, 0) > 0:
@@ -2716,7 +2720,7 @@ class ActivityRecorder:
                                 cwd=scope.cwd,
                                 workspace_root=workspace_root,
                                 exec_units=(unit,),
-                                has_workspace_io=unit_has_io,
+                                has_workspace_io=bool(unit.subtree_read_paths),
                                 explicit_scope=(
                                     str(parse_extra["workspace_scope"])
                                     if extra and extra.get("workspace_scope")
@@ -2736,7 +2740,7 @@ class ActivityRecorder:
                         c_comp = InputCompleteness.UNOBSERVED
                     c_scope = case.workspace_scope or str(act_workspace_scope)
 
-                if c_scope == str(WorkspaceScope.FOREIGN_TREE):
+                if c_scope in (WorkspaceScope.FOREIGN_TREE, WorkspaceScope.UNKNOWN):
                     eff_file_path: str | None = None
                     eff_def_res = str(DefinitionResolution.UNKNOWN)
                 else:
@@ -2749,18 +2753,9 @@ class ActivityRecorder:
                         eff_def_res = str(DefinitionResolution.FRAMEWORK_DIRECT)
 
                 tagged_cases.append(
-                    TestCaseOutcome(
-                        nodeid=case.nodeid,
-                        status=case.status,
-                        duration_ms=case.duration_ms,
-                        message_head=case.message_head,
+                    replace(
+                        case,
                         file_path=eff_file_path,
-                        test_group=case.test_group,
-                        test_ended_ns=case.test_ended_ns,
-                        framework=case.framework,
-                        file_complete=case.file_complete,
-                        scope=case.scope,
-                        suite_key=case.suite_key,
                         input_completeness=str(c_comp),
                         definition_resolution=eff_def_res,
                         workspace_scope=c_scope,

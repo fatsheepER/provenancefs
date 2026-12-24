@@ -157,6 +157,21 @@ def _is_bare_dir_draft(draft: Any) -> bool:
     return bool(mode) and stat.S_ISDIR(int(mode))
 
 
+def _build_summary(staleness: Any, show_all: bool, expand: str) -> list[str]:
+    count = getattr(staleness, "builds_without_tests", 0)
+    lines = [f"Builds passed without test files: {count} (0 cases run in these packages)"] if count else []
+    changed = getattr(staleness, "changed_builds", ())
+    if changed:
+        _append_section_lines(
+            lines,
+            "BUILD INPUTS CHANGED",
+            [b.format_compact() for b in changed],
+            limit=None if show_all else 3,
+            overflow_cmd=expand,
+        )
+    return lines
+
+
 def _report_has_tracked_tests(report: Any) -> bool:
     explicit = getattr(report, "has_tracked_tests", None)
     if explicit is not None:
@@ -1524,6 +1539,8 @@ def format_status_text(
     # 6c. UNKNOWN COVERAGE (explicit evidence gaps; never silently treated as verified_clean).
     lines.extend(risk_sections["unknown_coverage"])
 
+    lines.extend(_build_summary(report.staleness, show_all, "pf status --all"))
+
     # 7. RECENT DEAD-ENDS (max 3; hide silent cleanup discards unless --all).
     raw_recent_de = tuple(getattr(report, "recent_dead_ends", ()) or ())
     recent_de = raw_recent_de if show_all else tuple(d for d in raw_recent_de if not _is_silent_dead_end(d))
@@ -1664,6 +1681,7 @@ def format_impact_text(report: ImpactReport, *, show_all: bool = False, visible:
             overflow_cmd="pf impact --all",
         )
     lines.extend(risk_sections["unknown_coverage"])
+    lines.extend(_build_summary(report, show_all, "pf impact --all"))
     reason_txt = _format_empty_reason_text(getattr(report, "effective_empty_reason", None))
     if reason_txt:
         lines.append(f"reason: {reason_txt}")
@@ -1726,6 +1744,7 @@ def format_check_text(report: Any, *, show_all: bool = False, visible: list | No
     reason_txt = _format_empty_reason_text(getattr(report.staleness, "effective_empty_reason", None))
     if reason_txt:
         lines.append(f"reason: {reason_txt}")
+    lines.extend(_build_summary(report.staleness, show_all, "pf check --all"))
     if report.recent_activities:
         act_items = [
             (
@@ -2251,6 +2270,8 @@ def format_show_activity_text(data: dict[str, Any]) -> str:
         for te in test_evals:
             in_str = _format_evidence_inputs_preview(te.get("causal_inputs"))
             parts = [f"inputs: {in_str}", f"why: {te.get('selection_reason')}"]
+            if te.get("stage") == "build":
+                parts.insert(0, (te.get("verification") or {}).get("execution") or "execution unknown")
             if te.get("retained_over"):
                 ret_str = ", ".join(f"{r['act_id']} ({r['reason']})" for r in te["retained_over"][:3])
                 parts.append(f"retained over: {ret_str}")

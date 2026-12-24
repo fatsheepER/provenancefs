@@ -1109,7 +1109,13 @@ class FileQueries:
             c_comp = case.input_completeness or act.input_completeness
             if c_scope != str(WorkspaceScope.IN_TREE) or c_comp != str(InputCompleteness.OBSERVED):
                 continue
-            if case.scope == "suite":
+            if case.verification and case.verification.execution == "cached":
+                continue
+            if case.scope == "build":
+                if case.verification and case.verification.conditions:
+                    has_shareable_pass = True
+                    break
+            elif case.scope == "suite":
                 if case.suite_key and case.file_complete:
                     has_shareable_pass = True
                     break

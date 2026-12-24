@@ -616,12 +616,13 @@ class PytestParserPlugin(BaseTestParserPlugin):
         targets: Sequence[str] = (),
     ) -> TestParseResult | None:
         ws_root = parse_workspace_root(ctx.extra)
-        is_foreign = is_foreign_workspace_scope(ctx.extra) or targets_are_foreign(
-            targets,
-            workspace_root=ws_root,
-            has_workspace_reads=bool(ctx.read_paths),
-        )
+        external = {targets_are_foreign([target], workspace_root=ws_root, cwd=ctx.cwd) for target in targets}
+        is_foreign = is_foreign_workspace_scope(ctx.extra) or external == {True}
         foreign_scope = str(WorkspaceScope.FOREIGN_TREE) if is_foreign else None
+        if len(external) > 1:
+            # A shared pytest root can rebase both trees to the same node ID.
+            is_foreign = True
+            foreign_scope = str(WorkspaceScope.UNKNOWN)
         cases: list[TestCaseOutcome] = []
 
         # Optional structured sideband inputs (e.g., CTRF JSON or hook JSONL in ctx.extra).
@@ -1243,9 +1244,9 @@ class UnittestParserPlugin(BaseTestParserPlugin):
     def _parse_body(self, ctx: TestParseContext, *, inv: _UnittestInvocation) -> TestParseResult | None:
         ws_root = parse_workspace_root(ctx.extra)
         is_foreign = is_foreign_workspace_scope(ctx.extra)
-        if not is_foreign and not ctx.read_paths and inv.suite_key:
+        if not is_foreign and inv.suite_key:
             sk_target = inv.suite_key.split(":", 1)[1].split("|", 1)[0]
-            if targets_are_foreign([sk_target], workspace_root=ws_root, has_workspace_reads=False):
+            if targets_are_foreign([sk_target], workspace_root=ws_root, cwd=ctx.cwd):
                 is_foreign = True
         foreign_scope = str(WorkspaceScope.FOREIGN_TREE) if is_foreign else None
         text = strip_ansi(ctx.combined_output)

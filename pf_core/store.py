@@ -58,6 +58,7 @@ from .plugin_api import (
     TestCaseOutcome,
     TestCaseStatus,
     TestParseResult,
+    Verification,
     get_default_registry,
 )
 from .policy import REPO_POLICY_RELPATH, PolicyEngine, PolicyLayer, load_pf_toml_file, parse_pf_toml
@@ -300,6 +301,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     input_completeness TEXT,
     definition_resolution TEXT,
     workspace_scope TEXT,
+    verification TEXT,
+    reported_nodeid TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -578,6 +581,8 @@ CREATE TABLE IF NOT EXISTS pf_activity_test_cases(
     input_completeness TEXT,
     definition_resolution TEXT,
     workspace_scope TEXT,
+    verification TEXT,
+    reported_nodeid TEXT,
     PRIMARY KEY(act_id, nodeid)
 );
 CREATE INDEX IF NOT EXISTS pf_activity_test_cases_nodeid ON pf_activity_test_cases(nodeid, act_id);
@@ -1260,6 +1265,8 @@ class Store:
             ("pf_activity_test_cases", "input_completeness", "TEXT"),
             ("pf_activity_test_cases", "definition_resolution", "TEXT"),
             ("pf_activity_test_cases", "workspace_scope", "TEXT"),
+            ("pf_activity_test_cases", "verification", "TEXT"),
+            ("pf_activity_test_cases", "reported_nodeid", "TEXT"),
         ):
             cols = {
                 str(row["name"])
@@ -2159,33 +2166,46 @@ class Store:
         """Persist parsed test-case outcomes bound to `act_id`."""
         if not result.cases:
             return
-        rows = [
-            (
-                act_id,
-                case.framework or result.framework,
-                case.nodeid,
-                str(case.status),
-                case.duration_ms,
-                case.message_head,
-                case.file_path,
-                case.test_group,
-                case.test_ended_ns,
-                1 if case.file_complete else 0,
-                case.scope,
-                case.suite_key,
-                case.input_completeness,
-                case.definition_resolution,
-                case.workspace_scope,
+        # Preserve the original (act_id, nodeid) primary key on legacy stores.
+        # Only repeated outcomes need a distinct storage key, never a changed logical target.
+        used: set[str] = set()
+        reserved = {c.nodeid for c in result.cases}
+        rows = []
+        for case in result.cases:
+            key = case.nodeid
+            while key in used:
+                key = f"{key}#{len(rows)}"
+                while key in reserved:
+                    key += "#"
+            used.add(key)
+            rows.append(
+                (
+                    act_id,
+                    case.framework or result.framework,
+                    key,
+                    str(case.status),
+                    case.duration_ms,
+                    case.message_head,
+                    case.file_path,
+                    case.test_group,
+                    case.test_ended_ns,
+                    int(case.file_complete),
+                    case.scope,
+                    case.suite_key,
+                    case.input_completeness,
+                    case.definition_resolution,
+                    case.workspace_scope,
+                    json.dumps(case.verification.to_dict(), separators=(",", ":")) if case.verification else None,
+                    case.nodeid if key != case.nodeid else None,
+                )
             )
-            for case in result.cases
-        ]
         sql = """
             INSERT INTO pf_activity_test_cases(
                 act_id, framework, nodeid, status, duration_ms, message_head, file_path,
                 test_group, test_ended_ns, file_complete, scope, suite_key, input_completeness,
-                definition_resolution, workspace_scope
+                definition_resolution, workspace_scope, verification, reported_nodeid
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(act_id, nodeid) DO UPDATE SET
                 framework=excluded.framework,
                 status=excluded.status,
@@ -2199,7 +2219,9 @@ class Store:
                 suite_key=excluded.suite_key,
                 input_completeness=excluded.input_completeness,
                 definition_resolution=excluded.definition_resolution,
-                workspace_scope=excluded.workspace_scope
+                workspace_scope=excluded.workspace_scope,
+                verification=excluded.verification,
+                reported_nodeid=excluded.reported_nodeid
         """
         if self.db.in_transaction:
             self.db.executemany(sql, rows)
@@ -2207,68 +2229,59 @@ class Store:
             with self.transaction(invalidate_meta=False):
                 self.db.executemany(sql, rows)
 
-    def get_activity_test_cases(self, act_id: str) -> TestParseResult | None:
-        """Load persisted test-case outcomes bound to `act_id`, or `None` if absent."""
-        try:
-            cols = {
-                str(r["name"])
-                for r in self.db.execute("PRAGMA table_info(pf_activity_test_cases)").fetchall()
-            }
-            if not cols:
-                return None
-            tg_select = "test_group" if "test_group" in cols else "NULL AS test_group"
-            te_select = "test_ended_ns" if "test_ended_ns" in cols else "NULL AS test_ended_ns"
-            fc_select = "file_complete" if "file_complete" in cols else "0 AS file_complete"
-            sc_select = "scope" if "scope" in cols else "'case' AS scope"
-            sk_select = "suite_key" if "suite_key" in cols else "NULL AS suite_key"
-            ic_select = "input_completeness" if "input_completeness" in cols else "NULL AS input_completeness"
-            dr_select = (
-                "definition_resolution"
-                if "definition_resolution" in cols
-                else "NULL AS definition_resolution"
-            )
-            ws_select = "workspace_scope" if "workspace_scope" in cols else "NULL AS workspace_scope"
-            rows = self.db.execute(
-                f"""
-                SELECT framework, nodeid, status, duration_ms, message_head, file_path,
-                       {tg_select}, {te_select}, {fc_select}, {sc_select}, {sk_select}, {ic_select},
-                       {dr_select}, {ws_select}
-                FROM pf_activity_test_cases
-                WHERE act_id = ?
-                ORDER BY rowid ASC
-                """,
-                (act_id,),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return None
-        if not rows:
-            return None
-        framework = str(rows[0]["framework"])
-        cases = tuple(
-            TestCaseOutcome(
-                nodeid=str(r["nodeid"]),
-                status=TestCaseStatus(str(r["status"])),
-                duration_ms=int(r["duration_ms"]) if r["duration_ms"] is not None else None,
-                message_head=r["message_head"],
-                file_path=r["file_path"],
-                test_group=str(r["test_group"]) if r["test_group"] is not None else None,
-                test_ended_ns=int(r["test_ended_ns"]) if r["test_ended_ns"] is not None else None,
-                framework=str(r["framework"]),
-                file_complete=bool(r["file_complete"]),
-                scope=str(r["scope"]) if r["scope"] else "case",
-                suite_key=str(r["suite_key"]) if r["suite_key"] is not None else None,
-                input_completeness=(
-                    str(r["input_completeness"]) if r["input_completeness"] is not None else None
-                ),
-                definition_resolution=(
-                    str(r["definition_resolution"]) if r["definition_resolution"] is not None else None
-                ),
-                workspace_scope=(
-                    str(r["workspace_scope"]) if r["workspace_scope"] is not None else None
-                ),
-            )
-            for r in rows
+    def iter_test_cases(self, act_ids: Sequence[str]) -> Iterator[tuple[str, TestCaseOutcome]]:
+        """One decoder for live queries, history and read-only pre-migration databases."""
+        if not act_ids:
+            return
+        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(pf_activity_test_cases)")}
+        if not columns:
+            return
+        optional = (
+            "test_group",
+            "test_ended_ns",
+            "file_complete",
+            "scope",
+            "suite_key",
+            "input_completeness",
+            "definition_resolution",
+            "workspace_scope",
+            "verification",
+            "reported_nodeid",
         )
+        projection = ", ".join(c if c in columns else f"NULL AS {c}" for c in optional)
+        placeholders = ",".join("?" for _ in act_ids)
+        for r in self.db.execute(
+            f"""SELECT act_id, framework, nodeid, status, duration_ms, message_head, file_path, {projection}
+                FROM pf_activity_test_cases WHERE act_id IN ({placeholders}) ORDER BY rowid""",
+            act_ids,
+        ):
+            yield (
+                r["act_id"],
+                TestCaseOutcome(
+                    nodeid=r["reported_nodeid"] or r["nodeid"],
+                    status=TestCaseStatus(r["status"]),
+                    duration_ms=r["duration_ms"],
+                    message_head=r["message_head"],
+                    file_path=r["file_path"],
+                    test_group=r["test_group"],
+                    test_ended_ns=r["test_ended_ns"],
+                    framework=r["framework"],
+                    file_complete=bool(r["file_complete"]),
+                    scope=r["scope"] or "case",
+                    suite_key=r["suite_key"],
+                    input_completeness=r["input_completeness"],
+                    definition_resolution=r["definition_resolution"],
+                    workspace_scope=r["workspace_scope"],
+                    verification=Verification.from_dict(json.loads(r["verification"])) if r["verification"] else None,
+                ),
+            )
+
+    def get_activity_test_cases(self, act_id: str) -> TestParseResult | None:
+        """Load persisted test-case outcomes bound to act_id, or None if absent."""
+        cases = tuple(case for _, case in self.iter_test_cases((act_id,)))
+        if not cases:
+            return None
+        framework = cases[0].framework or "unknown"
         return TestParseResult(framework=framework, act_id=act_id, cases=cases)
 
     def record_test_inputs(self, rows: Sequence[tuple[str, str, str, int]]) -> None:

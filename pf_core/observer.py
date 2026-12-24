@@ -158,6 +158,9 @@ class ExecutionUnitSummary:
     replaces_unit_id: int | None = None
     written_paths: tuple[str, ...] = ()
     explicit_written_paths: tuple[str, ...] = ()
+    # None denotes a legacy/manual summary. An observed empty set is authoritative.
+    direct_read_paths: tuple[str, ...] | None = None
+    subtree_read_paths: tuple[str, ...] | None = None
 
     @property
     def effective_exit_code(self) -> int | None:
@@ -183,6 +186,8 @@ class ExecutionUnitSummary:
             "ended_ns": self.ended_ns,
             "is_terminal": self.is_terminal,
             "causal_read_paths": list(self.causal_read_paths),
+            "direct_read_paths": self.direct_read_paths,
+            "subtree_read_paths": self.subtree_read_paths,
             "stdio_stdout": self.stdio_stdout,
             "stdio_stderr": self.stdio_stderr,
             "parent_unit_id": self.parent_unit_id,
@@ -2108,6 +2113,10 @@ def _compute_exact_causal_graph(
         is_terminal = u not in replaced_by_unit
         desc_list = _descendants_of(u)
         causal_reads = _unit_causal_read_paths(u, desc_list)
+        direct_reads = unit_all_scoped_reads.get(u, frozenset())
+        subtree_reads = set(direct_reads)
+        for child in desc_list:
+            subtree_reads.update(unit_all_scoped_reads.get(child, ()))
         subtree_writes: set[str] = set(unit_writes.get(u, ()))
         subtree_explicit_writes: set[str] = set(unit_explicit_writes.get(u, ()))
         for desc_u in desc_list:
@@ -2137,6 +2146,8 @@ def _compute_exact_causal_graph(
                 ended_ns=eff_ended,
                 is_terminal=is_terminal,
                 causal_read_paths=causal_reads,
+                direct_read_paths=tuple(sorted(direct_reads)),
+                subtree_read_paths=tuple(sorted(subtree_reads)),
                 stdio_stdout=s_out,
                 stdio_stderr=s_err,
                 stdio_combined=s_comb,
