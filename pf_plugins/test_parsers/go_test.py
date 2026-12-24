@@ -55,6 +55,7 @@ from ._cmd_utils import (
     split_command_segments,
     strip_ansi,
 )
+from ._go_arch import ARCH_ENV, ArchFeatures, parse_arch_features
 
 _GO_SKIP_FLAGS = frozenset({"-h", "--help", "-c", "-list"})
 _GO_FILTER_FLAGS = frozenset({"-run", "--run", "-skip", "--skip", "-fuzz", "--fuzz"})
@@ -189,13 +190,26 @@ class _GoBuildConfig:
     race: bool
     cgo_enabled: bool | None
     options_digest: str | None
+    features: ArchFeatures | None
     uncertain: bool = False
+
+    def conditions(self, *target: str) -> str | None:
+        if self.uncertain or not self.goos or not self.goarch:
+            return None
+        # A separate slot even for implicit settings prevents a match with legacy
+        # records that discarded explicit architecture settings altogether.
+        setting = self.features.setting if self.features else None
+        return json.dumps(
+            [*target, self.goos, self.goarch, setting, self.cgo_enabled, self.race, self.options_digest],
+            separators=(",", ":"),
+        )
 
 
 _GO_RELEVANT_ENV = frozenset(
     {
         "GOOS",
         "GOARCH",
+        *ARCH_ENV.values(),
         "CGO_ENABLED",
         "GOFLAGS",
         "GOEXPERIMENT",
@@ -307,6 +321,11 @@ def _parse_go_build_config(
 
     goos = env_map.get("GOOS") or _default_host_goos()
     goarch = env_map.get("GOARCH") or _default_host_goarch()
+    features = None
+    feature_key = ARCH_ENV.get(goarch or "")
+    if feature_key and (value := env_map.get(feature_key)):
+        features = parse_arch_features(feature_key, value)
+        uncertain |= features is None
     cgo_raw = env_map.get("CGO_ENABLED")
     cgo_enabled: bool | None = None
     if cgo_raw == "1":
@@ -315,6 +334,7 @@ def _parse_go_build_config(
         cgo_enabled = False
     return _GoBuildConfig(
         tags=frozenset(tags),
+        features=features,
         goos=goos.lower() if goos else None,
         goarch=goarch.lower() if goarch else None,
         race=race,
@@ -349,6 +369,14 @@ def _eval_go_build_tag(tag: str, cfg: _GoBuildConfig) -> bool | None:
         return None
     if tag in cfg.tags:
         return True
+    arch, dot, feature = tag.partition(".")
+    if dot and arch in ARCH_ENV:
+        if cfg.goarch is None:
+            return None
+        if arch != cfg.goarch:
+            return False
+        # Without a level the toolchain default may differ from this host's.
+        return feature in cfg.features.tags if cfg.features else None
     if tag == "race":
         return cfg.race
     if tag == "cgo":
@@ -896,19 +924,8 @@ def _package_evidence(
                     checks.add("compile")
             if tool == "compile" and "-p" in argv and argv[argv.index("-p") + 1 :][:1] == (pkg,):
                 checks.add("compile")
-        if not cfg.uncertain and checks and cfg.goos and cfg.goarch and execution != "cached":
-            conditions = json.dumps(
-                [
-                    directory,
-                    unit.exec_realpath or unit.exec_path,
-                    cfg.goos,
-                    cfg.goarch,
-                    cfg.cgo_enabled,
-                    cfg.race,
-                    cfg.options_digest,
-                ],
-                separators=(",", ":"),
-            )
+        if checks and execution != "cached":
+            conditions = cfg.conditions(directory, unit.exec_realpath or unit.exec_path)
     return TestCaseOutcome(
         nodeid=f"build {pkg}",
         scope="build",
@@ -1079,10 +1096,7 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         def finish(rows: list[TestCaseOutcome]) -> TestParseResult | None:
             results = []
             scope = ctx.extra.get("workspace_scope")
-            key = None if cfg.uncertain else json.dumps(
-                [cfg.goos, cfg.goarch, cfg.cgo_enabled, cfg.race, cfg.options_digest],
-                separators=(",", ":"),
-            )
+            key = cfg.conditions()
             for row in fold_test_cases(rows):
                 cached = packages.get(row.suite_key or "") == "cached"
                 row_scope = scope

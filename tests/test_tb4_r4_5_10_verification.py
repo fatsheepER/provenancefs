@@ -1,7 +1,8 @@
-"""TB4-R4-5.10 and 5.11 regressions: effective config binding, multi-condition failures, and mixed-tree attribution."""
+"""TB4-R4-5.10–5.12 regressions: effective config binding, multi-condition failures, and mixed-tree attribution."""
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 from dataclasses import replace
@@ -799,3 +800,119 @@ def test_inherited_tag_replaced_by_explicit_same_condition(go_store):
     repaired = _record(go_store, _go(PASS_CASE, args=("-tags=green", "./p")), cmd="go test -tags=green ./p")
     rows = StalenessEngine(go_store, "w1").inspect_activity(failure.act_id)["test_evaluations"]
     assert [r.get("superseded_by") for r in rows if r["stage"] == "test"] == [repaired.act_id]
+
+
+@pytest.mark.parametrize(
+    ("arch", "setting", "tag", "enabled"),
+    [
+        ("amd64", "GOAMD64=v1", "amd64.v2", False),
+        ("amd64", "GOAMD64=v4", "amd64.v2", True),
+        ("amd64", "", "amd64.v2", None),
+        ("amd64", "GOAMD64=v9", "amd64.v2", None),
+        ("amd64", "GOAMD64=v3", "arm64.v8.1", False),
+        ("386", "GO386=softfloat", "386.sse2", False),
+        ("arm", "GOARM=7,softfloat", "arm.6", True),
+        ("arm64", "GOARM64=v9.1,crypto", "arm64.v8.6", True),
+        ("arm64", "GOARM64=v9.1,lse", "arm64.v8.7", False),
+        ("arm64", "GOARM64=v8.9", "arm64.v9.0", False),
+        ("ppc64le", "GOPPC64=power10", "ppc64le.power8", True),
+        ("ppc64", "GOPPC64=power8", "ppc64.power9", False),
+        ("mipsle", "GOMIPS=hardfloat", "mipsle.softfloat", False),
+        ("mips64le", "GOMIPS64=softfloat", "mips64le.softfloat", True),
+        ("riscv64", "GORISCV64=rva23u64", "riscv64.rva22u64", True),
+        ("wasm", "GOWASM=signext,satconv", "wasm.satconv", True),
+    ],
+)
+def test_arch_features_select_only_proven_definitions(arch, setting, tag, enabled):
+    files = {
+        "go.mod": "module example.org/m\n",
+        TEST: f"//go:build {tag}\n\npackage p\nfunc TestF(t *testing.T) {{}}\n",
+        "p/base_test.go": f"// +build !{tag}\n\npackage p\nfunc TestF(t *testing.T) {{}}\n",
+    }
+    ctx = TestParseContext(
+        act_id="a1",
+        cmd=f"GOARCH={arch} {setting} go test -v ./p",
+        read_paths=tuple(files),
+        stdout=PASS_CASE,
+        extra={"read_observed_file": files.get},
+    )
+    result = build_default_registry().parse_test_activity(ctx)
+    case = next(c for c in result.cases if c.scope == "case")
+    assert case.file_path == {True: TEST, False: "p/base_test.go", None: None}[enabled]
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner", "effective"),
+    [
+        ("GOARCH=amd64 GOAMD64=v2", "", "GOARCH=amd64 GOAMD64=v2"),
+        ("GOARCH=amd64 GOAMD64=v2", "export GOAMD64=v1; ", "GOARCH=amd64 GOAMD64=v1"),
+        ("GOARCH=amd64 GOAMD64=v2", "env -u GOAMD64 ", "GOARCH=amd64"),
+        ("GOARCH=amd64 GOAMD64=v2", "GOARCH=arm GOARM=5 ", "GOARCH=arm GOARM=5,softfloat"),
+        ("GOARCH=arm64 GOARM64=v9.1,crypto,lse", "", "GOARCH=arm64 GOARM64=v9.1,crypto"),
+        ("GOARCH=wasm GOWASM=signext,satconv", "", "GOARCH=wasm GOWASM=satconv,signext"),
+        ("GOARCH=amd64 GOAMD64=$LEVEL", "", None),
+        ("GOARCH=amd64 GOAMD64=private-value", "", None),
+    ],
+)
+def test_arch_conditions_cover_cases_and_packages(go_store, outer, inner, effective):
+    command = "go test -count=1 -v ./p"
+
+    def proofs(cmd):
+        r = _record(go_store, _go(PASS_CASE), _vet(), cmd=cmd)
+        return {c.scope: c.verification.conditions for c in r.test_result.cases}
+
+    nested = proofs(f"UNRELATED=private-value {outer} sh -c '{inner}{command} >/tmp/out 2>&1'")
+    assert "private-value" not in str(nested)
+    if effective is None:
+        assert nested == {"case": None, "build": None}
+    else:
+        assert nested == proofs(f"{effective} {command}")
+        assert json.loads(nested["build"])[2:] == json.loads(nested["case"])
+
+
+def test_arch_failures_survive_other_levels_and_reopen(go_store):
+    command = "GOARCH=amd64 GOAMD64={} go test -count=1 -v ./p"
+    v1 = _record(go_store, _go(FAIL_CASE, code=1), cmd=command.format("v1"))
+    v2 = _record(go_store, _go(FAIL_CASE, code=1), cmd=command.format("v2"))
+    eng = StalenessEngine(go_store, "w1")
+    assert {f.act_id for f in eng.analyze().failed_tests} == {v1.act_id, v2.act_id}
+    for level in ("v2", "$UNKNOWN", "v5"):
+        _record(go_store, _go(PASS_CASE), cmd=command.format(level))
+        assert [f.act_id for f in eng.impact(["p/p.go"]).failed_tests] == [v1.act_id]
+    with Store(go_store.path, read_only=True) as reopened:
+        eng = StalenessEngine(reopened, "w1")
+        assert [f.act_id for f in eng.analyze().failed_tests] == [v1.act_id]
+        assert not any(x.get("superseded_by") for x in eng.inspect_activity(v1.act_id)["test_evaluations"])
+    _record(go_store, _go(PASS_CASE), cmd=command.format("v1"))
+    assert not StalenessEngine(go_store, "w1").analyze().failed_tests
+
+
+def test_peer_build_only_clears_matching_float_mode(go_store):
+    cmd = "GOARCH=arm GOARM=7,{} go test ./p"
+    failure = _record(go_store, _go(FAILED_BUILD, args=("./p",), reads=FILES, code=1), _vet(1), cmd=cmd.format("softfloat"))
+    _edit(go_store, "p/p.go", b"package p\nvar enabled = true\n")
+    assert publish(go_store, "w1", "fix p", ["p/p.go"], boundary=View(go_store, "w1")).state == "published"
+    assert sync(go_store, "w2", boundary=View(go_store, "w2")).state == "synced"
+    eng = StalenessEngine(go_store, "w1")
+    for mode in ("hardfloat", "softfloat"):
+        peer = _record(go_store, _go(NO_FILES, args=("./p",), reads=FILES), _vet(), worker="w2", cmd=cmd.format(mode))
+        assert [s.act_id for s in eng.analyze().stale_tests] == ([failure.act_id] if mode == "hardfloat" else [])
+    assert eng.inspect_activity(failure.act_id)["test_evaluations"][0]["superseded_by"] == peer.act_id
+
+
+def test_legacy_go_failure_without_arch_slot_is_not_reclassified(go_store):
+    cmd = "GOOS=linux GOARCH=amd64 go test -count=1 -v ./p"
+    old = _record(go_store, _go(FAIL_CASE, code=1), cmd=cmd)
+    legacy = '["linux","amd64",null,false,null]'
+    with go_store.transaction():
+        go_store.db.execute(
+            "UPDATE pf_activity_test_cases SET verification=json_set(verification, '$.conditions', ?) WHERE act_id=? AND scope='case'",
+            (legacy, old.act_id),
+        )
+    for prefix in ("", "GOAMD64=v1 "):
+        _record(go_store, _go(PASS_CASE), cmd=prefix + cmd)
+    with Store(go_store.path, read_only=True) as reopened:
+        eng = StalenessEngine(reopened, "w1")
+        assert [f.act_id for f in eng.analyze().failed_tests] == [old.act_id]
+        prior = next(x for x in eng.inspect_activity(old.act_id)["test_evaluations"] if x["stage"] == "test")
+        assert prior["verification"]["conditions"] == legacy and not prior.get("superseded_by")
