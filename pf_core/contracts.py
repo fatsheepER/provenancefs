@@ -96,6 +96,9 @@ STORE_REQUIRED_TABLES: dict[str, frozenset[str]] = {
 #   `partial` | `unobserved`); NULL on rows recorded before TB4-R4-2.1 (never backfilled).
 # - activities.workspace_scope: `WorkspaceScope` value (`in_tree` | `foreign_tree` |
 #   `snapshot_isolated` | `unknown`); NULL on rows recorded before TB4-R4-2.1 (never backfilled).
+# - pf_activity_test_cases.scope includes build (not a test execution). verification is
+#   nullable JSON (conditions, checks, inputs, execution). NULL means no stage proof.
+#   reported_nodeid preserves the logical target on repeated same-command storage keys.
 # - pf_activity_test_cases.input_completeness: per-test-case `InputCompleteness` value; NULL on
 #   rows recorded before TB4-R4-2.1 (never backfilled).
 # - pf_activity_test_cases.definition_resolution: `DefinitionResolution` value (`framework_direct` |

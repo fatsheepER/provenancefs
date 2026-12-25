@@ -21,12 +21,13 @@ from __future__ import annotations
 import difflib
 import importlib
 import logging
+import posixpath
 import shlex
 import threading
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -104,7 +105,31 @@ def clean_message_head(text: str | None, *, max_chars: int = MAX_MESSAGE_HEAD_CH
     return cleaned
 
 
-VALID_TEST_SCOPES = frozenset({"case", "file", "suite"})
+VALID_TEST_SCOPES = frozenset({"case", "file", "suite", "build"})
+
+
+@dataclass(frozen=True, slots=True)
+class Verification:
+    """Comparable target conditions, confirmed checks and their bounded input set."""
+
+    conditions: str | None = None
+    checks: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
+    execution: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "conditions": self.conditions,
+            "checks": list(self.checks),
+            "inputs": list(self.inputs),
+            "execution": self.execution,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Verification:
+        return cls(
+            data.get("conditions"), tuple(data.get("checks", ())), tuple(data.get("inputs", ())), data.get("execution")
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +152,7 @@ class TestCaseOutcome:
     input_completeness: str | None = None
     definition_resolution: str | None = None
     workspace_scope: str | None = None
+    verification: Verification | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.nodeid, str) or not self.nodeid.strip():
@@ -152,6 +178,31 @@ class TestCaseOutcome:
             )
         if self.workspace_scope is not None:
             object.__setattr__(self, "workspace_scope", str(WorkspaceScope(str(self.workspace_scope))))
+
+    def covers(self, old: TestCaseOutcome) -> bool:
+        """Additional stage/condition gate, shared by exact, broad and peer replacements."""
+        if (self.scope == "build") != (old.scope == "build"):
+            return False
+        now, prior = self.verification, old.verification
+        if now is None and prior is None:
+            return self.scope != "build"
+        if not now or not prior or not now.conditions or now.conditions != prior.conditions:
+            return False
+        if self.status == TestCaseStatus.SKIP or now.execution == "cached":
+            return False
+        if self.scope == "build":
+            if self.status == TestCaseStatus.FAIL:
+                return True
+            return bool(prior.checks) and set(prior.checks).issubset(now.checks)
+        if self.scope == "suite" and not self.file_complete and self.status == TestCaseStatus.PASS:
+            return False
+        # A detailed rerun can prove an individual case. A missing sibling may
+        # have been skipped or compiled out, even in an unfiltered invocation.
+        if old.scope == "case":
+            if self.scope == "suite" and old.status == TestCaseStatus.PASS:
+                return self.file_complete
+            return self.nodeid == old.nodeid and (not old.file_path or old.file_path == self.file_path)
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -182,6 +233,8 @@ class TestCaseOutcome:
             payload["definition_resolution"] = self.definition_resolution
         if self.workspace_scope is not None:
             payload["workspace_scope"] = self.workspace_scope
+        if self.verification is not None:
+            payload["verification"] = self.verification.to_dict()
         return payload
 
 
@@ -203,6 +256,7 @@ class TestParseContext:
     extra: Mapping[str, Any] = field(default_factory=dict)
     exec_units: tuple[ExecutionUnitSummary, ...] = ()
     has_stdio_capture: bool = False
+    child_units: tuple[ExecutionUnitSummary, ...] = ()
 
     @property
     def combined_output(self) -> str:
@@ -224,33 +278,40 @@ class TestParseResult:
 
     @property
     def total_count(self) -> int:
-        return len(self.cases)
+        return sum(c.scope != "build" for c in self.cases)
 
     @property
     def passed_count(self) -> int:
-        return sum(1 for c in self.cases if c.status == TestCaseStatus.PASS)
+        return sum(1 for c in self.cases if c.scope != "build" and c.status == TestCaseStatus.PASS)
 
     @property
     def failed_count(self) -> int:
-        return sum(1 for c in self.cases if c.status == TestCaseStatus.FAIL)
+        return sum(1 for c in self.cases if c.scope != "build" and c.status == TestCaseStatus.FAIL)
 
     @property
     def error_count(self) -> int:
-        return sum(1 for c in self.cases if c.status == TestCaseStatus.ERROR)
+        return sum(1 for c in self.cases if c.scope != "build" and c.status == TestCaseStatus.ERROR)
 
     @property
     def skipped_count(self) -> int:
-        return sum(1 for c in self.cases if c.status in (TestCaseStatus.SKIP, TestCaseStatus.XFAIL))
+        return sum(
+            1 for c in self.cases if c.scope != "build" and c.status in (TestCaseStatus.SKIP, TestCaseStatus.XFAIL)
+        )
 
     @property
     def xpassed_count(self) -> int:
-        return sum(1 for c in self.cases if c.status == TestCaseStatus.XPASS)
+        return sum(1 for c in self.cases if c.scope != "build" and c.status == TestCaseStatus.XPASS)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "framework": self.framework,
             "act_id": self.act_id,
             "total": self.total_count,
+            **(
+                {"builds": sum(c.scope == "build" for c in self.cases)}
+                if any(c.scope == "build" for c in self.cases)
+                else {}
+            ),
             "passed": self.passed_count,
             "failed": self.failed_count,
             "errors": self.error_count,
@@ -449,26 +510,18 @@ def _build_unit_parse_context(
         if raw_ws_root is not None and str(raw_ws_root).startswith("/")
         else None
     )
-    unit_is_foreign = False
-    if unit.cwd:
-        if not unit.cwd.startswith("/"):
-            unit_cwd = unit.cwd
-        elif ws_root_posix is not None:
-            cand_cwd = PurePosixPath(unit.cwd)
-            if cand_cwd == ws_root_posix:
-                unit_cwd = "."
-            elif cand_cwd.is_relative_to(ws_root_posix):
-                unit_cwd = cand_cwd.relative_to(ws_root_posix).as_posix() or "."
-            else:
-                unit_cwd = unit.cwd
-                if not unit.causal_read_paths and not unit.written_paths:
-                    unit_is_foreign = True
-        else:
-            unit_cwd = outer_ctx.cwd
-    else:
-        unit_cwd = outer_ctx.cwd
-
-    unit_exit = unit.effective_exit_code if unit.effective_exit_code is not None else outer_ctx.exit_code
+    unit_cwd = posixpath.normpath(unit.cwd) if unit.cwd else outer_ctx.cwd
+    if ws_root_posix is not None and PurePosixPath(unit_cwd).is_relative_to(ws_root_posix):
+        unit_cwd = PurePosixPath(unit_cwd).relative_to(ws_root_posix).as_posix()
+    scope = outer_ctx.extra.get("workspace_scope")
+    if scope != WorkspaceScope.SNAPSHOT_ISOLATED:
+        if unit_cwd.startswith("/") and (ws_root_posix is not None or unit.cwd):
+            scope = WorkspaceScope.UNKNOWN if unit.subtree_read_paths else WorkspaceScope.FOREIGN_TREE
+        elif unit.subtree_read_paths == () and unit.causal_read_paths:
+            scope = WorkspaceScope.UNKNOWN
+        elif unit.cwd and ws_root_posix is not None and scope != WorkspaceScope.FOREIGN_TREE:
+            scope = WorkspaceScope.IN_TREE
+    unit_exit = unit.effective_exit_code
     if unit.stdio_stdout or unit.stdio_stderr:
         u_stdout = unit.stdio_stdout
         u_stderr = unit.stdio_stderr
@@ -479,52 +532,28 @@ def _build_unit_parse_context(
         u_stdout = ""
         u_stderr = ""
     resolved_read_map = outer_ctx.extra.get("resolved_read_map") if outer_ctx.extra else None
-    if unit_is_foreign:
-        u_reads: tuple[str, ...] = ()
-    elif unit.causal_read_paths:
-        if isinstance(resolved_read_map, Mapping) and resolved_read_map:
-            expanded_reads: list[str] = []
-            seen_reads: set[str] = set()
-            for raw_in in unit.causal_read_paths:
-                in_rel = _safe_relpath(raw_in)
-                canon = in_rel or raw_in
-                if canon not in seen_reads:
-                    seen_reads.add(canon)
-                    expanded_reads.append(canon)
-                targets = resolved_read_map.get(in_rel, ()) if in_rel is not None else ()
-                if not targets and raw_in != in_rel:
-                    targets = resolved_read_map.get(raw_in, ())
-                for mapped_target in targets:
-                    if mapped_target not in seen_reads:
-                        seen_reads.add(mapped_target)
-                        expanded_reads.append(mapped_target)
-            u_reads = tuple(expanded_reads)
-        else:
-            u_reads = unit.causal_read_paths
-    else:
-        u_reads = outer_ctx.read_paths
-    u_extra: dict[str, Any] = dict(outer_ctx.extra)
-    if unit_is_foreign:
-        u_extra["workspace_scope"] = str(WorkspaceScope.FOREIGN_TREE)
-    elif u_extra.get("workspace_scope") == str(WorkspaceScope.FOREIGN_TREE) and (
-        unit.causal_read_paths or unit.written_paths
-    ):
-        u_extra["workspace_scope"] = str(WorkspaceScope.IN_TREE)
-    outer_reader = outer_ctx.extra.get("read_observed_file") if outer_ctx.extra else None
+    # Only actual accesses can resolve definitions. Causal ancestors are persisted
+    # separately by the recorder, including those of external and ambiguous runs.
+    observed = unit.subtree_read_paths if unit.subtree_read_paths is not None else unit.causal_read_paths
+    reads: dict[str, None] = {}
+    for raw in observed:
+        rel = _safe_relpath(raw) or raw
+        reads[rel] = None
+        if isinstance(resolved_read_map, Mapping):
+            for target in resolved_read_map.get(rel, ()):
+                reads[target] = None
+    u_reads = tuple(reads)
+    # O_RDWR is only a possible write. The recorder has reconciled actual changes.
+    candidates = set(unit.written_paths)
+    u_writes = tuple(path for path in outer_ctx.write_paths if path in candidates)
+    u_extra = dict(outer_ctx.extra)
+    u_extra["invocation_cmd"] = outer_ctx.cmd
+    if scope is not None:
+        u_extra["workspace_scope"] = str(scope)
+    outer_reader = outer_ctx.extra.get("read_observed_file")
     if callable(outer_reader):
-        if unit_is_foreign:
-            u_extra["read_observed_file"] = lambda _p: None
-        elif unit.causal_read_paths or unit.written_paths:
-            allowed_unit_paths = set(u_reads)
-            for raw_w in unit.written_paths:
-                w_rel = _safe_relpath(raw_w)
-                if w_rel:
-                    allowed_unit_paths.add(w_rel)
-            u_extra["read_observed_file"] = (
-                lambda p, _allowed=allowed_unit_paths, _fn=outer_reader: _fn(p)
-                if (_safe_relpath(p) or p) in _allowed
-                else None
-            )
+        allowed = set(reads).union(u_writes)
+        u_extra["read_observed_file"] = lambda p: outer_reader(p) if (_safe_relpath(p) or p) in allowed else None
     if unit.stdio_combined:
         u_extra["unit_stdio_combined"] = unit.stdio_combined
     if "explicit_check_unit_ids" not in u_extra and outer_ctx.exec_units:
@@ -539,7 +568,7 @@ def _build_unit_parse_context(
         stdout=u_stdout,
         stderr=u_stderr,
         read_paths=u_reads,
-        write_paths=() if unit_is_foreign else outer_ctx.write_paths,
+        write_paths=u_writes,
         exec_paths=(unit.exec_path,) if unit.exec_path else outer_ctx.exec_paths,
         extra=u_extra,
         exec_units=(unit,),
@@ -952,6 +981,7 @@ class PluginRegistry:
                 not ctx.has_stdio_capture
                 and not any(u.stdio_stdout or u.stdio_stderr for u in ctx.exec_units)
             )
+            by_id = {u.unit_id: u for u in ctx.exec_units}
             parent_by_id: dict[int, int | None] = {u.unit_id: u.parent_unit_id for u in ctx.exec_units}
             children_by_id: dict[int, list[int]] = defaultdict(list)
             for u in ctx.exec_units:
@@ -981,8 +1011,9 @@ class PluginRegistry:
                     stack.extend(children_by_id.get(cur, ()))
                 return False
 
-            order: list[str] = []
-            by_nodeid: dict[str, TestCaseOutcome] = {}
+            # Standalone checks keep their canonical last result per tree.
+            # Framework runs also need their unit identity for phase/coverage comparison.
+            outcomes: dict[tuple[str, str, str | None, str | None], TestCaseOutcome] = {}
             frameworks_seen: list[str] = []
             claimed_unit_ids: set[int] = set()
             parsed_unit_ids: set[int] = set()
@@ -1023,6 +1054,24 @@ class PluginRegistry:
                                 ctx,
                                 use_outer_stdio_fallback=use_outer_stdio_fallback,
                             )
+                            ancestors: list[ExecutionUnitSummary] = []
+                            anc_id = unit.parent_unit_id
+                            seen_anc: set[int] = {unit.unit_id}
+                            while anc_id is not None and anc_id not in seen_anc:
+                                seen_anc.add(anc_id)
+                                anc_u = by_id.get(anc_id)
+                                if anc_u is None:
+                                    break
+                                ancestors.append(anc_u)
+                                anc_id = anc_u.parent_unit_id
+                            if ancestors:
+                                unit_ctx = replace(
+                                    unit_ctx,
+                                    extra={**unit_ctx.extra, "parent_units": tuple(ancestors)},
+                                )
+                            unit_ctx = replace(
+                                unit_ctx, child_units=tuple(by_id[uid] for uid in children_by_id.get(unit.unit_id, ()))
+                            )
                             parse_unit_fn = getattr(plugin, "parse_unit", None)
                             res = (
                                 parse_unit_fn(unit, unit_ctx)
@@ -1045,27 +1094,18 @@ class PluginRegistry:
                             if fw not in frameworks_seen:
                                 frameworks_seen.append(fw)
                             for case in res.cases:
-                                tagged = TestCaseOutcome(
-                                    nodeid=case.nodeid,
-                                    status=case.status,
-                                    duration_ms=case.duration_ms,
-                                    message_head=case.message_head,
-                                    file_path=case.file_path,
-                                    test_group=case.test_group or group_id,
-                                    test_ended_ns=(
-                                        case.test_ended_ns if case.test_ended_ns is not None else end_ns
-                                    ),
+                                scope = case.workspace_scope or unit_ctx.extra.get("workspace_scope")
+                                if ctx.extra.get("workspace_scope") == WorkspaceScope.SNAPSHOT_ISOLATED:
+                                    scope = WorkspaceScope.SNAPSHOT_ISOLATED
+                                group = case.test_group or group_id
+                                key = (case.framework or fw, case.nodeid, scope, group if is_primary else None)
+                                outcomes[key] = replace(
+                                    case,
+                                    test_group=group,
+                                    test_ended_ns=case.test_ended_ns if case.test_ended_ns is not None else end_ns,
                                     framework=case.framework or fw,
-                                    file_complete=case.file_complete,
-                                    scope=case.scope,
-                                    suite_key=case.suite_key,
-                                    input_completeness=case.input_completeness,
-                                    definition_resolution=case.definition_resolution,
-                                    workspace_scope=case.workspace_scope,
+                                    workspace_scope=scope,
                                 )
-                                if tagged.nodeid not in by_nodeid:
-                                    order.append(tagged.nodeid)
-                                by_nodeid[tagged.nodeid] = tagged
                             parsed_unit_ids.add(unit.unit_id)
                             break
 
@@ -1074,7 +1114,7 @@ class PluginRegistry:
 
             any_unit_has_argv = any(bool(u.argv) for u in terminal_units)
             primary_claimed_cmd = False
-            if not order:
+            if not outcomes:
                 for plugin in primary_parsers:
                     if any_unit_has_argv and _plugin_implements_unit_matcher(plugin):
                         continue
@@ -1098,11 +1138,14 @@ class PluginRegistry:
             if not primary_claimed_cmd:
                 _run_unit_pass(fallback_parsers, is_primary=False, check_blocked_tree=True)
 
-            if order:
+            if outcomes:
+                # An unframed stream cannot be split across competing runners.
+                if use_outer_stdio_fallback and len(claimed_unit_ids | parsed_unit_ids) > 1:
+                    return None
                 return TestParseResult(
                     framework=frameworks_seen[0],
                     act_id=ctx.act_id,
-                    cases=tuple(by_nodeid[nid] for nid in order),
+                    cases=tuple(outcomes.values()),
                 )
 
             # Fallback for legacy traces without `argv` or custom plugins that only implement `matches()`.

@@ -17,26 +17,29 @@ inside `pf_core/`:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
 import posixpath
 import re
+import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from pf_core.contracts import DefinitionResolution, normalize_relpath
+from pf_core.contracts import DefinitionResolution, WorkspaceScope, normalize_relpath
 from pf_core.plugin_api import (
     BaseTestParserPlugin,
     TestCaseOutcome,
     TestCaseStatus,
     TestParseContext,
     TestParseResult,
+    Verification,
     clean_message_head,
 )
-from pf_core.queries import parse_shell_command
+from pf_core.shell_syntax import ShellSegment
 
 if TYPE_CHECKING:
     from pf_core.observer import ExecutionUnitSummary
@@ -44,11 +47,15 @@ if TYPE_CHECKING:
 from ._cmd_utils import (
     fold_test_cases,
     is_foreign_workspace_scope,
+    is_standard_system_or_runtime_path,
     make_case,
     parse_duration_ms,
+    resolve_unit_env,
+    runtime_prefixes_from_unit,
     split_command_segments,
     strip_ansi,
 )
+from ._go_arch import ARCH_ENV, ArchFeatures, parse_arch_features
 
 _GO_SKIP_FLAGS = frozenset({"-h", "--help", "-c", "-list"})
 _GO_FILTER_FLAGS = frozenset({"-run", "--run", "-skip", "--skip", "-fuzz", "--fuzz"})
@@ -60,6 +67,8 @@ _GO_RESULT_RE = re.compile(
 _GO_PKG_SUMMARY_RE = re.compile(
     r"^(?P<status>ok|FAIL)\s+(?P<pkg>\S+)\s+(?:(?P<num>\d+(?:\.\d+)?)(?P<unit>ms|s)|\(cached\)|\[build failed\]).*$"
 )
+_GO_NO_FILES = re.compile(r"^\?\s+(\S+)\s+\[no test files\]$")
+_GO_BUILD_FAILED = re.compile(r"^FAIL\s+(\S+)\s+\[build failed\]$")
 _GO_FAIL_FILE_LINE_RE = re.compile(r"^\s*(?P<file>[^\s:]+\.go):\d+:\s*(?P<msg>.+)$")
 _GO_MOD_MODULE_RE = re.compile(r'^\s*module\s+(?:"([^"]+)"|([^\s/]+(?:/[^\s]+)*))')
 _GO_PACKAGE_DECL_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.MULTILINE)
@@ -180,6 +189,34 @@ class _GoBuildConfig:
     goarch: str | None
     race: bool
     cgo_enabled: bool | None
+    options_digest: str | None
+    features: ArchFeatures | None
+    uncertain: bool = False
+
+    def conditions(self, *target: str) -> str | None:
+        if self.uncertain or not self.goos or not self.goarch:
+            return None
+        # A separate slot even for implicit settings prevents a match with legacy
+        # records that discarded explicit architecture settings altogether.
+        setting = self.features.setting if self.features else None
+        return json.dumps(
+            [*target, self.goos, self.goarch, setting, self.cgo_enabled, self.race, self.options_digest],
+            separators=(",", ":"),
+        )
+
+
+_GO_RELEVANT_ENV = frozenset(
+    {
+        "GOOS",
+        "GOARCH",
+        *ARCH_ENV.values(),
+        "CGO_ENABLED",
+        "GOFLAGS",
+        "GOEXPERIMENT",
+        "GOWORK",
+        "GOENV",
+    }
+)
 
 
 def _extract_go_env_and_args(
@@ -192,28 +229,21 @@ def _extract_go_env_and_args(
         for k, v in ctx.extra["go_env"].items():  # type: ignore[union-attr]
             env_map[str(k)] = str(v)
 
-    # Scan raw shell tokens for inline env assignments preceding `go test` (e.g. `GOOS=darwin go test`).
-    parsed = parse_shell_command(ctx.cmd or "")
-    if not parsed.parse_error:
-        for seg in parsed.segments:
-            toks = list(seg.tokens)
-            seg_env: dict[str, str] = {}
-            idx = 0
-            while idx < len(toks) and "=" in toks[idx] and not toks[idx].startswith("-"):
-                key, val = toks[idx].split("=", 1)
-                if key.isidentifier():
-                    seg_env[key] = val
-                    idx += 1
-                    continue
-                break
-            if idx + 1 < len(toks) and PurePosixPath(toks[idx]).name.lower() == "go" and toks[idx + 1] == "test":
-                for k, v in seg_env.items():
-                    env_map.setdefault(k, v)
+    def _matches_go_segment(seg: ShellSegment) -> bool:
+        if not seg.cmd_name or seg.cmd_name.lower() != "go":
+            return False
+        if unit is not None and unit.argv and tuple(seg.args) != tuple(unit.argv[1:]):
+            return False
+        return _test_args([seg.cmd_name, *seg.args])[1] is not None
+
+    env_map, uncertain = resolve_unit_env(ctx, _GO_RELEVANT_ENV, _matches_go_segment, inherited=env_map)
+    if uncertain:
+        env_map["uncertain"] = "1"
 
     if unit is not None and unit.argv:
-        args = list(unit.argv[1:])
-        if args and args[0] == "test":
-            return env_map, args[1:]
+        _, args = _test_args(unit.argv)
+        if args is not None:
+            return env_map, args
 
     for toks in split_command_segments(ctx.cmd):
         if len(toks) >= 2 and PurePosixPath(toks[0]).name.lower() == "go" and toks[1] == "test":
@@ -221,40 +251,81 @@ def _extract_go_env_and_args(
     return env_map, []
 
 
+# The test binary and package are built by the same invocation. Preserve
+# value boundaries, including a linker argument that itself starts with "-".
+_GO_VALUE_FLAGS = frozenset(
+    {
+        "asmflags",
+        "buildmode",
+        "compiler",
+        "covermode",
+        "coverpkg",
+        "exec",
+        "gccgoflags",
+        "gcflags",
+        "installsuffix",
+        "ldflags",
+        "mod",
+        "modfile",
+        "overlay",
+        "p",
+        "pgo",
+        "pkgdir",
+        "tags",
+        "toolexec",
+        "vet",
+        "parallel",
+        "shuffle",
+        "cpu",
+    }
+)
+_GO_SELECTION_FLAGS = frozenset({"run", "skip", "count", "timeout", "list", "bench", "fuzz"})
+
+
 def _parse_go_build_config(
     ctx: TestParseContext,
     *,
     unit: ExecutionUnitSummary | None = None,
 ) -> _GoBuildConfig:
+    """Interpret build options once for definition selection, packages and cases."""
     env_map, args = _extract_go_env_and_args(ctx, unit=unit)
+    settings = [(k, env_map[k]) for k in ("GOEXPERIMENT", "GOWORK", "GOENV") if k in env_map]
+    uncertain = "uncertain" in env_map
+    try:
+        defaults = shlex.split(env_map.get("GOFLAGS", ""))
+    except ValueError:
+        defaults = []
+        uncertain = True
     tags: set[str] = set()
     race = False
-    i = 0
-    n = len(args)
-    while i < n:
-        tok = args[i]
-        if tok == "--":
-            break
-        if tok in ("-tags", "--tags") and i + 1 < n:
-            raw_tags = args[i + 1]
-            for part in re.split(r"[\s,]+", raw_tags.strip()):
-                if part:
-                    tags.add(part)
-            i += 2
-            continue
-        if tok.startswith(("-tags=", "--tags=")):
-            raw_tags = tok.split("=", 1)[1]
-            for part in re.split(r"[\s,]+", raw_tags.strip()):
-                if part:
-                    tags.add(part)
-            i += 1
-            continue
-        if tok in ("-race", "--race") or tok in ("-race=true", "--race=true", "-race=1", "--race=1"):
-            race = True
-        i += 1
+    for flags in (defaults, args):
+        tokens = iter(flags)
+        for token in tokens:
+            if token in ("-args", "--args", "--"):
+                settings.extend(("arg", arg) for arg in tokens)
+                break
+            if not token.startswith("-"):
+                continue
+            name, equals, value = token.lstrip("-").partition("=")
+            name = name.removeprefix("test.")
+            if not equals and (name in _GO_VALUE_FLAGS or name in _GO_SELECTION_FLAGS):
+                value = next(tokens, "")
+            if name == "tags":
+                tags = set(filter(None, re.split(r"[\s,]+", value.strip())))
+            elif name == "race":
+                race = not equals or value.lower() in ("true", "1", "t")
+            elif name not in _GO_SELECTION_FLAGS and name not in ("v", "json", "x"):
+                settings.append((name, value))
+    if tags:
+        settings.append(("tags", ",".join(sorted(tags))))
 
     goos = env_map.get("GOOS") or _default_host_goos()
     goarch = env_map.get("GOARCH") or _default_host_goarch()
+    features = None
+    feature_key = ARCH_ENV.get(goarch or "")
+    if feature_key and (value := env_map.get(feature_key)):
+        features = parse_arch_features(feature_key, value)
+        uncertain |= features is None
     cgo_raw = env_map.get("CGO_ENABLED")
     cgo_enabled: bool | None = None
     if cgo_raw == "1":
@@ -263,10 +334,13 @@ def _parse_go_build_config(
         cgo_enabled = False
     return _GoBuildConfig(
         tags=frozenset(tags),
+        features=features,
         goos=goos.lower() if goos else None,
         goarch=goarch.lower() if goarch else None,
         race=race,
         cgo_enabled=cgo_enabled,
+        options_digest=hashlib.sha256(json.dumps(settings).encode()).hexdigest() if settings else None,
+        uncertain=uncertain,
     )
 
 
@@ -291,8 +365,18 @@ def _kleene_or(a: bool | None, b: bool | None) -> bool | None:
 
 
 def _eval_go_build_tag(tag: str, cfg: _GoBuildConfig) -> bool | None:
+    if cfg.uncertain:
+        return None
     if tag in cfg.tags:
         return True
+    arch, dot, feature = tag.partition(".")
+    if dot and arch in ARCH_ENV:
+        if cfg.goarch is None:
+            return None
+        if arch != cfg.goarch:
+            return False
+        # Without a level the toolchain default may differ from this host's.
+        return feature in cfg.features.tags if cfg.features else None
     if tag == "race":
         return cfg.race
     if tag == "cgo":
@@ -630,6 +714,21 @@ class _GoDefinitionResolver:
         self._parsed_cache[relpath] = parsed
         return parsed
 
+    def package_inputs(self, pkg: str) -> tuple[str, tuple[str, ...]] | None:
+        """Require a unique, actually opened module and package, never a suffix guess."""
+        self._ensure_indexed()
+        matches = []
+        for root, module in self._modules:
+            if pkg != module and not pkg.startswith(module + "/"):
+                continue
+            directory = posixpath.normpath(posixpath.join(root, pkg[len(module) :].lstrip("/")))
+            sources = sorted(
+                p for p in self._observed_paths if p.endswith(".go") and (posixpath.dirname(p) or ".") == directory
+            )
+            if sources:
+                matches.append((directory, (posixpath.join(root, "go.mod"), *sources)))
+        return matches[0] if len(matches) == 1 else None
+
     def _candidate_dirs_for_pkg(self, pkg: str) -> list[str]:
         self._ensure_indexed()
         if not self._all_test_files:
@@ -738,15 +837,115 @@ def _is_go_test_pkg_complete(
     return True
 
 
+def _test_args(argv: Sequence[str]) -> tuple[str | None, list[str] | None]:
+    """Accept Go's global or subcommand -C, which must be the first flag."""
+    args = list(argv[1:])
+    change = None
+    for before in (True, False):
+        if args[:1] == ["-C"] and len(args) >= 2:
+            change = args[1]
+            args = args[2:]
+        elif args and args[0].startswith("-C="):
+            change = args.pop(0)[3:]
+        if before and (not args or args.pop(0) != "test"):
+            return None, None
+    return change, args
+
+
+def _target_context(ctx: TestParseContext, unit: ExecutionUnitSummary) -> TestParseContext:
+    change, args = _test_args(unit.argv)
+    root = ctx.extra.get("workspace_root")
+    if ctx.extra.get("workspace_scope") == WorkspaceScope.SNAPSHOT_ISOLATED:
+        return ctx
+    if not root:
+        return ctx
+    cwd = posixpath.normpath(posixpath.join(str(root), ctx.cwd, change or "."))
+    tree = PurePosixPath(str(root))
+    scope = ctx.extra.get("workspace_scope")
+    if not PurePosixPath(cwd).is_relative_to(tree):
+        scope = WorkspaceScope.UNKNOWN if ctx.read_paths else WorkspaceScope.FOREIGN_TREE
+    elif change:
+        scope = WorkspaceScope.IN_TREE if ctx.read_paths else WorkspaceScope.UNKNOWN
+    # File lists and overlays can mix implementations from multiple projects.
+    for arg in args or ():
+        if arg.startswith(("-overlay=", "--overlay=")) or arg in ("-overlay", "--overlay"):
+            scope = WorkspaceScope.UNKNOWN
+        if arg.startswith(("/", "../")):
+            path = PurePosixPath(posixpath.normpath(posixpath.join(cwd, arg)))
+            if not path.is_relative_to(tree):
+                scope = WorkspaceScope.UNKNOWN if ctx.read_paths else WorkspaceScope.FOREIGN_TREE
+    # External .go source reads outside GOROOT/system/GOMODCACHE indicate mixed external code
+    # (e.g. `go.mod` local `replace` or `GOWORK` pointing to another workspace).
+    if scope == WorkspaceScope.IN_TREE and unit.subtree_external_read_paths is not None:
+        rt_prefixes = runtime_prefixes_from_unit(unit)
+        for raw_ext in unit.subtree_external_read_paths:
+            if raw_ext.endswith(".go") and not is_standard_system_or_runtime_path(
+                raw_ext,
+                runtime_prefixes=rt_prefixes,
+                pkg_part_pairs=(("pkg", "mod"),),
+            ):
+                scope = WorkspaceScope.UNKNOWN
+                break
+    return replace(ctx, extra={**ctx.extra, "workspace_scope": scope})
+
+
+def _package_evidence(
+    ctx: TestParseContext,
+    unit: ExecutionUnitSummary | None,
+    resolver: _GoDefinitionResolver | None,
+    cfg: _GoBuildConfig,
+    pkg: str,
+    execution: str,
+    failed: bool,
+) -> TestCaseOutcome:
+    target = resolver.package_inputs(pkg) if resolver else None
+    scope = ctx.extra.get("workspace_scope")
+    checks: set[str] = set()
+    inputs: tuple[str, ...] = ()
+    conditions = None
+    if (
+        target
+        and unit
+        and unit.effective_exit_code in (0, 1)
+        and not unit.signal
+        and (not failed or unit.exit_code == 1)
+    ):
+        directory, inputs = target
+        # A package summary alone cannot attest that a particular checker ran.
+        # Bind child tool invocations to this Go process and this package only.
+        for child in ctx.child_units:
+            argv = child.argv
+            if not argv or child.signal or child.effective_exit_code != int(failed):
+                continue
+            tool = PurePosixPath(child.exec_path).name
+            if tool == "vet" and child.cwd == directory and argv[-1].endswith(".cfg"):
+                checks.add(" ".join((child.exec_path, *argv[1:-1])))
+                if not failed:
+                    checks.add("compile")
+            if tool == "compile" and "-p" in argv and argv[argv.index("-p") + 1 :][:1] == (pkg,):
+                checks.add("compile")
+        if checks and execution != "cached":
+            conditions = cfg.conditions(directory, unit.exec_realpath or unit.exec_path)
+    return TestCaseOutcome(
+        nodeid=f"build {pkg}",
+        scope="build",
+        workspace_scope=scope,
+        status=TestCaseStatus.FAIL if failed else TestCaseStatus.PASS,
+        verification=Verification(conditions, tuple(sorted(checks)), inputs, execution),
+    )
+
+
 def _parse_go_json(
     text: str,
     *,
     pkg_complete: bool = False,
     resolver: _GoDefinitionResolver | None = None,
+    packages: dict[str, str],
 ) -> list[TestCaseOutcome]:
     outputs: dict[tuple[str, str], list[str]] = {}
     cases: list[TestCaseOutcome] = []
     parsed_any_json = False
+    summaries: dict[str, str] = {}
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -763,6 +962,23 @@ def _parse_go_json(
         pkg = str(ev.get("Package") or "")
         test_name = ev.get("Test")
         if not isinstance(test_name, str) or not test_name:
+            if not pkg:
+                continue
+            line = str(ev.get("Output") or "").strip()
+            if action == "output":
+                match = _GO_NO_FILES.fullmatch(line)
+                if match and match[1] == pkg:
+                    summaries[pkg] = "no_test_files"
+                elif (match := _GO_BUILD_FAILED.fullmatch(line)) and match[1] == pkg:
+                    summaries[pkg] = "build_failed"
+                elif (match := _GO_PKG_SUMMARY_RE.match(line)) and match["pkg"] == pkg:
+                    summaries[pkg] = "cached" if "(cached)" in line else "package"
+            elif action == "skip" and summaries.get(pkg) == "no_test_files":
+                packages[pkg] = "no_test_files"
+            elif action == "fail" and (ev.get("FailedBuild") or summaries.get(pkg) == "build_failed"):
+                packages[pkg] = "build_failed"
+            elif action in ("pass", "fail") and summaries.get(pkg) in ("package", "cached"):
+                packages[pkg] = summaries[pkg]
             continue
         key = (pkg, test_name)
         if action == "output":
@@ -819,9 +1035,9 @@ class GoTestParserPlugin(BaseTestParserPlugin):
             if len(toks) < 2:
                 continue
             base = PurePosixPath(toks[0]).name.lower()
-            if base != "go" or toks[1] != "test":
+            _, rest = _test_args(toks)
+            if base != "go" or rest is None:
                 continue
-            rest = toks[2:]
             if all(not (tok in _GO_SKIP_FLAGS or tok.startswith("-list=")) for tok in rest):
                 return True
         return False
@@ -832,16 +1048,17 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         base = PurePosixPath(unit.exec_path).name.lower()
         if base != "go":
             return False
-        args = list(unit.argv[1:]) if unit.argv else []
-        if not args or args[0] != "test":
+        _, rest = _test_args(unit.argv)
+        if rest is None:
             return False
-        rest = args[1:]
         return all(not (tok in _GO_SKIP_FLAGS or tok.startswith("-list=")) for tok in rest)
 
     def parse_unit(self, unit: ExecutionUnitSummary, ctx: TestParseContext) -> TestParseResult | None:
         if not self.match_unit(unit):
             return None
-        return self._parse_body(ctx, pkg_complete=_is_go_test_pkg_complete(ctx, unit=unit), unit=unit)
+        ctx = _target_context(ctx, unit)
+        _, args = _test_args(unit.argv)
+        return self._parse_body(ctx, pkg_complete=not _has_go_test_filter(args or ()), unit=unit)
 
     def parse(self, ctx: TestParseContext) -> TestParseResult | None:
         if not self.matches(ctx):
@@ -851,10 +1068,9 @@ class GoTestParserPlugin(BaseTestParserPlugin):
     def _build_resolver(
         self,
         ctx: TestParseContext,
-        *,
-        unit: ExecutionUnitSummary | None = None,
+        cfg: _GoBuildConfig,
     ) -> _GoDefinitionResolver | None:
-        if is_foreign_workspace_scope(ctx.extra):
+        if is_foreign_workspace_scope(ctx.extra) or ctx.extra.get("workspace_scope") == WorkspaceScope.UNKNOWN:
             return None
         raw_reader = ctx.extra.get("read_observed_file") if ctx.extra else None
         if not callable(raw_reader):
@@ -863,7 +1079,6 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         for wp in ctx.write_paths:
             if wp.endswith("_test.go") or wp == "go.mod" or wp.endswith("/go.mod"):
                 observed.append(wp)
-        cfg = _parse_go_build_config(ctx, unit=unit)
         return _GoDefinitionResolver(observed, raw_reader, cfg)
 
     def _parse_body(
@@ -873,11 +1088,39 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         pkg_complete: bool = False,
         unit: ExecutionUnitSummary | None = None,
     ) -> TestParseResult | None:
-        resolver = self._build_resolver(ctx, unit=unit)
+        cfg = _parse_go_build_config(ctx, unit=unit)
+        resolver = self._build_resolver(ctx, cfg)
         text = strip_ansi(ctx.combined_output)
-        json_cases = _parse_go_json(text, pkg_complete=pkg_complete, resolver=resolver)
-        if json_cases:
-            return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=fold_test_cases(json_cases))
+        packages: dict[str, str] = {}
+
+        def finish(rows: list[TestCaseOutcome]) -> TestParseResult | None:
+            results = []
+            scope = ctx.extra.get("workspace_scope")
+            key = cfg.conditions()
+            for row in fold_test_cases(rows):
+                cached = packages.get(row.suite_key or "") == "cached"
+                row_scope = scope
+                if unit and row_scope == WorkspaceScope.IN_TREE and unit.subtree_read_paths is not None:
+                    target = resolver.package_inputs(row.suite_key or "") if resolver else None
+                    if not target or not any(not p.endswith("_test.go") for p in target[1][1:]):
+                        row_scope = WorkspaceScope.UNKNOWN
+                results.append(
+                    replace(
+                        row,
+                        workspace_scope=row_scope,
+                        verification=Verification(key, execution="cached" if cached else "test"),
+                        file_complete=row.file_complete and not cached and row.status != TestCaseStatus.SKIP,
+                    )
+                )
+            for pkg, execution in packages.items():
+                if execution == "package" and unit is None:
+                    continue
+                results.append(_package_evidence(ctx, unit, resolver, cfg, pkg, execution, execution == "build_failed"))
+            return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=tuple(results)) if results else None
+
+        json_cases = _parse_go_json(text, pkg_complete=pkg_complete, resolver=resolver, packages=packages)
+        if json_cases or packages:
+            return finish(json_cases)
 
         lines = text.splitlines()
         cases: list[TestCaseOutcome] = []
@@ -937,9 +1180,16 @@ class GoTestParserPlugin(BaseTestParserPlugin):
                     active_test = None
                 continue
 
+            if match := _GO_NO_FILES.fullmatch(raw.rstrip()):
+                packages[match[1]] = "no_test_files"
+                continue
+            if match := _GO_BUILD_FAILED.fullmatch(raw.rstrip()):
+                packages[match[1]] = "build_failed"
+                continue
             m_pkg = _GO_PKG_SUMMARY_RE.match(stripped)
             if m_pkg:
                 pkg = m_pkg.group("pkg").strip()
+                packages[pkg] = "cached" if "(cached)" in stripped else "package"
                 if pending_tests:
                     _flush_pending(pkg)
                 else:
@@ -977,8 +1227,4 @@ class GoTestParserPlugin(BaseTestParserPlugin):
         if pending_tests:
             _flush_pending(None)
 
-        final_cases = [*cases, *pkg_cases]
-        folded = fold_test_cases(final_cases)
-        if not folded:
-            return None
-        return TestParseResult(framework=self.name, act_id=ctx.act_id, cases=folded)
+        return finish([*cases, *pkg_cases])

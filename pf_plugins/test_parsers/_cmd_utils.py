@@ -6,20 +6,20 @@ import os
 import posixpath
 import re
 import shlex
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from pathlib import PurePosixPath
 
 from pf_core.contracts import DefinitionResolution, WorkspaceScope, normalize_relpath
-from pf_core.plugin_api import TestCaseOutcome, TestCaseStatus, clean_message_head
+from pf_core.plugin_api import TestCaseOutcome, TestCaseStatus, TestParseContext, clean_message_head
 from pf_core.queries import parse_shell_command
+from pf_core.shell_syntax import ShellSegment, inline_shell_script, resolve_shell_command_env
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _PYTHON_EXE_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?$")
 _PYTHON_BOOL_FLAGS = frozenset({"B", "u", "I", "E", "s", "O", "S", "i", "q", "v", "b", "d", "P"})
 _PYTHON_VAL_FLAGS = frozenset({"W", "X"})
-_SHELL_BASENAMES = frozenset({"sh", "bash", "dash", "zsh"})
-_SHELL_SHORT_FLAGS = frozenset({"c", "l", "e", "x", "u", "v"})
 _MAX_SHELL_EXPAND_DEPTH = 4
 _FALLBACK_SEG_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||\|&|;|\||\n)\s*")
 _FALLBACK_REDIRECT_OP_RE = re.compile(r"^\d*(?:>>?|<<?|>&|<&|&>>?)$")
@@ -152,29 +152,35 @@ def _unwrap_non_shell_wrappers(tokens: Sequence[str]) -> list[str]:
     return toks
 
 
-def _extract_shell_c_script(tokens: Sequence[str]) -> str | None:
-    """Return the inline command string for `sh/bash/dash/zsh -c/-lc/-ec ...`, else None."""
-    if len(tokens) < 3:
-        return None
-    base = PurePosixPath(tokens[0]).name.lower()
-    if base not in _SHELL_BASENAMES:
-        return None
-    i = 1
-    while i < len(tokens):
-        arg = tokens[i]
-        if arg in ("-", "--") or not arg.startswith("-"):
-            return None
-        if arg == "-o" and i + 1 < len(tokens):
-            i += 2
+def resolve_unit_env(
+    ctx: TestParseContext,
+    keys: AbstractSet[str],
+    match: Callable[[ShellSegment], bool],
+    *,
+    inherited: dict[str, str] | None = None,
+) -> tuple[dict[str, str], bool]:
+    """Resolve from the outer command before considering a standalone child script.
+
+    A unit's synthesized argv cannot supply inherited environment bindings.
+    Do not fall through to a less informative inner match on ambiguous attribution.
+    """
+    extra = ctx.extra or {}
+    scripts = [extra.get("invocation_cmd", ctx.cmd)]
+    for parent in reversed(extra.get("parent_units", ())):
+        body = inline_shell_script(parent.exec_path, parent.argv[1:])
+        if body:
+            scripts.append(body)
+        elif PurePosixPath(parent.exec_path or "").name not in ("", "env", "exec", "timeout", "pf", "pf-trace"):
+            return {}, True
+    for script in dict.fromkeys(scripts):
+        if not script:
             continue
-        body = arg[1:]
-        if body and set(body) <= _SHELL_SHORT_FLAGS:
-            if "c" in body:
-                return tokens[i + 1] if i + 1 < len(tokens) else None
-            i += 1
-            continue
-        return None
-    return None
+        result = resolve_shell_command_env(script, env_keys=keys, match_segment=match, inherited=inherited)
+        if result.matched_count:
+            return result.env, result.uncertain
+        if result.saw_relevant_env or result.has_opaque_shell:
+            return {}, True
+    return dict(inherited or {}), False
 
 
 def _strip_fallback_redirects(tokens: Sequence[str]) -> list[str]:
@@ -235,7 +241,7 @@ def split_command_segments(cmd: str, *, _depth: int = 0) -> list[list[str]]:
         unwrapped = _unwrap_non_shell_wrappers(seg_toks)
         if not unwrapped:
             continue
-        inner = _extract_shell_c_script(unwrapped)
+        inner = inline_shell_script(unwrapped[0], unwrapped[1:])
         if inner is not None and _depth < _MAX_SHELL_EXPAND_DEPTH:
             inner_stripped = inner.strip()
             if inner_stripped:
@@ -266,7 +272,7 @@ def unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
             return []
 
         # Unwrap `sh -c "..."`, `bash -lc "..."`, `dash -ec "..."` (simple single-command strings).
-        inner = _extract_shell_c_script(toks)
+        inner = inline_shell_script(toks[0], toks[1:])
         if inner is not None:
             inner_stripped = inner.strip()
             if inner_stripped:
@@ -343,14 +349,16 @@ def targets_are_foreign(
     targets: Sequence[str],
     *,
     workspace_root: PurePosixPath | None,
-    has_workspace_reads: bool,
+    cwd: str = ".",
 ) -> bool:
-    """Return True when explicit test targets are all outside `workspace_root` with 0 workspace reads."""
-    if has_workspace_reads or not targets:
+    """Explicit external targets remain external even when the process read workspace data."""
+    if not targets:
         return False
     saw_abs = False
     for raw in targets:
         cleaned = (raw or "").strip().split("::", 1)[0].replace("\\", "/")
+        if cleaned and workspace_root:
+            cleaned = posixpath.normpath(posixpath.join(str(workspace_root), cwd, cleaned))
         if not cleaned or not cleaned.startswith("/"):
             return False
         saw_abs = True
@@ -359,6 +367,89 @@ def targets_are_foreign(
             if cand == workspace_root or cand.is_relative_to(workspace_root):
                 return False
     return saw_abs
+
+
+def targets_are_in_tree(
+    targets: Sequence[str],
+    *,
+    workspace_root: PurePosixPath | None,
+    cwd: str = ".",
+) -> bool:
+    """Return True iff `targets` is non-empty and every explicit target resolves inside `workspace_root`."""
+    if not targets or workspace_root is None:
+        return False
+    for raw in targets:
+        cleaned = (raw or "").strip().split("::", 1)[0].replace("\\", "/")
+        if not cleaned:
+            return False
+        resolved = posixpath.normpath(posixpath.join(str(workspace_root), cwd, cleaned))
+        if not resolved.startswith("/"):
+            return False
+        cand = PurePosixPath(resolved)
+        if not cand.is_relative_to(workspace_root):
+            return False
+    return True
+
+
+_SYSTEM_READONLY_PREFIXES = (
+    PurePosixPath("/usr"),
+    PurePosixPath("/lib"),
+    PurePosixPath("/lib64"),
+    PurePosixPath("/etc"),
+    PurePosixPath("/bin"),
+    PurePosixPath("/sbin"),
+)
+
+
+def runtime_prefixes_from_unit(unit: object | None) -> tuple[PurePosixPath, ...]:
+    """Derive objective installation prefixes from an execution unit's `exec_path` and `exec_realpath`."""
+    if unit is None:
+        return ()
+    prefixes: list[PurePosixPath] = []
+    seen: set[str] = set()
+    for raw in (getattr(unit, "exec_path", None), getattr(unit, "exec_realpath", None)):
+        if not raw or not isinstance(raw, str):
+            continue
+        norm = posixpath.normpath(raw)
+        if not norm.startswith("/"):
+            continue
+        p = PurePosixPath(norm)
+        parent = p.parent
+        if parent.name in ("bin", "Scripts", "libexec") and str(parent.parent) != "/":
+            pref = parent.parent
+            key = str(pref)
+            if key not in seen:
+                seen.add(key)
+                prefixes.append(pref)
+    return tuple(prefixes)
+
+
+def is_standard_system_or_runtime_path(
+    raw_path: str,
+    *,
+    runtime_prefixes: Sequence[PurePosixPath] = (),
+    pkg_dir_names: AbstractSet[str] = frozenset(),
+    pkg_part_pairs: Sequence[tuple[str, str]] = (),
+) -> bool:
+    """Return True iff `raw_path` belongs to standard OS/runtime/package-cache directories."""
+    norm = posixpath.normpath(raw_path)
+    if not norm.startswith("/"):
+        return False
+    p = PurePosixPath(norm)
+    for pref in runtime_prefixes:
+        if p == pref or p.is_relative_to(pref):
+            return True
+    for sys_pref in _SYSTEM_READONLY_PREFIXES:
+        if p == sys_pref or p.is_relative_to(sys_pref):
+            return True
+    parts = p.parts
+    if pkg_dir_names and any(part in pkg_dir_names for part in parts):
+        return True
+    if pkg_part_pairs and len(parts) >= 2:
+        for i in range(len(parts) - 1):
+            if (parts[i], parts[i + 1]) in pkg_part_pairs:
+                return True
+    return False
 
 
 def normalize_case_file_path(

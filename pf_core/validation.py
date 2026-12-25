@@ -205,6 +205,8 @@ class StatusReport:
             "coverage_status": self.staleness.effective_coverage_status,
             "verified_artifact_count": self.staleness.verified_artifact_count,
             "verified_test_count": self.staleness.verified_test_count,
+            "builds_without_tests": self.staleness.builds_without_tests,
+            "changed_builds": [b.to_dict() for b in self.staleness.changed_builds],
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_test_count": len(self.staleness.stale_tests),
             "stale_artifacts": [a.to_dict() for a in self.staleness.stale_artifacts],
@@ -266,6 +268,8 @@ class CheckReport:
             "coverage_status": self.staleness.effective_coverage_status,
             "verified_artifact_count": self.staleness.verified_artifact_count,
             "verified_test_count": self.staleness.verified_test_count,
+            "builds_without_tests": self.staleness.builds_without_tests,
+            "changed_builds": [b.to_dict() for b in self.staleness.changed_builds],
             "draft_count": len(self.drafts),
             "stale_artifact_count": len(self.staleness.stale_artifacts),
             "stale_test_count": len(self.staleness.stale_tests),
@@ -980,6 +984,8 @@ class ValidationRunner:
                 coverage_status=imp.effective_coverage_status,
                 verified_artifact_count=imp.verified_artifact_count,
                 verified_test_count=imp.verified_test_count,
+                builds_without_tests=imp.builds_without_tests,
+                changed_builds=imp.changed_builds,
                 empty_reason=imp.effective_empty_reason,
             )
             target_paths = imp.target_paths

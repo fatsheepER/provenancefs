@@ -522,7 +522,9 @@ def stale_artifact_target_spec(art: Any) -> tuple[str, str, str, tuple[str, ...]
 
 def stale_test_target_spec(test: Any) -> tuple[str, str, str, tuple[str, ...]]:
     """Return `(target_key, basis_act_id, drift_fingerprint, drift_tokens)` for a stale test."""
-    target_key = f"test:{getattr(test, 'framework', '')}:{getattr(test, 'nodeid', '')}"
+    cond = getattr(test, "verification_conditions", None)
+    cond_suffix = f"#{hashlib.sha256(str(cond).encode()).hexdigest()[:12]}" if cond else ""
+    target_key = f"test:{getattr(test, 'framework', '')}:{getattr(test, 'nodeid', '')}{cond_suffix}"
     basis_act_id = str(getattr(test, "act_id", "") or "")
     direct, roots, via = _stale_item_drift_entries(test)
     tokens = tuple(sorted({*(t for t, _ in direct), *(t for t, _ in roots), *via}))
